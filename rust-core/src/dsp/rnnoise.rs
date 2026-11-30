@@ -275,8 +275,10 @@ impl RNNoiseProcessor {
                 }
             }
             self.dry_delay_frame.copy_from_slice(&self.dry_scratch);
-            self.wet_offset =
-                aligned_dry.map_or(0.0, |dry| self.output_frame[RNNOISE_FRAME_SIZE - 1] - dry);
+            self.wet_offset = aligned_dry
+                .map(|dry| self.output_frame[RNNOISE_FRAME_SIZE - 1] - dry)
+                .filter(|offset| offset.is_finite())
+                .unwrap_or(0.0);
             self.dry_frame_held = true;
 
             self.output_buffer.push_slice(&self.output_frame);
@@ -399,6 +401,11 @@ impl super::noise_suppressor::NoiseSuppressor for RNNoiseProcessor {
 
     fn is_enabled(&self) -> bool {
         RNNoiseProcessor::is_enabled(self)
+    }
+
+    fn is_handing_over(&self) -> bool {
+        !self.enabled
+            && (self.disable_position < RNNOISE_FRAME_SIZE || self.available_samples() > 0)
     }
 
     fn soft_reset(&mut self) {

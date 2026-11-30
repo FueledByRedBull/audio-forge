@@ -217,6 +217,90 @@ fn bypass_and_raw_monitor_skip_the_chain_and_switch_back() {
 }
 
 #[test]
+fn turning_rnnoise_off_mid_stream_leaves_no_step() {
+    // The tone's own largest step is 2 * pi * 110 / 48000 * 0.2 = 0.0029.
+    let tone_step = 2.0 * std::f32::consts::PI * 110.0 / RATE * 0.2;
+    for strength in [0.0, 1.0] {
+        for block in [160, 333, BLOCK] {
+            let processor = AudioProcessor::new();
+            plain_chain(&processor);
+            processor.set_rnnoise_enabled(true);
+            processor.set_rnnoise_strength(strength);
+            let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+            let mut tone = Tone::new(110.0, 0.2);
+            let mut out = feed(&mut offline, &mut tone, 60, block);
+            let settled = out.len() - 4 * BLOCK;
+
+            processor.set_rnnoise_enabled(false);
+            out.extend(feed(&mut offline, &mut tone, 20, block));
+
+            let step = out[settled..]
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                step < 1.5 * tone_step,
+                "step of {step} for a tone stepping {tone_step}, \
+                 strength {strength}, block {block}"
+            );
+            assert_eq!(
+                processor
+                    .shared
+                    .suppressor
+                    .buffer_len
+                    .load(Ordering::Relaxed),
+                0,
+                "the engine is still holding audio"
+            );
+            assert!(!processor.is_recovery_requested());
+        }
+    }
+}
+
+#[test]
+fn turning_rnnoise_off_settles_on_the_path_that_never_had_it_on() {
+    let render = |starts_on: bool| {
+        let processor = AudioProcessor::new();
+        plain_chain(&processor);
+        processor.set_rnnoise_enabled(starts_on);
+        let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+        let mut tone = Tone::new(110.0, 0.2);
+        feed(&mut offline, &mut tone, 60, BLOCK);
+        processor.set_rnnoise_enabled(false);
+        feed(&mut offline, &mut tone, 40, BLOCK);
+        rms_db(&feed(&mut offline, &mut tone, 48, BLOCK))
+    };
+
+    let (switched, never_on) = (render(true), render(false));
+
+    assert!(
+        (switched - never_on).abs() < 0.01,
+        "{switched} dB after a switch-off, {never_on} dB without RNNoise"
+    );
+}
+
+#[test]
+fn rnnoise_toggled_faster_than_its_hand_over_stays_bounded() {
+    let processor = AudioProcessor::new();
+    plain_chain(&processor);
+    let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+    let mut tone = Tone::new(110.0, 0.2);
+    let mut out = Vec::new();
+    let mut on = false;
+    for _ in 0..200 {
+        on = !on;
+        processor.set_rnnoise_enabled(on);
+        out.extend(feed(&mut offline, &mut tone, 1, 160));
+    }
+    processor.set_rnnoise_enabled(false);
+    out.extend(feed(&mut offline, &mut tone, 20, BLOCK));
+
+    assert!(out.iter().all(|s| s.is_finite()));
+    assert!(peak(&out) <= 0.5, "peak {}", peak(&out));
+    assert_eq!(processor.get_rt_error_code(), RtErrorCode::None as u32);
+}
+
+#[test]
 fn the_input_analyser_tap_never_changes_the_output_in_any_path() {
     // Same input through every path, once with the analyser keeping up and
     // once with its queue full, so the tap drops every block.

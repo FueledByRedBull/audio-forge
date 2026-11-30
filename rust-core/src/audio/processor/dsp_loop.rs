@@ -1557,15 +1557,25 @@ impl Pipeline {
         }
 
         // Stage 2: Noise Suppression (RNNoise or DeepFilterNet)
-        if shared.suppressor.enabled.load(Ordering::Acquire) {
+        let enabled = shared.suppressor.enabled.load(Ordering::Acquire);
+        // The switch can be seen here before its control change is installed.
+        if !enabled && self.suppressor.engine.is_enabled() {
+            self.suppressor.engine.set_enabled(false);
+        }
+        // A disabled engine that still owes audio is fed until it has handed
+        // over to the live input.
+        let handing_over = !enabled && self.suppressor.engine.is_handing_over();
+        if enabled || handing_over {
             if shared
                 .suppressor
                 .reset_requested
                 .swap(false, Ordering::AcqRel)
             {
-                self.suppressor.engine.soft_reset();
-                self.suppressor.starvation.restart();
-                self.suppressor.restart_fade(&self.output);
+                if enabled {
+                    self.suppressor.engine.soft_reset();
+                    self.suppressor.starvation.restart();
+                    self.suppressor.restart_fade(&self.output);
+                }
                 update_backend_status_rt(
                     &shared.suppressor.backend_available,
                     &shared.suppressor.backend_failed,

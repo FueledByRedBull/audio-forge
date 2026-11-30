@@ -188,6 +188,12 @@ pub trait NoiseSuppressor: Send {
     /// Check if processing is enabled
     fn is_enabled(&self) -> bool;
 
+    /// Whether a disabled engine still owes audio. The loop keeps feeding it
+    /// until it has handed over to the live input.
+    fn is_handing_over(&self) -> bool {
+        false
+    }
+
     /// Soft reset: clear buffers without resetting model state
     ///
     /// Preferred over hard reset as it preserves learned noise profile.

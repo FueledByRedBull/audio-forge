@@ -234,10 +234,7 @@ fn turning_rnnoise_off_mid_stream_leaves_no_step() {
             processor.set_rnnoise_enabled(false);
             out.extend(feed(&mut offline, &mut tone, 20, block));
 
-            let step = out[settled..]
-                .windows(2)
-                .map(|pair| (pair[1] - pair[0]).abs())
-                .fold(0.0_f32, f32::max);
+            let step = largest_step(&out[settled..]);
             assert!(
                 step < 1.5 * tone_step,
                 "step of {step} for a tone stepping {tone_step}, \
@@ -255,6 +252,54 @@ fn turning_rnnoise_off_mid_stream_leaves_no_step() {
             assert!(!processor.is_recovery_requested());
         }
     }
+}
+
+fn largest_step(samples: &[f32]) -> f32 {
+    samples
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn a_reset_request_that_arrives_after_the_hand_over_leaves_no_step() {
+    let processor = AudioProcessor::new();
+    plain_chain(&processor);
+    processor.set_rnnoise_enabled(true);
+    let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+    let mut tone = Tone::new(110.0, 0.2);
+    let mut out = feed(&mut offline, &mut tone, 60, BLOCK);
+    let settled = out.len() - 4 * BLOCK;
+
+    // The setter stores the switch first; the loop can finish the hand-over
+    // before the reset request that goes with it is stored.
+    let suppressor = &processor.shared.suppressor;
+    suppressor.enabled.store(false, Ordering::Release);
+    out.extend(feed(&mut offline, &mut tone, 2, BLOCK));
+    processor.set_rnnoise_enabled(false);
+    out.extend(feed(&mut offline, &mut tone, 20, BLOCK));
+
+    let step = largest_step(&out[settled..]);
+    assert!(step < 0.0044, "step of {step} after a late reset request");
+    assert!(!suppressor.reset_requested.load(Ordering::Acquire));
+}
+
+#[test]
+fn rnnoise_switched_on_and_off_within_a_frame_drops_nothing() {
+    let processor = AudioProcessor::new();
+    plain_chain(&processor);
+    let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+    let mut tone = Tone::new(110.0, 0.2);
+    let mut out = feed(&mut offline, &mut tone, 60, BLOCK);
+    let settled = out.len() - 4 * BLOCK;
+
+    processor.set_rnnoise_enabled(true);
+    out.extend(feed(&mut offline, &mut tone, 1, 160));
+    processor.set_rnnoise_enabled(false);
+    out.extend(feed(&mut offline, &mut tone, 20, BLOCK));
+
+    let step = largest_step(&out[settled..]);
+    assert!(step < 0.0044, "step of {step} around the toggle");
 }
 
 #[test]

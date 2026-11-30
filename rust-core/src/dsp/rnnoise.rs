@@ -405,7 +405,9 @@ impl super::noise_suppressor::NoiseSuppressor for RNNoiseProcessor {
 
     fn is_handing_over(&self) -> bool {
         !self.enabled
-            && (self.disable_position < RNNOISE_FRAME_SIZE || self.available_samples() > 0)
+            && (self.disable_position < RNNOISE_FRAME_SIZE
+                || self.pending_input() > 0
+                || self.available_samples() > 0)
     }
 
     fn soft_reset(&mut self) {

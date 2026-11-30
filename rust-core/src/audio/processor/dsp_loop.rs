@@ -459,6 +459,8 @@ struct SuppressorStage {
     deferred_retire: Option<NoiseSuppressionEngine>,
     starvation: SuppressorStarvation,
     recovery_fade: SuppressorRecoveryFade,
+    /// The engine was switched off and has given back all it owed.
+    handed_over: bool,
     /// Samples popped from the engine for the current block.
     output: FixedAudioBuffer<f32, RT_SUPPRESSOR_OUTPUT_CAPACITY>,
     non_finite_window_started_at: Option<Instant>,
@@ -743,6 +745,7 @@ impl DspLoop {
                 deferred_retire: None,
                 starvation: SuppressorStarvation::new(sample_rate),
                 recovery_fade: SuppressorRecoveryFade::new(duration_samples(sample_rate, 6)),
+                handed_over: false,
                 output: FixedAudioBuffer::new(),
                 non_finite_window_started_at: None,
                 non_finite_window_count: 0,
@@ -944,7 +947,8 @@ impl DspLoop {
         // disabled suppressor and make later switches fail.
         // `suppressor_in_use` is true only when this pass feeds the
         // suppressor; otherwise the swap is silent (no fade), as the output
-        // carries no suppressor audio.
+        // carries no suppressor audio. A swap inside the 10 ms hand-over after
+        // a switch-off drops what is left of it.
         let suppressor_in_use = shared.suppressor.enabled.load(Ordering::Acquire)
             && select_processing_path(
                 shared.mode.raw_monitor.load(Ordering::Acquire),
@@ -1559,8 +1563,8 @@ impl Pipeline {
         // Stage 2: Noise Suppression (RNNoise or DeepFilterNet)
         let enabled = shared.suppressor.enabled.load(Ordering::Acquire);
         // The switch can be seen here before its control change is installed.
-        if !enabled && self.suppressor.engine.is_enabled() {
-            self.suppressor.engine.set_enabled(false);
+        if enabled != self.suppressor.engine.is_enabled() {
+            self.suppressor.engine.set_enabled(enabled);
         }
         // A disabled engine that still owes audio is fed until it has handed
         // over to the live input.
@@ -1601,6 +1605,7 @@ impl Pipeline {
             }
             self.suppressor.starvation.fed(accepted);
             let _ = self.drain_suppressor(shared, accepted);
+            self.suppressor.handed_over = handing_over && !self.suppressor.engine.is_handing_over();
 
             // Record DSP processing time
             self.record_dsp_time(shared, dsp_start);
@@ -1627,9 +1632,12 @@ impl Pipeline {
             {
                 self.suppressor.engine.soft_reset();
                 self.suppressor.recovery_fade.restart(0);
-                self.output
-                    .discontinuity_fade_remaining
-                    .set(self.output.discontinuity_fade_samples);
+                // After a hand-over the output already follows the live input.
+                if !self.suppressor.handed_over {
+                    self.output
+                        .discontinuity_fade_remaining
+                        .set(self.output.discontinuity_fade_samples);
+                }
                 update_backend_status_rt(
                     &shared.suppressor.backend_available,
                     &shared.suppressor.backend_failed,

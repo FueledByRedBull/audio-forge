@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 
 from mic_eq.config import Preset, build_eq_candidate_settings
-from mic_eq.config_parts import presets as presets_module
 from mic_eq.config_parts.shared import OLDEST_OPENED_VERSION, PresetValidationError
 from mic_eq.ui.config_history import (
     BoundedConfigurationHistory,
@@ -202,8 +201,7 @@ def test_malformed_snapshot_is_rejected_without_corrupting_history() -> None:
     assert history.current == baseline
 
 
-def test_snapshot_stores_validated_canonical_older_release_values(monkeypatch):
-    monkeypatch.setattr(presets_module, "CURRENT_VERSION", "1.99.0")
+def test_snapshot_stores_validated_canonical_older_release_values():
     preset = Preset()
     preset.version = OLDEST_OPENED_VERSION
     preset.gate.vad_threshold = 0.73

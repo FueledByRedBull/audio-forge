@@ -103,7 +103,12 @@ source-scan tests. Do not enable `extension-module` in Rust test builds.
 
 A preset schema change needs a migration and round-trip tests. Migrate a stored
 value only when its provenance is `migration_default`; a legacy value without
-provenance counts as explicit. A new field in `config.json` raises
+provenance counts as explicit. The stamp in a preset is `PRESET_FORMAT_VERSION`,
+not the app version. Raise it to the release being prepared, with the version bump
+in the same PR, when the stored fields, the EQ schema or the accepted values (a
+range, a model ID) change. Leave it alone otherwise. A build refuses a preset
+stamped newer than its own format, and rejects an out-of-range value under its own
+stamp instead of repairing it. A new field in `config.json` raises
 `CONFIG_SCHEMA_VERSION`. An older build saves only the keys it knows, so it would
 drop a field added under the same version; a newer version makes it keep the
 file and not save over it.

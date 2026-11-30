@@ -2,7 +2,6 @@
 
 from .presets import Preset
 from .settings import CompressorSettings, EQSettings, GateSettings, RNNoiseSettings, TargetCurve
-from .shared import CURRENT_VERSION
 
 
 COMPLETE_PRESET_SCOPE_LABEL = "Complete sound preset"
@@ -15,7 +14,6 @@ def build_builtin_presets() -> dict[str, Preset]:
         'voice': Preset(
             name="Voice Clarity",
             description=f"{COMPLETE_PRESET_SCOPE_LABEL}: reduced bass and boosted presence, with gate, suppressor, dynamics, and output protection",
-            version=CURRENT_VERSION,
             gate=GateSettings(),
             eq=EQSettings(
                 enabled=True,
@@ -27,7 +25,6 @@ def build_builtin_presets() -> dict[str, Preset]:
         'bass_cut': Preset(
             name="Bass Cut",
             description=f"{COMPLETE_PRESET_SCOPE_LABEL}: trims low bass in the EQ; separate from rumble high-pass filtering",
-            version=CURRENT_VERSION,
             gate=GateSettings(),
             eq=EQSettings(
                 enabled=True,
@@ -39,7 +36,6 @@ def build_builtin_presets() -> dict[str, Preset]:
         'presence': Preset(
             name="Presence Boost",
             description=f"{COMPLETE_PRESET_SCOPE_LABEL}: boosted presence with gate, suppressor, dynamics, and output protection",
-            version=CURRENT_VERSION,
             gate=GateSettings(),
             eq=EQSettings(
                 enabled=True,
@@ -51,7 +47,6 @@ def build_builtin_presets() -> dict[str, Preset]:
         'flat': Preset(
             name="Flat",
             description=f"{COMPLETE_PRESET_SCOPE_LABEL}: neutral EQ with gate, suppressor, dynamics, and output protection",
-            version=CURRENT_VERSION,
             gate=GateSettings(),
             eq=EQSettings(
                 enabled=True,
@@ -63,7 +58,6 @@ def build_builtin_presets() -> dict[str, Preset]:
         'minimal': Preset(
             name="Minimal Processing",
             description=f"{COMPLETE_PRESET_SCOPE_LABEL}: gate and suppressor with output protection; EQ, de-essing, and compression disabled",
-            version=CURRENT_VERSION,
             gate=GateSettings(
                 threshold_db=-45.0,
                 attack_ms=5.0,
@@ -80,7 +74,6 @@ def build_builtin_presets() -> dict[str, Preset]:
         'aggressive_denoise': Preset(
             name="Aggressive Denoise",
             description=f"{COMPLETE_PRESET_SCOPE_LABEL}: tighter gate and reduced bass/treble with suppressor, dynamics, and output protection",
-            version=CURRENT_VERSION,
             gate=GateSettings(
                 threshold_db=-35.0,
                 attack_ms=5.0,

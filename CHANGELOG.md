@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Presets
+
+- Presets saved by 1.13.0 to 1.22.0 open again: their EQ is already in the current format. 1.24.0 refused them for the version stamp alone, although nothing in them needed converting. A preset whose EQ is plain band arrays or one combined stage (EQ schema 2), or that is stamped before 1.12.0 or not stamped, still has to be opened and saved in 1.23.0 first.
+- The banner at every launch about presets an older AudioForge saved is gone. The Presets menu shows "Presets That Can't Be Opened (N)..." while there are any, which lists them by name and says what to do. A startup, last-used or route-bound preset that is refused still says why when AudioForge tries to load it.
+- A preset's version stamp now names the preset format instead of the app version, so it stays 1.24.0 until the format changes. A preset saved by this version opens in 1.24.0.
+
 ## v1.24.0
 
 ### Upgrading

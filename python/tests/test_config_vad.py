@@ -3,7 +3,6 @@ import os
 
 from mic_eq import config
 from mic_eq.config import GateSettings, Preset, load_preset, save_preset
-from mic_eq.config_parts import presets as presets_module
 from mic_eq.config_parts.shared import OLDEST_OPENED_VERSION
 
 
@@ -47,10 +46,7 @@ def test_vad_preset_persistence(tmp_path):
             os.environ["APPDATA"] = old_appdata
 
 
-def test_a_preset_from_the_oldest_opened_release_fills_missing_fields_with_defaults(
-    monkeypatch,
-):
-    monkeypatch.setattr(presets_module, "CURRENT_VERSION", "1.99.0")
+def test_a_preset_from_the_oldest_opened_release_fills_missing_fields_with_defaults():
     older_preset_data = {
         "name": "Older Preset",
         "version": OLDEST_OPENED_VERSION,
@@ -75,8 +71,7 @@ def test_a_preset_from_the_oldest_opened_release_fills_missing_fields_with_defau
     assert loaded.value_provenance["gate.gate_margin_db"] == "migration_default"
 
 
-def test_loading_a_preset_does_not_mutate_caller_payload(monkeypatch):
-    monkeypatch.setattr(presets_module, "CURRENT_VERSION", "1.99.0")
+def test_loading_a_preset_does_not_mutate_caller_payload():
     payload = {
         "name": "Older",
         "version": OLDEST_OPENED_VERSION,

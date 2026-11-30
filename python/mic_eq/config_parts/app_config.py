@@ -16,7 +16,7 @@ from .settings import LatencyCalibrationProfile
 from .calibration import CalibrationResult, parse_calibration_results
 from .shared import (
     DeviceIdentity,
-    OLDEST_OPENED_VERSION,
+    LAST_CONVERTING_VERSION,
     PresetValidationError,
     _reject_json_constant,
     build_device_route_key,
@@ -457,7 +457,7 @@ def _older_schema_error() -> PresetValidationError:
     return PresetValidationError(
         f"Configuration was saved before settings schema {CONFIG_SCHEMA_VERSION}, "
         f"which this version no longer converts. Run AudioForge "
-        f"{OLDEST_OPENED_VERSION} once to convert it."
+        f"{LAST_CONVERTING_VERSION} once to convert it."
     )
 
 
@@ -560,7 +560,7 @@ def load_config() -> AppConfig:
             config.load_warning = (
                 "AudioForge found a config.json from an older version and preserved "
                 "a recovery copy. Defaults are in use until settings are saved. To keep "
-                f"the old settings, run AudioForge {OLDEST_OPENED_VERSION} once first."
+                f"the old settings, run AudioForge {LAST_CONVERTING_VERSION} once first."
             )
         else:
             config.load_warning = (

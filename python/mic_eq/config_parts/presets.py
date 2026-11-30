@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .settings import (
+    EQ_SCHEMA_VERSION,
     CompressorSettings,
     DeEsserSettings,
     EQSettings,
@@ -20,8 +21,9 @@ from .settings import (
     RNNoiseSettings,
 )
 from .shared import (
-    CURRENT_VERSION,
+    LAST_CONVERTING_VERSION,
     OLDEST_OPENED_VERSION,
+    PRESET_FORMAT_VERSION,
     PresetTooOldError,
     PresetValidationError,
     _reject_json_constant,
@@ -110,6 +112,20 @@ def _preset_value_paths(data: dict) -> set[str]:
     return paths
 
 
+def _eq_needs_conversion(eq: object) -> bool:
+    """Whether a stored EQ is band arrays or a typed schema older than this build's."""
+    if not isinstance(eq, dict):
+        return False
+    schema = eq.get("schema_version")
+    if schema is None:
+        return "band_gains" in eq and "bands" not in eq
+    return (
+        isinstance(schema, int)
+        and not isinstance(schema, bool)
+        and 0 < schema < EQ_SCHEMA_VERSION
+    )
+
+
 def _validated_value_provenance(value: object) -> dict[str, str]:
     if value is None:
         return {}
@@ -131,7 +147,7 @@ class Preset:
 
     name: str = "Default"
     description: str = ""
-    version: str = CURRENT_VERSION
+    version: str = PRESET_FORMAT_VERSION
     gate: GateSettings = field(default_factory=GateSettings)
     eq: EQSettings = field(default_factory=EQSettings)
     rnnoise: RNNoiseSettings = field(default_factory=RNNoiseSettings)
@@ -175,12 +191,14 @@ class Preset:
             for path in original_value_paths:
                 provenance.setdefault(path, _PROVENANCE_EXPLICIT)
             version_tuple = _version_tuple(data.get("version", ""))
-            current_version = _version_tuple(CURRENT_VERSION)
-            if version_tuple > current_version:
+            format_version = _version_tuple(PRESET_FORMAT_VERSION)
+            if version_tuple > format_version:
                 raise ValueError(
                     "preset version is newer than this AudioForge build"
                 )
-            if version_tuple < _version_tuple(OLDEST_OPENED_VERSION):
+            if version_tuple < _version_tuple(OLDEST_OPENED_VERSION) or (
+                version_tuple < format_version and _eq_needs_conversion(data.get("eq"))
+            ):
                 saved_by = (
                     f"AudioForge {data['version']}"
                     if any(version_tuple)
@@ -189,9 +207,9 @@ class Preset:
                 raise PresetTooOldError(
                     f"This preset was saved by {saved_by}, which this version no "
                     f"longer converts. Open it in AudioForge "
-                    f"{OLDEST_OPENED_VERSION}, save it again, then open it here."
+                    f"{LAST_CONVERTING_VERSION}, save it again, then open it here."
                 )
-            strict_current_schema = version_tuple == current_version
+            strict_current_schema = version_tuple == format_version
 
             if strict_current_schema:
                 root_fields = {
@@ -258,8 +276,8 @@ class Preset:
             def validate_range(value: object, *args: object) -> float:
                 return _validate_range(value, *args, strict=strict_current_schema)
 
-            if version_tuple < current_version:
-                data["version"] = CURRENT_VERSION
+            if version_tuple < format_version:
+                data["version"] = PRESET_FORMAT_VERSION
 
             gate_data = data.get("gate", {})
             gate_defaults = GateSettings()
@@ -560,7 +578,7 @@ class Preset:
             return cls(
                 name=data.get("name", "Unnamed"),
                 description=data.get("description", ""),
-                version=data.get("version", CURRENT_VERSION),
+                version=data.get("version", PRESET_FORMAT_VERSION),
                 gate=validated_gate,
                 eq=validated_eq,
                 rnnoise=validated_rnnoise,

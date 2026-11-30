@@ -145,7 +145,8 @@ from ..diagnostics_export import (
     write_diagnostics_snapshot,
 )
 from ..config import (
-    OLDEST_OPENED_VERSION,
+    LAST_CONVERTING_VERSION,
+    PRESET_FORMAT_VERSION,
     Preset,
     DeviceIdentity,
     PresetValidationError,
@@ -186,6 +187,8 @@ MINIMUM_WINDOW_HEIGHT = 640
 PAGE_NAMES = ("Overview", "Health", "Settings", "Equalizer")
 # The summary while the stream runs but its counters could not be judged this tick.
 HEALTH_NOT_READ = "Health: --"
+# Keeps the message box on the screen for a folder full of old presets.
+MAX_LISTED_REFUSED_PRESETS = 20
 NO_DESTINATION_WARNING = "Warning: No output device is selected. Choose one in the Output list, then press Start."
 NO_INPUT_PLACEHOLDER = "Nothing to select yet"
 NO_MIC_START_TIP = "Start audio, no microphone to start from"
@@ -1130,6 +1133,12 @@ class MainWindow(QMainWindow):
         open_folder_action = QAction("Open Presets &Folder", self)
         open_folder_action.triggered.connect(self._open_presets_folder)
         presets_menu.addAction(open_folder_action)
+
+        self._refused_presets_action = QAction(self)
+        self._refused_presets_action.setVisible(False)
+        self._refused_presets_action.triggered.connect(self._show_refused_presets)
+        presets_menu.addAction(self._refused_presets_action)
+        presets_menu.aboutToShow.connect(self._refresh_refused_presets_action)
 
         # Help menu
         help_menu = menubar.addMenu("&Help")
@@ -2671,21 +2680,31 @@ class MainWindow(QMainWindow):
                     "Restored settings applied for this session, but could not be saved",
                     6000,
                 )
-        self._report_presets_refused_for_age()
 
-    def _report_presets_refused_for_age(self) -> None:
-        """Once per launch: say how many saved presets an older AudioForge wrote."""
+    def _refresh_refused_presets_action(self) -> None:
+        """Count the presets an older AudioForge saved; the entry hides when there are none."""
         count = len(find_presets_refused_for_age())
-        if not count:
+        self._refused_presets_action.setText(f"Presets That Can't Be Opened ({count})...")
+        self._refused_presets_action.setVisible(count > 0)
+
+    def _show_refused_presets(self) -> None:
+        refused = find_presets_refused_for_age()
+        if not refused:
             return
-        self._report_problem(
-            "presets_refused_for_age",
-            f"{count} presets were saved by an older AudioForge and can't be opened here. "
-            f"Open and re-save them in AudioForge {OLDEST_OPENED_VERSION}."
-            if count > 1
-            else "1 preset was saved by an older AudioForge and can't be opened here. "
-            f"Open and re-save it in AudioForge {OLDEST_OPENED_VERSION}.",
+        shown = [item.name for item in refused[:MAX_LISTED_REFUSED_PRESETS]]
+        if len(refused) > len(shown):
+            shown.append(f"and {len(refused) - len(shown)} more")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("Presets That Can't Be Opened")
+        # Names come from files; plain text keeps any markup in them inert.
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            "These presets were saved by an older AudioForge and can't be opened here. "
+            f"To keep one, open it in AudioForge {LAST_CONVERTING_VERSION} and save it "
+            "again.\n\n" + "\n".join(shown)
         )
+        box.exec()
 
     def _on_device_changed(self, changed: ChoiceState | None = None):
         """Save the route; only the picker the user changed, as the other may show a stand-in.
@@ -3198,7 +3217,7 @@ class MainWindow(QMainWindow):
             return
         preset.name = preset_name
         preset.description = description
-        preset.version = __version__
+        preset.version = PRESET_FORMAT_VERSION
         self._save_preset_file(preset)
 
     def _get_saveable_preset(self) -> Preset | None:

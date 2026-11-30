@@ -121,8 +121,7 @@ def test_oversized_integer_in_preset_is_rejected_and_skipped(
     assert config.list_presets() == [("Good", good_path)]
 
 
-def test_oversized_integer_is_rejected_by_lenient_range_validation(monkeypatch):
-    monkeypatch.setattr(presets_module, "CURRENT_VERSION", "1.99.0")
+def test_oversized_integer_is_rejected_by_lenient_range_validation():
     data = Preset(name="Older").to_dict()
     data["version"] = shared_module.OLDEST_OPENED_VERSION
     data["gate"]["threshold_db"] = int("9" * 400)

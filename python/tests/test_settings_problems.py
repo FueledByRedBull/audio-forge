@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from PySide6.QtCore import Qt
 
 from mic_eq.config import AppConfig, BUILTIN_PRESETS, DeviceIdentity
 from mic_eq.ui import main_window
@@ -191,7 +192,7 @@ def test_choosing_a_replacement_destination_clears_its_banner_line(start_window)
     assert not _banner(window).shown
 
 
-def _write_old_preset(folder, filename, *, name="Old Warm", stamp="1.22.0"):
+def _write_old_preset(folder, filename, *, name="Old Warm", stamp="1.11.0"):
     import json
 
     from mic_eq.config import Preset
@@ -271,41 +272,92 @@ def test_a_route_bound_preset_missing_for_another_reason_stays_unavailable(
     assert "unavailable" in str(window.status_message.text)
 
 
-def test_presets_refused_for_age_get_one_notice_at_startup(start_window):
+def _open_presets_menu(window: Any) -> None:
+    menu = window._refused_presets_action.associatedObjects()[0]
+    menu.aboutToShow.emit()
+
+
+@pytest.fixture
+def shown_boxes(monkeypatch):
+    """The message boxes the window would have opened, as (text, format)."""
+    boxes: list[tuple[str, Qt.TextFormat]] = []
+    monkeypatch.setattr(
+        main_window.QMessageBox,
+        "exec",
+        lambda box: boxes.append((box.text(), box.textFormat())) or 0,
+    )
+    return boxes
+
+
+def test_presets_refused_for_age_do_not_raise_a_notice_at_startup(start_window):
     from mic_eq.config import get_preset_imports_dir, get_presets_dir
 
     _write_old_preset(get_presets_dir(), "old.json")
     _write_old_preset(get_preset_imports_dir(), "older.json", name="Older", stamp="1.10.0")
-    (get_presets_dir() / "garbage.json").write_text("{not json", encoding="utf-8")
-    window = start_window(AppConfig())
-
-    assert _banner(window).shown
-    assert (
-        "2 presets were saved by an older AudioForge and can't be opened here. "
-        "Open and re-save them in AudioForge 1.23.0."
-    ) in _banner(window).text
-    assert _banner(window).text.count("older AudioForge") == 1
-
-
-def test_a_single_preset_refused_for_age_gets_the_singular_notice(start_window):
-    from mic_eq.config import get_presets_dir
-
-    _write_old_preset(get_presets_dir(), "old.json")
-    window = start_window(AppConfig())
-
-    assert (
-        "1 preset was saved by an older AudioForge and can't be opened here. "
-        "Open and re-save it in AudioForge 1.23.0."
-    ) in _banner(window).text
-
-
-def test_no_notice_without_presets_refused_for_age(start_window):
-    from mic_eq.config import get_presets_dir
-
-    (get_presets_dir() / "garbage.json").write_text("{not json", encoding="utf-8")
     window = start_window(AppConfig())
 
     assert "older AudioForge" not in _banner(window).text
+    assert "can't be opened" not in _banner(window).text
+
+
+def test_the_presets_menu_counts_and_lists_the_presets_refused_for_age(start_window, shown_boxes):
+    from mic_eq.config import get_preset_imports_dir, get_presets_dir
+
+    _write_old_preset(get_presets_dir(), "old.json")
+    _write_old_preset(get_preset_imports_dir(), "older.json", name="<b>Older</b>", stamp="1.10.0")
+    (get_presets_dir() / "garbage.json").write_text("{not json", encoding="utf-8")
+    window: Any = start_window(AppConfig())
+    _open_presets_menu(window)
+
+    action = window._refused_presets_action
+    assert action.isVisible()
+    assert action.text() == "Presets That Can't Be Opened (2)..."
+    action.trigger()
+    [(text, text_format)] = shown_boxes
+    assert text.split("\n\n")[1].splitlines() == ["Old Warm", "<b>Older</b>"]
+    assert "AudioForge 1.23.0" in text
+    assert text_format == Qt.TextFormat.PlainText
+
+
+def test_the_presets_menu_entry_follows_the_folder_and_hides_without_refused_presets(start_window):
+    from mic_eq.config import get_presets_dir
+
+    (get_presets_dir() / "garbage.json").write_text("{not json", encoding="utf-8")
+    window: Any = start_window(AppConfig())
+    _open_presets_menu(window)
+    assert not window._refused_presets_action.isVisible()
+
+    old = _write_old_preset(get_presets_dir(), "old.json")
+    _open_presets_menu(window)
+    assert window._refused_presets_action.isVisible()
+    assert window._refused_presets_action.text() == "Presets That Can't Be Opened (1)..."
+
+    old.unlink()
+    _open_presets_menu(window)
+    assert not window._refused_presets_action.isVisible()
+
+
+def test_a_long_list_of_refused_presets_is_cut_with_a_count(start_window, shown_boxes):
+    from mic_eq.config import get_presets_dir
+
+    for index in range(main_window.MAX_LISTED_REFUSED_PRESETS + 3):
+        _write_old_preset(get_presets_dir(), f"old{index:02}.json", name=f"Old {index:02}")
+    window: Any = start_window(AppConfig())
+    _open_presets_menu(window)
+    window._refused_presets_action.trigger()
+
+    listed = shown_boxes[0][0].split("\n\n")[1].splitlines()
+    assert len(listed) == main_window.MAX_LISTED_REFUSED_PRESETS + 1
+    assert listed[0] == "Old 00"
+    assert listed[-1] == "and 3 more"
+
+
+def test_no_box_opens_when_the_refused_presets_are_gone(start_window, shown_boxes):
+    window: Any = start_window(AppConfig())
+
+    window._show_refused_presets()
+
+    assert shown_boxes == []
 
 
 def test_a_route_preset_the_engine_refused_does_not_borrow_an_old_files_advice(

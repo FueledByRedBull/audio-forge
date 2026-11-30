@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .settings import (
-    EQ_SCHEMA_VERSION,
     CompressorSettings,
     DeEsserSettings,
     EQSettings,
@@ -55,6 +54,8 @@ _VALID_PROVENANCE_VALUES = {
     _PROVENANCE_MIGRATION_DEFAULT,
 }
 MAX_PRESET_FILE_BYTES = 1 << 20
+# The EQ schema of releases before 1.13.0.
+_COMBINED_STAGE_EQ_SCHEMA = 2
 _STAGE_SETTINGS = {
     "gate": GateSettings,
     "rnnoise": RNNoiseSettings,
@@ -113,17 +114,13 @@ def _preset_value_paths(data: dict) -> set[str]:
 
 
 def _eq_needs_conversion(eq: object) -> bool:
-    """Whether a stored EQ is band arrays or a typed schema older than this build's."""
+    """Whether a stored EQ is in a layout only LAST_CONVERTING_VERSION still reads."""
     if not isinstance(eq, dict):
         return False
-    schema = eq.get("schema_version")
-    if schema is None:
-        return "band_gains" in eq and "bands" not in eq
-    return (
-        isinstance(schema, int)
-        and not isinstance(schema, bool)
-        and 0 < schema < EQ_SCHEMA_VERSION
-    )
+    if eq.get("schema_version") is None:
+        # Plain band arrays, each of them optional.
+        return "bands" not in eq
+    return eq["schema_version"] == _COMBINED_STAGE_EQ_SCHEMA
 
 
 def _validated_value_provenance(value: object) -> dict[str, str]:
@@ -196,6 +193,8 @@ class Preset:
                 raise ValueError(
                     "preset version is newer than this AudioForge build"
                 )
+            # No release wrote an older EQ layout under the current stamp, so there
+            # it is damage, which the strict checks below name.
             if version_tuple < _version_tuple(OLDEST_OPENED_VERSION) or (
                 version_tuple < format_version and _eq_needs_conversion(data.get("eq"))
             ):
@@ -205,8 +204,8 @@ class Preset:
                     else "an AudioForge version that did not stamp presets"
                 )
                 raise PresetTooOldError(
-                    f"This preset was saved by {saved_by}, which this version no "
-                    f"longer converts. Open it in AudioForge "
+                    f"This preset was saved by {saved_by} in a format this version "
+                    f"no longer converts. Open it in AudioForge "
                     f"{LAST_CONVERTING_VERSION}, save it again, then open it here."
                 )
             strict_current_schema = version_tuple == format_version
@@ -804,7 +803,7 @@ def import_preset(filepath: Path) -> tuple[Preset, Path]:
 
 
 class RefusedPreset(NamedTuple):
-    """A preset file this build refuses because an older AudioForge saved it."""
+    """A preset file this build refuses because its format needs an older AudioForge."""
 
     path: Path
     name: str

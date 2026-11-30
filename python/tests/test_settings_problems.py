@@ -311,7 +311,7 @@ def test_the_presets_menu_counts_and_lists_the_presets_refused_for_age(start_win
 
     action = window._refused_presets_action
     assert action.isVisible()
-    assert action.text() == "Presets That Can't Be Opened (2)..."
+    assert action.text() == "Presets That &Can't Be Opened (2)..."
     action.trigger()
     [(text, text_format)] = shown_boxes
     assert text.split("\n\n")[1].splitlines() == ["Old Warm", "<b>Older</b>"]
@@ -330,7 +330,7 @@ def test_the_presets_menu_entry_follows_the_folder_and_hides_without_refused_pre
     old = _write_old_preset(get_presets_dir(), "old.json")
     _open_presets_menu(window)
     assert window._refused_presets_action.isVisible()
-    assert window._refused_presets_action.text() == "Presets That Can't Be Opened (1)..."
+    assert window._refused_presets_action.text() == "Presets That &Can't Be Opened (1)..."
 
     old.unlink()
     _open_presets_menu(window)

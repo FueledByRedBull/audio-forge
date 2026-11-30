@@ -10,6 +10,7 @@ from mic_eq.config_parts import app_config as app_config_module
 from mic_eq.config_parts import presets as presets_module
 from mic_eq.config_parts import shared as shared_module
 from mic_eq.config_parts.calibration import CalibrationResult, parse_calibration_results
+from mic_eq.config_parts.validation import noise_model_ids, validation_ranges
 
 Preset = config.Preset
 AppConfig = config.AppConfig
@@ -72,6 +73,45 @@ def test_the_stamped_format_has_exactly_these_fields():
     }
 
 
+def test_the_stamped_format_accepts_exactly_these_values():
+    """Values under the current stamp are checked, not repaired: another range or
+    model ID is a different format, so raise PRESET_FORMAT_VERSION with it."""
+    assert noise_model_ids() == ("rnnoise", "deepfilter-ll", "deepfilter")
+    assert {section: dict(ranges) for section, ranges in validation_ranges().items()} == {
+        "gate": {
+            "attack_ms": (0.1, 100.0),
+            "gate_margin_db": (0.0, 20.0),
+            "gate_mode": (0.0, 2.0),
+            "release_ms": (10.0, 1000.0),
+            "threshold_db": (-80.0, -10.0),
+            "vad_hold_time_ms": (0.0, 500.0),
+            "vad_pre_gain": (1.0, 10.0),
+            "vad_threshold": (0.3, 0.7),
+        },
+        "rnnoise": {"strength": (0.0, 1.0)},
+        "deesser": {
+            "attack_ms": (0.1, 50.0),
+            "auto_amount": (0.0, 1.0),
+            "high_cut_hz": (2200.0, 16000.0),
+            "low_cut_hz": (2000.0, 12000.0),
+            "max_reduction_db": (0.0, 24.0),
+            "ratio": (1.0, 20.0),
+            "release_ms": (5.0, 500.0),
+            "threshold_db": (-60.0, -6.0),
+        },
+        "compressor": {
+            "attack_ms": (0.1, 100.0),
+            "base_release_ms": (20.0, 200.0),
+            "makeup_gain_db": (0.0, 24.0),
+            "ratio": (1.0, 20.0),
+            "release_ms": (10.0, 1000.0),
+            "target_lufs": (-24.0, -12.0),
+            "threshold_db": (-60.0, 0.0),
+        },
+        "limiter": {"ceiling_db": (-12.0, 0.0), "release_ms": (10.0, 500.0)},
+    }
+
+
 def test_an_unversioned_preset_is_refused_with_the_resave_instruction():
     payload = _preset_payload()
     del payload["version"]
@@ -88,7 +128,7 @@ def test_a_preset_stamped_before_1_12_0_is_refused_with_the_resave_instruction()
         Preset.from_dict(_preset_payload(version="1.11.0"))
 
     assert str(refusal.value) == (
-        "This preset was saved by AudioForge 1.11.0, which this version no longer "
+        "This preset was saved by AudioForge 1.11.0 in a format this version no longer "
         "converts. Open it in AudioForge 1.23.0, save it again, then open it here."
     )
 
@@ -146,15 +186,20 @@ LEGACY_BAND_ARRAYS = {
 @pytest.mark.parametrize("stamp", [OLDEST, "1.12.1", "1.22.0", "1.23.0"])
 @pytest.mark.parametrize(
     "eq",
-    [LEGACY_BAND_ARRAYS, {**Preset().eq.to_dict(), "schema_version": 2}],
-    ids=["band-arrays", "combined-stage"],
+    [
+        LEGACY_BAND_ARRAYS,
+        {"enabled": False},
+        {},
+        {**Preset().eq.to_dict(), "schema_version": 2},
+    ],
+    ids=["band-arrays", "band-arrays-defaulted", "empty", "combined-stage"],
 )
 def test_a_preset_whose_eq_needs_conversion_is_too_old_whatever_release_saved_it(stamp, eq):
     with pytest.raises(presets_module.PresetTooOldError, match="1.23.0"):
         Preset.from_dict(_preset_payload(version=stamp, eq=eq))
 
 
-@pytest.mark.parametrize("schema", [4, 0, -1, True, "3", None])
+@pytest.mark.parametrize("schema", [4, 1, 0, -1, True, "3", None])
 def test_an_eq_schema_this_build_does_not_know_is_invalid_not_too_old(schema):
     eq = {**Preset().eq.to_dict(), "schema_version": schema}
 

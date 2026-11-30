@@ -2682,9 +2682,9 @@ class MainWindow(QMainWindow):
                 )
 
     def _refresh_refused_presets_action(self) -> None:
-        """Count the presets an older AudioForge saved; the entry hides when there are none."""
+        """Count the presets in a format too old to open; the entry hides when there are none."""
         count = len(find_presets_refused_for_age())
-        self._refused_presets_action.setText(f"Presets That Can't Be Opened ({count})...")
+        self._refused_presets_action.setText(f"Presets That &Can't Be Opened ({count})...")
         self._refused_presets_action.setVisible(count > 0)
 
     def _show_refused_presets(self) -> None:
@@ -2700,7 +2700,7 @@ class MainWindow(QMainWindow):
         # Names come from files; plain text keeps any markup in them inert.
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(
-            "These presets were saved by an older AudioForge and can't be opened here. "
+            "These presets are in a format this version no longer converts. "
             f"To keep one, open it in AudioForge {LAST_CONVERTING_VERSION} and save it "
             "again.\n\n" + "\n".join(shown)
         )

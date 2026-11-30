@@ -44,6 +44,14 @@ pub struct RNNoiseProcessor {
     dry_delay_frame: [f32; RNNOISE_FRAME_SIZE],
     invalid_wet_samples: usize,
     reenable: Reenable,
+    /// `dry_delay_frame` is the input frame the output has not reached yet.
+    dry_frame_held: bool,
+    /// Last output sample minus the dry sample it is aligned with, so a disable
+    /// starts where the output left off.
+    wet_offset: f32,
+    /// Samples into the blend from the held frame to the live input after a
+    /// disable; `RNNOISE_FRAME_SIZE` when none is running.
+    disable_position: usize,
     frame_scratch: [f32; RNNOISE_FRAME_SIZE],
     output_frame: [f32; RNNOISE_FRAME_SIZE],
     enabled: bool,
@@ -76,6 +84,9 @@ impl RNNoiseProcessor {
             dry_delay_frame: [0.0; RNNOISE_FRAME_SIZE],
             invalid_wet_samples: 0,
             reenable: Reenable::Settled,
+            dry_frame_held: false,
+            wet_offset: 0.0,
+            disable_position: RNNOISE_FRAME_SIZE,
             frame_scratch: [0.0; RNNOISE_FRAME_SIZE],
             output_frame: [0.0; RNNOISE_FRAME_SIZE],
             enabled: true,
@@ -169,7 +180,14 @@ impl RNNoiseProcessor {
             let mut sample = [ControlledSample::default(); 1];
             for _ in 0..count {
                 self.input_buffer.pop_into(&mut sample);
-                self.output_buffer.push(sample[0].sample);
+                let mut out = sample[0].sample;
+                if self.disable_position < RNNOISE_FRAME_SIZE {
+                    let live = self.disable_position as f32 / RNNOISE_FRAME_SIZE as f32;
+                    let held = self.dry_delay_frame[self.disable_position] + self.wet_offset;
+                    out = live * out + (1.0 - live) * held;
+                    self.disable_position += 1;
+                }
+                self.output_buffer.push(out);
             }
             return;
         }
@@ -215,6 +233,10 @@ impl RNNoiseProcessor {
             // 4. Get smoothed strength and apply wet/dry mix
             let strength = self.update_smoothing();
 
+            // The bridge frame already ends where the next dry frame starts.
+            let aligned_dry = (self.reenable != Reenable::Bridge)
+                .then(|| self.dry_delay_frame[RNNOISE_FRAME_SIZE - 1]);
+
             if self.reenable == Reenable::Bridge {
                 // No wet output is valid yet. Bridge the one-frame latency gap
                 // with this frame's own dry input, settling on the sample the
@@ -253,6 +275,11 @@ impl RNNoiseProcessor {
                 }
             }
             self.dry_delay_frame.copy_from_slice(&self.dry_scratch);
+            self.wet_offset = aligned_dry
+                .map(|dry| self.output_frame[RNNOISE_FRAME_SIZE - 1] - dry)
+                .filter(|offset| offset.is_finite())
+                .unwrap_or(0.0);
+            self.dry_frame_held = true;
 
             self.output_buffer.push_slice(&self.output_frame);
         }
@@ -283,6 +310,13 @@ impl RNNoiseProcessor {
             // the first frame is bridged from the current dry input instead.
             self.invalid_wet_samples = RNNOISE_FRAME_SIZE;
             self.reenable = Reenable::Bridge;
+            self.dry_frame_held = false;
+            self.disable_position = RNNOISE_FRAME_SIZE;
+        }
+        if !enabled && self.enabled && self.dry_frame_held {
+            // The output is one frame behind the input, so the last input frame
+            // has not been heard. Blend from it into the live input.
+            self.disable_position = 0;
         }
         self.enabled = enabled;
     }
@@ -301,6 +335,8 @@ impl RNNoiseProcessor {
         self.input_buffer.clear();
         self.output_buffer.clear();
         self.dry_delay_frame.fill(0.0);
+        self.dry_frame_held = false;
+        self.disable_position = RNNOISE_FRAME_SIZE;
         self.invalid_wet_samples = RNNOISE_FRAME_SIZE;
         self.reenable = Reenable::Settled;
         self.gate_compensation.reset();
@@ -365,6 +401,13 @@ impl super::noise_suppressor::NoiseSuppressor for RNNoiseProcessor {
 
     fn is_enabled(&self) -> bool {
         RNNoiseProcessor::is_enabled(self)
+    }
+
+    fn is_handing_over(&self) -> bool {
+        !self.enabled
+            && (self.disable_position < RNNOISE_FRAME_SIZE
+                || self.pending_input() > 0
+                || self.available_samples() > 0)
     }
 
     fn soft_reset(&mut self) {
@@ -718,7 +761,9 @@ mod tests {
             processor.push_samples(&bypassed);
             processor.process_frames();
             assert_eq!(processor.read_samples(&mut output), RNNOISE_FRAME_SIZE);
-            assert_eq!(output.as_slice(), bypassed.as_slice());
+            // The first bypass frame blends the frame the output still owes
+            // into the live input, and ends on it.
+            assert!((output[479] - bypassed[479]).abs() < 2.0e-3, "{strength}");
 
             processor.set_enabled(true);
             processor.push_samples(&after);
@@ -759,6 +804,142 @@ mod tests {
                 assert!(output.iter().all(|sample| sample.is_finite()), "{strength}");
             }
         }
+    }
+
+    /// Output of a continuous `signal` from the last enabled frame on, with
+    /// RNNoise disabled for the last `bypassed` frames and the bypassed audio
+    /// pushed in `block`-sample blocks.
+    fn render_disable(
+        signal: impl Fn(usize) -> f32,
+        strength: f32,
+        bypassed: usize,
+        block: usize,
+    ) -> Vec<f32> {
+        const WARM_FRAMES: usize = 20;
+        let mut processor = RNNoiseProcessor::new(Arc::new(AtomicU32::new(strength.to_bits())));
+        let input: Vec<f32> = (0..(WARM_FRAMES + bypassed) * RNNOISE_FRAME_SIZE)
+            .map(signal)
+            .collect();
+        let (warm, live) = input.split_at(WARM_FRAMES * RNNOISE_FRAME_SIZE);
+        let mut output = [0.0; RNNOISE_FRAME_SIZE];
+        for frame in warm.chunks(RNNOISE_FRAME_SIZE) {
+            processor.push_samples(frame);
+            processor.process_frames();
+            assert_eq!(processor.read_samples(&mut output), RNNOISE_FRAME_SIZE);
+        }
+        let mut stream = output.to_vec();
+        processor.set_enabled(false);
+        for chunk in live.chunks(block) {
+            processor.push_samples(chunk);
+            processor.process_frames();
+            let count = processor.read_samples(&mut output);
+            assert_eq!(count, chunk.len());
+            stream.extend_from_slice(&output[..count]);
+        }
+        stream
+    }
+
+    fn largest_step(stream: &[f32]) -> f32 {
+        stream
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn test_rnnoise_disable_has_no_step_at_the_seams() {
+        // Continuous signals, so any jump in the output is the toggle's. The
+        // hum is mostly removed at full strength, so the wet output and the
+        // held dry frame differ where they meet.
+        let tone = |index: usize| 0.2 * (index as f32 * 0.031).sin();
+        let hum = |index: usize| 0.2 * (index as f32 * 0.0079).sin();
+        for strength in [0.0_f32, 0.37, 1.0] {
+            for block in [1, 160, 333, RNNOISE_FRAME_SIZE] {
+                let tone_step = largest_step(&render_disable(tone, strength, 3, block));
+                assert!(
+                    tone_step <= 1.5 * 0.2 * 0.031,
+                    "tone, strength {strength}, block {block}: step {tone_step}"
+                );
+                let hum_step = largest_step(&render_disable(hum, strength, 3, block));
+                assert!(
+                    hum_step <= 2.0 * 0.2 * 0.0079,
+                    "hum, strength {strength}, block {block}: step {hum_step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rnnoise_disable_settles_on_the_exact_live_input() {
+        let tone = |index: usize| 0.2 * (index as f32 * 0.031).sin();
+        for strength in [0.0_f32, 0.37, 1.0] {
+            let stream = render_disable(tone, strength, 3, RNNOISE_FRAME_SIZE);
+            // One enabled frame, one blended frame, then the input itself.
+            let live_start = 21 * RNNOISE_FRAME_SIZE;
+            for (index, &sample) in stream[2 * RNNOISE_FRAME_SIZE..].iter().enumerate() {
+                assert_eq!(sample, tone(live_start + index), "{strength}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_rnnoise_disable_blends_only_audio_the_output_still_owes() {
+        let frame = [0.25; RNNOISE_FRAME_SIZE];
+        let passes_through = |processor: &mut RNNoiseProcessor| {
+            processor.push_samples(&[0.1, 0.4]);
+            processor.process_frames();
+            let mut output = [0.0; 2];
+            assert_eq!(processor.read_samples(&mut output), 2);
+            assert_eq!(output, [0.1, 0.4]);
+        };
+        let warm = |processor: &mut RNNoiseProcessor| {
+            let mut output = [0.0; RNNOISE_FRAME_SIZE];
+            for _ in 0..4 {
+                processor.push_samples(&frame);
+                processor.process_frames();
+                processor.read_samples(&mut output);
+            }
+        };
+        let new = || RNNoiseProcessor::new(Arc::new(AtomicU32::new(1.0_f32.to_bits())));
+
+        // Nothing processed yet.
+        let mut processor = new();
+        processor.set_enabled(false);
+        passes_through(&mut processor);
+
+        // The held frame was flushed.
+        let mut processor = new();
+        warm(&mut processor);
+        processor.flush_buffers();
+        processor.set_enabled(false);
+        passes_through(&mut processor);
+
+        // A flush during the blend drops the rest of it.
+        let mut processor = new();
+        warm(&mut processor);
+        processor.set_enabled(false);
+        processor.flush_buffers();
+        passes_through(&mut processor);
+
+        // Off, on and off again with no frame in between: the held frame is
+        // from before the first bypass.
+        let mut processor = new();
+        warm(&mut processor);
+        processor.set_enabled(false);
+        processor.set_enabled(true);
+        processor.set_enabled(false);
+        passes_through(&mut processor);
+
+        // Disabling an already disabled stage does not start a blend.
+        let mut processor = new();
+        warm(&mut processor);
+        processor.set_enabled(false);
+        let mut output = [0.0; RNNOISE_FRAME_SIZE];
+        processor.push_samples(&frame);
+        processor.process_frames();
+        processor.read_samples(&mut output);
+        processor.set_enabled(false);
+        passes_through(&mut processor);
     }
 
     #[test]

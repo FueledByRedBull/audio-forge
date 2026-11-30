@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Noise suppression
+
+- Turning RNNoise off no longer clicks. The stage runs 10 ms behind its input, and the switch dropped those 10 ms and restarted the output from silence. They now blend into the live input over 10 ms. On a 110 Hz tone at 0.2 through the whole chain, the largest step at the switch drops from 0.078 to less than 1.5 times the tone's own 0.003. Nothing changes while the stage stays on or off.
+
 ### Presets
 
 - Presets saved by 1.13.0 to 1.22.0 open again: their EQ is already in the current format. 1.24.0 refused them for the version stamp alone, although nothing in them needed converting. A preset whose EQ is plain band arrays or one combined stage (EQ schema 2), or that is stamped before 1.12.0 or not stamped, still has to be opened and saved in 1.23.0 first.

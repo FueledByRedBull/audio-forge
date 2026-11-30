@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Noise suppression
+
+- Turning RNNoise off no longer clicks. The stage runs 10 ms behind its input, so a switch to the live input skipped those 10 ms and left a jump. The skipped audio now blends into the live input over 10 ms. On a steady tone the largest step at the switch drops from 0.161 to the tone's own 0.006. Nothing changes while the stage stays on or off.
+
 ## v1.24.0
 
 ### Upgrading

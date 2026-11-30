@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.24.1
 
 ### Noise suppression
 

@@ -25,7 +25,7 @@ from tools.capture_repository_screenshots import (
 def test_capture_never_reports_the_users_presets_refused_for_age() -> None:
     old = presets.get_presets_dir() / "old.json"
     old.parent.mkdir(parents=True, exist_ok=True)
-    old.write_text(json.dumps({"name": "Old Warm", "version": "1.22.0"}), encoding="utf-8")
+    old.write_text(json.dumps({"name": "Old Warm", "version": "1.11.0"}), encoding="utf-8")
     assert main_window.find_presets_refused_for_age()
 
     with _install_sanitized_sources():
@@ -35,7 +35,7 @@ def test_capture_never_reports_the_users_presets_refused_for_age() -> None:
 def test_the_test_window_never_reports_presets_refused_for_age(isolated_main_window) -> None:
     old = presets.get_presets_dir() / "old.json"
     old.parent.mkdir(parents=True, exist_ok=True)
-    old.write_text(json.dumps({"name": "Old Warm", "version": "1.22.0"}), encoding="utf-8")
+    old.write_text(json.dumps({"name": "Old Warm", "version": "1.11.0"}), encoding="utf-8")
 
     assert main_window.find_presets_refused_for_age() == []
 

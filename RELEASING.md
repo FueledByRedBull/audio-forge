@@ -12,6 +12,13 @@ checksum, a manifest and a metadata file that name this run and commit, and
 same candidate run as the approved Windows archive and checks them on Linux
 (step 6).
 
+## Version numbers
+
+- **Major** (2.0.0): an update drops settings, presets or a supported system, or
+  needs the user to do something first.
+- **Minor** (1.25.0): features, or a change in how the app sounds by default.
+- **Patch** (1.24.1): fixes only.
+
 ## Automated workflow
 
 1. **Prepare one release commit.** Update the version, `CHANGELOG.md`, the

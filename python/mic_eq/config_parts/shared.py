@@ -15,9 +15,16 @@ from .. import __version__ as CURRENT_VERSION
 
 
 APPDATA_DIR_NAME = "AudioForge"
-# The last release that converts older settings and presets; this build opens
-# settings and presets saved by it or newer.
-OLDEST_OPENED_VERSION = "1.23.0"
+# The release whose preset format this build writes, stamped into presets as
+# "version". Raise it to the release being prepared only when the fields, the EQ
+# schema or the accepted values change: a build refuses presets stamped newer than
+# its own format and does not repair values under its own stamp.
+PRESET_FORMAT_VERSION = "1.24.0"
+# The oldest stamp a preset can carry and still be in a format this build reads.
+# 1.13.0 is the first release that wrote it; builds leading up to it stamped 1.12.x.
+OLDEST_OPENED_VERSION = "1.12.0"
+# The last release that converts older settings and presets.
+LAST_CONVERTING_VERSION = "1.23.0"
 
 
 class PresetValidationError(Exception):
@@ -25,7 +32,7 @@ class PresetValidationError(Exception):
 
 
 class PresetTooOldError(PresetValidationError):
-    """Raised for a preset saved before the oldest release this build opens."""
+    """Raised for a preset in a format this build no longer converts."""
 
 
 def _reject_json_constant(value: str) -> None:
@@ -323,7 +330,9 @@ __all__ = [
     "APPDATA_DIR_NAME",
     "CURRENT_VERSION",
     "DeviceIdentity",
+    "LAST_CONVERTING_VERSION",
     "OLDEST_OPENED_VERSION",
+    "PRESET_FORMAT_VERSION",
     "PresetTooOldError",
     "PresetValidationError",
     "_reject_json_constant",

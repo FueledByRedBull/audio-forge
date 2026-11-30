@@ -10,6 +10,7 @@ from mic_eq.config_parts import app_config as app_config_module
 from mic_eq.config_parts import presets as presets_module
 from mic_eq.config_parts import shared as shared_module
 from mic_eq.config_parts.calibration import CalibrationResult, parse_calibration_results
+from mic_eq.config_parts.validation import noise_model_ids, validation_ranges
 
 Preset = config.Preset
 AppConfig = config.AppConfig
@@ -30,8 +31,85 @@ def _write_json(path: Path, payload: dict) -> Path:
     return path
 
 
-def test_oldest_opened_preset_is_the_last_release_that_converted():
-    assert OLDEST == "1.23.0"
+def test_the_preset_version_bounds():
+    assert OLDEST == "1.12.0"
+    assert config.PRESET_FORMAT_VERSION == "1.24.0"
+    assert config.LAST_CONVERTING_VERSION == "1.23.0"
+
+
+def test_the_stamped_format_has_exactly_these_fields():
+    """A different field set is a different format: raise PRESET_FORMAT_VERSION with it."""
+    assert config.PRESET_FORMAT_VERSION == "1.24.0"
+    payload = Preset().to_dict()
+    assert set(payload) == {
+        "name", "description", "version", "gate", "eq", "rnnoise", "deesser",
+        "compressor", "limiter", "bypass", "value_provenance",
+    }
+    assert {key: set(payload[key]) for key in payload if key in {
+        "gate", "eq", "rnnoise", "deesser", "compressor", "limiter",
+    }} == {
+        "gate": {
+            "enabled", "threshold_db", "attack_ms", "release_ms", "gate_mode",
+            "vad_threshold", "vad_hold_time_ms", "vad_pre_gain",
+            "auto_threshold_enabled", "gate_margin_db",
+        },
+        "eq": {"schema_version", "enabled", "bands"},
+        "rnnoise": {"enabled", "strength", "model"},
+        "deesser": {
+            "enabled", "auto_enabled", "auto_amount", "low_cut_hz", "high_cut_hz",
+            "threshold_db", "ratio", "attack_ms", "release_ms", "max_reduction_db",
+        },
+        "compressor": {
+            "enabled", "threshold_db", "ratio", "attack_ms", "release_ms",
+            "makeup_gain_db", "adaptive_release", "base_release_ms",
+            "auto_makeup_enabled", "target_lufs", "sidechain_highpass_enabled",
+        },
+        "limiter": {"enabled", "ceiling_db", "release_ms", "careful_output_enabled"},
+    }
+    assert payload["eq"]["schema_version"] == 3
+    assert set(payload["eq"]["bands"][0]) == {
+        "stage", "filter_type", "enabled", "frequency_hz", "gain_db", "q",
+        "bandwidth_mode", "bandwidth_octaves", "slope_db_per_octave",
+    }
+
+
+def test_the_stamped_format_accepts_exactly_these_values():
+    """Values under the current stamp are checked, not repaired: another range or
+    model ID is a different format, so raise PRESET_FORMAT_VERSION with it."""
+    assert noise_model_ids() == ("rnnoise", "deepfilter-ll", "deepfilter")
+    assert {section: dict(ranges) for section, ranges in validation_ranges().items()} == {
+        "gate": {
+            "attack_ms": (0.1, 100.0),
+            "gate_margin_db": (0.0, 20.0),
+            "gate_mode": (0.0, 2.0),
+            "release_ms": (10.0, 1000.0),
+            "threshold_db": (-80.0, -10.0),
+            "vad_hold_time_ms": (0.0, 500.0),
+            "vad_pre_gain": (1.0, 10.0),
+            "vad_threshold": (0.3, 0.7),
+        },
+        "rnnoise": {"strength": (0.0, 1.0)},
+        "deesser": {
+            "attack_ms": (0.1, 50.0),
+            "auto_amount": (0.0, 1.0),
+            "high_cut_hz": (2200.0, 16000.0),
+            "low_cut_hz": (2000.0, 12000.0),
+            "max_reduction_db": (0.0, 24.0),
+            "ratio": (1.0, 20.0),
+            "release_ms": (5.0, 500.0),
+            "threshold_db": (-60.0, -6.0),
+        },
+        "compressor": {
+            "attack_ms": (0.1, 100.0),
+            "base_release_ms": (20.0, 200.0),
+            "makeup_gain_db": (0.0, 24.0),
+            "ratio": (1.0, 20.0),
+            "release_ms": (10.0, 1000.0),
+            "target_lufs": (-24.0, -12.0),
+            "threshold_db": (-60.0, 0.0),
+        },
+        "limiter": {"ceiling_db": (-12.0, 0.0), "release_ms": (10.0, 500.0)},
+    }
 
 
 def test_an_unversioned_preset_is_refused_with_the_resave_instruction():
@@ -45,12 +123,12 @@ def test_an_unversioned_preset_is_refused_with_the_resave_instruction():
     assert "save" in str(refusal.value).lower()
 
 
-def test_a_preset_stamped_1_22_0_is_refused_with_the_resave_instruction():
+def test_a_preset_stamped_before_1_12_0_is_refused_with_the_resave_instruction():
     with pytest.raises(shared_module.PresetTooOldError) as refusal:
-        Preset.from_dict(_preset_payload(version="1.22.0"))
+        Preset.from_dict(_preset_payload(version="1.11.0"))
 
     assert str(refusal.value) == (
-        "This preset was saved by AudioForge 1.22.0, which this version no longer "
+        "This preset was saved by AudioForge 1.11.0 in a format this version no longer "
         "converts. Open it in AudioForge 1.23.0, save it again, then open it here."
     )
 
@@ -62,12 +140,12 @@ def test_every_older_or_unreadable_stamp_is_refused(version):
 
 
 def test_a_refused_preset_file_is_reported_by_import_and_load_not_raised_raw(tmp_path):
-    source = _write_json(tmp_path / "old.json", _preset_payload(version="1.22.0"))
+    source = _write_json(tmp_path / "old.json", _preset_payload(version="1.11.0"))
 
     with pytest.raises(PresetValidationError, match="1.23.0"):
         presets_module.import_preset(source)
     presets_dir = presets_module.get_presets_dir()
-    copied = _write_json(presets_dir / "old.json", _preset_payload(version="1.22.0"))
+    copied = _write_json(presets_dir / "old.json", _preset_payload(version="1.11.0"))
     with pytest.raises(PresetValidationError, match="1.23.0"):
         presets_module.load_preset(copied)
     assert presets_module.list_presets() == []
@@ -78,30 +156,65 @@ def test_a_preset_newer_than_this_build_is_still_refused():
         Preset.from_dict(_preset_payload(version="99.0.0"))
 
 
-def test_a_preset_from_the_oldest_opened_release_loads_in_a_later_build(monkeypatch):
-    monkeypatch.setattr(presets_module, "CURRENT_VERSION", "1.99.0")
-    payload = _preset_payload(version=OLDEST)
+@pytest.mark.parametrize(
+    "stamp", [OLDEST, "1.12.1", "1.13.0", "1.15.3", "1.22.0", "1.23.0", "1.24.0"]
+)
+def test_a_preset_in_the_current_eq_format_opens_unchanged_whatever_release_saved_it(stamp):
+    saved = Preset(name="Warm voice", description="kept")
+    saved.gate.threshold_db = -35.0
+    saved.rnnoise.strength = 0.6
+    saved.compressor.target_lufs = -20.0
+    payload = saved.to_dict()
+    payload["eq"]["bands"][3]["gain_db"] = 4.5
+    expected = Preset.from_dict(payload).to_dict()
+    assert expected["eq"]["bands"][3]["gain_db"] == 4.5
 
-    loaded = Preset.from_dict(payload)
+    loaded = Preset.from_dict({**payload, "version": stamp})
 
-    assert loaded.version == "1.99.0"
-    assert loaded.eq.to_dict() == Preset().eq.to_dict()
-    assert loaded.gate == Preset().gate
+    assert loaded.version == config.PRESET_FORMAT_VERSION
+    assert loaded.to_dict() == expected
 
 
-def test_a_preset_that_stores_the_eq_as_band_arrays_is_refused(monkeypatch):
-    monkeypatch.setattr(presets_module, "CURRENT_VERSION", "1.99.0")
-    legacy_eq = {
-        "enabled": True,
-        "band_freqs": list(config.EQ_FREQUENCIES),
-        "band_gains": [0.0] * 10,
-        "band_qs": [1.41] * 10,
-    }
+LEGACY_BAND_ARRAYS = {
+    "enabled": True,
+    "band_freqs": list(config.EQ_FREQUENCIES),
+    "band_gains": [0.0] * 10,
+    "band_qs": [1.41] * 10,
+}
 
-    with pytest.raises(PresetValidationError, match="eq"):
-        Preset.from_dict(_preset_payload(version=OLDEST, eq=legacy_eq))
+
+@pytest.mark.parametrize("stamp", [OLDEST, "1.12.1", "1.22.0", "1.23.0"])
+@pytest.mark.parametrize(
+    "eq",
+    [
+        LEGACY_BAND_ARRAYS,
+        {"enabled": False},
+        {},
+        {**Preset().eq.to_dict(), "schema_version": 2},
+    ],
+    ids=["band-arrays", "band-arrays-defaulted", "empty", "combined-stage"],
+)
+def test_a_preset_whose_eq_needs_conversion_is_too_old_whatever_release_saved_it(stamp, eq):
+    with pytest.raises(presets_module.PresetTooOldError, match="1.23.0"):
+        Preset.from_dict(_preset_payload(version=stamp, eq=eq))
+
+
+@pytest.mark.parametrize("schema", [4, 1, 0, -1, True, "3", None])
+def test_an_eq_schema_this_build_does_not_know_is_invalid_not_too_old(schema):
+    eq = {**Preset().eq.to_dict(), "schema_version": schema}
+
+    with pytest.raises(PresetValidationError) as refusal:
+        Preset.from_dict(_preset_payload(version="1.22.0", eq=eq))
+    assert not isinstance(refusal.value, presets_module.PresetTooOldError)
+
+
+def test_band_arrays_under_the_current_stamp_are_refused():
+    with pytest.raises(PresetValidationError, match="typed"):
+        Preset.from_dict(
+            _preset_payload(version=config.PRESET_FORMAT_VERSION, eq=LEGACY_BAND_ARRAYS)
+        )
     with pytest.raises(ValueError, match="typed"):
-        EQSettings.from_dict(legacy_eq)
+        EQSettings.from_dict(LEGACY_BAND_ARRAYS)
 
 
 def test_a_combined_stage_eq_schema_2_is_refused():
@@ -243,7 +356,7 @@ def test_a_1_23_0_preset_written_by_the_current_writer_loads_unchanged(tmp_path)
     path = presets_module.save_preset(preset, tmp_path / "warm.json")
     written = json.loads(path.read_text(encoding="utf-8"))
 
-    assert written["version"] == config.CURRENT_VERSION
+    assert written["version"] == config.PRESET_FORMAT_VERSION
     reloaded = presets_module.import_preset(path)[0]
     assert reloaded.to_dict() == preset.to_dict()
     resaved = presets_module.save_preset(reloaded, tmp_path / "again.json")
@@ -312,7 +425,7 @@ def test_a_1_23_0_config_written_by_the_current_writer_loads_unchanged(
 
 
 def test_only_an_age_refusal_is_a_too_old_error():
-    old = _preset_payload(version="1.22.0")
+    old = _preset_payload(version="1.11.0")
     unstamped = _preset_payload()
     del unstamped["version"]
     for payload in (old, unstamped):
@@ -331,7 +444,7 @@ def test_only_an_age_refusal_is_a_too_old_error():
 def test_presets_refused_for_age_are_found_in_the_presets_and_imports_folders():
     presets_dir = presets_module.get_presets_dir()
     imports_dir = presets_module.get_preset_imports_dir()
-    _write_json(presets_dir / "old.json", _preset_payload(name="Old Warm", version="1.22.0"))
+    _write_json(presets_dir / "old.json", _preset_payload(name="Old Warm", version="1.11.0"))
     unstamped = _preset_payload(name="Never Stamped")
     del unstamped["version"]
     _write_json(imports_dir / "unstamped.json", unstamped)
@@ -373,14 +486,14 @@ def test_an_imported_refused_file_is_not_the_preset_a_startup_or_route_id_names(
 
     presets_dir = presets_module.get_presets_dir()
     imports_dir = presets_module.get_preset_imports_dir()
-    _write_json(imports_dir / "old.json", _preset_payload(name="Old Warm", version="1.22.0"))
+    _write_json(imports_dir / "old.json", _preset_payload(name="Old Warm", version="1.11.0"))
 
     refused = presets_module.find_presets_refused_for_age()
 
     assert [item.path for item in refused] == [imports_dir.resolve() / "old.json"]
     assert refusal_reason_for_preset_id("custom-file:old.json", refused) is None
     assert refusal_reason_for_preset_id("custom:Old Warm", refused) is None
-    _write_json(presets_dir / "old.json", _preset_payload(name="Old Warm", version="1.22.0"))
+    _write_json(presets_dir / "old.json", _preset_payload(name="Old Warm", version="1.11.0"))
     refused = presets_module.find_presets_refused_for_age()
     assert len(refused) == 2
     assert "1.23.0" in (refusal_reason_for_preset_id("custom-file:old.json", refused) or "")

@@ -7,7 +7,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 
-Item {
+Popup {
     id: overlay
     required property var commands
     property Item backdrop: null
@@ -22,13 +22,24 @@ Item {
     // 0 while closed and 1 while open; the panel drops in by it.
     property real progress: 0
     readonly property real drop: 12
+    readonly property Item area: overlay.backdrop
+    readonly property point areaPos: area && overlay.parent
+        ? area.mapToItem(overlay.parent, 0, 0)
+        : Qt.point(area ? area.x : 0, area ? area.y : 0)
 
-    visible: shown || opacity > 0
-    opacity: 0
+    parent: Overlay.overlay
+    modal: true
+    dim: false
+    padding: 0
+    focus: true
+    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    Overlay.modal: Item {}
 
-    Behavior on opacity {
-        NumberAnimation { id: fade; objectName: "paletteFade"; duration: Look.t.motionCrossfade }
-    }
+    width: Math.min(560, (area ? area.width : (parent ? parent.width : 600)) - 32)
+    height: content.implicitHeight + 24
+    x: area ? areaPos.x + (area.width - width) / 2 : (parent ? (parent.width - width) / 2 : 0)
+    y: (area ? areaPos.y : 0) + 24
+
     // Under reduced motion the panel does not drop in; it only fades.
     Behavior on progress {
         NumberAnimation {
@@ -40,21 +51,54 @@ Item {
         }
     }
 
+    enter: Transition {
+        NumberAnimation {
+            id: fade
+            objectName: "paletteFade"
+            property: "opacity"
+            from: 0
+            to: 1
+            duration: Look.t.motionCrossfade
+        }
+    }
+    exit: Transition {
+        ParallelAnimation {
+            NumberAnimation {
+                property: "opacity"
+                from: 1
+                to: 0
+                duration: Look.t.motionCrossfade
+            }
+            PauseAnimation {
+                duration: Look.movement(Look.t.motionPanelClose)
+            }
+        }
+    }
+
     onShownChanged: {
         opening = shown
         progress = shown ? 1 : 0
-        opacity = shown ? 1 : 0
         if (shown) {
-            origin = Window.activeFocusItem
+            const w = overlay.backdrop ? overlay.backdrop.Window.window
+                : (overlay.parent ? overlay.parent.Window.window : null)
+            origin = w ? w.activeFocusItem : null
+            if (!overlay.opened && !overlay.visible)
+                overlay.open()
             field.text = ""
             field.forceActiveFocus(Qt.ShortcutFocusReason)
         } else {
+            if (overlay.visible)
+                overlay.close()
             const back = origin && origin.visible && origin.enabled ? origin : fallbackFocus
             origin = null
             // As a keyboard move, so the control's focus ring shows where focus landed.
             if (back)
                 back.forceActiveFocus(Qt.TabFocusReason)
         }
+    }
+    onAboutToHide: {
+        if (overlay.commands.shown)
+            overlay.commands.close()
     }
 
     Connections {
@@ -72,37 +116,29 @@ Item {
             list.positionViewAtIndex(commands.current, ListView.Contain)
     }
 
-    // A press outside the panel closes it, and nothing under it is reached while it shows.
-    MouseArea {
-        anchors.fill: parent
-        enabled: overlay.shown
-        acceptedButtons: Qt.AllButtons
-        hoverEnabled: true
-        onPressed: overlay.commands.close()
-        onWheel: wheel => wheel.accepted = true
-        Accessible.ignored: true
-    }
-
-    GlassPanel {
+    background: GlassPanel {
         id: panel
         objectName: "paletteGlass"
-        readonly property Item area: overlay.backdrop
         modal: true
-        width: Math.min(560, (area ? area.width : overlay.width) - 32)
-        height: content.implicitHeight + 24
-        x: area ? area.x + (area.width - width) / 2 : (overlay.width - width) / 2
-        y: (area ? area.y : 0) + 24
-        backdrop: area
-        backdropRect: area ? Qt.rect(x - area.x, y + slide.y - area.y, width, height) : Qt.rect(0, 0, 0, 0)
+        backdrop: overlay.area
+        backdropRect: overlay.area
+            ? Qt.rect(overlay.x - overlay.areaPos.x, overlay.y + slide.y - overlay.areaPos.y, width, height)
+            : Qt.rect(0, 0, 0, 0)
         transform: Translate { id: slide; y: (overlay.progress - 1) * overlay.drop }
         Accessible.role: Accessible.Dialog
         Accessible.name: "Command palette"
+    }
+
+    contentItem: Item {
+        implicitWidth: overlay.width
+        implicitHeight: content.implicitHeight + 24
+        transform: Translate { y: (overlay.progress - 1) * overlay.drop }
 
         Column {
             id: content
             x: 12
             y: 12
-            width: panel.width - 24
+            width: parent.width - 24
             spacing: 8
 
             TextField {
@@ -145,7 +181,7 @@ Item {
                 id: list
                 objectName: "paletteList"
                 width: parent.width
-                height: Math.min(contentHeight, Math.max(120, overlay.height * 0.55))
+                height: Math.min(contentHeight, Math.max(120, (overlay.parent ? overlay.parent.height : 600) * 0.55))
                 visible: count > 0
                 clip: true
                 interactive: contentHeight > height

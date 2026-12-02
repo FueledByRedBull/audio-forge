@@ -29,7 +29,10 @@ def _palette(window):
 
 
 def _scene(window, name: str):
-    return window.centralWidget().rootObject().findChild(QObject, name)
+    found = window.centralWidget().rootObject().findChild(QObject, name)
+    if found is not None:
+        return found
+    return window.centralWidget().quickWindow().contentItem().findChild(QObject, name)
 
 
 def _show(window, qapp) -> None:
@@ -321,7 +324,7 @@ def test_ctrl_k_opens_the_palette_esc_closes_it_and_focus_returns(quick_window, 
     _press(window, Qt.Key.Key_K, qapp, Qt.KeyboardModifier.ControlModifier)
     assert _palette(window).shown
     assert quick.activeFocusItem().objectName() == "paletteSearch"
-    assert _scene(window, "commandPalette").isVisible()
+    assert bool(_scene(window, "commandPalette").property("visible"))
     # Tab keeps focus in the palette.
     _press(window, Qt.Key.Key_Tab, qapp)
     assert quick.activeFocusItem().objectName() == "paletteSearch"
@@ -558,7 +561,40 @@ def test_under_reduced_motion_the_palette_only_fades(request, monkeypatch, qapp,
     assert _duration(window, "move") == (0 if motion == "reduced" else theme["motionPanelClose"])
     assert _duration(window, "fade") == theme["motionCrossfade"]
     QTest.qWait(max(theme["motionPanelClose"], theme["motionCrossfade"]) + 100)
-    assert overlay.property("progress") == 0 and not overlay.isVisible()
+    assert overlay.property("progress") == 0 and not overlay.property("visible")
+
+
+def test_command_palette_popup_is_modal_and_dismisses_on_outside_click(quick_window, qapp) -> None:
+    window = quick_window
+    _show(window, qapp)
+    overlay = _scene(window, "commandPalette")
+    palette = _palette(window)
+    assert overlay.property("modal") is True
+    palette.show_palette()
+    QTest.qWait(window.quick_bridge.model["theme"]["motionPanelOpen"] + 100)
+    assert palette.shown and bool(overlay.property("visible"))
+    popup_item = overlay.property("contentItem").parentItem()
+    with _AccessibleScene():
+        popup_iface = QAccessible.queryAccessibleInterface(popup_item)
+        glass_iface = QAccessible.queryAccessibleInterface(_scene(window, "paletteGlass"))
+        assert glass_iface is not None and glass_iface.role() == QAccessible.Role.Dialog
+        assert popup_iface is not None and bool(popup_iface.state().modal)
+    # Pressing on an enabled control outside the panel closes the modal popup without clicking through.
+    mute_proxy = window.quick_bridge.model["top"]["mute"]
+    mute_item = next(
+        item for item in _items(window.centralWidget().rootObject())
+        if item.property("proxy") is mute_proxy and item.isVisible()
+    )
+    before_muted = window.user_mute_checkbox_action.isChecked()
+    QTest.mouseClick(
+        window.centralWidget(),
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        _scene_rect(mute_item).center().toPoint(),
+    )
+    qapp.processEvents()
+    assert not palette.shown
+    assert window.user_mute_checkbox_action.isChecked() is before_muted
 
 
 @pytest.fixture(params=["dark", "HC Black", "HC White"])

@@ -2337,16 +2337,27 @@ def test_the_inspector_slides_on_the_panel_tokens(full_motion_window, qapp) -> N
     assert early and min(early) > 0.6
 
 
+def _wait_within(condition, limit_ms: int) -> None:
+    """Process events until ``condition`` holds, failing after ``limit_ms``."""
+    timer = QElapsedTimer()
+    timer.start()
+    while not condition():
+        assert timer.elapsed() < limit_ms
+        QTest.qWait(5)
+
+
 def test_under_reduced_motion_the_inspector_fades_without_sliding(reduced_motion_window, qapp) -> None:
     window = reduced_motion_window
     _show(window, qapp)
     panel = window.rootObject().findChild(QObject, "inspector")
+    theme = window.quick_bridge.model["theme"]
     window.quick_bridge.model["inspector"].show("gate")
-    QTest.qWait(30)
+    # A fixed short wait can land before a slow machine renders the first frame of the fade.
+    _wait_within(lambda: panel.property("opacity") > 0, theme["motionPanelOpen"])
     assert panel.property("progress") == 1
     assert 0 < panel.property("opacity") < 1
     window.quick_bridge.model["inspector"].close()
-    QTest.qWait(30)
+    _wait_within(lambda: panel.property("opacity") < 1, theme["motionPanelClose"])
     # It fades where it stands, then goes.
     assert panel.property("progress") == 1
     assert 0 < panel.property("opacity") < 1

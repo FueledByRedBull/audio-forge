@@ -17,6 +17,15 @@ QtWidgets remains in exactly two places, and a test fails on any other import:
 - the screen shown when Qt Quick cannot render at all, which by definition cannot
   be QML.
 
+Both need dialogs that do not depend on Qt Quick, so the dialog service keeps a
+plain path (`QMessageBox`, `QInputDialog`, `QFileDialog`): over the failure
+screen, and with `plain=True` for the startup notices shown before a QML engine
+exists. `widget_style.py` styles these and the tray menu. The allowlist test
+therefore names four modules: `tray.py`, `quick_error_screen.py`,
+`widget_style.py` and `dialogs.py`. The Help menu's "About Qt" box is dropped
+rather than rebuilt in QML; About and Help > Licenses already name Qt, PySide6
+and their terms.
+
 **Why:** the content was already QML; the widget hosts added a second toolkit,
 the `QQuickWidget` offscreen render path, stylesheets nobody sees and about 50
 static `QMessageBox`/`QFileDialog` calls. On Windows the only Qt tray is the

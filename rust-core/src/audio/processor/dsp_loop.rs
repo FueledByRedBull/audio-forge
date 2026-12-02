@@ -10,6 +10,9 @@ use super::control::{
     EqControlSnapshot, GateControlState, LimiterControlState, SuppressorControlState,
 };
 use super::diagnostics::{update_backend_status_rt, StreamRecoveryState};
+use super::downstream_stages::{
+    process_downstream_stages, DownstreamStageConfig, DownstreamStages,
+};
 use super::output_writer::{
     active_queue_limits, short_queue_for, OutputWriteContext, OutputWriteCounters,
     OutputWriteLimits, ShortCallbackQueue, SuppressorRecoveryFade,
@@ -44,6 +47,7 @@ use crate::audio::realtime::{ignore_sigxcpu, realtime_busy_limit};
 use crate::audio::rt::{
     store_rt_error, store_suppressor_error, FixedAudioBuffer, FixedAudioRing, RtErrorCode,
 };
+use crate::config_ranges as ranges;
 use crate::dsp::biquad::Biquad;
 use crate::dsp::noise_suppressor::{
     ControlledNoiseSuppressionEngine as NoiseSuppressionEngine, GateControl,
@@ -556,7 +560,12 @@ impl DspLoop {
             .map(|resampler| resampler.output_delay() as u64)
             .unwrap_or(0);
 
-        let mut gate = NoiseGate::new(-40.0, 10.0, 100.0, sample_rate_hz);
+        let mut gate = NoiseGate::new(
+            ranges::GATE_THRESHOLD_DEFAULT_DB,
+            ranges::GATE_ATTACK_DEFAULT_MS,
+            ranges::GATE_RELEASE_DEFAULT_MS,
+            sample_rate_hz,
+        );
         let gate_snapshot = startup_control(
             shared.gate.rt_control.snapshot(),
             GateControlState::new,
@@ -2056,9 +2065,105 @@ impl DownstreamChain {
             apply_compressor_control(&mut self.compressor, &control);
         }
 
-        // The de-esser owns its enable ramp, like the compressor.
-        if self.deesser.is_active() {
-            self.deesser.process_block_inplace(buffer);
+        // The de-esser and compressor own their enable ramps; keep processing
+        // until a disable has faded out. Limiter always runs (disabled means
+        // unity gain through the same delay, so toggling never shifts time).
+        let deesser_active = self.deesser.is_active();
+        let compressor_active = self.compressor.is_active();
+        let limiter_feedback_db = if compressor_active {
+            let true_peak_pressure = f32::from_bits(
+                shared
+                    .output
+                    .true_peak_gain_reduction_db
+                    .load(Ordering::Relaxed),
+            ) as f64;
+            Some(
+                self.limiter
+                    .current_gain_reduction()
+                    .abs()
+                    .max(true_peak_pressure),
+            )
+        } else {
+            None
+        };
+        #[cfg(feature = "vad")]
+        let compressor_activity = if compressor_active {
+            let vad_snapshot = shared.vad.result().snapshot();
+            let now_us = now_micros();
+            let (vad_probability, vad_reliability) = vad_snapshot.map_or((0.0, 0.0), |snapshot| {
+                let wall_age_us = if snapshot.last_update_us > 0 {
+                    now_us.saturating_sub(snapshot.last_update_us)
+                } else {
+                    u64::MAX
+                };
+                let source_age_us = if snapshot.last_update_us > 0 {
+                    vad_source_sample_clock
+                        .saturating_sub(snapshot.source_sample_end)
+                        .saturating_mul(1_000_000)
+                        / u64::from(self.sample_rate.max(1))
+                } else {
+                    u64::MAX
+                };
+                // Source age reflects audio actually waiting
+                // behind the worker; wall age remains a
+                // watchdog for a stalled callback or worker.
+                let age_us = source_age_us.max(wall_age_us);
+                let reliability =
+                    if snapshot.backend_available && age_us <= VAD_PROBABILITY_STALE_US {
+                        let freshness = if age_us <= VAD_PROBABILITY_STALE_US / 2 {
+                            1.0
+                        } else {
+                            1.0 - (age_us - VAD_PROBABILITY_STALE_US / 2) as f64
+                                / (VAD_PROBABILITY_STALE_US / 2) as f64
+                        };
+                        let t = freshness.clamp(0.0, 1.0);
+                        t * t * (3.0 - 2.0 * t)
+                    } else {
+                        0.0
+                    };
+                (f64::from(snapshot.probability), reliability)
+            });
+            let gate_is_enabled = shared.gate.enabled.load(Ordering::Acquire);
+            Some(AutoMakeupActivityInput {
+                vad_probability,
+                vad_reliability,
+                noise_floor_db: if gate_is_enabled {
+                    gate.noise_floor() as f64
+                } else {
+                    -60.0
+                },
+                live_noise_reliability: if gate_is_enabled {
+                    gate.noise_floor_reliability() as f64
+                } else {
+                    0.0
+                },
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "vad"))]
+        let compressor_activity = None;
+
+        process_downstream_stages(
+            DownstreamStages {
+                deesser: &mut self.deesser,
+                correction_eq: &mut self.correction_eq,
+                tone_eq: &mut self.tone_eq,
+                compressor: &mut self.compressor,
+                limiter: &mut self.limiter,
+            },
+            DownstreamStageConfig {
+                deesser_active,
+                compressor_active,
+                limiter_enabled: true,
+                limiter_feedback_db,
+                compressor_activity,
+            },
+            buffer,
+            |_| {},
+        );
+
+        if deesser_active {
             shared.deesser.gain_reduction.store(
                 self.deesser.current_gain_reduction_db().to_bits(),
                 Ordering::Relaxed,
@@ -2078,83 +2183,7 @@ impl DownstreamChain {
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
         }
 
-        self.correction_eq.process_block_inplace(buffer);
-        self.tone_eq.process_block_inplace(buffer);
-
-        // The compressor owns its enable ramp; keep processing
-        // until a disable has faded out.
-        if self.compressor.is_active() {
-            let true_peak_pressure = f32::from_bits(
-                shared
-                    .output
-                    .true_peak_gain_reduction_db
-                    .load(Ordering::Relaxed),
-            ) as f64;
-            self.compressor.set_limiter_feedback_gain_reduction_db(
-                self.limiter
-                    .current_gain_reduction()
-                    .abs()
-                    .max(true_peak_pressure),
-            );
-            #[cfg(feature = "vad")]
-            {
-                let vad_snapshot = shared.vad.result().snapshot();
-                let now_us = now_micros();
-                let (vad_probability, vad_reliability) =
-                    vad_snapshot.map_or((0.0, 0.0), |snapshot| {
-                        let wall_age_us = if snapshot.last_update_us > 0 {
-                            now_us.saturating_sub(snapshot.last_update_us)
-                        } else {
-                            u64::MAX
-                        };
-                        let source_age_us = if snapshot.last_update_us > 0 {
-                            vad_source_sample_clock
-                                .saturating_sub(snapshot.source_sample_end)
-                                .saturating_mul(1_000_000)
-                                / u64::from(self.sample_rate.max(1))
-                        } else {
-                            u64::MAX
-                        };
-                        // Source age reflects audio actually waiting
-                        // behind the worker; wall age remains a
-                        // watchdog for a stalled callback or worker.
-                        let age_us = source_age_us.max(wall_age_us);
-                        let reliability =
-                            if snapshot.backend_available && age_us <= VAD_PROBABILITY_STALE_US {
-                                let freshness = if age_us <= VAD_PROBABILITY_STALE_US / 2 {
-                                    1.0
-                                } else {
-                                    1.0 - (age_us - VAD_PROBABILITY_STALE_US / 2) as f64
-                                        / (VAD_PROBABILITY_STALE_US / 2) as f64
-                                };
-                                let t = freshness.clamp(0.0, 1.0);
-                                t * t * (3.0 - 2.0 * t)
-                            } else {
-                                0.0
-                            };
-                        (f64::from(snapshot.probability), reliability)
-                    });
-                let gate_is_enabled = shared.gate.enabled.load(Ordering::Acquire);
-                self.compressor.process_block_inplace_with_activity_control(
-                    buffer,
-                    Some(AutoMakeupActivityInput {
-                        vad_probability,
-                        vad_reliability,
-                        noise_floor_db: if gate_is_enabled {
-                            gate.noise_floor() as f64
-                        } else {
-                            -60.0
-                        },
-                        live_noise_reliability: if gate_is_enabled {
-                            gate.noise_floor_reliability() as f64
-                        } else {
-                            0.0
-                        },
-                    }),
-                );
-            }
-            #[cfg(not(feature = "vad"))]
-            self.compressor.process_block_inplace(buffer);
+        if compressor_active {
             shared.compressor.gain_reduction.store(
                 (self.compressor.block_peak_gain_reduction() as f32).to_bits(),
                 Ordering::Relaxed,
@@ -2199,9 +2228,6 @@ impl DownstreamChain {
                 .store(0, Ordering::Relaxed);
         }
 
-        // Always run the limiter: disabled means unity gain through
-        // the same delay, so toggling never shifts the timeline.
-        self.limiter.process_block_inplace(buffer);
         // Read the peak every block so a disabled limiter's release
         // tail is not published when limiting is turned back on.
         let limiter_peak_gr = self.limiter.peak_gain_reduction_and_reset() as f32;

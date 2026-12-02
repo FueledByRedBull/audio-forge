@@ -72,7 +72,8 @@ const PRODUCT_RESAMPLER_WINDOW_NAME: &str = "blackman";
 const PROCESS_IDLE_SLEEP_US: u64 = 100;
 const PROCESS_IDLE_MAX_SLEEP_US: u64 = 1_600;
 const PROCESS_IDLE_RECENT_INPUT_WINDOW_US: u64 = 2_000;
-const COMPRESSOR_DEFAULT_RELEASE_TENTH_MS: u64 = 2000; // 200ms * 10
+const COMPRESSOR_DEFAULT_RELEASE_TENTH_MS: u64 =
+    (ranges::COMPRESSOR_RELEASE_DEFAULT_MS * 10.0) as u64;
 
 // The Windows default-buffer path produced 10/20 ms callbacks during sustained
 // qualification. Keep at least 10 ms beyond a 20 ms callback at startup and a
@@ -150,6 +151,7 @@ const RNNOISE_STRENGTH_MAX: f32 = ranges::RNNOISE_STRENGTH_MAX as f32;
 mod block_processor;
 mod control;
 mod diagnostics;
+mod downstream_stages;
 mod dsp_loop;
 mod dynamics_controls;
 mod eq_controls;

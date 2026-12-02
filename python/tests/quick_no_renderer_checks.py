@@ -15,7 +15,7 @@ import sys
 
 import pytest
 from PySide6.QtCore import QTimer
-from PySide6.QtQuick import QQuickView
+from PySide6.QtQuick import QQuickView, QQuickWindow
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QPlainTextEdit
 
@@ -100,6 +100,17 @@ def test_a_copy_that_was_already_relaunched_shows_the_error_screen(spawned, monk
         "graphics_api": "direct3d11" if sys.platform == "win32" else "opengl",
     }
     assert window.isVisible()
+
+
+def test_a_start_reported_as_a_scene_graph_error_still_relaunches(spawned) -> None:
+    # On Linux a QQuickWindow reports the failed start through sceneGraphError; on Windows
+    # it is silent. Both must end in the one software relaunch, not the error screen.
+    window = _window()
+    window.show()
+    window.sceneGraphError.emit(QQuickWindow.SceneGraphError.ContextNotAvailable, "no context")
+    QTest.qWait(SETTLE_MS)
+
+    assert len(spawned) == 1
 
 
 def test_a_window_that_is_not_shown_is_not_judged(spawned) -> None:

@@ -23,9 +23,14 @@ def test_startup_shows_only_the_completed_main_window(qapp, monkeypatch):
                 return False
             if isinstance(obj, QWidget) and obj.isWindow():
                 shown.append((type(obj).__name__, obj.accessibleName()))
-            elif isinstance(obj, QWindow) and type(obj) is not QWindow:
-                # A widget window's native QWindow is a plain QWindow; the
-                # Qt Quick windows are the app's own subclasses.
+            elif (
+                isinstance(obj, QWindow)
+                and obj.parent() is None
+                and QWidget.find(obj.winId()) is None
+            ):
+                # Every top-level QWindow that is not a widget window's native
+                # window (those are the widget branch above): the Qt Quick
+                # windows and any plain QWindow.
                 shown.append((type(obj).__name__, ""))
             return False
 

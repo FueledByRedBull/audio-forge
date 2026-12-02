@@ -14,8 +14,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from PySide6.QtCore import QObject
-from PySide6.QtGui import QAccessible
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QAccessible, QWindow
 
 from mic_eq.config import (
     TARGET_CURVES,
@@ -156,7 +155,7 @@ class _OwnerConfiguration:
         self.apply(checkpoint.preset, processing_mode=checkpoint.processing_mode)
 
 
-class _Owner(QWidget):
+class _Owner(QWindow):
     def __init__(self) -> None:
         super().__init__()
         self.processor = _ProcessorStub()
@@ -1105,7 +1104,7 @@ class _EqState:
         return None
 
 
-class _CalibrationOwner(QWidget):
+class _CalibrationOwner(QWindow):
     def __init__(self) -> None:
         super().__init__()
         self.processor = Mock()

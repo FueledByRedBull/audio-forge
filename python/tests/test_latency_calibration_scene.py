@@ -9,10 +9,9 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QPointF, Qt, qInstallMessageHandler
-from PySide6.QtGui import QAccessible, QFont, QGuiApplication
+from PySide6.QtGui import QAccessible, QFont, QGuiApplication, QWindow
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QWidget
 
 from mic_eq.ui.latency_calibration_dialog import LatencyCalibrationDialog, LatencyCalibrationLoadError
 from mic_eq.ui.latency_calibration_view import NO_READINGS, LatencyCalibrationView
@@ -317,7 +316,7 @@ def test_a_scene_that_does_not_load_raises_before_anything_is_connected(qapp, mo
     monkeypatch.setattr(
         "mic_eq.ui.latency_calibration_dialog.load_scene", lambda *_args, **_kwargs: "no such file"
     )
-    parent = QWidget()
+    parent = QWindow()
     with pytest.raises(LatencyCalibrationLoadError, match="no such file"):
         wired_latency_dialog(parent)
     assert connected == []

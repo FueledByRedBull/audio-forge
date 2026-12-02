@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import numpy as np
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QWindow
 
 from mic_eq.ui import latency_calibration_dialog as latency_ui
 from capture_helpers import wired_latency_dialog
@@ -24,7 +24,7 @@ def test_cancel_keeps_running_latency_worker_owned_until_it_stops(qapp, monkeypa
         return None
 
     monkeypatch.setattr(latency_ui, "analyze_latency", slow_analysis)
-    owner = QWidget()
+    owner = QWindow()
     processor = Mock()
     setattr(owner, "processor", processor)
     processor.get_engine_latency_ms.return_value = 0.0
@@ -91,7 +91,7 @@ def test_cancel_keeps_running_latency_worker_owned_until_it_stops(qapp, monkeypa
 
 
 def test_latency_meter_shows_measured_rms_without_inventing_peak(qapp):
-    owner = QWidget()
+    owner = QWindow()
     setattr(owner, "processor", Mock())
     dialog = wired_latency_dialog(owner)
     try:

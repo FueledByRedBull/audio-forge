@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QObject
+from PySide6.QtGui import QWindow
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QWidget
 
 from mic_eq.ui.first_run_setup_dialog import route_health_reason
 from mic_eq.ui.health import (
@@ -678,7 +678,7 @@ def test_main_window_invalidates_all_live_meters_on_stop_and_getter_failure(qapp
             return True
 
     processor = Processor()
-    meter_host = QWidget()
+    meter_host = QWindow()
     gate_state = GateState(processor, meter_host)
     window: Any = SimpleNamespace(
         processor=processor,

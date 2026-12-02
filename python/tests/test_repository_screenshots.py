@@ -7,11 +7,12 @@ import sys
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QObject
 from PySide6.QtQuick import QQuickWindow
-from PySide6.QtWidgets import QComboBox
 
 from mic_eq.config_parts import app_config, presets
 from mic_eq.ui import main_window
+from mic_eq.ui.shell_state import ChoiceState
 from tools.capture_repository_screenshots import (
     SANITIZED_INPUT_DEVICES,
     SANITIZED_OUTPUT_DEVICES,
@@ -42,7 +43,8 @@ def test_the_test_window_never_reports_presets_refused_for_age(isolated_main_win
 
 
 def test_screenshot_selection_rejects_stale_identifiers(qapp):
-    combo = QComboBox()
+    host = QObject()
+    combo = ChoiceState(host)
     combo.addItem("RNNoise", "rnnoise")
     _select_data(combo, "rnnoise")
     assert combo.currentData() == "rnnoise"

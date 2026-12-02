@@ -9,8 +9,8 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from PySide6.QtGui import QWindow
 from PySide6.QtMultimedia import QMediaDevices
-from PySide6.QtWidgets import QWidget
 
 from mic_eq.analysis import listening_comparison as comparison
 from mic_eq.config import DeviceIdentity
@@ -130,7 +130,7 @@ class _Processor:
         return "off"
 
 
-class _Window(QWidget):
+class _Window(QWindow):
     def __init__(self, processor: _Processor | None) -> None:
         super().__init__()
         if processor is not None:

@@ -10,8 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QRect, QSize, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap, QWindow
 
 from mic_eq.ui import dialogs
 from mic_eq.ui.desktop_integration import (
@@ -263,7 +262,7 @@ def test_a_desktop_that_refuses_the_shortcut_still_clears_the_saved_setting(
 
 
 def test_failed_model_switch_retains_previous_model_and_strength(qapp, monkeypatch):
-    host = QWidget()
+    host = QWindow()
     warning = Mock()
     monkeypatch.setattr("mic_eq.ui.dialogs.warning", warning)
     processor = SimpleNamespace(

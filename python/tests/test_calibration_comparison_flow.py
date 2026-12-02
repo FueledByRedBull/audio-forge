@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QWindow
 
 from mic_eq.ui import dialogs
 from mic_eq.ui.calibration_dialog import CalibrationDialog
@@ -21,7 +21,7 @@ from mic_eq.ui.calibration_support import AutoEqCandidate
 def test_comparison_uses_one_capture_and_existing_apply_path(qapp, monkeypatch, dialog_type, keep):
     from mic_eq.ui import listening_comparison_dialog
 
-    owner: Any = QWidget()
+    owner: Any = QWindow()
     owner.processor = SimpleNamespace(sample_rate=lambda: 48000, get_input_cleanup_mode=lambda: "off")
     owner.configuration = SimpleNamespace(
         current=Preset(), processing_mode="raw",

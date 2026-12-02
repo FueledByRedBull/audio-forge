@@ -9,9 +9,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent, QWindow
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QCheckBox, QComboBox, QWidget
 
 from mic_eq.config import AppConfig, DeviceIdentity
 from mic_eq.config_parts.app_config import FIRST_RUN_SETUP_STEPS
@@ -20,7 +19,7 @@ from mic_eq.ui.first_run_setup_dialog import (
     route_health_reason,
 )
 from mic_eq.ui.main_window import MainWindow
-from mic_eq.ui.shell_state import TextState
+from mic_eq.ui.shell_state import ChoiceState, TextState
 from mic_eq.ui.theme import PALETTE
 
 
@@ -65,7 +64,7 @@ class _MeterState:
         self.peak_db = peak_db
 
 
-class _Owner(QWidget):
+class _Owner(QWindow):
     def __init__(self, config: AppConfig, processor: _Processor):
         super().__init__()
         self.config = config
@@ -76,7 +75,7 @@ class _Owner(QWidget):
             direction="input",
             name_ordinal=0,
         )
-        self.input_choice = QComboBox()
+        self.input_choice = ChoiceState(self)
         self.input_choice.addItem(input_identity.name, input_identity)
         output_identity = DeviceIdentity(
             name="Cable",
@@ -84,7 +83,7 @@ class _Owner(QWidget):
             direction="output",
             name_ordinal=0,
         )
-        self.output_choice = QComboBox()
+        self.output_choice = ChoiceState(self)
         self.output_choice.addItem(output_identity.name, output_identity)
         self.latency_saved = False
         self.voice_applied = False
@@ -101,7 +100,8 @@ class _Owner(QWidget):
             state.update(status="ok")
         self._temporary_mute_reasons = {"calibration"}
         self.mute_toggles = []
-        self.user_mute_checkbox = QCheckBox(self)
+        self.user_mute_checkbox = QAction(self)
+        self.user_mute_checkbox.setCheckable(True)
         self.user_mute_checkbox_action = self.user_mute_checkbox
         self.user_mute_checkbox.toggled.connect(self._on_user_mute_toggled)
         self.start_calls = 0
@@ -1013,17 +1013,17 @@ def test_rerun_failed_save_messages_do_not_promise_a_launch_prompt(qapp, monkeyp
 
 
 def test_onboarding_route_check_stops_for_user_mute(qapp, save_config_ok) -> None:
-    class Owner(QWidget):
+    class Owner(QWindow):
         def __init__(self) -> None:
             super().__init__()
             self.config = _route_step_config()
             self.user_muted = True
             self.start_calls = 0
-            self.input_choice = QComboBox()
+            self.input_choice = ChoiceState(self)
             self.input_choice.addItem(
                 "Mic", DeviceIdentity(name="Mic", endpoint_id="in", direction="input")
             )
-            self.output_choice = QComboBox()
+            self.output_choice = ChoiceState(self)
             self.output_choice.addItem(
                 "Cable",
                 DeviceIdentity(name="Cable", endpoint_id="out", direction="output"),

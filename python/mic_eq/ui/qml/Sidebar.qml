@@ -1,0 +1,238 @@
+// Sidebar: the preset, the pages and the signal chain, and the health of the stream.
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+
+Panel {
+    id: sidebar
+    objectName: "sidebar"
+    // The shared model, whether the window is wide, and whether a stage is being inspected.
+    required property var m
+    required property bool wide
+    required property bool inspecting
+    // The Overview row's button, where focus goes when nothing else has a claim on it.
+    readonly property Item overviewButton: overviewRow.button
+    // A signal chain row asks to open: its stage's line of the chain, and the row's button.
+    signal chainRowOpened(var row, Item button)
+    // The sidebar row icons, as path data on an 18-unit grid, keyed as the rows' lines are.
+    readonly property var rowIcons: ({
+        overview: "M4 2.5h2.5a1.5 1.5 0 0 1 1.5 1.5v2.5a1.5 1.5 0 0 1 -1.5 1.5h-2.5a1.5 1.5 0 0 1 -1.5 -1.5v-2.5"
+                  + "a1.5 1.5 0 0 1 1.5 -1.5zM11.5 2.5h2.5a1.5 1.5 0 0 1 1.5 1.5v2.5a1.5 1.5 0 0 1 -1.5 1.5h-2.5"
+                  + "a1.5 1.5 0 0 1 -1.5 -1.5v-2.5a1.5 1.5 0 0 1 1.5 -1.5zM4 10h10a1.5 1.5 0 0 1 1.5 1.5v2.5"
+                  + "a1.5 1.5 0 0 1 -1.5 1.5h-10a1.5 1.5 0 0 1 -1.5 -1.5v-2.5a1.5 1.5 0 0 1 1.5 -1.5z",
+        cleanup: "M9 2a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1 -2.5 2.5a2.5 2.5 0 0 1 -2.5 -2.5v-4"
+                 + "a2.5 2.5 0 0 1 2.5 -2.5zM3.5 8.5a5.5 5.5 0 0 0 11 0M9 14v2.5",
+        gate: "M2 12h3V6h3v8h3V4h3v8h2",
+        suppression: "M2 9h2l1.5-5 2.5 10 2.5-8L12 11l1-2h3",
+        deesser: "M12.5 5.5C12 4 10.5 3.5 9 3.5 7 3.5 6 4.5 6 5.8c0 3 6.5 1.5 6.5 4.6 0 1.4-1.4 2.2-3.2 2.2"
+                 + "-1.6 0-3-.6-3.5-2.1",
+        eq: "M5 2.5v13M9 2.5v13M13 2.5v13M6.6 11a1.6 1.6 0 1 1 -3.2 0a1.6 1.6 0 1 1 3.2 0z"
+            + "M10.6 6a1.6 1.6 0 1 1 -3.2 0a1.6 1.6 0 1 1 3.2 0zM14.6 10a1.6 1.6 0 1 1 -3.2 0a1.6 1.6 0 1 1 3.2 0z",
+        compressor: "M3 3.5l5 5.5-5 5.5M15 3.5L10 9l5 5.5",
+        limiter: "M2.5 4.5h13M3 15c1.5 0 2-4 3.5-4s1.5 3 3 3 2-9 3.5-9"
+    })
+    width: wide ? 256 : 220
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.topMargin: 22
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        anchors.bottomMargin: 12
+        spacing: 12
+
+        ColumnLayout {
+            id: presetBlock
+            objectName: "presetBlock"
+            readonly property var preset: sidebar.m.presets.status.data
+            spacing: 8
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Accessible.name: sidebar.m.presets.status.name + ": " + sidebar.m.presets.status.text
+            SectionLabel { text: "Preset" }
+            RowLayout {
+                spacing: 8
+                Layout.fillWidth: true
+                Text {
+                    objectName: "presetName"
+                    textFormat: Text.PlainText
+                    text: presetBlock.preset.name
+                    color: Look.t.text_primary
+                    font.pixelSize: Look.fsLead
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: implicitWidth
+                    // A name cut short is shown whole in the tooltip.
+                    Hint { text: parent.truncated ? parent.text : "" }
+                }
+                // Saved is a check and a word; unsaved changes keep their warning chip.
+                Row {
+                    visible: !presetBlock.preset.modified
+                    spacing: 4
+                    LineIcon {
+                        width: 11
+                        height: 11
+                        grid: 12
+                        stroke: Look.t.status_ok_text
+                        path: Look.checkPath
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: "Saved"
+                        color: Look.t.status_ok_text
+                        font.pixelSize: Look.fsCaption
+                    }
+                }
+                Rectangle {
+                    visible: presetBlock.preset.modified
+                    implicitWidth: stateText.implicitWidth + 16
+                    implicitHeight: 20
+                    radius: 10
+                    color: Look.t.status_warn_surface
+                    border.color: Look.t.status_warn_border
+                    Text {
+                        id: stateText
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: "Unsaved changes"
+                        color: Look.t.status_warn_text
+                        font.pixelSize: Look.fsCaption
+                    }
+                }
+                Item { Layout.fillWidth: true }
+            }
+            Flow {
+                id: presetButtons
+                spacing: 8
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                // With the undo and redo icons beside it, Presets takes the rest of the row.
+                Btn {
+                    proxy: sidebar.m.presets.menu
+                    width: Look.hasIcons ? Math.max(implicitWidth, presetButtons.width - undoIcon.width - redoIcon.width
+                                                    - 2 * presetButtons.spacing)
+                                         : implicitWidth
+                }
+                IconBtn { id: undoIcon; proxy: sidebar.m.presets.undo; glyph: sidebar.m.glyphs.undo; visible: Look.hasIcons }
+                IconBtn { id: redoIcon; proxy: sidebar.m.presets.redo; glyph: sidebar.m.glyphs.redo; visible: Look.hasIcons }
+                // Without a system icon font the two are spelled out.
+                Btn { proxy: sidebar.m.presets.undo; visible: !Look.hasIcons }
+                Btn { proxy: sidebar.m.presets.redo; visible: !Look.hasIcons }
+            }
+        }
+
+        Page {
+            leftInset: 0
+            // Room for the scroll bar only when there is one.
+            rightInset: contentHeight > height ? 8 : 0
+            spacing: 2
+            scrollName: "Navigation scroll bar"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.topMargin: 8
+            Accessible.role: Accessible.Grouping
+            Accessible.name: "Navigation"
+            NavRow {
+                id: overviewRow
+                name: "Overview"
+                wide: sidebar.wide
+                detail: sidebar.m.overview.navLine
+                icon: sidebar.rowIcons.overview
+                current: sidebar.m.page.index === 0 && !sidebar.inspecting
+                onOpened: {
+                    sidebar.m.inspector.close()
+                    sidebar.m.page.setIndex(0)
+                }
+                Layout.fillWidth: true
+            }
+            SectionLabel {
+                text: "Signal chain"
+                Layout.topMargin: 16
+                Layout.bottomMargin: 6
+                Layout.leftMargin: 12
+            }
+            Repeater {
+                model: sidebar.m.sidebar.chain
+                delegate: NavRow {
+                    id: chainRow
+                    required property var modelData
+                    readonly property var line: sidebar.m.sidebar.lines.lines[modelData.line]
+                    name: modelData.name
+                    wide: sidebar.wide
+                    toggle: modelData.toggle
+                    detail: line.line
+                    activity: line.activity
+                    metered: line.metered
+                    icon: sidebar.rowIcons[modelData.line] ?? ""
+                    dim: !!modelData.toggle && !modelData.toggle.checked
+                    current: modelData.page >= 0 ? sidebar.m.page.index === modelData.page
+                                                 : sidebar.inspecting && sidebar.m.inspector.stageKey === modelData.key
+                    onOpened: sidebar.chainRowOpened(modelData, chainRow.button)
+                    Layout.fillWidth: true
+                }
+            }
+        }
+
+        ColumnLayout {
+            id: footer
+            objectName: "sidebarFooter"
+            spacing: 8
+            Layout.fillWidth: true
+            Rectangle {
+                implicitHeight: 1
+                color: Look.t.panel_edge
+                Layout.fillWidth: true
+                Layout.bottomMargin: 4
+            }
+            HealthChip {
+                id: healthChip
+                objectName: "healthChip"
+                proxy: sidebar.m.status.health
+                // A long reading is cut short; the tooltip and the name carry all of it.
+                Layout.maximumWidth: footer.width - 24
+                Layout.leftMargin: 12
+                ModelButton {
+                    id: healthToggle
+                    objectName: "healthToggle"
+                    anchors.fill: parent
+                    on: sidebar.m.page.index === sidebar.m.healthPage
+                    onRequested: sidebar.m.page.setIndex(checked ? sidebar.m.healthPage : 0)
+                    Accessible.role: Accessible.Button
+                    // Named by what it shows; the action goes in the description.
+                    Accessible.name: healthChip.shown
+                    Accessible.description: checked ? "Hide audio health details" : "Show audio health details"
+                    background: Item { FocusRing { control: healthToggle } }
+                }
+            }
+            StatusText {
+                objectName: "statusCalibration"
+                text: sidebar.m.status.calibration.text
+                font.pixelSize: Look.fsCaption
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                Layout.leftMargin: 12
+                Layout.rightMargin: 12
+                tip: truncated ? text : ""
+            }
+            // Tight enough that the link and the gear share the narrow sidebar at a large font.
+            RowLayout {
+                spacing: 4
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                LinkBtn { proxy: sidebar.m.sidebar.measureLatency; Layout.leftMargin: -4 }
+                Item { Layout.fillWidth: true }
+                IconBtn {
+                    glyph: sidebar.m.glyphs.settings
+                    label: "Settings"
+                    hint: "Settings"
+                    onClicked: sidebar.m.page.setIndex(sidebar.m.settingsPage)
+                    Accessible.selectable: true
+                    Accessible.selected: sidebar.m.page.index === sidebar.m.settingsPage
+                }
+            }
+        }
+    }
+}

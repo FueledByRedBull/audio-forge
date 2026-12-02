@@ -427,7 +427,7 @@ def test_scene_animations_take_their_length_from_the_motion_tokens() -> None:
     # The meter's reading interval is the only length that is not a theme token.
     token = r"\bt\.motion[A-Z]\w*\b"
     assert [(name, d) for name, d in timed if not re.search(token, d) and "m.levelIntervalMs" not in d] == []
-    assert {name for name, d in timed if "levelIntervalMs" in d} == {"Main.qml"}
+    assert {name for name, d in timed if "levelIntervalMs" in d} == {"OverviewPage.qml"}
 
 
 def test_moving_animations_go_through_movement() -> None:

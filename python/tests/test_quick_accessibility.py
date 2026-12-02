@@ -1089,15 +1089,19 @@ def test_a_card_title_is_a_heading(quick_window, qapp) -> None:
         assert all(_iface(t).role() == Role.Heading for t in titles)
 
 
+# A page file's root is a ``Page``, and Qt names that item by the file: ``HealthPage``.
+_PAGE_KINDS = {"Page", "OverviewPage", "HealthPage", "SettingsPage", "EqualizerPage"}
+
+
 def _in_page(item) -> bool:
-    while item is not None and _kind(item) != "Page":
+    while item is not None and _kind(item) not in _PAGE_KINDS:
         item = item.parentItem()
     return item is not None
 
 
 def _scrolling_page(item):
     """The scrolling ``Page`` that holds ``item``."""
-    while _kind(item) != "Page":
+    while _kind(item) not in _PAGE_KINDS:
         item = item.parentItem()
     return item
 

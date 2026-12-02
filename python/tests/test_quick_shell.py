@@ -1457,8 +1457,9 @@ def _picker_text(picker) -> str:
 def test_health_rows_show_their_plain_text_without_opening_technical_details(quick_window) -> None:
     rows = quick_window.quick_bridge.model["health"]["stream"]
     assert all("coded" not in row for row in rows)
-    qml = (Path(__file__).parents[1] / "mic_eq" / "ui" / "qml" / "Main.qml").read_text(encoding="utf-8")
-    assert "coded" not in qml and "technical" not in qml.split("component HealthRow")[1].split("component Page")[0]
+    qml_dir = Path(__file__).parents[1] / "mic_eq" / "ui" / "qml"
+    qml = "\n".join(path.read_text(encoding="utf-8") for path in qml_dir.glob("*.qml"))
+    assert "coded" not in qml and "technical" not in (qml_dir / "HealthRow.qml").read_text(encoding="utf-8")
 
 
 def test_choice_state_exposes_its_placeholder_to_the_scene(quick_window) -> None:
@@ -2989,7 +2990,7 @@ def test_the_level_trace_tells_output_from_input_by_more_than_colour(qapp) -> No
     dash, gap = (length * output_line.widthF() for length in output_line.dashPattern()[:2])
 
     # The legend's swatches are those lines: a solid one, and two dashes a gap apart.
-    legend = (Path(quick_shell.__file__).parent / "qml" / "Main.qml").read_text(encoding="utf-8")
-    assert '["Input", root.t.text_muted, false], ["Output", root.t.accent, true]' in legend
+    legend = (Path(quick_shell.__file__).parent / "qml" / "InspectorPanel.qml").read_text(encoding="utf-8")
+    assert '["Input", Look.t.text_muted, false], ["Output", Look.t.accent, true]' in legend
     assert f"width: key.modelData[2] ? {dash:g} : {2 * dash + gap:g}" in legend
     assert "model: key.modelData[2] ? 2 : 1" in legend

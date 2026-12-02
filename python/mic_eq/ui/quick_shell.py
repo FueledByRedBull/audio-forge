@@ -1039,6 +1039,12 @@ def install_quick_shell(window) -> None:
 def _scene_stopped(window, reason: str) -> None:
     """Replace a scene that stopped rendering with the error screen."""
 
+    if not window.isSceneGraphInitialized():
+        # A graphics start that failed: a QQuickWindow reports it here on some platforms
+        # (Linux), silently on others. Either way the renderer watch relaunches in software
+        # rendering once the window has been on screen long enough.
+        _LOG.error("Qt Quick view could not start its renderer: %s", reason)
+        return
     bridge = window.__dict__.pop("quick_bridge", None)
     if bridge is None:
         return

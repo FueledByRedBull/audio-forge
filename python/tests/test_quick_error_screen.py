@@ -118,11 +118,11 @@ def test_the_export_diagnostics_button_writes_a_file_that_names_the_failure(
 ) -> None:
     target = tmp_path / "diagnostics.json"
     monkeypatch.setattr(
-        "mic_eq.ui.main_window.QFileDialog.getSaveFileName", lambda *_a, **_k: (str(target), "")
+        "mic_eq.ui.dialogs.save_file_name", lambda *_a, **_k: str(target)
     )
     shown: list[str] = []
     monkeypatch.setattr(
-        "mic_eq.ui.main_window.QMessageBox.information", lambda _p, title, *_a: shown.append(title)
+        "mic_eq.ui.dialogs.information", lambda _p, title, *_a: shown.append(title)
     )
     button = _button(failed_window, "Export diagnostics")
     assert button.isEnabled()

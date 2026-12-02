@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtCore import QElapsedTimer, QEventLoop, QThread, QTimer
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtWidgets import QDialog
 
 from mic_eq.analysis.voice_setup import (
     VoiceSetupRequest,
@@ -24,6 +24,7 @@ from mic_eq.analysis.voice_setup import (
     validate_voice_setup_verification,
 )
 from mic_eq.config import TARGET_CURVES, EQSettings, Preset, build_eq_candidate_settings, load_preset
+from mic_eq.ui import dialogs
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.processing_configuration import Checkpoint
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
@@ -216,13 +217,13 @@ def test_accepted_full_voice_setup_is_one_undo_transaction(
     dialog.setup_applied.connect(window.on_voice_setup_applied)
     information_messages: list[str] = []
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.information",
+        "mic_eq.ui.dialogs.information",
         lambda *_args, **_kwargs: information_messages.append(str(_args[-1]))
         if _args
         else None,
     )
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.warning",
+        "mic_eq.ui.dialogs.warning",
         lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(window, "_prompt_save_current_preset", lambda **_kwargs: None)
@@ -315,7 +316,7 @@ def test_voice_setup_rejects_a_different_route_before_applying(
     before = window.configuration.current.to_dict()
     messages = []
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.critical",
+        "mic_eq.ui.dialogs.critical",
         lambda _parent, _title, message: messages.append(message),
     )
     monkeypatch.setattr(window, "_calibration_context_key", lambda: "route-b")
@@ -563,7 +564,7 @@ def test_the_verified_box_carries_the_dulling_advice_past_the_comparison(
     dialog, _speech = _verifying_dialog(real_main_window)
     boxes: list[str] = []
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.information",
+        "mic_eq.ui.dialogs.information",
         lambda *args, **_kwargs: boxes.append(str(args[-1])),
     )
     monkeypatch.setattr(real_main_window, "_prompt_save_current_preset", lambda **_kwargs: None)
@@ -956,7 +957,7 @@ def test_declining_the_device_switch_keeps_the_state_the_dialog_had(real_main_wi
     monkeypatch.setattr(engine_session, "active_device_identities", lambda _processor: (None, None))
     monkeypatch.setattr(engine_session, "route_identities_match", lambda *_args: False)
     monkeypatch.setattr(
-        QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.No
+        dialogs, "question", lambda *_args, **_kwargs: "No"
     )
     with _dismissed(dialog):
         assert dialog.flow.setup_state == "verification_ready"
@@ -1183,8 +1184,8 @@ def test_applying_after_an_abstention_keeps_the_users_eq_and_still_verifies(
     assert noise is not None
     result = _abstained_result(window, dialog)
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
+        "mic_eq.ui.dialogs.question",
+        lambda *_args, **_kwargs: "Yes",
     )
     with _dismissed(dialog):
         _apply_complete_candidate(window, dialog, result)
@@ -1230,7 +1231,7 @@ def test_a_result_without_an_eq_says_nothing_still_applies(
     result["eq_error"] = "Auto-EQ validation failed"
     messages: list[str] = []
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.critical",
+        "mic_eq.ui.dialogs.critical",
         lambda _parent, _title, message: messages.append(message),
     )
     before = window.configuration.current.to_dict()
@@ -1247,7 +1248,7 @@ def test_a_result_without_an_eq_says_nothing_still_applies(
 def test_a_verified_setup_lists_every_stage(real_main_window, monkeypatch) -> None:
     window = real_main_window
     dialog, _speech = _review_dialog(window)
-    monkeypatch.setattr("mic_eq.ui.voice_setup_dialog.QMessageBox.information", lambda *_a, **_k: None)
+    monkeypatch.setattr("mic_eq.ui.dialogs.information", lambda *_a, **_k: None)
     monkeypatch.setattr(window, "_prompt_save_current_preset", lambda **_kwargs: None)
     with _dismissed(dialog):
         _apply_complete_candidate(window, dialog, _voice_setup_result(window, dialog))
@@ -1320,7 +1321,7 @@ def test_the_confidence_row_follows_the_verification_and_the_restore(
     result = _voice_setup_result(window, dialog)
     result["diagnostics"]["apply_recommended"] = False
     monkeypatch.setattr(
-        QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes
+        dialogs, "question", lambda *_args, **_kwargs: "Yes"
     )
     _apply_complete_candidate(window, dialog, result)
     _comparison_dialog(monkeypatch, {})
@@ -1347,7 +1348,7 @@ def test_the_final_comparison_opens_from_the_enabled_primary_button(
     dialog, _speech = _review_dialog(window)
     result = _voice_setup_result(window, dialog)
     monkeypatch.setattr(
-        QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes
+        dialogs, "question", lambda *_args, **_kwargs: "Yes"
     )
     _apply_complete_candidate(window, dialog, result)
     shown: dict[str, Any] = {}
@@ -1447,7 +1448,7 @@ def test_the_tone_line_and_confidence_row_follow_apply_and_restore(
     result["eq_settings"] = _legacy_eq(window, [1.0] * 10)
     result["diagnostics"]["apply_recommended"] = False
     monkeypatch.setattr(
-        QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes
+        dialogs, "question", lambda *_args, **_kwargs: "Yes"
     )
     tone = "Tone: max correction 1.0 dB\nBefore: max correction 0.0 dB"
     note = "\nThe EQ is off now; Apply will switch it on."
@@ -1483,7 +1484,7 @@ def test_leaving_an_unprocessed_mode_is_said_on_apply_and_in_the_verified_box(
     window._set_processing_mode(mode)
     boxes: list[str] = []
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.information",
+        "mic_eq.ui.dialogs.information",
         lambda *args, **_kwargs: boxes.append(str(args[-1])),
     )
     monkeypatch.setattr(window, "_prompt_save_current_preset", lambda **_kwargs: None)
@@ -1525,9 +1526,9 @@ def test_a_stale_final_candidate_restores_the_review_and_ends_the_sentence(
     result = _voice_setup_result(window, dialog)
     result["diagnostics"]["apply_recommended"] = False
     monkeypatch.setattr(
-        QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes
+        dialogs, "question", lambda *_args, **_kwargs: "Yes"
     )
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dialogs, "warning", lambda *_args, **_kwargs: None)
     before = window.configuration.current.to_dict()
     _apply_complete_candidate(window, dialog, result)
     with _dismissed(dialog):
@@ -1669,7 +1670,7 @@ def test_voice_verification_marks_only_accepted_stages(qapp, monkeypatch) -> Non
     dialog.flow._candidate_metadata = deepcopy(candidate)
     dialog.flow.noise_audio = dialog.flow.voice_audio = np.zeros(16, dtype=np.float32)
     dialog.flow._workers.generation = 1
-    monkeypatch.setattr(QMessageBox, "information", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dialogs, "information", lambda *_args, **_kwargs: None)
     try:
         dialog.flow.verification_finished({"decision": "retry"})
         assert dialog.flow.setup_result["_candidate"]["verified_stages"] == []
@@ -1696,7 +1697,7 @@ def test_verification_callback_uses_capture_generation_after_launch(qapp, monkey
         "mic_eq.ui.voice_setup_flow.VoiceSetupVerificationWorker.start",
         lambda _worker: None,
     )
-    monkeypatch.setattr(QMessageBox, "information", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dialogs, "information", lambda *_args, **_kwargs: None)
     try:
         dialog.flow._complete_verification(np.zeros(16, dtype=np.float32))
         worker = dialog.flow._workers.current

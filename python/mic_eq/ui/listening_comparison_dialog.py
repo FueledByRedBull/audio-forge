@@ -18,7 +18,7 @@ from PySide6.QtMultimedia import (
     QMediaDevices,
 )
 from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout
 
 from ..analysis.cancellation import AnalysisCancelled
 from ..analysis.listening_comparison import (
@@ -30,6 +30,7 @@ from ..analysis.listening_comparison import (
     render_comparison,
 )
 from ..config import save_config
+from . import dialogs
 from .calibration_support import chain_settings
 from .capture_session import (
     CaptureSession,
@@ -385,7 +386,7 @@ class ListeningComparisonDialog(QDialog):
 
     def exec(self) -> int:
         if self._load_error is not None:
-            QMessageBox.critical(
+            dialogs.critical(
                 self.parentWidget(),
                 self.windowTitle(),
                 f"This window could not open.\n\n{self._load_error}",
@@ -915,7 +916,7 @@ def open_test_my_sound(window: Any) -> None:
     """Record a short clip, then let the user play it raw and processed."""
 
     def fail(message: str) -> None:
-        QMessageBox.warning(window, "Test my sound", message)
+        dialogs.warning(window, "Test my sound", message)
 
     processor = getattr(window, "processor", None)
     if processor is None:

@@ -46,6 +46,7 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/mic_eq/ui/qml/EscChip.qml",
     "_internal/mic_eq/ui/qml/FadeIn.qml",
     "_internal/mic_eq/ui/qml/Fader.qml",
+    "_internal/mic_eq/ui/qml/FilePickerWindow.qml",
     "_internal/mic_eq/ui/qml/FirstRunSetup.qml",
     "_internal/mic_eq/ui/qml/FocusRing.qml",
     "_internal/mic_eq/ui/qml/GlassPanel.qml",
@@ -65,6 +66,7 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/mic_eq/ui/qml/ListeningComparison.qml",
     "_internal/mic_eq/ui/qml/Look.qml",
     "_internal/mic_eq/ui/qml/Main.qml",
+    "_internal/mic_eq/ui/qml/MessageWindow.qml",
     "_internal/mic_eq/ui/qml/ModelButton.qml",
     "_internal/mic_eq/ui/qml/MuteBanner.qml",
     "_internal/mic_eq/ui/qml/MuteBtn.qml",
@@ -94,6 +96,7 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/mic_eq/ui/qml/StepMark.qml",
     "_internal/mic_eq/ui/qml/Surface.qml",
     "_internal/mic_eq/ui/qml/SwitchButton.qml",
+    "_internal/mic_eq/ui/qml/TextPromptWindow.qml",
     "_internal/mic_eq/ui/qml/Tip.qml",
     "_internal/mic_eq/ui/qml/Title.qml",
     "_internal/mic_eq/ui/qml/Toggle.qml",
@@ -491,6 +494,9 @@ def check_dist_bundle(
         "qt6quickcontrols2.dll", "qt6quickcontrols2impl.dll",
         "qt6quickcontrols2basic.dll", "qt6quickcontrols2basicstyleimpl.dll",
         "qt6quicktemplates2.dll", "qt6quicklayouts.dll", "qt6quickeffects.dll",
+        # QtQuick.Dialogs' FileDialog and, for Qt's own picker, its folder model.
+        "qt6quickdialogs2.dll", "qt6quickdialogs2quickimpl.dll", "qt6quickdialogs2utils.dll",
+        "qt6labsfolderlistmodel.dll",
     }
     for module in (dist / "_internal/PySide6").glob("Qt6*.dll"):
         if module.name.casefold() not in selected_qt_dlls:

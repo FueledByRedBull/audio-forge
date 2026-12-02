@@ -7,8 +7,9 @@ from typing import Any
 
 from PySide6.QtCore import Signal
 from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QDialog, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QVBoxLayout
 
+from . import dialogs
 from .components import session_is_ending
 from .layout_constants import configure_resizable_dialog
 from .processing_configuration import ProcessingConfiguration
@@ -59,7 +60,7 @@ class VoiceSetupDialog(QDialog):
 
     def exec(self) -> int:
         if self._load_error is not None:
-            QMessageBox.critical(
+            dialogs.critical(
                 self.parentWidget(),
                 self.windowTitle(),
                 f"This window could not open.\n\n{self._load_error}",
@@ -85,30 +86,20 @@ class VoiceSetupDialog(QDialog):
 
     def ask(self, title: str, text: str) -> bool:
         """The ``SetupPrompts`` answer the flow passes to ``borrow_audio_for``, with ``fail``."""
-        reply = QMessageBox.question(
-            self, title, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        return reply == QMessageBox.StandardButton.Yes
+        return dialogs.question(self, title, text) == "Yes"
 
     def fail(self, title: str, text: str) -> None:
-        QMessageBox.critical(self, title, text)
+        dialogs.critical(self, title, text)
 
     def ask_defaulting_no(self, title: str, text: str) -> bool:
         """``ask`` with No as the default button, so Enter does not say yes."""
-        reply = QMessageBox.question(
-            self,
-            title,
-            text,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return reply == QMessageBox.StandardButton.Yes
+        return dialogs.question(self, title, text, default="No") == "Yes"
 
     def inform(self, title: str, text: str) -> None:
-        QMessageBox.information(self, title, text)
+        dialogs.information(self, title, text)
 
     def warn(self, title: str, text: str) -> None:
-        QMessageBox.warning(self, title, text)
+        dialogs.warning(self, title, text)
 
     def show_comparison(self, **comparison: Any) -> bool | None:
         """Show the listening comparison: whether the proposal was kept, or None when the

@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QObject
 from PySide6.QtGui import QAccessible
-from PySide6.QtWidgets import QMessageBox, QWidget
+from PySide6.QtWidgets import QWidget
 
 from mic_eq.config import (
     TARGET_CURVES,
@@ -28,6 +28,7 @@ from mic_eq.config import (
 )
 from capture_helpers import _render, finish_take
 from engine_fakes import fake_session, lend_audio
+from mic_eq.ui import dialogs
 from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.calibration_support import AutoEqCandidate, chain_settings
 from mic_eq.ui.platform_text import SOUND_SETTINGS
@@ -294,11 +295,7 @@ def test_retake_and_failed_next_analysis_cannot_apply_old_candidate(qapp, monkey
         assert dialog.eq_settings is not None
         assert dialog.view_model.shown["choicesEnabled"] is False
 
-        monkeypatch.setattr(
-            QMessageBox,
-            "question",
-            lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-        )
+        monkeypatch.setattr(dialogs, "question", lambda *_args, **_kwargs: "Yes")
         dialog._on_retake_clicked()
         assert dialog.recording_state == "idle"
         assert dialog.eq_settings is None
@@ -883,9 +880,7 @@ def test_the_abstention_tooltip_does_not_outlive_its_result(qapp, monkeypatch):
 
         _complete(dialog, monkeypatch, _no_correction(_over_the_rule(owner.preset.eq)))
         assert dialog.view_model.warning_tip != ""
-        monkeypatch.setattr(
-            QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes
-        )
+        monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Yes")
         dialog._on_retake_clicked()
         assert dialog.view_model.warning_tip == ""
 
@@ -1051,7 +1046,7 @@ def test_failed_typed_apply_does_not_enable_eq(qapp, monkeypatch):
         _capture(dialog, monkeypatch, "broadcast")
         generation = dialog._workers.generation
         dialog._on_analysis_complete(_candidate(), generation=generation)
-        monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(dialogs, "critical", lambda *_args, **_kwargs: None)
 
         dialog._on_start_clicked()
 
@@ -1276,7 +1271,7 @@ def test_eq_apply_failure_restores_partial_native_mutation(qapp, monkeypatch) ->
     before = owner.eq_state.get_settings()
     try:
         _install_eq_candidate(dialog, owner)
-        monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(dialogs, "critical", lambda *_args, **_kwargs: None)
 
         dialog._apply_eq_settings()
 
@@ -1294,7 +1289,7 @@ def test_eq_apply_requires_snapshot_and_reports_restore_failure(qapp, monkeypatc
     try:
         _install_eq_candidate(dialog, owner)
         monkeypatch.setattr(
-            QMessageBox,
+            dialogs,
             "critical",
             lambda _parent, _title, message: messages.append(str(message)),
         )
@@ -1327,7 +1322,7 @@ def test_eq_apply_reads_back_accepted_values(qapp, monkeypatch) -> None:
     owner = _CalibrationOwner()
     owner.eq_state = _ReadbackEqState()
     dialog = CalibrationDialog(owner, configuration=owner.configuration)
-    monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dialogs, "critical", lambda *_args, **_kwargs: None)
     try:
         _install_eq_candidate(
             dialog,
@@ -1353,7 +1348,7 @@ def test_eq_candidate_rejects_changed_route_context(qapp, monkeypatch) -> None:
     dialog = CalibrationDialog(owner, configuration=owner.configuration)
     messages: list[str] = []
     monkeypatch.setattr(
-        QMessageBox,
+        dialogs,
         "critical",
         lambda _parent, _title, message: messages.append(str(message)),
     )

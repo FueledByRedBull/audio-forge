@@ -16,7 +16,6 @@ from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
-    QMessageBox,
     QVBoxLayout,
 )
 from ..analysis.latency_calibration import (
@@ -26,6 +25,7 @@ from ..analysis.latency_calibration import (
 )
 from ..analysis.signal_processing import resample_poly
 from ..runtime_snapshot import RuntimeSnapshot
+from . import dialogs
 from .components import session_is_ending
 from .latency_calibration_view import NO_READINGS, LatencyCalibrationView
 from .capture_session import (
@@ -251,11 +251,11 @@ class LatencyCalibrationDialog(QDialog):
             return
         owner = find_processor_owner(self.parent())
         if owner is None:
-            QMessageBox.critical(self, "Error", "Could not find audio processor.")
+            dialogs.critical(self, "Error", "Could not find audio processor.")
             return
 
         if owner.engine_session.view.user_muted:
-            QMessageBox.information(
+            dialogs.information(
                 self, "Output muted", "Unmute output before measuring latency."
             )
             return
@@ -275,10 +275,10 @@ class LatencyCalibrationDialog(QDialog):
             )
             return
         except EngineBusy as e:
-            QMessageBox.critical(self, "Audio error", str(e))
+            dialogs.critical(self, "Audio error", str(e))
             return
         except AudioUnavailable as e:
-            QMessageBox.critical(
+            dialogs.critical(
                 self, "Audio error", f"Failed to start processing: {e}"
             )
             return
@@ -501,7 +501,7 @@ class LatencyCalibrationDialog(QDialog):
 
     def _on_accept_clicked(self):
         if not self._latest_profile:
-            QMessageBox.information(self, "No result", "Run calibration first.")
+            dialogs.information(self, "No result", "Run calibration first.")
             return
 
         owner = find_processor_owner(self.parent())

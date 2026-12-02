@@ -344,7 +344,7 @@ def test_failed_instance_lock_shows_error_before_audio_setup(qapp, monkeypatch):
     audio_setup = Mock()
     monkeypatch.setattr(app_bootstrap, "configure_deepfilter_env", audio_setup)
     message = Mock()
-    monkeypatch.setattr(app_bootstrap.QMessageBox, "critical", message)
+    monkeypatch.setattr(app_bootstrap.dialogs, "critical", message)
 
     assert app_bootstrap._run_qt_app(QMainWindow, smoke_test=False, enable_qt_log=lambda: None) == 1
     audio_setup.assert_not_called()
@@ -387,8 +387,8 @@ def test_login_bootstrap_never_shows_window_or_modal_and_uses_quiet_lock(qapp, m
                  "apply_windows_window_icon", "apply_windows_taskbar_properties"):
         monkeypatch.setattr(app_bootstrap, name, lambda *_: None)
     message = Mock(side_effect=AssertionError("Login must not display a modal"))
-    monkeypatch.setattr(app_bootstrap.QMessageBox, "critical", message)
-    previous = qapp.quitOnLastWindowClosed()
+    monkeypatch.setattr(app_bootstrap.dialogs, "critical", message)
+    previous =qapp.quitOnLastWindowClosed()
     try:
         assert app_bootstrap._run_qt_app(QuietWindow, smoke_test=False, enable_qt_log=lambda: None) == 0
         assert seen == [True, False]

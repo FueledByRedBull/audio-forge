@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
 
 from mic_eq import mic_eq_core
 from mic_eq.config import DeviceIdentity
@@ -127,7 +126,7 @@ def window(isolated_main_window, monkeypatch):
     monkeypatch.setattr(window, "_apply_input_preferences_for_current_route", lambda: None)
     window.dialogs = []
     monkeypatch.setattr(
-        QMessageBox, "critical", lambda _parent, title, text: window.dialogs.append((title, text))
+        main_window.dialogs, "critical", lambda _parent, title, text: window.dialogs.append((title, text))
     )
     return window, engine
 
@@ -442,12 +441,8 @@ def test_a_running_input_is_left_alone_off_linux(window, monkeypatch) -> None:
 
 def _exported(window: Any, tmp_path, monkeypatch) -> dict[str, Any]:
     destination = tmp_path / "support.json"
-    monkeypatch.setattr(
-        main_window.QFileDialog,
-        "getSaveFileName",
-        lambda *_args, **_kwargs: (str(destination), "JSON Files (*.json)"),
-    )
-    monkeypatch.setattr(main_window.QMessageBox, "information", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main_window.dialogs, "save_file_name", lambda *_args, **_kwargs: str(destination))
+    monkeypatch.setattr(main_window.dialogs, "information", lambda *_args, **_kwargs: None)
     window._export_diagnostics()
     assert not window.dialogs, window.dialogs
     return json.loads(destination.read_text(encoding="utf-8"))["runtime"]

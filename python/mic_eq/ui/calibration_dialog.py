@@ -13,7 +13,7 @@ from typing import Any
 
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout
 import numpy as np
 
 from ..config import (
@@ -36,6 +36,7 @@ from .auto_eq_explanation import (
     headroom_advice,
     target_profile_text,
 )
+from . import dialogs
 from .calibration_view import CalibrationView
 from .components import session_is_ending
 from .layout_constants import configure_resizable_dialog
@@ -238,7 +239,7 @@ class CalibrationDialog(QDialog):
 
     def exec(self) -> int:
         if self._load_error is not None:
-            QMessageBox.critical(
+            dialogs.critical(
                 self.parentWidget(),
                 self.windowTitle(),
                 f"This window could not open.\n\n{self._load_error}",
@@ -308,7 +309,7 @@ class CalibrationDialog(QDialog):
             )
         elif self.recording_state in ("recording", "level_check"):
             # User tried to stop early - not allowed
-            QMessageBox.information(
+            dialogs.information(
                 self,
                 "Recording",
                 "Please let the recording finish: Auto-EQ needs the full 10 seconds.",
@@ -344,14 +345,14 @@ class CalibrationDialog(QDialog):
         parent = _find_processor_owner(self.parent())
 
         if configuration is None or not parent:
-            QMessageBox.critical(
+            dialogs.critical(
                 self, "Error", plain_error("Could not find audio processor")
             )
             return
 
         identity_error = self._candidate_identity_error(eq_settings, parent)
         if identity_error is not None:
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Recording out of date",
                 f"{plain_stale(identity_error)} Nothing was changed.",
@@ -365,7 +366,7 @@ class CalibrationDialog(QDialog):
                 "Failed to snapshot complete configuration before candidate apply",
                 exc_info=True,
             )
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Error",
                 "AudioForge could not save your current settings first, so nothing was "
@@ -407,7 +408,7 @@ class CalibrationDialog(QDialog):
                     f"The EQ could not be applied ({error}), and your previous settings "
                     f"could not be fully put back ({restore_error})."
                 )
-            QMessageBox.critical(self, "Error", message)
+            dialogs.critical(self, "Error", message)
             self._report("failed", ["apply_failed"], [message])
             return
 
@@ -450,7 +451,7 @@ class CalibrationDialog(QDialog):
             return
         error = self._candidate_identity_error(self.eq_settings, owner)
         if error:
-            QMessageBox.warning(self, "Recording out of date", plain_stale(error))
+            dialogs.warning(self, "Recording out of date", plain_stale(error))
             return
         from .listening_comparison_dialog import ListeningComparisonDialog
 
@@ -460,7 +461,7 @@ class CalibrationDialog(QDialog):
                 raise ValueError("validated EQ proposal is unavailable")
             chain = proposal.chain
         except (TypeError, ValueError) as error:
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Comparison unavailable",
                 f"The comparison could not be prepared ({error}). Record again.",
@@ -566,7 +567,7 @@ class CalibrationDialog(QDialog):
         parent = _find_processor_owner(self.parent())
 
         if not parent:
-            QMessageBox.critical(
+            dialogs.critical(
                 self, "Error", plain_error("Could not find audio processor")
             )
             return
@@ -619,13 +620,10 @@ class CalibrationDialog(QDialog):
 
     def ask(self, title: str, text: str) -> bool:
         """The ``SetupPrompts`` this dialog gives ``borrow_audio_for``, with ``fail``."""
-        reply = QMessageBox.question(
-            self, title, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        return reply == QMessageBox.StandardButton.Yes
+        return dialogs.question(self, title, text) == "Yes"
 
     def fail(self, title: str, text: str) -> None:
-        QMessageBox.critical(self, title, text)
+        dialogs.critical(self, title, text)
 
     def _begin_recording_capture(self):
         """Start Rust-side recording and poll progress from the main Qt thread."""
@@ -1291,25 +1289,23 @@ class CalibrationDialog(QDialog):
 
     def _on_retake_clicked(self):
         """Discard and re-record."""
-        reply = QMessageBox.question(
+        reply = dialogs.question(
             self,
             "Discard Recording?",
             "Discard current recording and start over?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if reply == "Yes":
             self._reset_recording_ui()
 
     def _on_cancel_clicked(self):
         """Cancel with confirmation if recording."""
         if self.recording_state == "recording":
-            reply = QMessageBox.question(
+            reply = dialogs.question(
                 self,
                 "Cancel Recording?",
                 "Discard recording and return to main window?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            if reply == QMessageBox.StandardButton.Yes:
+            if reply == "Yes":
                 self.recording_timer.stop()
                 self._workers.cancel()
                 self._cleanup_recording_tap()

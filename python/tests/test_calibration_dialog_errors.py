@@ -108,7 +108,7 @@ def test_a_take_refused_while_the_engine_is_busy_says_to_wait_not_to_check_devic
     messages: list[str] = []
     module = calibration_dialog if dialog_type is CalibrationDialog else voice_setup_dialog
     monkeypatch.setattr(
-        module.QMessageBox, "critical", lambda _parent, _title, text: messages.append(text)
+        module.dialogs, "critical", lambda _parent, _title, text: messages.append(text)
     )
     dialog = dialog_type(parent=owner)
     try:
@@ -136,7 +136,7 @@ def test_latency_calibration_refused_while_the_engine_is_busy_says_to_wait(qapp,
     session.request_start("button")  # the start stays out: the fake tasks never run it
     messages: list[str] = []
     monkeypatch.setattr(
-        latency_ui.QMessageBox, "critical", lambda _parent, _title, text: messages.append(text)
+        latency_ui.dialogs, "critical", lambda _parent, _title, text: messages.append(text)
     )
     dialog = wired_latency_dialog(owner)
     try:
@@ -162,15 +162,15 @@ def test_a_switch_refused_because_the_engine_went_busy_says_to_wait(qapp, monkey
     module = calibration_dialog if dialog_type is CalibrationDialog else voice_setup_dialog
     messages: list[str] = []
     monkeypatch.setattr(
-        module.QMessageBox, "critical", lambda _parent, _title, text: messages.append(text)
+        module.dialogs, "critical", lambda _parent, _title, text: messages.append(text)
     )
 
-    def answer_yes_after_a_stop_went_out(*_args):
+    def answer_yes_after_a_stop_went_out(*_args, **_kwargs):
         # The question runs its own event loop: a Stop can go out before the user answers.
         session.request_stop("button")
-        return module.QMessageBox.StandardButton.Yes
+        return "Yes"
 
-    monkeypatch.setattr(module.QMessageBox, "question", answer_yes_after_a_stop_went_out)
+    monkeypatch.setattr(module.dialogs, "question", answer_yes_after_a_stop_went_out)
     dialog = dialog_type(parent=owner)
     try:
         if isinstance(dialog, CalibrationDialog):

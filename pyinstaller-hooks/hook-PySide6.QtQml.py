@@ -10,6 +10,8 @@ from pathlib import Path, PurePath
 from PyInstaller.utils.hooks.qt import add_qt6_dependencies, pyside6_library_info
 
 QML_MODULES = (
+    # Qt's own file picker (dialogs.FilePicker where no system picker exists) lists folders with it.
+    "Qt/labs/folderlistmodel",
     "QtQml",
     "QtQml/Models",
     "QtQml/WorkerScript",
@@ -18,6 +20,8 @@ QML_MODULES = (
     "QtQuick/Controls/impl",
     "QtQuick/Controls/Basic",
     "QtQuick/Controls/Basic/impl",
+    "QtQuick/Dialogs",
+    "QtQuick/Dialogs/quickimpl",
     "QtQuick/Templates",
     "QtQuick/Layouts",
     "QtQuick/Effects",

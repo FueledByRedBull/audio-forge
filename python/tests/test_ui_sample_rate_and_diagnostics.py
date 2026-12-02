@@ -15,9 +15,9 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QEventLoop, QThread, QTimer, Signal
 from PySide6.QtGui import QAccessible
-from PySide6.QtWidgets import QMessageBox
 
 from mic_eq.analysis.cancellation import AnalysisCancelled
+from mic_eq.ui import dialogs
 from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.analysis_worker import AnalysisWorker
 from mic_eq.ui.latency_calibration_dialog import (
@@ -220,14 +220,14 @@ class _FakeProcessor:
     ("save_results", "overwrite_reply"),
     [
         ([Path("saved.json")], None),
-        ([FileExistsError("exists")], QMessageBox.StandardButton.No),
+        ([FileExistsError("exists")], "No"),
         (
             [FileExistsError("exists"), Path("saved.json")],
-            QMessageBox.StandardButton.Yes,
+            "Yes",
         ),
         (
             [FileExistsError("exists"), OSError("cannot write")],
-            QMessageBox.StandardButton.Yes,
+            "Yes",
         ),
     ],
     ids=("success", "collision-declined", "collision-accepted", "overwrite-failure"),
@@ -239,8 +239,8 @@ def test_save_preset_file_handles_collision_and_errors(
     question = Mock(return_value=overwrite_reply)
     critical = Mock()
     monkeypatch.setattr(main_window, "save_preset", save_mock)
-    monkeypatch.setattr(main_window.QMessageBox, "question", question)
-    monkeypatch.setattr(main_window.QMessageBox, "critical", critical)
+    monkeypatch.setattr(main_window.dialogs, "question", question)
+    monkeypatch.setattr(main_window.dialogs, "critical", critical)
     window.configuration.note_edit()
     assert window.configuration.identity.modified
     preset = Preset(name="My Preset")
@@ -248,7 +248,7 @@ def test_save_preset_file_handles_collision_and_errors(
 
     expected_path = save_results[-1] if isinstance(save_results[-1], Path) else None
     overwrite_flags = [False] + (
-        [True] if overwrite_reply == QMessageBox.StandardButton.Yes else []
+        [True] if overwrite_reply == "Yes" else []
     )
     error = isinstance(save_results[-1], OSError) and not isinstance(
         save_results[-1], FileExistsError
@@ -1702,7 +1702,7 @@ class _RefusingProcessor(_MeterProcessor):
 def test_a_selection_refused_to_its_caller_keeps_its_own_message(window, monkeypatch):
     # The caller is told why, and the engine does not count what it already
     # reported, so the next poll leaves that message on the line.
-    monkeypatch.setattr(QMessageBox, "warning", Mock())
+    monkeypatch.setattr(dialogs, "warning", Mock())
     processor = _RefusingProcessor()
     _recovery_setup(window, processor)
     window.noise_suppression_state.models = tuple(processor.list_noise_models())
@@ -2000,7 +2000,7 @@ def test_latency_calibration_respects_user_mute(window, monkeypatch):
     owner.engine_session.set_user_muted(True)
     processor.set_output_mute.reset_mock()
     notice = Mock()
-    monkeypatch.setattr(QMessageBox, "information", notice)
+    monkeypatch.setattr(dialogs, "information", notice)
     dialog = wired_latency_dialog(owner)
 
     dialog._on_run_clicked()

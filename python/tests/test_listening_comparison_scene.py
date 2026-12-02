@@ -354,7 +354,7 @@ def test_a_scene_that_does_not_load_says_so_and_closes_without_rendering(
     module = "mic_eq.ui.listening_comparison_dialog"
     monkeypatch.setattr(f"{module}.QApplication", SimpleNamespace(instance=lambda: quitting))
     monkeypatch.setattr(f"{module}.load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(f"{module}.QMessageBox.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
+    monkeypatch.setattr(f"{module}.dialogs.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: rendered.append(self))
     capture = {"audio_data": np.zeros(480, dtype=np.float32), "sample_rate": 48_000}
     dialog = (
@@ -480,7 +480,7 @@ def test_a_recording_window_that_does_not_load_is_reported_and_stops_the_audio_i
 ) -> None:
     warnings: list[str] = []
     monkeypatch.setattr(module, "load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(module.QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    monkeypatch.setattr(module.dialogs, "warning", lambda _parent, _title, text: warnings.append(text))
     processor = _Processor(running=False)
     window = _Window(processor)
     module.open_test_my_sound(window)

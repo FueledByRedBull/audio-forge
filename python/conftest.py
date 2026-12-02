@@ -11,14 +11,7 @@ import pytest
 # Run Qt tests headlessly by default.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import (
-    QApplication,
-    QColorDialog,
-    QFileDialog,
-    QFontDialog,
-    QInputDialog,
-    QMessageBox,
-)
+from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QCoreApplication, QEvent, QLocale
 from PySide6.QtGui import QFont
 
@@ -199,36 +192,28 @@ def isolated_main_window(qapp, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def discard_unsaved_test_windows(monkeypatch, guard_violations):
-    """Discard test edits during window cleanup; refuse every other static modal dialog.
+    """Discard test edits during window cleanup; refuse every other message, prompt and picker.
 
     Offscreen there is nobody to answer a modal, so an unpatched one would hang the
-    test. A test that expects a dialog patches that entry point itself. Dialog
-    instances are not guarded: tests close their own with timers, so a hang there is
+    test. Every one waits in ``dialogs._wait``, so refusing there covers them all; a test
+    that expects a dialog patches its entry point in ``mic_eq.ui.dialogs`` itself. The
+    setup dialogs are not guarded: tests close their own with timers, so a hang there is
     left to ``hung_test_traceback``.
     """
+    from mic_eq.ui import dialogs
 
     def refuse(*_args, **_kwargs):
         _refuse(guard_violations, "test opened a modal dialog; patch the dialog entry point it expects")
 
-    for owner, names in (
-        (QMessageBox, ("information", "warning", "critical", "about", "aboutQt")),
-        (QFileDialog, (
-            "getOpenFileName", "getOpenFileNames", "getSaveFileName", "getExistingDirectory",
-            "getOpenFileUrl", "getOpenFileUrls", "getSaveFileUrl", "getExistingDirectoryUrl",
-        )),
-        (QInputDialog, ("getText", "getInt", "getDouble", "getItem", "getMultiLineText")),
-        (QColorDialog, ("getColor",)),
-        (QFontDialog, ("getFont",)),
-    ):
-        for name in names:
-            monkeypatch.setattr(owner, name, refuse)
+    monkeypatch.setattr(dialogs, "_wait", refuse)
+    question = dialogs.question
 
     def answer(parent, title, *args, **kwargs):
         if title == "Unsaved Sound Changes":
-            return QMessageBox.StandardButton.Discard
-        return refuse()
+            return "Discard"
+        return question(parent, title, *args, **kwargs)
 
-    monkeypatch.setattr(QMessageBox, "question", answer)
+    monkeypatch.setattr(dialogs, "question", answer)
 
 
 @pytest.fixture(autouse=True)

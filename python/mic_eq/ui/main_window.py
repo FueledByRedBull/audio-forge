@@ -8,12 +8,8 @@ DEBUG: Added terminal logging for processor state tracking
 
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QMainWindow,
     QDialog,
-    QMessageBox,
-    QFileDialog,
-    QInputDialog,
     QMenu,
     QSystemTrayIcon,
 )
@@ -32,6 +28,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import dialogs
 from .components import plain_label
 from .eq_presentation import EQPresentation
 from .eq_state import EQState
@@ -372,7 +369,7 @@ class MainWindow(QMainWindow):
     HEALTH_PAGE_INDEX = 1
     SETTINGS_PAGE_INDEX = 2
     EQUALIZER_PAGE_INDEX = 3
-    _stop_box: QMessageBox | None = None  # the open Stop question, for a stop that happens meanwhile
+    _stop_box: dialogs.MessageDialog | None = None  # the open Stop question, for a stop that happens meanwhile
 
     def __init__(self, *, login_startup: bool = False):
         super().__init__()
@@ -1159,10 +1156,6 @@ class MainWindow(QMainWindow):
         licenses_action.triggered.connect(self._show_licenses)
         help_menu.addAction(licenses_action)
 
-        qt_action = QAction("About &Qt", self)
-        qt_action.triggered.connect(lambda: QMessageBox.aboutQt(self))
-        help_menu.addAction(qt_action)
-
         about_action = QAction("&About", self)
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
@@ -1763,7 +1756,8 @@ class MainWindow(QMainWindow):
     def _quit_from_tray(self) -> None:
         # An open setup dialog holds provisional settings and puts the old ones back when it
         # is rejected; do that before the unsaved-changes prompt can offer to save them.
-        # A message box on top of the setup dialog is rejected first, then the dialog under it.
+        # A message box on top of the setup dialog is closed first, then the dialog under it.
+        dialogs.close_all()
         for _ in range(8):
             modal = QApplication.activeModalWidget()
             if not isinstance(modal, QDialog) or modal is self:
@@ -1791,29 +1785,23 @@ class MainWindow(QMainWindow):
         )
 
     def _ask_to_quit(self) -> QuitChoice:
-        box = QMessageBox(
-            QMessageBox.Icon.Question,
+        tray = self._tray_icon is not None and self._tray_icon.isVisible()
+        box = dialogs.MessageDialog(
+            self,
             "Stop Audio and Quit?",
             "AudioForge is processing audio. Quitting stops it.",
-            parent=self,
+            ("Quit", "Keep Running in Tray", "Cancel") if tray else ("Quit", "Cancel"),
+            default="Cancel",
+            escape="Cancel",
+            check="Don't ask again",
         )
-        quit_button = box.addButton("Quit", QMessageBox.ButtonRole.AcceptRole)
-        tray_button = None
-        if self._tray_icon is not None and self._tray_icon.isVisible():
-            tray_button = box.addButton("Keep Running in Tray", QMessageBox.ButtonRole.AcceptRole)
-        cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
-        box.setDefaultButton(cancel_button)
-        box.setEscapeButton(cancel_button)
-        dont_ask = QCheckBox("Don't ask again")
-        box.setCheckBox(dont_ask)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is quit_button:
+        clicked = box.exec()
+        if clicked == "Quit":
             # closeEvent applies it once the quit goes ahead, and saves the config on the way out.
-            self._quit_dont_ask = dont_ask.isChecked()
+            self._quit_dont_ask = box.checked
             return "quit"
-        # A box closed without a button answers None, which is no tray button that was never added.
-        return "tray" if tray_button is not None and clicked is tray_button else "cancel"
+        # A box closed without a button answers Cancel.
+        return "tray" if clicked == "Keep Running in Tray" else "cancel"
 
     def _hide_to_tray(self) -> None:
         assert self._tray_icon is not None
@@ -1921,7 +1909,7 @@ class MainWindow(QMainWindow):
             )
         except FirstRunSetupLoadError as error:
             logger.error("Guided Setup did not open: %s", error)
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Guided Setup",
                 "The setup window could not open. The log has the details.",
@@ -2294,7 +2282,7 @@ class MainWindow(QMainWindow):
             )
         except LatencyCalibrationLoadError as error:
             logger.error("Latency calibration did not open: %s", error)
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Latency Calibration",
                 "The latency calibration window could not open. The log has the details.",
@@ -2694,17 +2682,14 @@ class MainWindow(QMainWindow):
         shown = [item.name for item in refused[:MAX_LISTED_REFUSED_PRESETS]]
         if len(refused) > len(shown):
             shown.append(f"and {len(refused) - len(shown)} more")
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle("Presets That Can't Be Opened")
-        # Names come from files; plain text keeps any markup in them inert.
-        box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText(
+        # Names come from files; a message is plain text, so any markup in them stays inert.
+        dialogs.information(
+            self,
+            "Presets That Can't Be Opened",
             "These presets are in a format this version no longer converts. "
             f"To keep one, open it in AudioForge {LAST_CONVERTING_VERSION} and save it "
-            "again.\n\n" + "\n".join(shown)
+            "again.\n\n" + "\n".join(shown),
         )
-        box.exec()
 
     def _on_device_changed(self, changed: ChoiceState | None = None):
         """Save the route; only the picker the user changed, as the other may show a stand-in.
@@ -2844,22 +2829,19 @@ class MainWindow(QMainWindow):
         self.engine_session.request_stop(source)
 
     def _confirm_stop(self) -> bool:
-        box = QMessageBox(
-            QMessageBox.Icon.Question,
+        box = dialogs.MessageDialog(
+            self,
             "Stop Audio?",
             "Callers will hear nothing until audio is started again.",
-            parent=self,
+            ("Stop audio", "Keep running"),
+            default="Stop audio",
+            escape="Keep running",
         )
-        stop_button = box.addButton("Stop audio", QMessageBox.ButtonRole.AcceptRole)
-        keep_button = box.addButton("Keep running", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(stop_button)
-        box.setEscapeButton(keep_button)
         self._stop_box = box
         try:
-            box.exec()
+            return box.exec() == "Stop audio"
         finally:
             self._stop_box = None
-        return box.clickedButton() is stop_button
 
     def _cancel_login_startup_for_click(self) -> None:
         if self.engine_session.view.busy is None and self.__dict__.get("_login_startup_deadline") is not None:
@@ -2962,7 +2944,7 @@ class MainWindow(QMainWindow):
                 if source == "own_microphone":
                     self._report_problem("own_microphone", OWN_MICROPHONE_MESSAGE)
             case StopFailed(error=error, source=source):
-                QMessageBox.critical(self, "Error", f"Failed to stop processing:\n{error}")
+                dialogs.critical(self, "Error", f"Failed to stop processing:\n{error}")
                 if source == "own_microphone":
                     self._report_problem("own_microphone", OWN_MICROPHONE_MESSAGE)
             case Restarted(reason=reason):
@@ -3014,7 +2996,7 @@ class MainWindow(QMainWindow):
                 "2. Check that no other app is using the audio device"
             )
         if interactive:
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Error Starting Processing",
                 # Refreshing the lists cannot help; the message says what does.
@@ -3164,7 +3146,7 @@ class MainWindow(QMainWindow):
             undone_label = self.configuration.undo()
         except Exception as error:
             logger.warning("Configuration undo failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Undo Failed",
                 f"The previous configuration could not be restored:\n{error}",
@@ -3182,7 +3164,7 @@ class MainWindow(QMainWindow):
             redone_label = self.configuration.redo()
         except Exception as error:
             logger.warning("Configuration redo failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Redo Failed",
                 f"The next configuration could not be restored:\n{error}",
@@ -3202,14 +3184,7 @@ class MainWindow(QMainWindow):
         preset_name: str,
         description: str,
     ) -> None:
-        reply = QMessageBox.question(
-            self,
-            title,
-            question,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if dialogs.question(self, title, question, default="Yes") != "Yes":
             return
 
         preset = self._get_saveable_preset()
@@ -3236,14 +3211,13 @@ class MainWindow(QMainWindow):
             try:
                 filepath = save_preset(preset, filepath=filepath, overwrite=filepath is not None)
             except FileExistsError:
-                confirm_reply = QMessageBox.question(
+                confirm_reply = dialogs.question(
                     self,
                     "Overwrite Preset?",
                     f"A preset file for '{preset.name}' already exists. Overwrite?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
+                    default="No",
                 )
-                if confirm_reply != QMessageBox.StandardButton.Yes:
+                if confirm_reply != "Yes":
                     return None
                 filepath = save_preset(preset, overwrite=True)
 
@@ -3258,7 +3232,7 @@ class MainWindow(QMainWindow):
             return filepath
         except (IOError, OSError, TypeError, ValueError) as exc:
             logger.warning("Preset save failed", exc_info=True)
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Error",
                 f"Failed to save preset:\n{exc}\n\n"
@@ -3322,7 +3296,7 @@ class MainWindow(QMainWindow):
         try:
             state.set_value("model", models[index][0])
         except RuntimeError as error:
-            QMessageBox.warning(self, "Model Switch Failed", str(error))
+            dialogs.warning(self, "Model Switch Failed", str(error))
         else:
             self.status_message.showMessage(f"Switched to {models[index][1]}")
 
@@ -3596,11 +3570,11 @@ class MainWindow(QMainWindow):
 
     def _export_diagnostics(self) -> None:
         """Export an allowlisted support snapshot off the realtime path."""
-        filepath, _selected_filter = QFileDialog.getSaveFileName(
+        filepath = dialogs.save_file_name(
             self,
             "Export AudioForge Diagnostics",
             diagnostics_filename(__version__),
-            "JSON Files (*.json);;All Files (*)",
+            ["JSON Files (*.json)", "All Files (*)"],
         )
         if not filepath:
             return
@@ -3631,7 +3605,7 @@ class MainWindow(QMainWindow):
             write_diagnostics_snapshot(filepath, snapshot)
         except Exception:
             logger.exception("Diagnostics export failed")
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Diagnostics Export Failed",
                 "AudioForge could not create the diagnostics file. Check that the folder "
@@ -3649,7 +3623,7 @@ class MainWindow(QMainWindow):
                 " It lists the outcome, reason codes and numbers of your last Voice Setup or "
                 "Auto-EQ run, but not the messages shown to you."
             )
-        QMessageBox.information(self, "Diagnostics Exported", text)
+        dialogs.information(self, "Diagnostics Exported", text)
 
     def _interface_snapshot(self) -> dict[str, str | None]:
         """Which view is showing and why, as fixed words for the diagnostics export."""
@@ -3670,7 +3644,7 @@ class MainWindow(QMainWindow):
         if not (notices / "THIRD_PARTY_NOTICES.md").is_file() or not QDesktopServices.openUrl(
             QUrl.fromLocalFile(str(notices))
         ):
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "License Notices",
                 f"Unable to open the bundled license notices. Check: {notices}",
@@ -3678,7 +3652,7 @@ class MainWindow(QMainWindow):
 
     def _show_about(self):
         """Show about dialog."""
-        QMessageBox.about(
+        dialogs.about(
             self,
             # The version is in the title too: UI Automation reads a window title
             # reliably, but not the rich text of a message box.
@@ -3715,7 +3689,7 @@ class MainWindow(QMainWindow):
         configuration = self.configuration
         if outcome.status is LoadStatus.NOT_APPLIED and not outcome.read_failed:
             if configuration.history_started and self.__dict__.get("_login_startup_deadline") is None:
-                QMessageBox.critical(self, "Preset Not Applied", str(outcome.error))
+                dialogs.critical(self, "Preset Not Applied", str(outcome.error))
             else:
                 self.config.load_warning = "\n".join(filter(None, (
                     self.config.load_warning, f"Could not restore preset: {outcome.error}"
@@ -3745,16 +3719,15 @@ class MainWindow(QMainWindow):
         question = "Save your sound changes before continuing?"
         if self._processing_mode() == "raw":
             question += "\nRaw Monitor is session-only and will not be restored from a preset."
-        reply = QMessageBox.question(
+        reply = dialogs.question(
             self, "Unsaved Sound Changes",
             question,
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
-            | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Save,
+            ("Save", "Discard", "Cancel"),
+            default="Save",
         )
-        if reply == QMessageBox.StandardButton.Save:
+        if reply == "Save":
             return self._save_preset()
-        return reply == QMessageBox.StandardButton.Discard
+        return reply == "Discard"
 
     def _save_preset(self) -> bool:
         """Update an owned preset; imported and built-in sounds require Save As."""
@@ -3771,10 +3744,8 @@ class MainWindow(QMainWindow):
 
     def _save_preset_as(self) -> bool:
         identity = self.configuration.identity
-        name, ok = QInputDialog.getText(
-            self, "Save Preset As", "Preset name:", text=identity.name,
-        )
-        if not ok or not name.strip():
+        name = dialogs.get_text(self, "Save Preset As", "Preset name:", identity.name)
+        if name is None or not name.strip():
             return False
         preset = self._get_saveable_preset()
         if preset is None:
@@ -3787,11 +3758,11 @@ class MainWindow(QMainWindow):
         """Load a preset from file."""
         presets_dir = get_presets_dir()
 
-        filepath, _ = QFileDialog.getOpenFileName(
+        filepath = dialogs.open_file_name(
             self,
             "Load Preset",
             str(presets_dir),
-            "JSON Files (*.json);;All Files (*.*)",
+            ["JSON Files (*.json)", "All Files (*.*)"],
         )
 
         if not filepath:
@@ -3808,7 +3779,7 @@ class MainWindow(QMainWindow):
         except PresetValidationError as e:
             # Actionable error for validation failures
             logger.warning("Preset validation failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Invalid Preset",
                 f"Could not load preset:\n\n{e}\n\n"
@@ -3817,7 +3788,7 @@ class MainWindow(QMainWindow):
         except json.JSONDecodeError as e:
             # Actionable error for malformed JSON
             logger.warning("Preset JSON decode failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Invalid Preset File",
                 f"The preset file is not valid JSON:\n\n"
@@ -3827,7 +3798,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             # Fallback for unexpected errors with actionable guidance
             logger.exception("Preset load failed")
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Error Loading Preset",
                 f"Failed to load preset:\n\n{type(e).__name__}: {e}\n\n"
@@ -3841,7 +3812,7 @@ class MainWindow(QMainWindow):
         """Open the presets folder in the file explorer."""
         presets_dir = get_presets_dir()
         if not presets_dir.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(presets_dir))):
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Presets Folder",
                 f"Unable to open the presets folder. Check: {presets_dir}",
@@ -3875,7 +3846,7 @@ class MainWindow(QMainWindow):
         self._quitting = True
         saved = self._shutdown()
         if not saved and not session_ending:
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Settings Not Saved",
                 "Audio processing has stopped, but window settings could not be saved.",

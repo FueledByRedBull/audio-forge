@@ -23,6 +23,9 @@ class Glyph:
     REFRESH = ""
     UNDO = ""
     REDO = ""
+    INFO = ""
+    WARNING = ""
+    ERROR = ""
 
 
 def icon_font(point_size: int = 12) -> QFont | None:

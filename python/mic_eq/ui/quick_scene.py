@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
+from PySide6.QtQml import QQmlEngine
 from PySide6.QtQuickWidgets import QQuickWidget
 
 from .components import icon_font
@@ -86,12 +87,17 @@ def quick_theme() -> dict:
     }
 
 
+def add_import_paths(engine: QQmlEngine) -> None:
+    """Have ``engine`` search the paths kept by ``keep_import_paths`` for QML modules."""
+    for path in _import_paths:
+        engine.addImportPath(path)
+
+
 def load_scene(view: QQuickWidget, source: Path, theme: dict, properties: dict) -> str | None:
     """Load ``source`` into ``view``; return why it did not load, or ``None`` once it is ready."""
 
     engine = view.engine()
-    for path in _import_paths:
-        engine.addImportPath(path)
+    add_import_paths(engine)
     view.setResizeMode(QQuickWidget.ResizeMode.SizeRootObjectToView)
     view.setClearColor(qcolor(PALETTE.app_surface))
     view.rootContext().setContextProperty("theme", theme)

@@ -22,10 +22,11 @@ from PySide6.QtCore import (
     qInstallMessageHandler,
 )
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
+from PySide6.QtWidgets import QApplication, QMainWindow
 
 from .. import configure_deepfilter_runtime_paths
 from ..app_logging import configure_app_logging, get_log_file
+from . import dialogs
 from .desktop_integration import (
     TOGGLE_MUTE_ARGUMENT,
     TOGGLE_MUTE_COMMAND,
@@ -584,13 +585,15 @@ def _run_qt_app(
                 instance.last_error or "unknown error",
             )
             if not login_startup:
-                QMessageBox.critical(
+                # Plain: nothing has shown that Qt Quick works yet.
+                dialogs.critical(
                     None,
                     "AudioForge Could Not Open",
                     "Another AudioForge session may already be running, but its window "
                     "could not be reached. Check the tray icon or close that session "
                     "before opening AudioForge again.\n\n"
                     + (instance.last_error or "The session lock could not be acquired."),
+                    plain=True,
                 )
             return 1
         app.aboutToQuit.connect(instance.close)
@@ -650,11 +653,13 @@ def _run_qt_app(
             return 1
         # The re-raise below is logged by _crash_diagnostics.
         if getattr(sys, "frozen", False) and not smoke_test:
-            QMessageBox.critical(
+            # Plain: the failure may be Qt Quick's own.
+            dialogs.critical(
                 None,
                 "AudioForge Could Not Start",
                 "AudioForge hit an error while starting and could not open. "
                 f"Details are in the log file:\n\n{log_file}",
+                plain=True,
             )
         raise
 

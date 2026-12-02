@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from PySide6.QtWidgets import QMessageBox
-
 from ..config import save_config
 from ..config_parts.calibration import (
     CalibrationResult,
     calibration_settings_parts,
 )
+from . import dialogs
 from .processing_configuration import preset_payload
 
 
@@ -117,14 +116,15 @@ def persist_calibration(
         except (OSError, ValueError, TypeError) as error:
             reason = str(error)
         if (
-            QMessageBox.warning(
+            dialogs.question(
                 dialog,
                 "Calibration applied, but not saved",
                 "Your processing settings are applied for this session, but the calibration "
                 f"record was not saved. {reason}",
-                QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Close,
-                QMessageBox.StandardButton.Retry,
+                ("Retry", "Close"),
+                default="Retry",
+                icon="warning",
             )
-            != QMessageBox.StandardButton.Retry
+            != "Retry"
         ):
             return

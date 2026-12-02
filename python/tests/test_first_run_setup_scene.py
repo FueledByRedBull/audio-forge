@@ -760,7 +760,7 @@ def test_a_setup_that_cannot_load_tells_the_user_and_opens_nothing(monkeypatch, 
 
     shown: list[tuple] = []
     monkeypatch.setattr("mic_eq.ui.main_window.FirstRunSetupDialog", broken)
-    monkeypatch.setattr("mic_eq.ui.main_window.QMessageBox.critical", lambda *args: shown.append(args))
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args: shown.append(args))
     window = SimpleNamespace(
         _on_device_changed=Mock(),
         _on_auto_voice_setup_clicked=Mock(),

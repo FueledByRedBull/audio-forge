@@ -864,7 +864,7 @@ def test_a_scene_that_does_not_load_says_so_and_closes_without_starting_anything
     module = "mic_eq.ui.voice_setup_dialog"
     monkeypatch.setattr("mic_eq.ui.voice_setup_flow.QCoreApplication", SimpleNamespace(instance=lambda: quitting))
     monkeypatch.setattr(f"{module}.load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(f"{module}.QMessageBox.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
+    monkeypatch.setattr(f"{module}.dialogs.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
     owner = _Owner()
     dialog = VoiceSetupDialog(owner, configuration=owner.configuration)
     assert dialog.load_error == "no such file"
@@ -914,16 +914,16 @@ def test_the_width_budget_holds_every_label_the_main_and_override_buttons_can_sh
 
 
 def test_the_dialog_asks_the_advisory_question_with_no_as_the_default(monkeypatch) -> None:
-    from mic_eq.ui import voice_setup_dialog
-    from PySide6.QtWidgets import QMessageBox
+    from mic_eq.ui import dialogs
 
     asked: list[tuple[Any, ...]] = []
 
-    def question(*args: Any) -> QMessageBox.StandardButton:
-        asked.append(args)
-        return QMessageBox.StandardButton.No
+    def exec_(box: dialogs.MessageDialog) -> str:
+        asked.append((box.parent, box.title, box.text, box.buttons, box.default))
+        box.click("No")
+        return box.result()
 
-    monkeypatch.setattr(voice_setup_dialog.QMessageBox, "question", question)
+    monkeypatch.setattr(dialogs.MessageDialog, "exec", exec_)
     answer = VoiceSetupDialog.ask_defaulting_no(
         cast(VoiceSetupDialog, None), "Apply Suggested Settings?", "Apply them?"
     )
@@ -931,8 +931,8 @@ def test_the_dialog_asks_the_advisory_question_with_no_as_the_default(monkeypatc
     assert answer is False
     [(_parent, title, text, buttons, default)] = asked
     assert (title, text) == ("Apply Suggested Settings?", "Apply them?")
-    assert buttons == QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-    assert default == QMessageBox.StandardButton.No
+    assert buttons == ["Yes", "No"]
+    assert default == "No"
 
 
 def test_a_new_phase_and_status_are_announced_once_and_a_tick_is_not(open_dialog, qapp, monkeypatch) -> None:

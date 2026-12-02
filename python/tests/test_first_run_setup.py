@@ -831,10 +831,10 @@ def test_closing_rerun_setup_restores_completed_state(
         lambda config: saved_states.append(config.first_run_setup_state) or True,
     )
     monkeypatch.setattr(
-        "mic_eq.ui.first_run_setup_dialog.QMessageBox.information",
+        "mic_eq.ui.dialogs.information",
         lambda *_args: None,
     )
-    outcome = "skipped" if entry_state == "completed_with_skips" else "completed"
+    outcome ="skipped" if entry_state == "completed_with_skips" else "completed"
     config = AppConfig(
         first_run_setup_state=entry_state,
         first_run_setup_steps={"devices": outcome, "route": "completed",
@@ -907,7 +907,7 @@ def test_rerun_resumes_paused_progress_from_settings(qapp, monkeypatch, how):
         lambda config: saved_states.append(config.first_run_setup_state) or True,
     )
     monkeypatch.setattr(
-        "mic_eq.ui.first_run_setup_dialog.QMessageBox.information",
+        "mic_eq.ui.dialogs.information",
         lambda *_args: None,
     )
     config = AppConfig(

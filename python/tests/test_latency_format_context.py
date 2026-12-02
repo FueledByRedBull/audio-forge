@@ -184,7 +184,7 @@ def test_a_latency_dialog_that_cannot_load_tells_the_user_and_reports_nothing_sa
 
     shown: list[tuple] = []
     monkeypatch.setattr("mic_eq.ui.main_window.LatencyCalibrationDialog", broken)
-    monkeypatch.setattr("mic_eq.ui.main_window.QMessageBox.critical", lambda *args: shown.append(args))
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args: shown.append(args))
     assert MainWindow._on_latency_calibration_clicked(cast(Any, owner)) is False
     assert owner._calibration_dialog_open is False
     assert len(shown) == 1 and "could not open" in shown[0][2]
@@ -416,8 +416,8 @@ def test_failed_retake_clears_old_profile_before_accept(qapp, monkeypatch):
     )
     critical = Mock()
     information = Mock()
-    monkeypatch.setattr(latency_module.QMessageBox, "critical", critical)
-    monkeypatch.setattr(latency_module.QMessageBox, "information", information)
+    monkeypatch.setattr(latency_module.dialogs, "critical", critical)
+    monkeypatch.setattr(latency_module.dialogs, "information", information)
     owner.route = "route-b"
 
     dialog._on_run_clicked()

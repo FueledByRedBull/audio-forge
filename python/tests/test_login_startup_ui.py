@@ -317,7 +317,7 @@ def test_error_after_native_start_stops_audio_on_quiet_path(startup_window, monk
         Mock(side_effect=RuntimeError("latency failed")),
     )
     modal = Mock()
-    monkeypatch.setattr(main_window.QMessageBox, "critical", modal)
+    monkeypatch.setattr(main_window.dialogs, "critical", modal)
     assert not window.engine_session.start_now(interactive=False)
     window.processor.start.assert_called_once()
     assert not window.processor.is_running()
@@ -340,7 +340,7 @@ def test_a_quiet_start_whose_mute_cannot_be_set_asks_nothing_and_leaves_start_on
 
     window.processor.set_output_mute.side_effect = set_output_mute
     modal = Mock(side_effect=AssertionError("Quiet start must not show a modal"))
-    monkeypatch.setattr(main_window.QMessageBox, "critical", modal)
+    monkeypatch.setattr(main_window.dialogs, "critical", modal)
 
     assert not window.engine_session.start_now(interactive=False)
 

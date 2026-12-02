@@ -719,7 +719,7 @@ def test_startup_failure_is_logged_once_and_only_the_windowed_app_shows_a_dialog
 
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     dialog = Mock()
-    monkeypatch.setattr(app_bootstrap.QMessageBox, "critical", dialog)
+    monkeypatch.setattr(app_bootstrap.dialogs, "critical", dialog)
     caplog.set_level(logging.ERROR)
 
     def broken_window():

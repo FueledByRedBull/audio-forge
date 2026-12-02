@@ -9,8 +9,8 @@ from typing import Any
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QMessageBox
 
+from mic_eq.ui import dialogs
 from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.ui.voice_setup_view import STEPS
@@ -132,7 +132,7 @@ def test_a_verified_voice_setup_is_reported_with_the_checked_numbers(
     records = _voice(real_main_window)
     dialog, _speech = _verifying_dialog(real_main_window)
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.information", lambda *_a, **_k: None
+        "mic_eq.ui.dialogs.information", lambda *_a, **_k: None
     )
     monkeypatch.setattr(real_main_window, "_prompt_save_current_preset", lambda **_k: None)
     _comparison_dialog(monkeypatch, {}, keep=True)
@@ -398,7 +398,7 @@ def test_auto_eq_closed_after_a_result_is_cancelled_and_after_a_retake_is_not(
     owner.close()
 
     owner, dialog, records = _auto_eq()
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Yes")
     _complete(dialog, monkeypatch, _candidate(1.0, owner.preset.eq))
     dialog._on_retake_clicked()
     dialog.reject()
@@ -771,7 +771,7 @@ def test_a_comparison_that_cannot_be_drawn_is_logged_and_left_out(
 
 
 def _say_yes(monkeypatch) -> None:
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Yes")
 
 
 def _refuse_voice_take(dialog: VoiceSetupDialog) -> None:

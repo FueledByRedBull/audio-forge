@@ -58,7 +58,7 @@ def window(engine, isolated_main_window):
 def warnings(monkeypatch) -> list[tuple[str, str]]:
     shown: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        "mic_eq.ui.main_window.QMessageBox.warning",
+        "mic_eq.ui.dialogs.warning",
         lambda _parent, title, text, *_args: shown.append((title, text)),
     )
     return shown

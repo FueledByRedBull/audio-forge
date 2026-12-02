@@ -524,7 +524,7 @@ def test_a_scene_that_does_not_load_says_so_and_closes_without_starting_anything
     module = "mic_eq.ui.calibration_dialog"
     monkeypatch.setattr(f"{module}.QApplication", SimpleNamespace(instance=lambda: quitting))
     monkeypatch.setattr(f"{module}.load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(f"{module}.QMessageBox.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
+    monkeypatch.setattr(f"{module}.dialogs.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
     owner = _Owner()
     dialog = CalibrationDialog(owner, configuration=owner.configuration)
     assert dialog.load_error == "no such file"

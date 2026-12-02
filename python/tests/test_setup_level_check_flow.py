@@ -178,9 +178,9 @@ def test_closing_during_the_check_releases_the_capture(voice) -> None:
 
 
 def test_retaking_after_a_level_result_starts_over(voice, monkeypatch) -> None:
-    from PySide6.QtWidgets import QMessageBox
+    from mic_eq.ui import dialogs
 
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Yes")
     _check(voice, HOT)
 
     voice.flow.retake()

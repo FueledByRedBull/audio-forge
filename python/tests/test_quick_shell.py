@@ -27,7 +27,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtQml import QQmlProperty, qmlTypeId
 from PySide6.QtQuick import QSGRendererInterface
 from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QMenu, QMessageBox
+from PySide6.QtWidgets import QMenu
 
 from mic_eq.config import AppConfig, DeviceIdentity
 from mic_eq.config_parts.settings import q_from_bandwidth_octaves
@@ -1420,13 +1420,8 @@ def test_save_entrypoints_capture_only_accepted_pending_settings(
     written = _queue_limiter_ceiling(window, reject=reject)
     window.configuration.mark_saved(window.configuration.current, tmp_path / "owned.json")
     monkeypatch.setattr("mic_eq.ui.main_window.get_presets_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        "mic_eq.ui.main_window.QInputDialog.getText", lambda *_args, **_kwargs: ("Saved sound", True),
-    )
-    monkeypatch.setattr(
-        "mic_eq.ui.main_window.QMessageBox.question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-    )
+    monkeypatch.setattr("mic_eq.ui.dialogs.get_text", lambda *_args, **_kwargs: "Saved sound")
+    monkeypatch.setattr("mic_eq.ui.dialogs.question", lambda *_args, **_kwargs: "Yes")
     saved: list[float] = []
 
     def capture_save(preset, *, filepath=None):
@@ -1831,8 +1826,8 @@ def test_menu_start_without_mic_shows_no_failure_dialog(quick_window, monkeypatc
     window = quick_window
     window.output_choice.addItem("Destination", DeviceIdentity(name="Destination", direction="output"))
     dialogs: list[str] = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args, **_kw: dialogs.append(str(args[2:])))
-    monkeypatch.setattr(QMessageBox, "exec", lambda *_args: dialogs.append("exec"))
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args, **_kw: dialogs.append(str(args[2:])))
+    monkeypatch.setattr("mic_eq.ui.dialogs.MessageDialog.exec", lambda *_args: dialogs.append("exec"))
     opened: list[object] = []
     monkeypatch.setattr(
         "mic_eq.ui.engine_session.start_processor_for_route",
@@ -1929,10 +1924,10 @@ def _wait_for_colour(window) -> None:
 
 
 def _voice_setup_saved(window, scope: str, monkeypatch) -> None:
-    def refused(*_args: object) -> None:
+    def refused(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("the calibration record was not saved")
 
-    monkeypatch.setattr(QMessageBox, "warning", refused)
+    monkeypatch.setattr("mic_eq.ui.dialogs.question", refused)
     persist_calibration(window, window, scope, "flat", ("eq",))
 
 
@@ -2432,8 +2427,8 @@ def test_a_microphone_that_does_not_start_is_named_on_the_page_and_both_ways_out
     window, engine = engine_window
     window.input_choice.addItem("Headset", HEADSET)
     dialogs: list[str] = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args, **_kw: dialogs.append(str(args[2])))
-    monkeypatch.setattr(QMessageBox, "exec", lambda *_args: dialogs.append("exec"))
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args, **_kw: dialogs.append(str(args[2])))
+    monkeypatch.setattr("mic_eq.ui.dialogs.MessageDialog.exec", lambda *_args: dialogs.append("exec"))
 
     def start(processor, *devices) -> str:
         if devices[0] == HEADSET:
@@ -2468,7 +2463,7 @@ def test_a_failed_switch_names_the_microphone_as_the_input_list_does(engine_wind
     second = DeviceIdentity(name="USB Mic", direction="input", endpoint_id="{mic-2}", name_ordinal=1)
     window.input_choice.addItem("[#1] USB Mic", first)
     window.input_choice.addItem("[#2] USB Mic", second)
-    monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kw: None)
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *_args, **_kw: None)
 
     def start(processor, *devices) -> str:
         if devices[0] == second:

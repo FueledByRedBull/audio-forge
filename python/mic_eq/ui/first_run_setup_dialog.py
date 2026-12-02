@@ -11,11 +11,12 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QDialog, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QVBoxLayout
 
 from ..config import coerce_device_identity, save_config
 from ..config_parts.app_config import FIRST_RUN_SETUP_STEPS
 from ..runtime_snapshot import RuntimeSnapshot
+from . import dialogs
 from .first_run_setup_view import FirstRunSetupView
 from .health import RecentStreamHealth
 from .layout_constants import configure_resizable_dialog
@@ -688,7 +689,7 @@ class FirstRunSetupDialog(QDialog):
             if not self._save_progress():
                 self._render_step()
                 return False
-            QMessageBox.information(
+            dialogs.information(
                 self,
                 "Setup paused",
                 "Some steps are still pending. Progress was saved and can be resumed later.",

@@ -163,7 +163,7 @@ def harness(qapp, monkeypatch):
             pass
 
     monkeypatch.setattr(
-        module.QMessageBox,
+        module.dialogs,
         "warning",
         lambda _parent, _title, text: warnings.append(text),
     )

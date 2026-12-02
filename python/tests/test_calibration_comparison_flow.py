@@ -6,8 +6,9 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QDialog, QMessageBox, QWidget
+from PySide6.QtWidgets import QDialog, QWidget
 
+from mic_eq.ui import dialogs
 from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.config import EQSettings, Preset
@@ -31,7 +32,7 @@ def test_comparison_uses_one_capture_and_existing_apply_path(qapp, monkeypatch, 
     def unexpected_warning(_parent, title, message):
         pytest.fail(f"Unexpected comparison warning: {title}: {message}")
 
-    monkeypatch.setattr(QMessageBox, "warning", unexpected_warning)
+    monkeypatch.setattr(dialogs, "warning", unexpected_warning)
     audio = np.zeros(48000, dtype=np.float32)
     monkeypatch.setattr(flow, "_candidate_identity_error", lambda *args: None)
     apply = Mock()

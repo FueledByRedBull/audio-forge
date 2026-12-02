@@ -9,9 +9,9 @@ import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QDialog, QSystemTrayIcon
 
-from mic_eq.ui import main_window
+from mic_eq.ui import dialogs, main_window
 from mic_eq.ui.main_window import MainWindow
 from test_eq_editing_state import eq_control
 
@@ -148,9 +148,9 @@ def test_quitting_from_the_tray_during_setup_rolls_back_before_asking_to_save(
 
     def question(_parent, title, *_args, **_kwargs):
         prompts.append(title)
-        return QMessageBox.StandardButton.Discard
+        return "Discard"
 
-    monkeypatch.setattr(QMessageBox, "question", question)
+    monkeypatch.setattr(dialogs, "question", question)
     monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
     dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
     dialog.setModal(True)
@@ -171,19 +171,21 @@ def test_quitting_from_the_tray_rolls_back_a_setup_dialog_under_a_message_box(
     gain = eq_control(window, "gain", 4)
     saved_gain = gain.value
     gain.setValue(saved_gain + 6.0)
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Discard)
+    monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Discard")
     monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
     dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
     dialog.setModal(True)
     dialog.show()
-    box = QMessageBox(QMessageBox.Icon.Warning, "Setup", "Something went wrong", parent=dialog)
-    box.setModal(True)
+    box = dialogs.MessageDialog(dialog, "Setup", "Something went wrong", icon="warning")
     box.show()
     try:
-        assert QApplication.activeModalWidget() is box
+        assert box.window is not None and box.window.isVisible()
+        assert box.window.transientParent() is dialog.windowHandle()
         window._quit_from_tray()
+        QCoreApplication.processEvents()
+        assert not box.window.isVisible()
     finally:
-        box.hide()
+        box.close()
         dialog.hide()
 
     assert gain.value == saved_gain

@@ -8,7 +8,7 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtWidgets import QMainWindow, QMenu, QMessageBox
+from PySide6.QtWidgets import QMainWindow, QMenu
 from PySide6.QtGui import QCloseEvent
 
 from mic_eq.config import AppConfig, DevicePresetBinding, Preset
@@ -84,9 +84,9 @@ def test_raw_mode_save_is_session_only_and_close_save_reloads_normal(
 
         window.processing_mode_choice.setCurrentIndex(raw_index)
         assert window.configuration.identity.modified
-        close_prompt = Mock(return_value=QMessageBox.StandardButton.Save)
+        close_prompt = Mock(return_value="Save")
         monkeypatch.setattr(
-            main_window.QMessageBox,
+            main_window.dialogs,
             "question",
             close_prompt,
         )
@@ -158,7 +158,7 @@ def _identity(window: MainWindow, tmp_path: Path) -> tuple[Path | None, bool]:
 def test_cancel_save_as_does_not_save_or_change_identity(save_window, monkeypatch, tmp_path):
     save = Mock()
     monkeypatch.setattr(save_window, "_save_preset_file", save)
-    monkeypatch.setattr(main_window.QInputDialog, "getText", Mock(return_value=("Cancelled", False)))
+    monkeypatch.setattr(main_window.dialogs, "get_text", Mock(return_value=None))
 
     save_window._save_preset()
 
@@ -174,8 +174,8 @@ def test_import_collision_preserves_previous_preset(qapp, monkeypatch, tmp_path,
     monkeypatch.setattr(shared, "_config_base_dir", lambda: tmp_path / "config")
     monkeypatch.setattr(main_window, "list_input_devices", lambda: [])
     monkeypatch.setattr(main_window, "list_output_devices", lambda: [])
-    monkeypatch.setattr(main_window.QMessageBox, "warning", Mock())
-    existing = get_preset_imports_dir() / "voice.json"
+    monkeypatch.setattr(main_window.dialogs, "warning", Mock())
+    existing =get_preset_imports_dir() / "voice.json"
     save_preset(Preset(name="Existing voice"), existing)
     original = existing.read_bytes()
     external = tmp_path / "voice.json"
@@ -183,7 +183,7 @@ def test_import_collision_preserves_previous_preset(qapp, monkeypatch, tmp_path,
         save_preset(Preset(name="New voice"), external)
     else:
         external.write_text("{invalid json", encoding="utf-8")
-    monkeypatch.setattr(main_window.QFileDialog, "getOpenFileName", lambda *_: (str(external), ""))
+    monkeypatch.setattr(main_window.dialogs, "open_file_name", lambda *_: str(external))
     window = MainWindow()
     try:
         window._report_load(
@@ -198,7 +198,7 @@ def test_import_collision_preserves_previous_preset(qapp, monkeypatch, tmp_path,
             assert load_preset(identity.path).name == "New voice"
         else:
             assert (identity.name, identity.path) == ("Existing voice", existing)
-            main_window.QMessageBox.warning.assert_called_once()
+            main_window.dialogs.warning.assert_called_once()
     finally:
         window.close()
         window.deleteLater()
@@ -261,7 +261,7 @@ def test_close_stops_processing_before_reporting_settings_failure(
                 side_effect=write_result if isinstance(write_result, Exception) else None,
                 return_value=write_result,
             ))
-            patch.setattr(main_window.QMessageBox, "warning", lambda *_: events.append("warning"))
+            patch.setattr(main_window.dialogs, "warning", lambda *_: events.append("warning"))
             cast(Any, window).processor = window.engine_session.processor = SimpleNamespace(
                 is_running=lambda: True, stop=lambda: events.append("stop"),
             )
@@ -280,7 +280,7 @@ def test_close_stops_processing_before_reporting_settings_failure(
 def test_prompt_save_cancel_keeps_last_used_identity(save_window, monkeypatch, tmp_path):
     save_preset = Mock()
     monkeypatch.setattr(main_window, "save_preset", save_preset)
-    monkeypatch.setattr(main_window.QMessageBox, "question", Mock(return_value=QMessageBox.StandardButton.No))
+    monkeypatch.setattr(main_window.dialogs, "question", Mock(return_value="No"))
 
     save_window._prompt_save_current_preset(title="Save", question="Save?", preset_name="Cancelled", description="")
 
@@ -289,10 +289,10 @@ def test_prompt_save_cancel_keeps_last_used_identity(save_window, monkeypatch, t
 
 
 def test_failed_save_keeps_last_used_identity(save_window, monkeypatch, tmp_path):
-    monkeypatch.setattr(main_window.QMessageBox, "question", Mock(return_value=QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr(main_window.dialogs, "question", Mock(return_value="Yes"))
     monkeypatch.setattr(main_window, "save_preset", Mock(side_effect=OSError("disk full")))
     critical = Mock()
-    monkeypatch.setattr(main_window.QMessageBox, "critical", critical)
+    monkeypatch.setattr(main_window.dialogs, "critical", critical)
 
     save_window._prompt_save_current_preset(title="Save", question="Save?", preset_name="Failed", description="")
 
@@ -310,7 +310,7 @@ def test_saved_file_without_identity_persistence_is_reported(
         save_config = Mock(side_effect=save_config_result)
     else:
         save_config = Mock(return_value=save_config_result)
-    monkeypatch.setattr(main_window.QInputDialog, "getText", Mock(return_value=("Fresh", True)))
+    monkeypatch.setattr(main_window.dialogs, "get_text", Mock(return_value="Fresh"))
 
     with monkeypatch.context() as patch:  # the window's close must save again
         patch.setattr(main_window, "save_config", save_config)
@@ -461,7 +461,7 @@ def test_save_updates_owned_path_without_name_prompt(save_window, monkeypatch, t
     save = Mock(return_value=tmp_path / "previous.json")
     monkeypatch.setattr(save_window, "_save_preset_file", save)
     monkeypatch.setattr(
-        main_window.QInputDialog, "getText", Mock(side_effect=AssertionError("Save must not ask for a new name"))
+        main_window.dialogs, "get_text", Mock(side_effect=AssertionError("Save must not ask for a new name"))
     )
     assert save_window._save_preset()
     args, kwargs = save.call_args
@@ -470,18 +470,18 @@ def test_save_updates_owned_path_without_name_prompt(save_window, monkeypatch, t
 
 
 @pytest.mark.parametrize("reply,save_ok,expected", [
-    (QMessageBox.StandardButton.Cancel, True, False),
-    (QMessageBox.StandardButton.Discard, False, True),
-    (QMessageBox.StandardButton.Save, False, False),
-    (QMessageBox.StandardButton.Save, True, True),
+    ("Cancel", True, False),
+    ("Discard", False, True),
+    ("Save", False, False),
+    ("Save", True, True),
 ])
 def test_unsaved_decision_preserves_failed_or_cancelled_saves(monkeypatch, reply, save_ok, expected):
     window = MainWindow.__new__(MainWindow)
     window._save_preset = Mock(return_value=save_ok)
     window.processing_mode_state = Mock(selected=Mock(return_value="normal"))
-    monkeypatch.setattr(main_window.QMessageBox, "question", lambda *_: reply)
+    monkeypatch.setattr(main_window.dialogs, "question", lambda *_a, **_k: reply)
     assert window._ask_to_save_sound_changes() is expected
-    assert window._save_preset.call_count == int(reply == QMessageBox.StandardButton.Save)
+    assert window._save_preset.call_count == int(reply == "Save")
 
 
 def test_a_startup_preset_that_loads_counts_as_restored(qapp, config_in_tmp_without_devices):
@@ -535,7 +535,7 @@ def test_cancelling_the_unsaved_changes_prompt_for_a_route_preset_is_not_reporte
     monkeypatch.setattr(window, "_current_device_route_key", lambda: "route")
     window.gate_state.set_settings({"threshold_db": window.gate_state.get_settings()["threshold_db"] + 3})
     window.status_message.showMessage("before", 0)
-    monkeypatch.setattr(main_window.QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Cancel)
+    monkeypatch.setattr(main_window.dialogs, "question", lambda *_a, **_k: "Cancel")
 
     assert not window._apply_bound_preset_for_current_route()
     assert window.status_message.text == "before"

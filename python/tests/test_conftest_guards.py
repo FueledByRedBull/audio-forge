@@ -1,7 +1,8 @@
 """The conftest guards must fail a test even when the offender runs in a Qt slot."""
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QMessageBox
+
+from mic_eq.ui import dialogs
 
 
 class _Emitter(QObject):
@@ -10,7 +11,7 @@ class _Emitter(QObject):
 
 def test_guard_violation_inside_a_slot_is_recorded(qapp, guard_violations):
     emitter = _Emitter()
-    emitter.fired.connect(lambda: QMessageBox.warning(None, "Title", "Body"))
+    emitter.fired.connect(lambda: dialogs.warning(None, "Title", "Body"))
 
     emitter.fired.emit()  # PySide prints and swallows an exception raised in a slot
 

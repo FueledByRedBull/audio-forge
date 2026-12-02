@@ -491,7 +491,7 @@ def check_dist_bundle(
         "qt6core.dll", "qt6gui.dll", "qt6widgets.dll",
         "qt6network.dll", "qt6multimedia.dll", "qt6opengl.dll",
         "qt6qml.dll", "qt6qmlmeta.dll", "qt6qmlmodels.dll",
-        "qt6qmlworkerscript.dll", "qt6quick.dll", "qt6quickwidgets.dll",
+        "qt6qmlworkerscript.dll", "qt6quick.dll",
         "qt6quickcontrols2.dll", "qt6quickcontrols2impl.dll",
         "qt6quickcontrols2basic.dll", "qt6quickcontrols2basicstyleimpl.dll",
         "qt6quicktemplates2.dll", "qt6quicklayouts.dll", "qt6quickeffects.dll",

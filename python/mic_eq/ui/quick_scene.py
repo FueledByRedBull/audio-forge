@@ -217,11 +217,6 @@ class SceneDialog(QQuickView):
         super().show()
         self.requestActivate()
 
-    def open(self) -> None:
-        """Show modal to the owner only, without waiting for the answer."""
-        self.setModality(Qt.WindowModality.WindowModal)
-        self.show()
-
     def exec(self) -> int:
         """Show modal to the application and wait until the dialog is done; return how it ended."""
         self.setModality(Qt.WindowModality.ApplicationModal)

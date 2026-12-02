@@ -614,6 +614,86 @@ class GainReductionMeter(MeterModel):
         painter.drawText(0, 0, width, height, Qt.AlignmentFlag.AlignCenter, text)
 
 
+class GateLevelMeter(MeterModel):
+    """The level the noise gate's detector hears, its threshold as a line, and whether it is open."""
+
+    DB_MIN = -80.0
+    DB_MAX = 0.0
+    # Less attenuation than this reads as open: the expander eases in, it does not snap shut.
+    OPEN_BELOW_DB = 3.0
+
+    def __init__(self, name: str = "", tip: str = "", parent: QObject | None = None):
+        super().__init__(name, tip, parent)
+        self.measurement_available = False
+        self.level_db = self.DB_MIN
+        self.attenuation_db = 0.0
+        self.threshold_db = -40.0
+
+    # The scale's ends, so a view can turn a point on the bar into a threshold.
+    minimumDb = Property(float, lambda self: self.DB_MIN, constant=True)
+    maximumDb = Property(float, lambda self: self.DB_MAX, constant=True)
+
+    @property
+    def is_open(self) -> bool:
+        return self.attenuation_db < self.OPEN_BELOW_DB
+
+    def set_reading(self, level_db: float | None, gain_db: float | None) -> None:
+        """Update the detector level and the gate's gain (dB); either missing makes the reading unavailable."""
+        available = (
+            level_db is not None and gain_db is not None
+            and math.isfinite(level_db) and math.isfinite(gain_db)
+        )
+        level = max(self.DB_MIN, min(self.DB_MAX, level_db)) if available and level_db is not None else self.DB_MIN
+        attenuation = max(0.0, -gain_db) if available and gain_db is not None else 0.0
+        if (level, attenuation, available) != (self.level_db, self.attenuation_db, self.measurement_available):
+            self.level_db, self.attenuation_db, self.measurement_available = level, attenuation, available
+            self.changed.emit()
+
+    def set_threshold(self, threshold_db: float) -> None:
+        threshold = max(self.DB_MIN, min(self.DB_MAX, threshold_db)) if math.isfinite(threshold_db) else -40.0
+        if threshold != self.threshold_db:
+            self.threshold_db = threshold
+            self.changed.emit()
+
+    def x_of(self, db: float, width: float) -> float:
+        """Where ``db`` falls along a bar ``width`` wide."""
+        return width * (max(self.DB_MIN, min(self.DB_MAX, db)) - self.DB_MIN) / (self.DB_MAX - self.DB_MIN)
+
+    def _read_value(self) -> str:
+        if not self._enabled:
+            return "Off"
+        if not self.measurement_available:
+            return "no reading"
+        return "Open" if self.is_open else f"Closed, {self.attenuation_db:.0f} dB down"
+
+    def _describe(self) -> str:
+        if not (self._enabled and self.measurement_available):
+            return f"Threshold {self.threshold_db:.0f} dB."
+        return f"Level {self.level_db:.0f} dB, threshold {self.threshold_db:.0f} dB."
+
+    def paint_meter(self, painter: QPainter, width: float, height: float) -> None:
+        """Paint the detector level as a bar from the left, with the threshold as an upright line."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(QRectF(0, 0, width, height), qcolor(PALETTE.data_surface))
+        painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(0.5, 0.5, width - 1.0, height - 1.0))
+
+        live = self._enabled and self.measurement_available
+        if live and self.level_db > self.DB_MIN:
+            painter.fillRect(
+                QRectF(2, 2, max(0.0, self.x_of(self.level_db, width) - 2), height - 4),
+                level_ramp(0, 0, width, 0),
+            )
+        elif not live:
+            painter.setPen(QPen(qcolor(PALETTE.meter_scale)))
+            painter.setFont(painter_font(12))
+            painter.drawText(QRectF(0, 0, width, height), Qt.AlignmentFlag.AlignCenter, "--")
+
+        x = max(1.0, min(width - 1.0, self.x_of(self.threshold_db, width)))
+        painter.fillRect(QRectF(x - 1.0, 0, 2.0, height), qcolor(PALETTE.meter_peak))
+
+
 class ConfidenceMeter(MeterModel):
     """VAD confidence meter showing speech probability (0.0 to 1.0)."""
 

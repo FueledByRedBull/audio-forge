@@ -74,7 +74,8 @@ ColumnLayout {
             Layout.fillWidth: true
         }
         Repeater {
-            model: panel.card.rows
+            // A row marked `lead` (a stage's live reading) shows above the controls.
+            model: panel.card.rows.filter(row => !!row.lead).concat(panel.card.rows.filter(row => !row.lead))
             delegate: ControlRow {
                 required property var modelData
                 m: panel.m

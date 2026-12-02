@@ -98,6 +98,8 @@ class RuntimeSnapshot:
     gate_chatter_event_count: float = 0
     gate_auto_relax_active: bool = False
     gate_fused_score: float | None = None
+    gate_gain_db: float | None = None
+    gate_detector_db: float | None = None
     deesser_detector_confidence: float | None = None
     # Format, buffers and latency
     input_resampler_active: bool = False

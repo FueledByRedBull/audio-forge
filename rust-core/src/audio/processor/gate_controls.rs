@@ -37,6 +37,17 @@ impl AudioProcessor {
         self.shared.gate.auto_relax_active.load(Ordering::Relaxed)
     }
 
+    /// Gain the gate applies, in dB (0 when open or off; -120 floor).
+    pub fn get_gate_gain_db(&self) -> f32 {
+        let gain = f32::from_bits(self.shared.gate.gain_meter.load(Ordering::Relaxed));
+        (20.0 * gain.max(1e-6).log10()).clamp(-120.0, 0.0)
+    }
+
+    /// Level the gate's detector measures, in dBFS (-120 while no run publishes it).
+    pub fn get_gate_detector_db(&self) -> f32 {
+        f32::from_bits(self.shared.gate.detector_db.load(Ordering::Relaxed))
+    }
+
     // === VAD Gate Controls (VAD feature only) ===
 
     #[cfg(feature = "vad")]

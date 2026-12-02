@@ -55,6 +55,16 @@ INPUT_PEAK_WARN_DB = -3.0
 INPUT_PEAK_TARGET_DB = -6.0
 # With the limiter off, the advice leaves this much room below full scale.
 OUTPUT_PEAK_TARGET_DB = -1.0
+# The gate is holding the microphone down when it attenuates by about its whole
+# range (36 dB) while its detector reads a speech-loud level, for this long.
+# Only voice detection can do that: in level mode 30 dB of attenuation needs a
+# level 40 dB under the threshold, so below -50 dBFS. Between loud moments a
+# closed gate is normal, so a quiet spell shorter than the grace does not
+# restart the count; a gate that opens does.
+GATE_HOLD_ATTENUATION_DB = 30.0
+GATE_HOLD_LOUD_DB = -40.0
+GATE_HOLD_SECONDS = 3.0
+GATE_HOLD_GRACE_SECONDS = 2.0
 # Where the settings the advice names are in the window; they are all behind an Advanced section.
 _WHERE_MAKEUP = " Makeup gain is under Advanced in the Compressor panel."
 
@@ -346,6 +356,11 @@ _ADVICE: tuple[tuple[str, Callable[[list[float]], str]], ...] = (
     ("Output: VERY LOUD", lambda n: (
         f"The average output level is {n[0]:.0f} dB, which is extremely loud for speech and can overload "
         f"whatever receives it. Lower the makeup gain.{_WHERE_MAKEUP}")),
+    ("Gate: HOLDING MIC DOWN", lambda n: (
+        f"The noise gate has held your microphone {n[0]:.0f} dB down for {plural(n[1], 'second')} although "
+        "the input is loud, because voice detection does not hear speech in it. If you are talking, set "
+        "Gate mode to Threshold Only or lower the Voice threshold. Both are under Advanced in the Noise "
+        "Gate panel.")),
     ("Gate: CHATTERING", lambda n: (
         f"The gate opened and closed rapidly {plural(n[0], 'time')}, which makes your voice stutter. "
         "Raise the hold time or lower the threshold. Hold time is under Advanced in the Noise Gate panel.")),
@@ -424,6 +439,9 @@ class HealthMemory:
     device_wait_since: float | None = None
     noise_drops_seen: int = 0
     backend_warning: str | None = None
+    # Since when the gate has held a loud input down, and when it last saw that input loud.
+    gate_hold_since: float | None = None
+    gate_hold_loud_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,6 +558,28 @@ def _device_activity(
     return Chip(text, state), wait_since
 
 
+def _gate_hold(
+    snapshot: RuntimeSnapshot, memory: HealthMemory, now: float
+) -> tuple[float | None, float | None, float | None]:
+    """Since when the gate has held a loud input down, when it last saw it loud, and its attenuation (dB).
+
+    The attenuation is ``None`` until loud input has been held down across ``GATE_HOLD_SECONDS``.
+    """
+    gain_db = _float_or_none(snapshot.gate_gain_db)
+    detector_db = _float_or_none(snapshot.gate_detector_db)
+    if gain_db is None or detector_db is None or -gain_db < GATE_HOLD_ATTENUATION_DB:
+        return None, None, None
+    since, loud_at = memory.gate_hold_since, memory.gate_hold_loud_at
+    if loud_at is not None and now - loud_at > GATE_HOLD_GRACE_SECONDS:
+        since = loud_at = None
+    if detector_db >= GATE_HOLD_LOUD_DB:
+        since = now if since is None else since
+        loud_at = now
+    if since is None or loud_at is None or loud_at - since < GATE_HOLD_SECONDS:
+        return since, loud_at, None
+    return since, loud_at, -gain_db
+
+
 def runtime_health(
     snapshot: RuntimeSnapshot,
     readings: HealthReadings,
@@ -623,7 +663,12 @@ def runtime_health(
         true_peak_limiter_history_db=true_peak_limiter_history_db,
     ))
 
-    if s.gate_auto_relax_active:
+    gate_hold_since, gate_hold_loud_at, gate_hold_db = _gate_hold(s, memory, now)
+    if gate_hold_db is not None and gate_hold_since is not None:
+        chips["gate_health_label"] = Chip(
+            f"Gate: HOLDING MIC DOWN ({gate_hold_db:.0f} dB for {now - gate_hold_since:.0f} s)", "warn"
+        )
+    elif s.gate_auto_relax_active:
         chips["gate_health_label"] = Chip(f"Gate: EASED ({plural(gate_chatter_count, 'time')})", "warn")
     elif new_gate_chatter_observed:
         chips["gate_health_label"] = Chip(f"Gate: CHATTERING ({plural(gate_chatter_count, 'time')})", "warn")
@@ -666,6 +711,7 @@ def runtime_health(
         (underrun_streak > 0 or new_underruns_observed, "the output ran out of audio"),
         (rt_error_active, "the audio engine reported an error"),
         (new_output_true_peak_observed, "the output went above its ceiling"),
+        (gate_hold_db is not None, "the gate is holding the microphone down"),
         (new_gate_chatter_observed or s.gate_auto_relax_active, "the gate is chattering"),
         (
             phase_rescue_active or current_phase_warning or new_phase_warning_observed,
@@ -754,6 +800,8 @@ def runtime_health(
             device_wait_since=device_wait_since,
             noise_drops_seen=noise_drops,
             backend_warning=backend_warning,
+            gate_hold_since=gate_hold_since,
+            gate_hold_loud_at=gate_hold_loud_at,
         ),
     )
 

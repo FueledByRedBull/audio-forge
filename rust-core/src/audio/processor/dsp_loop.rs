@@ -1534,6 +1534,10 @@ impl Pipeline {
                 self.gate.current_gain().clamp(0.0, 1.0).to_bits(),
                 Ordering::Relaxed,
             );
+            shared.gate.detector_db.store(
+                self.gate.detector_level_db().clamp(-120.0, 0.0).to_bits(),
+                Ordering::Relaxed,
+            );
             shared
                 .gate
                 .chatter_event_count
@@ -1563,6 +1567,10 @@ impl Pipeline {
                 .gate
                 .gain_meter
                 .store(1.0_f32.to_bits(), Ordering::Relaxed);
+            shared
+                .gate
+                .detector_db
+                .store((-120.0_f32).to_bits(), Ordering::Relaxed);
             shared
                 .gate
                 .auto_relax_active
@@ -1852,6 +1860,10 @@ impl Pipeline {
             .gate
             .gain_meter
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        shared
+            .gate
+            .detector_db
+            .store((-120.0_f32).to_bits(), Ordering::Relaxed);
         shared
             .gate
             .auto_relax_active

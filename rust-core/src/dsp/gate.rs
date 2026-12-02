@@ -757,6 +757,11 @@ impl NoiseGate {
         self.current_gain as f32
     }
 
+    /// Level the gate's detector measures (short RMS, dBFS); -120 after a reset.
+    pub fn detector_level_db(&self) -> f32 {
+        self.detector_level_db as f32
+    }
+
     /// Lifetime count of detected rapid gate open/close chatter events.
     pub fn chatter_event_count(&self) -> u64 {
         self.chatter_event_count
@@ -1303,6 +1308,79 @@ mod tests {
         gate.process_block_inplace(&mut buffer);
 
         assert!(gate.current_gain() > 0.5);
+    }
+
+    /// Feed 1 kHz tone bursts at -7.5 dBFS peak (500 ms on, 500 ms off) in
+    /// 10 ms blocks and return the detector level and gate gain (dB) at the
+    /// end of the last burst.
+    fn tone_burst_reading(gate: &mut NoiseGate) -> (f32, f32) {
+        let amplitude = 10f32.powf(-7.5 / 20.0);
+        let mut phase = 0usize;
+        let mut reading = (f32::NAN, f32::NAN);
+        for _ in 0..3 {
+            for burst in [true, false] {
+                for _ in 0..50 {
+                    let mut block = [0.0_f32; 480];
+                    if burst {
+                        for sample in &mut block {
+                            *sample = amplitude
+                                * (2.0 * std::f32::consts::PI * 1_000.0 * phase as f32 / 48_000.0)
+                                    .sin();
+                            phase = (phase + 1) % 48;
+                        }
+                    }
+                    gate.process_block_inplace(&mut block);
+                }
+                if burst {
+                    reading = (
+                        gate.detector_level_db(),
+                        20.0 * gate.current_gain().max(1e-6).log10(),
+                    );
+                }
+            }
+        }
+        reading
+    }
+
+    #[test]
+    fn test_detector_level_tracks_input_rms() {
+        let mut gate = NoiseGate::new(-40.0, 1.0, 20.0, 48_000.0);
+        assert_eq!(gate.detector_level_db(), -120.0);
+        let (detector_db, gain_db) = tone_burst_reading(&mut gate);
+        // A sine 7.5 dB below full scale has an RMS 3 dB lower.
+        assert!(
+            (detector_db + 10.5).abs() < 0.5,
+            "detector={detector_db:.2}"
+        );
+        assert!(
+            gain_db > -0.5,
+            "level mode opens for the tone: gain={gain_db:.2}"
+        );
+        gate.reset();
+        assert_eq!(gate.detector_level_db(), -120.0);
+    }
+
+    /// The case Health's "holding the mic down" notice is for: speech-only
+    /// mode with VAD not hearing speech holds a loud tone down by the full
+    /// range, while the detector reads it well above the threshold.
+    #[cfg(feature = "vad")]
+    #[test]
+    fn test_speech_only_gate_holds_loud_tone_down_by_full_range() {
+        let mut gate = NoiseGate::new(-40.0, 1.0, 20.0, 48_000.0);
+        gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(48_000, 0.4)));
+        gate.set_gate_mode(GateMode::VadOnly);
+        gate.set_external_vad_probability(0.0, true);
+
+        let (detector_db, gain_db) = tone_burst_reading(&mut gate);
+
+        assert!(
+            (detector_db + 10.5).abs() < 0.5,
+            "detector={detector_db:.2}"
+        );
+        assert!(
+            (gain_db + EXPANDER_RANGE_DB as f32).abs() < 0.5,
+            "gain={gain_db:.2}"
+        );
     }
 
     #[cfg(feature = "vad")]

@@ -25,7 +25,7 @@ RowLayout {
         Layout.fillWidth: true
         sourceComponent: ({
             field: fieldRow, number: numberRow, combo: comboRow, toggle: toggleRow,
-            text: textRow, meter: meterBar
+            text: textRow, meter: meterBar, gateMeter: gateMeterBar
         })[line.row.kind]
     }
     Component {
@@ -69,10 +69,51 @@ RowLayout {
         id: meterBar
         QuickMeterItem {
             source: line.p
-            implicitHeight: 18
+            implicitHeight: line.row.height ?? 18
             Accessible.role: Accessible.ProgressBar
             Accessible.name: line.row.label
             Accessible.description: line.p.valueText
+        }
+    }
+    // The gate's level with its threshold line, and whether it is open, in words. Dragging
+    // along the bar moves the threshold, through the same setting the slider below writes.
+    Component {
+        id: gateMeterBar
+        ColumnLayout {
+            spacing: 4
+            QuickMeterItem {
+                id: gateBar
+                source: line.p
+                implicitHeight: 18
+                Layout.fillWidth: true
+                Accessible.role: Accessible.ProgressBar
+                Accessible.name: line.p.name
+                Accessible.description: line.p.accessibleText
+                MouseArea {
+                    readonly property var threshold: line.row.threshold
+                    function follow(x: real) {
+                        const share = Math.max(0, Math.min(1, x / width))
+                        threshold.setValue(line.p.minimumDb + share * (line.p.maximumDb - line.p.minimumDb))
+                    }
+                    anchors.fill: parent
+                    enabled: threshold.enabled
+                    cursorShape: enabled ? Qt.SizeHorCursor : Qt.ArrowCursor
+                    onPressed: mouse => follow(mouse.x)
+                    onPositionChanged: mouse => { if (pressed) follow(mouse.x) }
+                    onReleased: threshold.released()
+                    onCanceled: threshold.released()
+                }
+            }
+            Text {
+                textFormat: Text.PlainText
+                text: line.p.valueText
+                color: line.p.enabled ? Look.t.text_primary : Look.t.text_muted
+                font.pixelSize: Look.fsBody
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+                // The bar's description says it already.
+                Accessible.ignored: true
+            }
         }
     }
 }

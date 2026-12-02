@@ -2510,6 +2510,7 @@ fn published_run_values(shared: &Shared) -> Vec<(&'static str, u64)> {
             u64_bits(&shared.dsp.time_smoothed_us),
         ),
         ("gate.gain_meter", f32_bits(&shared.gate.gain_meter)),
+        ("gate.detector_db", f32_bits(&shared.gate.detector_db)),
         ("gate.noise_floor_db", f32_bits(&shared.gate.noise_floor_db)),
         ("gate.fused_score", f32_bits(&shared.gate.fused_score)),
         (
@@ -2573,6 +2574,7 @@ fn publish_a_run(shared: &Shared) {
         &shared.output.rms,
         &shared.output.buffer_len,
         &shared.gate.gain_meter,
+        &shared.gate.detector_db,
         &shared.gate.noise_floor_db,
         &shared.gate.fused_score,
         &shared.compressor.gain_reduction,
@@ -7191,6 +7193,55 @@ fn test_runtime_diagnostics_include_gate_fused_score() {
             .extract::<bool>()
             .unwrap());
     });
+}
+
+#[test]
+fn test_runtime_diagnostics_include_gate_gain_and_detector_level() {
+    let wrapper = PyAudioProcessor {
+        processor: AudioProcessor::new(),
+    };
+    // A gate holding 36 dB of attenuation on a -10.5 dBFS detector level.
+    let gain = 10.0_f32.powf(-36.0 / 20.0);
+    wrapper
+        .processor
+        .shared
+        .gate
+        .gain_meter
+        .store(gain.to_bits(), Ordering::Relaxed);
+    wrapper
+        .processor
+        .shared
+        .gate
+        .detector_db
+        .store((-10.5_f32).to_bits(), Ordering::Relaxed);
+    assert!((wrapper.processor.get_gate_gain_db() + 36.0).abs() < 1e-3);
+    assert_eq!(wrapper.processor.get_gate_detector_db(), -10.5);
+
+    Python::initialize();
+    Python::attach(|py| {
+        let diagnostics = wrapper.get_runtime_diagnostics(py).unwrap();
+        let diagnostics = diagnostics.bind(py);
+        let diagnostics = diagnostics.cast::<PyDict>().unwrap();
+        let read = |key: &str| {
+            diagnostics
+                .get_item(key)
+                .unwrap()
+                .unwrap()
+                .extract::<f32>()
+                .unwrap()
+        };
+        assert!((read("gate_gain_db") + 36.0).abs() < 1e-3);
+        assert_eq!(read("gate_detector_db"), -10.5);
+    });
+
+    // A closed-to-silence gate reads as the floor, not as minus infinity.
+    wrapper
+        .processor
+        .shared
+        .gate
+        .gain_meter
+        .store(0.0_f32.to_bits(), Ordering::Relaxed);
+    assert_eq!(wrapper.processor.get_gate_gain_db(), -120.0);
 }
 
 #[test]

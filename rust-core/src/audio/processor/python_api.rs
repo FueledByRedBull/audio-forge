@@ -2676,6 +2676,14 @@ impl PyAudioProcessor {
         self.processor.get_compressor_gain_reduction_db()
     }
 
+    fn get_gate_gain_db(&self) -> f32 {
+        self.processor.get_gate_gain_db()
+    }
+
+    fn get_gate_detector_db(&self) -> f32 {
+        self.processor.get_gate_detector_db()
+    }
+
     fn get_latency_ms(&self) -> f32 {
         self.processor.get_latency_ms()
     }
@@ -3152,6 +3160,8 @@ impl PyAudioProcessor {
                 "gate_auto_relax_active",
                 self.processor.is_gate_auto_relax_active(),
             )?;
+            diagnostics.set_item("gate_gain_db", self.processor.get_gate_gain_db())?;
+            diagnostics.set_item("gate_detector_db", self.processor.get_gate_detector_db())?;
             diagnostics.set_item(
                 "deesser_detector_confidence",
                 self.processor.get_deesser_detector_confidence(),

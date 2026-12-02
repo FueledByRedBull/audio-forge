@@ -55,8 +55,11 @@ def test_an_unsupported_shortcut_is_refused():
 class FakePortal:
     """Answers the GlobalShortcuts calls the way xdg-desktop-portal does."""
 
-    def __init__(self, *, bind_code=0, activations=1, silent=False, ignoring=(), name_flags=0, activating=False):
+    def __init__(
+        self, *, bind_code=0, activations=1, releases=False, silent=False, ignoring=(), name_flags=0, activating=False,
+    ):
         self.bind_code = bind_code
+        self.releases = releases  # each activation is followed by the key coming up
         self.activating = activating  # announces its own start on the first call, as a D-Bus-activated portal does
         self.sessions_created = 0
         self.activations = activations
@@ -121,10 +124,11 @@ class FakePortal:
                 self.connection.send(path)
                 self._respond(sender, options, self.bind_code, {"shortcuts": ("a(sa{sv})", shortcuts)})
                 for _ in range(self.activations if self.bind_code == 0 else 0):
-                    self.connection.send(new_signal(
-                        DBusAddress(portal.PORTAL_PATH, interface=portal.GLOBAL_SHORTCUTS.interface),
-                        "Activated", "osta{sv}", (handle, portal.SHORTCUT_ID, 0, {}),
-                    ))
+                    for signal in ("Activated", "Deactivated")[: 2 if self.releases else 1]:
+                        self.connection.send(new_signal(
+                            DBusAddress(portal.PORTAL_PATH, interface=portal.GLOBAL_SHORTCUTS.interface),
+                            signal, "osta{sv}", (handle, portal.SHORTCUT_ID, 0, {}),
+                        ))
                 continue
             else:
                 reply = new_error(message, "org.freedesktop.DBus.Error.UnknownMethod")
@@ -352,6 +356,23 @@ def test_the_mute_hotkey_toggles_on_the_qt_thread_through_the_portal(qapp, sessi
         hotkey.unregister()
         fake.close()
     assert not hotkey.registered
+
+
+def test_a_held_mute_hotkey_is_released_by_the_portals_deactivated_signal(qapp, session_bus):
+    from mic_eq.ui.desktop_integration import GlobalMuteHotkey
+
+    fake = FakePortal(activations=1, releases=True)
+    events = []
+    hotkey = GlobalMuteHotkey(
+        "Ctrl+Alt+M", lambda: events.append("press"), on_release=lambda: events.append("release")
+    )
+    try:
+        assert hotkey.register() == (True, None)
+        assert _wait_for(qapp, lambda: len(events) == 2)
+        assert events == ["press", "release"] and not hotkey.held and not hotkey.polling
+    finally:
+        hotkey.unregister()
+        fake.close()
 
 
 def test_a_refused_portal_bind_disables_the_hotkey(qapp, session_bus):

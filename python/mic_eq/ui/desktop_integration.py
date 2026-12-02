@@ -22,7 +22,9 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication, QLockFile, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    Property, QAbstractNativeEventFilter, QCoreApplication, QLockFile, QObject, Qt, QTimer, Signal, Slot,
+)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QWindow
 
@@ -134,6 +136,38 @@ _SPECIAL_KEYS = {
     "LEFT": 0x25,
     "RIGHT": 0x27,
 }
+# How often a held Win32 shortcut is checked for its release; RegisterHotKey reports only the press.
+HOLD_POLL_MS = 40
+# The names a captured key gets, in the form parse_global_hotkey reads.
+_QT_KEY_NAMES = {
+    Qt.Key.Key_Backspace: "Backspace",
+    Qt.Key.Key_Tab: "Tab",
+    Qt.Key.Key_Backtab: "Tab",  # Shift+Tab arrives as Backtab
+    Qt.Key.Key_Return: "Enter",
+    Qt.Key.Key_Enter: "Enter",
+    Qt.Key.Key_Escape: "Esc",
+    Qt.Key.Key_Space: "Space",
+    Qt.Key.Key_Delete: "Delete",
+    Qt.Key.Key_Insert: "Insert",
+    Qt.Key.Key_Home: "Home",
+    Qt.Key.Key_End: "End",
+    Qt.Key.Key_PageUp: "PageUp",
+    Qt.Key.Key_PageDown: "PageDown",
+    Qt.Key.Key_Up: "Up",
+    Qt.Key.Key_Down: "Down",
+    Qt.Key.Key_Left: "Left",
+    Qt.Key.Key_Right: "Right",
+}
+_QT_MODIFIER_KEYS = frozenset({
+    Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Alt, Qt.Key.Key_AltGr, Qt.Key.Key_Meta,
+    Qt.Key.Key_Super_L, Qt.Key.Key_Super_R,
+})
+_QT_MODIFIER_NAMES = (
+    (Qt.KeyboardModifier.ControlModifier, "Ctrl"),
+    (Qt.KeyboardModifier.AltModifier, "Alt"),
+    (Qt.KeyboardModifier.ShiftModifier, "Shift"),
+    (Qt.KeyboardModifier.MetaModifier, "Win"),
+)
 
 
 @functools.cache
@@ -171,6 +205,44 @@ def parse_global_hotkey(shortcut: str) -> tuple[int, int]:
     return modifiers, virtual_key
 
 
+def shortcut_from_key(key: int, modifiers: int) -> str | None:
+    """Name the shortcut a captured key press makes, as ``Ctrl+Alt+M``.
+
+    None while only modifiers are down. A key the global shortcut cannot use, a key
+    with no modifier, or Shift alone on a typing key (it would take that key from
+    every other app) raises ValueError with the reason to show.
+    """
+
+    if key in _QT_MODIFIER_KEYS:
+        return None
+    if Qt.Key.Key_A <= key <= Qt.Key.Key_Z or Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
+        name = chr(key)
+    elif Qt.Key.Key_F1 <= key <= Qt.Key.Key_F24:
+        name = f"F{key - Qt.Key.Key_F1 + 1}"
+    elif key in _QT_KEY_NAMES:
+        name = _QT_KEY_NAMES[Qt.Key(key)]
+    else:
+        raise ValueError("Use a letter, a digit, F1 to F24, or a named key such as Space or Home")
+    held = [label for flag, label in _QT_MODIFIER_NAMES if modifiers & flag.value]
+    if not held:
+        raise ValueError("Hold Ctrl, Alt, Shift or Win with the key")
+    if held == ["Shift"] and (len(name) == 1 or name == "Space"):
+        raise ValueError("Shift alone would take that key from typing; add Ctrl, Alt or Win")
+    shortcut = "+".join([*held, name])
+    parse_global_hotkey(shortcut)
+    return shortcut
+
+
+def _key_down(virtual_key: int) -> bool:
+    """Whether a key is down now, whichever window has focus."""
+
+    get_async_key_state = _user32().GetAsyncKeyState
+    get_async_key_state.argtypes = [wintypes.INT]
+    get_async_key_state.restype = wintypes.SHORT
+    # The high bit; it reads up while another desktop, such as the lock screen, has the input.
+    return bool(get_async_key_state(virtual_key) & 0x8000)
+
+
 def toggle_mute_command() -> str:
     """The command line a desktop key binding runs to mute or unmute AudioForge."""
 
@@ -206,6 +278,7 @@ class _PortalBridge(QObject):
     """Carry the portal worker's callbacks to the Qt thread that created it."""
 
     activated = Signal()
+    deactivated = Signal()
     failed = Signal(str)
     availability = Signal(str)
 
@@ -226,6 +299,12 @@ class GlobalMuteHotkey:
     thread when the desktop refuses the key. When the portal is absent, slow or
     gone, ``on_availability`` receives the reason (and how to bind the key by
     hand), then "" once the key is bound; the worker waits for a portal that left.
+
+    With ``on_release`` the key is held: ``callback`` runs on the press and
+    ``on_release`` once the key comes up, or when the key stops being held for any
+    other reason (unregistered, the portal lost), so a hold never outlives the key.
+    Win32 reports only the press, so a timer reads the key's state until it is up;
+    the portal sends its own ``Deactivated``.
     """
 
     _next_id = 0xAF01
@@ -236,15 +315,29 @@ class GlobalMuteHotkey:
         callback: Callable[[], None],
         on_failure: Callable[[str], None] | None = None,
         on_availability: Callable[[str], None] | None = None,
+        on_release: Callable[[], None] | None = None,
     ) -> None:
         self.shortcut = str(shortcut)
         self.callback = callback
         self.on_failure = on_failure
         self.on_availability = on_availability
+        self.on_release = on_release
         self._hotkey_id: int | None = None
+        self._virtual_key = 0
         self._event_filter: _WindowsHotkeyFilter | None = None
         self._portal = None
         self._bridge: _PortalBridge | None = None
+        self._held = False
+        self._release_poll: QTimer | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._held
+
+    @property
+    def polling(self) -> bool:
+        """Whether the Win32 release check is running."""
+        return self._release_poll is not None and self._release_poll.isActive()
 
     @property
     def registered(self) -> bool:
@@ -272,11 +365,40 @@ class GlobalMuteHotkey:
         if not register_hot_key(None, hotkey_id, modifiers | 0x4000, virtual_key):
             return False, str(ctypes.WinError(ctypes.get_last_error()))
 
-        event_filter = _WindowsHotkeyFilter(hotkey_id, self.callback)
+        event_filter = _WindowsHotkeyFilter(hotkey_id, self._pressed)
         app.installNativeEventFilter(event_filter)
         self._hotkey_id = hotkey_id
+        self._virtual_key = virtual_key
         self._event_filter = event_filter
         return True, None
+
+    def _pressed(self) -> None:
+        if self._held:
+            return
+        self.callback()
+        if self.on_release is None:
+            return
+        self._held = True
+        if self._portal is not None:
+            return  # the portal says when the key comes up
+        if self._release_poll is None:
+            self._release_poll = QTimer()
+            self._release_poll.setInterval(HOLD_POLL_MS)
+            self._release_poll.timeout.connect(self._poll_release)
+        self._release_poll.start()
+
+    def _poll_release(self) -> None:
+        if not _key_down(self._virtual_key):
+            self._released()
+
+    def _released(self) -> None:
+        if self._release_poll is not None:
+            self._release_poll.stop()
+        if not self._held:
+            return
+        self._held = False
+        if self.on_release is not None:
+            self.on_release()
 
     def _register_portal(self) -> tuple[bool, str | None]:
         if not sys.platform.startswith("linux"):
@@ -288,12 +410,14 @@ class GlobalMuteHotkey:
         except ValueError as error:
             return False, str(error)
         bridge = _PortalBridge()
-        bridge.activated.connect(self.callback)
+        bridge.activated.connect(self._pressed)
+        bridge.deactivated.connect(self._released)
         bridge.failed.connect(self._portal_failed)
         bridge.availability.connect(self._portal_availability)
         session = portal.GlobalShortcutsSession(
-            APP_ID, trigger, "Toggle Output Mute",
+            APP_ID, trigger, "Hold to Mute Output" if self.on_release is not None else "Toggle Output Mute",
             bridge.activated.emit, bridge.failed.emit, bridge.availability.emit,
+            on_deactivated=bridge.deactivated.emit,
         )
         # The worker opens the bus and asks the portal, off this thread.
         session.start()
@@ -307,12 +431,15 @@ class GlobalMuteHotkey:
             self.on_failure(error)
 
     def _portal_availability(self, reason: str) -> None:
+        if reason:
+            self._released()  # a portal that left sends no Deactivated
         if self.on_availability is not None:
             self.on_availability(f"{reason}; {_manual_binding_hint()}" if reason else "")
 
     def unregister(self) -> None:
-        """Release the native registration and Qt event filter."""
+        """Release the native registration and Qt event filter, and let go of a held key."""
 
+        self._released()
         if self._portal is not None:
             session, self._portal, self._bridge = self._portal, None, None
             session.close()
@@ -337,6 +464,98 @@ class GlobalMuteHotkey:
         if cls._next_id > 0xBFFF:
             cls._next_id = 0xAF01
         return hotkey_id
+
+
+class MuteHotkeyField(QObject):
+    """The Settings row that records the mute shortcut from the next keys pressed.
+
+    ``on_capture(True)`` runs when recording starts, so the current shortcut can let
+    go of its key and be pressed again; ``on_capture(False)`` when Esc or a focus
+    change cancels it. A combination ends the recording through ``on_chosen``, which
+    answers "" when the shortcut now works and the error to show otherwise.
+    """
+
+    changed = Signal()
+
+    def __init__(
+        self,
+        parent: QObject | None,
+        shortcut: str,
+        *,
+        on_capture: Callable[[bool], None],
+        on_chosen: Callable[[str], str],
+    ) -> None:
+        super().__init__(parent)
+        self._shortcut = shortcut
+        self._on_capture = on_capture
+        self._on_chosen = on_chosen
+        self._capturing = False
+        self._error = ""
+        self._note = ""
+
+    def _text(self) -> str:
+        return f"Mute shortcut: {self._shortcut}"
+
+    def _tip(self) -> str:
+        tip = "Press to record a new key combination for the global mute shortcut; Esc cancels."
+        return f"{tip} {self._note}" if self._note else tip
+
+    text = Property(str, _text, notify=changed)
+    shortcut = Property(str, lambda self: self._shortcut, notify=changed)
+    capturing = Property(bool, lambda self: self._capturing, notify=changed)
+    error = Property(str, lambda self: self._error, notify=changed)
+    toolTip = Property(str, _tip, notify=changed)
+    enabled = Property(bool, lambda self: True, constant=True)
+    shown = Property(bool, lambda self: True, constant=True)
+
+    def set_shortcut(self, shortcut: str) -> None:
+        self._shortcut = shortcut
+        self.changed.emit()
+
+    def set_error(self, error: str) -> None:
+        self._error = error
+        self.changed.emit()
+
+    def set_note(self, note: str) -> None:
+        """A line of help after the usual one, such as what the desktop's fallback cannot do."""
+        self._note = note
+        self.changed.emit()
+
+    @Slot()
+    def begin(self) -> None:
+        if self._capturing:
+            return
+        self._capturing = True
+        self._error = ""
+        self._on_capture(True)
+        self.changed.emit()
+
+    @Slot()
+    def cancel(self) -> None:
+        if not self._capturing:
+            return
+        self._capturing = False
+        self._on_capture(False)
+        self.changed.emit()
+
+    @Slot(int, int, result=bool)
+    def submit(self, key: int, modifiers: int) -> bool:
+        """Take a key press while recording; True once it ended the recording."""
+        if not self._capturing:
+            return False
+        try:
+            shortcut = shortcut_from_key(key, modifiers)
+        except ValueError as error:
+            # Still recording, so the next combination can be tried at once.
+            self._error = str(error)
+            self.changed.emit()
+            return False
+        if shortcut is None:
+            return False
+        self._capturing = False
+        self._error = self._on_chosen(shortcut)
+        self.changed.emit()
+        return True
 
 
 def build_tray_tooltip(
@@ -662,9 +881,11 @@ def relaunch_with_software_rendering(
 
 __all__ = [
     "GlobalMuteHotkey",
+    "MuteHotkeyField",
     "SingleInstanceCoordinator",
     "activate_window",
     "build_tray_tooltip",
     "parse_global_hotkey",
     "relaunch_with_software_rendering",
+    "shortcut_from_key",
 ]

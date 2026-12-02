@@ -7,7 +7,7 @@ DEBUG: Added terminal logging for processor state tracking
 """
 
 from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QIcon, QWindow
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QGuiApplication, QIcon, QWindow
 from PySide6.QtQuick import QQuickView
 import os
 import sys
@@ -130,10 +130,12 @@ from .startup_presets import (
 )
 from .desktop_integration import (
     GlobalMuteHotkey,
+    MuteHotkeyField,
     activate_window,
     build_tray_tooltip,
     show_in_state,
 )
+from ..config_parts.app_config import MUTE_HOTKEY_MODES
 from . import login_startup
 from .. import AudioProcessor, __version__, list_input_devices, list_output_devices
 from ..runtime_snapshot import RuntimeSnapshot
@@ -175,6 +177,10 @@ DEBUG = False
 logger = logging.getLogger(__name__)
 
 DEFAULT_MUTE_HOTKEY = "Ctrl+Alt+M"
+# The mute owner a held global shortcut takes; letting go of it leaves the user's own mute alone.
+HOLD_MUTE_REASON = "mute_hotkey_hold"
+MUTE_HOTKEY_MODE_LABELS = {"toggle": "Toggle mute", "hold": "Hold to mute"}
+HOLD_NEEDS_PORTAL = "Hold to mute needs the desktop's shortcut portal; the --toggle-mute command only toggles."
 # The StatusNotifierItem tray host on Linux panels; Qt's tray icon needs one.
 TRAY_HOST_SERVICE = "org.kde.StatusNotifierWatcher"
 TRAY_HOST_RETRIES = 10
@@ -467,6 +473,12 @@ class MainWindow(QQuickView):
         self._mute_hotkey: GlobalMuteHotkey | None = None
         self._close_to_tray_action: QAction | None = None
         self._mute_hotkey_action: QAction | None = None
+        # The key the switch turns on: the saved one, or the last one chosen while it was off.
+        self._mute_hotkey_key = self.config.mute_hotkey or DEFAULT_MUTE_HOTKEY
+        self.mute_hotkey_field = MuteHotkeyField(
+            self, self._mute_hotkey_key,
+            on_capture=self._on_mute_hotkey_capture, on_chosen=self._choose_mute_hotkey,
+        )
         # Made the first time it opens (compact_window.py); it reads the scene's own model.
         self.compact_window: "CompactWindow | None" = None
         # The state to put this window back in when the compact window closes; None keeps it hidden.
@@ -529,6 +541,8 @@ class MainWindow(QQuickView):
             )
         if not self._login_startup:
             QTimer.singleShot(0, self._maybe_show_first_run_setup)
+            # A login launch starts audio itself, so only a normal launch asks.
+            QTimer.singleShot(0, self._maybe_start_audio_on_open)
 
         # Meter update timer (60 FPS)
         self.meter_timer = QTimer(self)
@@ -698,12 +712,21 @@ class MainWindow(QQuickView):
             self._device_preset_menu: checked(
                 self._device_preset_menu, skip=self.auto_apply_device_presets_action
             ),
+            self._mute_hotkey_mode_menu: checked(self._mute_hotkey_mode_menu),
         }
         self._settings_value_rows: list[ActionControl] = []
         # The tray submenu is mostly switches, so it gets a card of its own.
+        tray_card = self._settings_card("Tray and background", self._tray_background_menu)
+        # Recording a key needs the page, so this row has no menu entry; it follows the switch.
+        switch_row = next(
+            index for index, row in enumerate(tray_card["rows"]) if row["proxy"].action is self._mute_hotkey_action
+        )
+        tray_card["rows"].insert(
+            switch_row + 1, {"kind": "hotkey", "label": "", "proxy": self.mute_hotkey_field}
+        )
         self.shell_settings_cards = [
             self._settings_card("Options", self._options_menu, skip=self._tray_background_menu),
-            self._settings_card("Tray and background", self._tray_background_menu),
+            tray_card,
             self._settings_card("Help", self._help_menu),
         ]
         install_quick_shell(self)
@@ -1302,7 +1325,38 @@ class MainWindow(QQuickView):
         self._mute_hotkey_action.toggled.connect(self._on_mute_hotkey_toggled)
         desktop_menu.addAction(self._mute_hotkey_action)
 
+        mode_menu = desktop_menu.addMenu("Global mute shortcut mode")
+        self._mute_hotkey_mode_menu = mode_menu
+        mode_group = QActionGroup(self)
+        self._mute_hotkey_mode_actions: dict[str, QAction] = {}
+        for mode, label in MUTE_HOTKEY_MODE_LABELS.items():
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(self.config.mute_hotkey_mode == mode)
+            action.setActionGroup(mode_group)
+            action.triggered.connect(lambda _checked, chosen=mode: self._set_mute_hotkey_mode(chosen))
+            mode_menu.addAction(action)
+            self._mute_hotkey_mode_actions[mode] = action
+        self._mute_hotkey_mode_actions["toggle"].setToolTip("Each press mutes or unmutes the output.")
+        self._mute_hotkey_mode_actions["hold"].setToolTip(
+            "The output stays muted while the keys are held and comes back when they are released."
+        )
+
+        reset_hotkey_action = QAction(f"Reset mute shortcut to {DEFAULT_MUTE_HOTKEY}", self)
+        reset_hotkey_action.setToolTip("Use the default key combination for the global mute shortcut.")
+        reset_hotkey_action.triggered.connect(self._reset_mute_hotkey)
+        desktop_menu.addAction(reset_hotkey_action)
+
         desktop_menu.addSeparator()
+        self._start_on_open_action = QAction("Start audio when AudioForge opens", self)
+        self._start_on_open_action.setCheckable(True)
+        self._start_on_open_action.setChecked(self.config.start_audio_on_open)
+        self._start_on_open_action.setToolTip(
+            "Start processing on the saved microphone and output when you open AudioForge. "
+            "If either is missing, audio stays stopped and the status line says why."
+        )
+        self._start_on_open_action.toggled.connect(self._on_start_on_open_toggled)
+        desktop_menu.addAction(self._start_on_open_action)
         self._login_startup_action = QAction("Configure login shortcut for this copy", self)
         self._login_startup_action.setCheckable(True)
         self._login_startup_action.toggled.connect(self._on_login_startup_toggled)
@@ -1657,7 +1711,7 @@ class MainWindow(QQuickView):
             self.status_message.showMessage("Preference could not be saved", 5000)
 
     def _on_mute_hotkey_toggled(self, checked: bool) -> None:
-        configured_hotkey = DEFAULT_MUTE_HOTKEY if checked else ""
+        configured_hotkey = self._mute_hotkey_key if checked else ""
         setattr(self.config, "mute_hotkey", configured_hotkey)
         if checked:
             registered = self._register_mute_hotkey(configured_hotkey)
@@ -1676,15 +1730,130 @@ class MainWindow(QQuickView):
 
     def _register_mute_hotkey(self, shortcut: str) -> bool:
         self._unregister_mute_hotkey()
+        error = self._try_mute_hotkey(shortcut)
+        if error is not None:
+            self._disable_mute_hotkey(error)
+            return False
+        self.mute_hotkey_field.set_error("")
+        return True
+
+    def _try_mute_hotkey(self, shortcut: str) -> str | None:
+        """Register ``shortcut`` in the saved mode; the error when the desktop refused it."""
+        hold = self.config.mute_hotkey_mode == "hold"
         hotkey = GlobalMuteHotkey(
-            shortcut, self._toggle_mute_from_hotkey, self._mute_hotkey_lost, self._mute_hotkey_availability
+            shortcut, self._mute_hotkey_pressed, self._mute_hotkey_lost, self._mute_hotkey_availability,
+            self._mute_hotkey_released if hold else None,
         )
         registered, error = hotkey.register()
         if not registered:
-            self._disable_mute_hotkey(error)
-            return False
+            return error or "the shortcut could not be registered"
         self._mute_hotkey = hotkey
-        return True
+        return None
+
+    def _on_mute_hotkey_capture(self, active: bool) -> None:
+        """Let go of the key while a new one is recorded, so pressing the same keys reaches the page."""
+        if active:
+            self._unregister_mute_hotkey()
+        elif self.config.mute_hotkey:
+            self._register_mute_hotkey(self.config.mute_hotkey)
+
+    def _choose_mute_hotkey(self, shortcut: str) -> str:
+        """Use ``shortcut`` from now on and switch the global shortcut on; the error to show if refused."""
+        previous = self.config.mute_hotkey
+        self._unregister_mute_hotkey()
+        error = self._try_mute_hotkey(shortcut)
+        if error is not None:
+            message = f"{shortcut} is not available: {error}"
+            if previous and self._try_mute_hotkey(previous) is not None:
+                self._disable_mute_hotkey(f"{previous} could not be registered again")
+            self.status_message.showMessage(f"Global mute shortcut not changed: {message}", 8000)
+            return message
+        self.config.mute_hotkey = shortcut
+        self._mute_hotkey_key = shortcut
+        self.mute_hotkey_field.set_shortcut(shortcut)
+        action = self._mute_hotkey_action
+        if action is not None and not action.isChecked():
+            action.blockSignals(True)
+            action.setChecked(True)
+            action.blockSignals(False)
+            action.changed.emit()  # the Settings switch follows changed(), which the block suppressed
+        self._describe_mute_hotkey("")
+        saved = self._save_config_safely()
+        message = f"Global mute shortcut set to {shortcut}"
+        if not saved:
+            message += "; preference could not be saved"
+        self.status_message.showMessage(message, 5000 if not saved else 3000)
+        return ""
+
+    def _reset_mute_hotkey(self) -> None:
+        self.mute_hotkey_field.set_error(self._choose_mute_hotkey(DEFAULT_MUTE_HOTKEY))
+
+    def _set_mute_hotkey_mode(self, mode: str) -> None:
+        if mode not in MUTE_HOTKEY_MODES or mode == self.config.mute_hotkey_mode:
+            return
+        self.config.mute_hotkey_mode = mode
+        self._mute_hotkey_mode_actions[mode].setChecked(True)
+        if self.config.mute_hotkey:
+            # A hotkey made for the other mode reports the wrong events.
+            self._register_mute_hotkey(self.config.mute_hotkey)
+        saved = self._save_config_safely()
+        message = f"Global mute shortcut: {MUTE_HOTKEY_MODE_LABELS[mode]}"
+        if not saved:
+            message += "; preference could not be saved"
+        self.status_message.showMessage(message, 5000 if not saved else 3000)
+
+    def _mute_hotkey_pressed(self) -> None:
+        if self.config.mute_hotkey_mode == "hold":
+            self.engine_session.hold_mute(HOLD_MUTE_REASON, True)
+        else:
+            self._toggle_mute_from_hotkey()
+
+    def _mute_hotkey_released(self) -> None:
+        self.engine_session.hold_mute(HOLD_MUTE_REASON, False)
+
+    def _on_start_on_open_toggled(self, checked: bool) -> None:
+        self.config.start_audio_on_open = bool(checked)
+        saved = self._save_config_safely()
+        message = "Audio will start when AudioForge opens" if checked else "Audio will wait for Start"
+        if not saved:
+            message += "; preference could not be saved"
+        self.status_message.showMessage(message, 5000 if not saved else 3000)
+
+    def _maybe_start_audio_on_open(self) -> None:
+        """On a normal launch, start the saved route when the user asked for it; never guess another."""
+        if (
+            not self.config.start_audio_on_open
+            or os.environ.get("AUDIOFORGE_SMOKE_TEST")
+            or self._quitting
+            or self.quick_view_failure is not None
+            or self.config.first_run_setup_state in {"not_started", "in_progress"}
+            or self.processor.is_running()
+            or self.engine_session.view.in_use
+        ):
+            return
+        reason = self._saved_route_missing()
+        if reason:
+            self.status_message.showMessage(f"Audio not started: {reason}")
+            return
+        # start_route and a failed start put their own notice on the status line.
+        self.engine_session.start_now(interactive=False)
+
+    def _saved_route_missing(self) -> str:
+        """Why the saved route cannot start as it is selected now; "" when it can."""
+        if not self._startup_restore_ready or self.config.load_warning or self.config.save_blocked_reason:
+            return "saved settings could not be restored"
+        saved_input, saved_output = self._login_startup_route
+        if records_own_microphone(saved_input) or self.no_microphone():
+            return "no microphone is available"
+        for combo, identity, name in (
+            (self.input_choice, saved_input, "microphone"), (self.output_choice, saved_output, "output device"),
+        ):
+            if identity is None:
+                return f"no {name} has been saved yet"
+            index = find_identity_index(self._combo_identities(combo), identity)
+            if index < 0 or index != combo.currentIndex():
+                return f"the saved {name} ({identity.name}) is not available"
+        return ""
 
     def _mute_hotkey_lost(self, error: str) -> None:
         """The desktop refused or dropped a shortcut that registered."""
@@ -1699,20 +1868,26 @@ class MainWindow(QQuickView):
             self.status_message.showMessage(f"Global mute shortcut unavailable: {reason}", 8000)
 
     def _describe_mute_hotkey(self, unavailable: str) -> None:
+        # Without the portal the desktop runs --toggle-mute, which cannot tell a press from a release.
+        self.mute_hotkey_field.set_note(
+            HOLD_NEEDS_PORTAL if unavailable and self.config.mute_hotkey_mode == "hold" else ""
+        )
         action = self._mute_hotkey_action
         if action is None:
             return
+        key = self._mute_hotkey_key
         action.setText(
-            f"Global mute shortcut ({DEFAULT_MUTE_HOTKEY}): unavailable"
+            f"Global mute shortcut ({key}): unavailable"
             if unavailable
-            else f"Enable global mute shortcut ({DEFAULT_MUTE_HOTKEY})"
+            else f"Enable global mute shortcut ({key})"
         )
         action.setToolTip(
-            unavailable or "Toggle Output Mute from any application while AudioForge is running."
+            unavailable or "Mute the output from any application while AudioForge is running."
         )
 
     def _disable_mute_hotkey(self, error: str | None) -> None:
         self.config.mute_hotkey = ""
+        self.mute_hotkey_field.set_error(f"Not registered: {error}")
         self._describe_mute_hotkey("")
         if self._mute_hotkey_action is not None:
             self._mute_hotkey_action.blockSignals(True)

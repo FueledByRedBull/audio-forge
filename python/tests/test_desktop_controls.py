@@ -187,13 +187,14 @@ def test_failed_hotkey_registration_is_not_shown_or_saved_as_enabled(monkeypatch
     hotkey = SimpleNamespace(register=lambda: (False, "Shortcut already in use"))
     monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", lambda *_: hotkey)
     owner: Any = SimpleNamespace(
-        config=SimpleNamespace(mute_hotkey="Ctrl+Alt+M"),
+        config=SimpleNamespace(mute_hotkey="Ctrl+Alt+M", mute_hotkey_mode="toggle"),
         _unregister_mute_hotkey=lambda: None,
-        _toggle_mute_from_hotkey=lambda: None,
+        _mute_hotkey_pressed=lambda: None, _mute_hotkey_released=lambda: None,
         _mute_hotkey_lost=lambda _error: None, _mute_hotkey_availability=lambda _reason: None,
         _describe_mute_hotkey=lambda _reason: None,
-        _mute_hotkey_action=Mock(), status_message=Mock(),
+        _mute_hotkey_action=Mock(), status_message=Mock(), mute_hotkey_field=Mock(),
     )
+    owner._try_mute_hotkey = lambda shortcut: MainWindow._try_mute_hotkey(owner, shortcut)
     owner._disable_mute_hotkey = lambda error: MainWindow._disable_mute_hotkey(owner, error)
     assert not MainWindow._register_mute_hotkey(owner, "Ctrl+Alt+M")
     assert owner.config.mute_hotkey == ""
@@ -205,7 +206,7 @@ class _DesktopHotkey:
 
     made: list[_DesktopHotkey] = []
 
-    def __init__(self, shortcut, callback, on_failure, on_availability):
+    def __init__(self, shortcut, callback, on_failure, on_availability, on_release=None):
         self.on_failure, self.on_availability = on_failure, on_availability
         self.made.append(self)
 

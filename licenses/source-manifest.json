@@ -1134,16 +1134,16 @@
     },
     {
       "build_role": "resolved Rust dependency",
-      "filename": "pin-project-lite-0.2.16.crate",
-      "id": "cargo-pin-project-lite-0.2.16",
+      "filename": "pin-project-lite-0.2.19.crate",
+      "id": "cargo-pin-project-lite-0.2.19",
       "kind": "cargo-crate",
       "license": "Apache-2.0 OR MIT",
       "lock_file": "Cargo.lock",
       "name": "pin-project-lite",
-      "sha256": "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b",
-      "source_of_truth": "https://crates.io/crates/pin-project-lite/0.2.16",
-      "url": "https://crates.io/api/v1/crates/pin-project-lite/0.2.16/download",
-      "version": "0.2.16"
+      "sha256": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe",
+      "source_of_truth": "https://crates.io/crates/pin-project-lite/0.2.19",
+      "url": "https://crates.io/api/v1/crates/pin-project-lite/0.2.19/download",
+      "version": "0.2.19"
     },
     {
       "build_role": "resolved Rust dependency",
@@ -3515,15 +3515,15 @@
     },
     {
       "build_role": "resolved DeepFilter C API dependency",
-      "filename": "pin-project-lite-0.2.17.crate",
-      "id": "deepfilter-cargo-pin-project-lite-0.2.17",
+      "filename": "pin-project-lite-0.2.19.crate",
+      "id": "deepfilter-cargo-pin-project-lite-0.2.19",
       "kind": "cargo-crate",
       "lock_file": "build-support/deepfilter/Cargo.lock",
       "name": "pin-project-lite",
-      "sha256": "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd",
-      "source_of_truth": "https://crates.io/crates/pin-project-lite/0.2.17",
-      "url": "https://crates.io/api/v1/crates/pin-project-lite/0.2.17/download",
-      "version": "0.2.17"
+      "sha256": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe",
+      "source_of_truth": "https://crates.io/crates/pin-project-lite/0.2.19",
+      "url": "https://crates.io/api/v1/crates/pin-project-lite/0.2.19/download",
+      "version": "0.2.19"
     },
     {
       "build_role": "resolved DeepFilter C API dependency",
@@ -5363,7 +5363,7 @@
         },
         {
           "path": "build-support/deepfilter/Cargo.lock",
-          "sha256": "c22b7913cd4c8932010cc27cee3390832ef7388217d3c49572bcabdc619a36e4"
+          "sha256": "11b59c8cc282a7ba804ebb50dcb1aee27c3585ad684e664a88d4858b788f5a28"
         },
         {
           "path": "build-support/deepfilter/capi.rs",
@@ -5371,7 +5371,7 @@
         },
         {
           "path": "build-support/deepfilter/provenance.json",
-          "sha256": "27ecc2492b9607dd3db993613c0dc6753d7270c8aa0036e79d895ce936614ed2"
+          "sha256": "ad18ce55f887b6796e5be0ae1731196fe35c415f2044e45fe106f509b86e2010"
         }
       ],
       "id": "deepfilter-build",

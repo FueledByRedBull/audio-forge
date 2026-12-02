@@ -100,8 +100,11 @@ If both match, choose **More info > Run anyway**.
    microphone level and says how much to raise or lower it when a change helps.
    Press **Ctrl+S** to save a preset when it sounds right.
 
-Opening AudioForge normally leaves processing stopped. **Stop** keeps
-the window open. While audio runs, closing the window, **Ctrl+Q** and **Quit
+Opening AudioForge normally leaves processing stopped. Turn on **Start audio
+when AudioForge opens** under **Settings > Tray and background** to start your
+saved input and output devices as the window opens. It doesn't start audio
+while Guided Setup is unfinished, and a missing device leaves processing
+stopped with the reason in the status bar. **Stop** keeps the window open. While audio runs, closing the window, **Ctrl+Q** and **Quit
 AudioForge** in the tray ask **Stop Audio and Quit?** You can quit, keep running
 in the tray (offered only while the tray icon shows) or cancel. **Don't ask
 again** skips the question, and **Ask before quitting while audio is running** under
@@ -114,7 +117,9 @@ Login startup is opt-in and off by default. Packaged copies offer
 **Settings > Tray and background > Configure login shortcut for this copy**.
 When launched by that shortcut, AudioForge stays in the tray and waits up to 60
 seconds for your exact saved input and output devices before starting,
-preserving output mute. Missing devices leave processing stopped. Windows
+preserving output mute. Missing devices leave processing stopped. A login
+launch starts audio this way whether or not **Start audio when AudioForge
+opens** is on, and never starts it twice. Windows
 Settings or Task Manager can disable the shortcut; AudioForge reports it as
 configured without overriding that choice. Before moving a portable copy,
 remove its shortcut with the same switch and configure it again from the new
@@ -178,14 +183,15 @@ running session stops. Connect a microphone or pick one in the **Input** list,
 then press Start.
 
 **Global mute.** Turning the global shortcut on under **Settings > Tray and
-background** asks your desktop for Ctrl+Alt+M through its global shortcuts
-service. KDE Plasma, GNOME 48 and later, and Hyprland have one; the desktop
+background** asks your desktop for Ctrl+Alt+M, or the combination you
+recorded, through its global shortcuts service. KDE Plasma, GNOME 48 and later, and Hyprland have one; the desktop
 may ask you to confirm the key or pick another, and its own settings can
 change it later. Desktops without the service, COSMIC among them, don't let
 an app take over a key for itself: bind a shortcut in your desktop's keyboard
 settings to the command `audioforge --toggle-mute` instead. AudioForge shows
 the exact command for your copy in the status bar. The command mutes or
-unmutes the running AudioForge and never starts a second copy. The application
+unmutes the running AudioForge and never starts a second copy; it can't hold
+to mute, only toggle. The application
 menu entry has the same **Toggle Output Mute** action, and the running app
 answers `gapplication action io.github.FueledByRedBull.AudioForge toggle-mute`.
 
@@ -243,7 +249,10 @@ there.
   **Ctrl+K** opens the command palette and **Ctrl+Shift+A** the compact call
   window. **Ctrl+M** mutes while the window has focus;
   **Ctrl+Alt+M** mutes from anywhere once you enable it under **Settings >
-  Tray and background**.
+  Tray and background**. There you can record a different key combination
+  (which turns the shortcut on), reset it (which leaves it on or off), and choose **Toggle mute** (each press) or **Hold to mute** (muted
+  while the keys are held). If another app already holds the combination, the
+  setting says so and keeps the previous key.
 - **Unsaved changes:** quitting or switching presets offers Save, Discard, or
   Cancel.
 
@@ -347,6 +356,8 @@ Reliability and diagnostics:
 - Health indicators that give the number and the action, for example how many
   decibels to lower the microphone level, plus technical counters behind
   **Technical details**.
+- A Gate note, not a warning, when voice detection hears no speech in a loud
+  input and the gate holds it down; if you are talking, it says what to change.
 - Automatic recovery. Only the audio engine watches the streams and restarts
   them: after a device error, a stalled callback, or about 1.5 seconds of exact
   digital silence at the output while the input is above -35 dB. Restarts wait

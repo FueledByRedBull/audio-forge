@@ -45,6 +45,8 @@ FIRST_RUN_SETUP_STATES = frozenset(
 )
 FIRST_RUN_SETUP_STEPS = ("devices", "route", "latency", "voice")
 FIRST_RUN_STEP_STATES = frozenset({"pending", "completed", "skipped"})
+# "toggle": each press mutes or unmutes; "hold": muted while the key is held.
+MUTE_HOTKEY_MODES = ("toggle", "hold")
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +211,8 @@ class AppConfig:
     close_to_tray: bool = False
     confirm_quit_when_live: bool = True
     mute_hotkey: str = ""
+    mute_hotkey_mode: str = "toggle"
+    start_audio_on_open: bool = False
     calibration_results: list[CalibrationResult] = field(default_factory=list)
     first_run_setup_state: str = "not_started"
     first_run_setup_step: str = "devices"
@@ -269,6 +273,8 @@ class AppConfig:
             "close_to_tray": self.close_to_tray,
             "confirm_quit_when_live": self.confirm_quit_when_live,
             "mute_hotkey": self.mute_hotkey,
+            "mute_hotkey_mode": self.mute_hotkey_mode,
+            "start_audio_on_open": self.start_audio_on_open,
             "calibration_results": [result.to_dict() for result in self.calibration_results[-16:]],
             "first_run_setup_state": self.first_run_setup_state,
             "first_run_setup_step": self.first_run_setup_step,
@@ -427,6 +433,10 @@ class AppConfig:
             ),
             mute_hotkey=(data["mute_hotkey"] if isinstance(data.get("mute_hotkey"), str)
                          and len(data["mute_hotkey"]) <= 80 else ""),
+            mute_hotkey_mode=(
+                data["mute_hotkey_mode"] if data.get("mute_hotkey_mode") in MUTE_HOTKEY_MODES else "toggle"
+            ),
+            start_audio_on_open=_coerce_config_bool(data.get("start_audio_on_open", False), False),
             calibration_results=parse_calibration_results(data.get("calibration_results")),
             first_run_setup_state=(
                 str(data.get("first_run_setup_state"))

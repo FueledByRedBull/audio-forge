@@ -50,6 +50,7 @@ from .eq_quick_compare import EQComparisonItem
 from .device_selection import VIRTUAL_OUTPUT_MARKERS
 from .eq_quick_graph import EQGraphItem, EQGraphPreview
 from .health import HEALTH_PEAK_WINDOW_SECONDS, advice_for
+from .level_meter import GateLevelMeter
 from .overview_presentation import (
     NO_MIC_REASON,
     SOUND_SETTINGS_FAILED,
@@ -79,7 +80,13 @@ LEVEL_HISTORY = RIBBON_POINTS + 1
 # A shown window with no scene graph after this many checks has no renderer.
 RENDERER_CHECK_MS = 1000
 RENDERER_CHECKS = 3
+GATE_LEVEL_NAME = "Gate level"
+GATE_LEVEL_TIP = (
+    "The level the gate hears, with its threshold as a line. Drag along the bar to set the "
+    "threshold while it is set by hand."
+)
 _LOG = logging.getLogger(__name__)
+
 
 class LevelTrace(QQuickPaintedItem):
     """Input (muted) and output (accent) level over the last few seconds."""
@@ -439,6 +446,7 @@ class QuickBridge(QObject):
         self._trace_timer = QTimer(self)
         self._trace_timer.setInterval(TRACE_INTERVAL_MS)
         self._trace_timer.timeout.connect(self._sample_levels)
+        self._trace_timer.timeout.connect(self._sample_gate)
         # The age beside Undo counts whole seconds; like the meters, it runs only while the window shows.
         self._age_timer = QTimer(self)
         self._age_timer.setInterval(AGE_INTERVAL_MS)
@@ -516,6 +524,28 @@ class QuickBridge(QObject):
             return
         self.levelsChanged.emit()
 
+    @Slot()
+    def _render_gate_line(self) -> None:
+        gate_state = self._window.gate_state
+        self._gate_meter.set_threshold(gate_state.level_threshold_db())
+        self._gate_meter.set_enabled(bool(gate_state.get_settings()["enabled"]))
+
+    @Slot()
+    def _sample_gate(self) -> None:
+        """Read the gate's detector level and gain while its inspector shows; nothing while the input has no level."""
+        inspector = self._model["inspector"]
+        if not (inspector.shown and inspector.stageKey == "gate"):
+            return
+        level = gain = None
+        if self._window.input_meter.measurement_available:
+            processor = self._window.processor
+            try:
+                level = float(processor.get_gate_detector_db())
+                gain = float(processor.get_gate_gain_db())
+            except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
+                level = gain = None
+        self._gate_meter.set_reading(level, gain)
+
     @Slot(int)
     def stepBand(self, direction: int) -> None:
         self._window.eq_state.step_band(direction)
@@ -579,6 +609,12 @@ class QuickBridge(QObject):
         meters = w.processing_meters
         eq = w.eq_presentation
 
+        gate_meter = self._gate_meter = GateLevelMeter(GATE_LEVEL_NAME, GATE_LEVEL_TIP, parent=self)
+        # Bound slots of this bridge, so they let go of the gate state when the scene drops it.
+        w.gate_state.changed.connect(self._render_gate_line)
+        w.gate_state.telemetryChanged.connect(self._render_gate_line)
+        self._render_gate_line()
+
         strength = NoiseControl(w.noise_suppression_state, "strength", self)
         stages = [
             {
@@ -612,6 +648,10 @@ class QuickBridge(QObject):
                     state_field("gate", "threshold_db", slider=True),
                     state_row("gate", "toggle", "auto_threshold_enabled"),
                     gate_text("threshold_status"),
+                    {
+                        "kind": "gateMeter", "label": "Level", "proxy": gate_meter, "lead": True,
+                        "threshold": control("gate", "threshold_db"),
+                    },
                 ],
                 "advanced": [
                     state_field("gate", "attack_ms"),
@@ -660,7 +700,9 @@ class QuickBridge(QObject):
                 "rows": [
                     state_field("compressor", "threshold_db", slider=True),
                     state_field("compressor", "ratio", slider=True),
-                    row("meter", meters.compressor_gr, "Reduction"),
+                    # Shown first and taller than the other meters, so the effect of the
+                    # threshold and ratio is in view while they move.
+                    {**row("meter", meters.compressor_gr, "Reduction"), "lead": True, "height": 26},
                 ],
                 "advanced": [
                     state_field("compressor", "attack_ms"),

@@ -97,7 +97,8 @@ class GlobalShortcutsSession:
 
     A worker thread owns the bus connection, so a missing or slow portal never
     stalls the caller. The worker binds again when a portal that left returns.
-    ``on_activated``, ``on_failed`` and ``on_availability`` run on that thread:
+    ``on_activated``, ``on_deactivated`` (the key came up), ``on_failed`` and
+    ``on_availability`` run on that thread:
     ``on_failed`` once, when the desktop refuses or cancels the bind;
     ``on_availability`` with the reason whenever the shortcut cannot be held
     (no bus, no portal, a dropped session), and with "" once it is bound.
@@ -111,6 +112,7 @@ class GlobalShortcutsSession:
         on_activated: Callable[[], None],
         on_failed: Callable[[str], None],
         on_availability: Callable[[str], None],
+        on_deactivated: Callable[[], None] | None = None,
     ) -> None:
         self.app_id = app_id
         self.trigger = trigger
@@ -118,6 +120,7 @@ class GlobalShortcutsSession:
         self.on_activated = on_activated
         self.on_failed = on_failed
         self.on_availability = on_availability
+        self.on_deactivated = on_deactivated
         self._connection: DBusConnection | None = None
         self._closed = threading.Event()
         self._thread: threading.Thread | None = None
@@ -169,10 +172,11 @@ class GlobalShortcutsSession:
                 self._unavailable(error)
 
     def _serve(self, connection: DBusConnection) -> None:
-        # One queue takes all three signals; no message matches two of the rules.
+        # One queue takes all four signals; no message matches two of the rules.
         events: deque = deque(maxlen=64)
         rules = (
             MatchRule(type="signal", interface=GLOBAL_SHORTCUTS.interface, member="Activated", path=PORTAL_PATH),
+            MatchRule(type="signal", interface=GLOBAL_SHORTCUTS.interface, member="Deactivated", path=PORTAL_PATH),
             MatchRule(type="signal", interface=SESSION_INTERFACE, member="Closed"),
             MatchRule(type="signal", interface=BUS_INTERFACE, member="NameOwnerChanged"),
         )
@@ -211,6 +215,9 @@ class GlobalShortcutsSession:
             if member == "Activated":
                 if signal.body[0] == session and signal.body[1] == SHORTCUT_ID:
                     self.on_activated()
+            elif member == "Deactivated":
+                if signal.body[0] == session and signal.body[1] == SHORTCUT_ID and self.on_deactivated is not None:
+                    self.on_deactivated()
             elif member == "Closed":
                 if fields.get(HeaderFields.path) == session:
                     raise PortalUnavailable("the desktop closed the shortcut session")

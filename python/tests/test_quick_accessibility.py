@@ -1107,6 +1107,51 @@ def _scrolling_page(item):
     return item
 
 
+def test_the_settings_page_and_its_shortcut_row_fill_the_pane(quick_window, qapp) -> None:
+    # Importing a Controls module there once turned ``Page`` into the Controls one, which
+    # laid the whole page out at zero width.
+    window = quick_window
+    _show(window, qapp, SETTINGS)
+    [page] = [item for item in _of_kind(window, "SettingsPage") if item.isVisible()]
+    [row] = [item for item in _of_kind(window, "HotkeyRow") if item.isVisible()]
+    assert page.width() > 300
+    assert row.width() > page.width() / 2
+
+
+class _HeldKey:
+    """A global shortcut that registers at once, so the test can see when it is held."""
+
+    def __init__(self, shortcut, *_callbacks) -> None:
+        self.shortcut, self.live = shortcut, False
+
+    def register(self):
+        self.live = True
+        return True, None
+
+    def unregister(self) -> None:
+        self.live = False
+
+
+@pytest.mark.parametrize("focused", [True, False])
+def test_recording_a_shortcut_ends_when_the_settings_page_hides(quick_window, qapp, monkeypatch, focused) -> None:
+    # Recording lets go of the global key; leaving the page must take it back.
+    window = quick_window
+    monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", _HeldKey)
+    window._mute_hotkey_action.setChecked(True)
+    _show(window, qapp, SETTINGS)
+    [row] = [item for item in _of_kind(window, "HotkeyRow") if item.isVisible()]
+    field = window.mute_hotkey_field
+    if focused:
+        _focus(window, row, qapp)
+    field.begin()
+    assert field.capturing and window._mute_hotkey is None
+
+    _show(window, qapp, HEALTH)
+
+    assert not field.capturing
+    assert window._mute_hotkey is not None and window._mute_hotkey.live
+
+
 def test_a_health_row_is_one_tab_stop_that_reads_whole_and_shows_its_help_on_focus(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, HEALTH)
@@ -2292,16 +2337,27 @@ def test_the_inspector_slides_on_the_panel_tokens(full_motion_window, qapp) -> N
     assert early and min(early) > 0.6
 
 
+def _wait_within(condition, limit_ms: int) -> None:
+    """Process events until ``condition`` holds, failing after ``limit_ms``."""
+    timer = QElapsedTimer()
+    timer.start()
+    while not condition():
+        assert timer.elapsed() < limit_ms
+        QTest.qWait(5)
+
+
 def test_under_reduced_motion_the_inspector_fades_without_sliding(reduced_motion_window, qapp) -> None:
     window = reduced_motion_window
     _show(window, qapp)
     panel = window.rootObject().findChild(QObject, "inspector")
+    theme = window.quick_bridge.model["theme"]
     window.quick_bridge.model["inspector"].show("gate")
-    QTest.qWait(30)
+    # A fixed short wait can land before a slow machine renders the first frame of the fade.
+    _wait_within(lambda: panel.property("opacity") > 0, theme["motionPanelOpen"])
     assert panel.property("progress") == 1
     assert 0 < panel.property("opacity") < 1
     window.quick_bridge.model["inspector"].close()
-    QTest.qWait(30)
+    _wait_within(lambda: panel.property("opacity") < 1, theme["motionPanelClose"])
     # It fades where it stands, then goes.
     assert panel.property("progress") == 1
     assert 0 < panel.property("opacity") < 1

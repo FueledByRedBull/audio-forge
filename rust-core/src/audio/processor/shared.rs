@@ -37,6 +37,8 @@ pub(super) struct GateShared {
     pub(super) dirty: AtomicBool,
     /// Last known gate gain (0.0-1.0) for metering.
     pub(super) gain_meter: AtomicU32,
+    /// Last known gate detector level (dBFS) for metering.
+    pub(super) detector_db: AtomicU32,
     /// Latest gate noise-floor estimate in dB.
     #[cfg_attr(not(feature = "vad"), allow(dead_code))]
     pub(super) noise_floor_db: AtomicU32,
@@ -548,6 +550,7 @@ impl Shared {
                 rt_control: AtomicGateControlState::new(),
                 dirty: AtomicBool::new(false),
                 gain_meter: AtomicU32::new(1.0_f32.to_bits()),
+                detector_db: AtomicU32::new((-120.0_f32).to_bits()),
                 noise_floor_db: AtomicU32::new((-60.0_f32).to_bits()),
                 fused_score: AtomicU32::new(0.0_f32.to_bits()),
                 auto_relax_active: AtomicBool::new(false),
@@ -786,6 +789,9 @@ impl Shared {
             .detector_confidence
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.gate.auto_relax_active.store(false, Ordering::Relaxed);
+        self.gate
+            .detector_db
+            .store((-120.0_f32).to_bits(), Ordering::Relaxed);
         self.compressor
             .current_release_ms
             .store(COMPRESSOR_DEFAULT_RELEASE_TENTH_MS, Ordering::Relaxed);

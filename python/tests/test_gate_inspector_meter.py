@@ -249,6 +249,26 @@ def test_the_level_threshold_uses_the_tracked_floor_in_automatic_mode(quick_wind
     assert gate.level_threshold_db() == -40.0
 
 
+def test_the_drawn_line_follows_the_tracked_floor_only_while_the_gate_inspector_shows(quick_window, monkeypatch):
+    bridge = quick_window.quick_bridge
+    meter = _lead(quick_window, "gate")["proxy"]
+    gate = quick_window.gate_state
+    monkeypatch.setattr(gate, "_read_vad_available", lambda: True)
+    gate.set_settings({"threshold_db": -40.0, "gate_margin_db": 6.0, "auto_threshold_enabled": True})
+    gate.set_value("gate_mode", GATE_MODE_VAD_ASSISTED)
+    gate.flush()
+    gate.noise_floor_db = -60.0
+    gate.telemetryChanged.emit()
+    bridge._sample_gate()
+    assert meter.threshold_db == -40.0  # closed: the floor's ticks don't redraw it
+    bridge.model["inspector"].show("gate")
+    bridge._sample_gate()
+    assert meter.threshold_db == -54.0
+    gate.noise_floor_db = -50.0
+    bridge._sample_gate()
+    assert meter.threshold_db == -44.0
+
+
 def test_speech_only_mode_hides_the_threshold_line_and_says_voice_detection_decides(quick_window, monkeypatch):
     bridge = quick_window.quick_bridge
     meter = _lead(quick_window, "gate")["proxy"]

@@ -8,7 +8,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEventLoop, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEventLoop, QSize, Qt, QUrl
 from PySide6.QtGui import QAccessible, QCloseEvent, QGuiApplication, QHideEvent, QKeyEvent, QWindow
 from PySide6.QtQml import QQmlEngine, QQmlProperty
 from PySide6.QtQuick import QQuickView
@@ -176,10 +176,6 @@ class SceneDialog(QQuickView):
     scene (``load_scene``) and releases the window (``deleteLater``) when it is done with it.
     """
 
-    finished = Signal(int)
-    accepted = Signal()
-    rejected = Signal()
-
     def __init__(self, owner: Any = None, title: str = "") -> None:
         super().__init__()
         # What the dialog opened over: the main window, another dialog, or what a test stands in.
@@ -247,11 +243,6 @@ class SceneDialog(QQuickView):
         self._dialog_result = DialogCode(code)
         self.hide()
         self._stop_waiting()
-        self.finished.emit(int(code))
-        if code == DialogCode.Accepted:
-            self.accepted.emit()
-        else:
-            self.rejected.emit()
 
     def accept(self) -> None:
         self.done(DialogCode.Accepted)

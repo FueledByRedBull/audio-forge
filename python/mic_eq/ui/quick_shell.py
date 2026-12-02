@@ -536,6 +536,8 @@ class QuickBridge(QObject):
         inspector = self._model["inspector"]
         if not (inspector.shown and inspector.stageKey == "gate"):
             return
+        # A tracked threshold follows the noise floor; refreshed here, only while it is on screen.
+        self._render_gate_line()
         level = gain = None
         if self._window.input_meter.measurement_available:
             processor = self._window.processor
@@ -612,7 +614,6 @@ class QuickBridge(QObject):
         gate_meter = self._gate_meter = GateLevelMeter(GATE_LEVEL_NAME, GATE_LEVEL_TIP, parent=self)
         # Bound slots of this bridge, so they let go of the gate state when the scene drops it.
         w.gate_state.changed.connect(self._render_gate_line)
-        w.gate_state.telemetryChanged.connect(self._render_gate_line)
         self._render_gate_line()
 
         strength = NoiseControl(w.noise_suppression_state, "strength", self)

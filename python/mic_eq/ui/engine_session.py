@@ -32,7 +32,7 @@ from .engine_tasks import attempt
 logger = logging.getLogger(__name__)
 
 Route = tuple[DeviceIdentity | None, DeviceIdentity | None]
-StartSource = Literal["button", "menu"]
+StartSource = Literal["button", "menu", "open"]  # "open": the start-on-open option, no prompts
 StopSource = Literal["button", "menu", "window", "own_microphone", "restart", "input_switch"]
 QuitChoice = Literal["quit", "tray", "cancel"]
 
@@ -338,17 +338,19 @@ class EngineSession(QObject):
             # Queued behind that call, the start would meet the streams a retry reopened.
             self._after_recovery = self._after_recovery or "start"
             return
-        self._start_on_worker()
+        self._start_on_worker(interactive=source != "open")
 
-    def _start_on_worker(self, switched_input: DeviceIdentity | None = None) -> None:
+    def _start_on_worker(
+        self, switched_input: DeviceIdentity | None = None, *, interactive: bool = True
+    ) -> None:
         if self._busy:
             return
-        route = self._route_to_start(True)
+        route = self._route_to_start(interactive)
         if not isinstance(route, bool):
             self._run(
                 "start",
                 partial(start_processor_for_route, self.processor, *route),
-                partial(self._finish_start, interactive=True, switched_input=switched_input),
+                partial(self._finish_start, interactive=interactive, switched_input=switched_input),
             )
 
     def start_now(self, *, interactive: bool = True) -> bool:

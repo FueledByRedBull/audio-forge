@@ -473,6 +473,8 @@ def open_window(qapp, monkeypatch):
 def test_a_normal_launch_starts_the_saved_route_once(open_window, qapp):
     build, _config, _devices = open_window
     window = build()
+    # On the worker: the blocking start would hold the window unpainted while the devices open.
+    window.engine_session.start_now = Mock(side_effect=AssertionError("started on the GUI thread"))
     qapp.processEvents()
     window.processor.start.assert_called_once()
     started = window.processor.start.call_args.kwargs

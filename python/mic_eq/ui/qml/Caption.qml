@@ -9,13 +9,5 @@ MutedText {
     readonly property bool ringed: focusable && activeFocus
     activeFocusOnTab: focusable
     Hint { text: caption.tip; focused: caption.ringed }
-    Rectangle {
-        anchors.fill: parent
-        anchors.margins: -3
-        radius: 4
-        color: "transparent"
-        border.width: 2
-        border.color: Look.t.focus_ring
-        visible: caption.ringed
-    }
+    FocusRing { visible: caption.ringed }
 }

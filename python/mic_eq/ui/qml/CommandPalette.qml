@@ -2,12 +2,15 @@
 // filters the rows, Up and Down select one, Enter runs it and Esc closes without changing
 // anything. Left and Right step the draft of a numeric setting, which only Enter applies.
 // `commands` is the model (command_palette.CommandPalette); `backdrop` is the pane the glass
-// blurs, a sibling laid out in this item's own coordinates.
+// blurs and centres the palette on. The popup lives in the window overlay, so its place is
+// mapped from the pane's.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 
-Popup {
+// A Dialog rather than a plain Popup for its title, which names the dialog a screen reader
+// enters; it shows no title bar or buttons.
+Dialog {
     id: overlay
     required property var commands
     property Item backdrop: null
@@ -23,22 +26,29 @@ Popup {
     property real progress: 0
     readonly property real drop: 12
     readonly property Item area: overlay.backdrop
-    readonly property point areaPos: area && overlay.parent
-        ? area.mapToItem(overlay.parent, 0, 0)
-        : Qt.point(area ? area.x : 0, area ? area.y : 0)
+    readonly property point areaPos: {
+        if (!area || !overlay.parent)
+            return Qt.point(0, 0)
+        // mapToItem alone makes no binding; reading x and y re-maps the pane when it moves.
+        void area.x
+        void area.y
+        return area.mapToItem(overlay.parent, 0, 0)
+    }
 
     parent: Overlay.overlay
+    title: "Command palette"
+    header: null
+    footer: null
     modal: true
     dim: false
     padding: 0
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-    Overlay.modal: Item {}
 
-    width: Math.min(560, (area ? area.width : (parent ? parent.width : 600)) - 32)
+    width: Math.min(560, (area ? area.width : (parent ? parent.width : 0)) - 32)
     height: content.implicitHeight + 24
     x: area ? areaPos.x + (area.width - width) / 2 : (parent ? (parent.width - width) / 2 : 0)
-    y: (area ? areaPos.y : 0) + 24
+    y: areaPos.y + 24
 
     // Under reduced motion the panel does not drop in; it only fades.
     Behavior on progress {
@@ -125,8 +135,7 @@ Popup {
             ? Qt.rect(overlay.x - overlay.areaPos.x, overlay.y + slide.y - overlay.areaPos.y, width, height)
             : Qt.rect(0, 0, 0, 0)
         transform: Translate { id: slide; y: (overlay.progress - 1) * overlay.drop }
-        Accessible.role: Accessible.Dialog
-        Accessible.name: "Command palette"
+        Accessible.ignored: true
     }
 
     contentItem: Item {
@@ -181,7 +190,7 @@ Popup {
                 id: list
                 objectName: "paletteList"
                 width: parent.width
-                height: Math.min(contentHeight, Math.max(120, (overlay.parent ? overlay.parent.height : 600) * 0.55))
+                height: Math.min(contentHeight, Math.max(120, (overlay.parent ? overlay.parent.height : 0) * 0.55))
                 visible: count > 0
                 clip: true
                 interactive: contentHeight > height

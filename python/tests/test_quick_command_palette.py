@@ -501,6 +501,29 @@ def test_the_panel_stays_inside_the_pane_when_the_window_resizes(quick_window, q
         assert _scene_rect(pane).contains(_scene_rect(glass)), (width, height)
 
 
+def test_the_panel_centres_on_the_pane_and_its_blur_follows_after_resizes(quick_window, qapp) -> None:
+    window = quick_window
+    _show(window, qapp)
+    palette = _palette(window)
+    pane = _scene(window, "commandPalette").property("backdrop")
+    glass = _scene(window, "paletteGlass")
+    settle = window.quick_bridge.model["theme"]["motionPanelOpen"] + 100
+    for width, height in ((1400, 900), (window.minimumWidth(), window.minimumHeight()), (1900, 1000)):
+        window.resize(width, height)
+        qapp.processEvents()
+        palette.show_palette()
+        QTest.qWait(settle)
+        pane_rect, glass_rect = _scene_rect(pane), _scene_rect(glass)
+        assert abs(glass_rect.center().x() - pane_rect.center().x()) < 1, (width, height)
+        assert abs(glass_rect.top() - (pane_rect.top() + 24)) < 1, (width, height)
+        # The blur samples the pane under the panel, not the place the panel had before.
+        blur = glass.property("backdropRect")
+        assert abs(blur.x() - (glass_rect.left() - pane_rect.left())) < 1, (width, height)
+        assert abs(blur.y() - (glass_rect.top() - pane_rect.top())) < 1, (width, height)
+        palette.close()
+        QTest.qWait(settle)
+
+
 def test_the_search_field_and_rows_are_named_for_assistive_technology(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp)
@@ -516,7 +539,7 @@ def test_the_search_field_and_rows_are_named_for_assistive_technology(quick_wind
     with _AccessibleScene() as scene:
         assert scene.name(_scene(window, "paletteSearch")) == "Search commands"
         assert scene.name(_scene(window, "paletteList")) == "Commands"
-        assert scene.name(_scene(window, "paletteGlass")) == "Command palette"
+        assert scene.name(_scene(window, "commandPalette").property("contentItem").parentItem()) == "Command palette"
         for item, row in zip(delegates, palette.rows, strict=True):
             expected = f"{row['title']}: {row['value']}" if row["value"] else row["title"]
             assert scene.name(item) == expected
@@ -576,9 +599,21 @@ def test_command_palette_popup_is_modal_and_dismisses_on_outside_click(quick_win
     popup_item = overlay.property("contentItem").parentItem()
     with _AccessibleScene():
         popup_iface = QAccessible.queryAccessibleInterface(popup_item)
-        glass_iface = QAccessible.queryAccessibleInterface(_scene(window, "paletteGlass"))
-        assert glass_iface is not None and glass_iface.role() == QAccessible.Role.Dialog
-        assert popup_iface is not None and bool(popup_iface.state().modal)
+        assert popup_iface is not None and popup_iface.role() == QAccessible.Role.Dialog
+        assert popup_iface.text(QAccessible.Text.Name) == "Command palette"
+        assert bool(popup_iface.state().modal)
+        # The search field is inside that dialog, so a screen reader names the dialog on entry.
+        dialogs = []
+        iface = QAccessible.queryAccessibleInterface(_scene(window, "paletteSearch")).parent()
+        while iface is not None and iface.role() != QAccessible.Role.Application:
+            if iface.role() == QAccessible.Role.Dialog:
+                dialogs.append(iface.text(QAccessible.Text.Name))
+            iface = iface.parent()
+        assert dialogs == ["Command palette"]
+        # The glass is drawing only, not a second dialog beside the content.
+        glass = _scene(window, "paletteGlass")
+        children = [popup_iface.child(i) for i in range(popup_iface.childCount())]
+        assert children and all(child.object() is not glass for child in children)
     # Pressing on an enabled control outside the panel closes the modal popup without clicking through.
     mute_proxy = window.quick_bridge.model["top"]["mute"]
     mute_item = next(

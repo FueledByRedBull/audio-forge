@@ -551,6 +551,7 @@ GATE_SEQUENCES: dict[str, tuple[str, dict[str, tuple[tuple[str, ...], ...]]]] = 
                 (
                     "python/tools/fetch_release_assets.py",
                     "!--only-cpu-runtime",
+                    "!--only-silero-model",
                     "python/tools/verify_release_assets.py",
                     "GH_TOKEN: ${{ github.token }}",
                 ),
@@ -629,6 +630,7 @@ CI_RUST_DEEPFILTER_STEPS = (
     (
         "python/tools/fetch_release_assets.py",
         "!--only-cpu-runtime",
+        "!--only-silero-model",
         "python/tools/verify_release_assets.py",
         "GH_TOKEN: ${{ github.token }}",
     ),
@@ -646,6 +648,7 @@ CI_LINUX_RUST_DEEPFILTER_STEPS = (
     (
         "python/tools/fetch_release_assets.py",
         "!--only-cpu-runtime",
+        "!--only-silero-model",
         "python/tools/verify_release_assets.py",
         "GH_TOKEN: ${{ github.token }}",
     ),
@@ -956,7 +959,7 @@ def _check_required_gates(
     # The release workflow's test jobs verify the runtime assets they download
     # instead (see _check_release_jobs).
     if name != "release-package.yml" and "cargo test --locked -p mic_eq_core" in source:
-        model_step = source.find("silero_vad.onnx")
+        model_step = source.find("fetch_release_assets.py --only-silero-model")
         rust_tests = source.find("cargo test --locked -p mic_eq_core")
         if model_step < 0 or model_step > rust_tests:
             errors.append(

@@ -41,6 +41,20 @@ SEGMENT_INSET_X = 2.0
 SEGMENT_INSET_Y = 1.0
 
 
+def paint_trough(painter: QPainter, rect: QRectF, fill: str, radius: float = 0.0) -> None:
+    """Fill a meter's trough and draw the 1 px ring that keeps it visible in contrast themes."""
+    ring = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+    painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
+    if radius:
+        corner = max(0.0, radius - 0.5)
+        painter.setBrush(qcolor(fill))
+        painter.drawRoundedRect(ring, corner, corner)
+    else:
+        painter.fillRect(rect, qcolor(fill))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(ring)
+
+
 def level_ramp(x1: float, y1: float, x2: float, y2: float) -> QLinearGradient:
     """The level colors from quiet at (x1, y1) to full scale at (x2, y2): blue-grey, yellow, then red."""
     gradient = QLinearGradient(x1, y1, x2, y2)
@@ -416,10 +430,7 @@ class LevelMeter(MeterModel):
         meter_height = height - label_height - 8
 
         # Draw background for meter and a 1 px ring so the trough reads in contrast themes.
-        painter.fillRect(2, 4, meter_width - 2, meter_height, qcolor(PALETTE.data_surface))
-        painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(QRectF(2.5, 4.5, meter_width - 3.0, meter_height - 1.0))
+        paint_trough(painter, QRectF(2, 4, meter_width - 2, meter_height), PALETTE.data_surface)
 
         # Calculate bar positions
         rms_y = self._db_to_y(self.rms_db, meter_height) + 4
@@ -501,13 +512,7 @@ class LevelMeter(MeterModel):
         """Paint the level as a horizontal bar with its peak hold line and the clip strip at the loud end."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         radius = height / 2
-        painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
-        painter.setBrush(qcolor(PALETTE.data_surface))
-        painter.drawRoundedRect(
-            QRectF(0.5, 0.5, width - 1.0, height - 1.0),
-            max(0.0, radius - 0.5),
-            max(0.0, radius - 0.5),
-        )
+        paint_trough(painter, QRectF(0, 0, width, height), PALETTE.data_surface, radius)
         painter.setPen(Qt.PenStyle.NoPen)
 
         def x_of(db: float) -> float:
@@ -530,9 +535,7 @@ class LevelMeter(MeterModel):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         radius = height / 2
         # The dark track with its ring, so the unlit steps read against the pane behind.
-        painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
-        painter.setBrush(qcolor(PALETTE.meter_track))
-        painter.drawRoundedRect(QRectF(0.5, 0.5, width - 1.0, height - 1.0), radius - 0.5, radius - 0.5)
+        paint_trough(painter, QRectF(0, 0, width, height), PALETTE.meter_track, radius)
         painter.setPen(Qt.PenStyle.NoPen)
 
         def x_of(db: float) -> float:
@@ -595,10 +598,7 @@ class GainReductionMeter(MeterModel):
         height = int(round(height))
 
         # Draw background and ring so the trough reads on a matching contrast-theme window.
-        painter.fillRect(0, 0, width, height, qcolor(PALETTE.data_surface))
-        painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(QRectF(0.5, 0.5, width - 1.0, height - 1.0))
+        paint_trough(painter, QRectF(0, 0, width, height), PALETTE.data_surface)
 
         # Draw reduction bar (from right to left)
         if self.gain_reduction_db > 0:
@@ -685,10 +685,7 @@ class GateLevelMeter(MeterModel):
     def paint_meter(self, painter: QPainter, width: float, height: float) -> None:
         """Paint the detector level as a bar from the left, with the threshold as an upright line."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(QRectF(0, 0, width, height), qcolor(PALETTE.data_surface))
-        painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(QRectF(0.5, 0.5, width - 1.0, height - 1.0))
+        paint_trough(painter, QRectF(0, 0, width, height), PALETTE.data_surface)
 
         live = self._enabled and self.measurement_available
         if live and self.level_db > self.DB_MIN:
@@ -741,10 +738,7 @@ class ConfidenceMeter(MeterModel):
         rect = QRectF(0, 0, width, height)
 
         # Background (dark gray) and ring so the trough stays visible in contrast themes.
-        painter.fillRect(rect, qcolor(PALETTE.data_surface_raised))
-        painter.setPen(QPen(qcolor(PALETTE.meter_track_ring), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(QRectF(0.5, 0.5, width - 1.0, height - 1.0))
+        paint_trough(painter, rect, PALETTE.data_surface_raised)
 
         if not self.measurement_available:
             painter.setPen(QPen(qcolor(PALETTE.meter_scale)))

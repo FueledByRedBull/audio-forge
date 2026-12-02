@@ -239,6 +239,14 @@ def _level_reading(processor, name: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _set_checked_quietly(action: QAction, checked: bool) -> None:
+    """Check or clear ``action`` without running its toggled handler; the Settings row still follows."""
+    action.blockSignals(True)
+    action.setChecked(checked)
+    action.blockSignals(False)
+    action.changed.emit()  # the Settings row follows changed(), which the block suppressed
+
+
 def _exec_and_release(dialog: SceneDialog) -> int:
     """Run a modal dialog, then release its window, which would otherwise outlive the run."""
     try:
@@ -1375,12 +1383,8 @@ class MainWindow(QQuickView):
             if packaged
             else "absent"
         )
-        self._login_startup_action.blockSignals(True)
-        self._login_startup_action.setChecked(state == "configured")
         self._login_startup_action.setEnabled(packaged and state in {"absent", "configured"})
-        self._login_startup_action.blockSignals(False)
-        # The Settings row follows changed(), which the block suppressed.
-        self._login_startup_action.changed.emit()
+        _set_checked_quietly(self._login_startup_action, state == "configured")
         messages = {
             "absent": "No login shortcut configured",
             "configured": (
@@ -1515,21 +1519,13 @@ class MainWindow(QQuickView):
         if not tray_available():
             if self._close_to_tray_action is not None:
                 self._close_to_tray_action.setEnabled(False)
-                self._close_to_tray_action.blockSignals(True)
-                self._close_to_tray_action.setChecked(False)
-                self._close_to_tray_action.blockSignals(False)
-                # The Settings row follows changed(), which the block suppressed.
-                self._close_to_tray_action.changed.emit()
+                _set_checked_quietly(self._close_to_tray_action, False)
             self._watch_for_tray_host()
             return
 
         if self._close_to_tray_action is not None:
             self._close_to_tray_action.setEnabled(True)
-            self._close_to_tray_action.blockSignals(True)
-            self._close_to_tray_action.setChecked(bool(self.config.close_to_tray))
-            self._close_to_tray_action.blockSignals(False)
-            # The Settings row follows changed(), which the block suppressed.
-            self._close_to_tray_action.changed.emit()
+            _set_checked_quietly(self._close_to_tray_action, bool(self.config.close_to_tray))
 
         icon = self.icon()
         if icon.isNull() and isinstance(app, QGuiApplication):
@@ -1674,12 +1670,8 @@ class MainWindow(QQuickView):
             self.user_mute_checkbox_action.setChecked(bool(checked))
 
     def _on_close_to_tray_toggled(self, checked: bool) -> None:
-        setattr(self.config, "close_to_tray", bool(checked))
-        saved = self._save_config_safely()
-        message = "Close-to-tray enabled" if checked else "Close-to-tray disabled"
-        if not saved:
-            message += "; preference could not be saved"
-        self.status_message.showMessage(message, 5000 if not saved else 3000)
+        self.config.close_to_tray = bool(checked)
+        self._save_preference("Close-to-tray enabled" if checked else "Close-to-tray disabled")
 
     def _on_confirm_quit_toggled(self, checked: bool) -> None:
         self.config.confirm_quit_when_live = bool(checked)
@@ -1750,10 +1742,7 @@ class MainWindow(QQuickView):
         self._show_mute_hotkey_key(shortcut)
         action = self._mute_hotkey_action
         if action is not None and not action.isChecked():
-            action.blockSignals(True)
-            action.setChecked(True)
-            action.blockSignals(False)
-            action.changed.emit()  # the Settings switch follows changed(), which the block suppressed
+            _set_checked_quietly(action, True)
         self._save_preference(f"Global mute shortcut set to {shortcut}")
         return ""
 
@@ -1821,8 +1810,9 @@ class MainWindow(QQuickView):
         if reason:
             self.status_message.showMessage(f"Audio not started: {reason}")
             return
-        # start_route and a failed start put their own notice on the status line.
-        self.engine_session.start_now(interactive=False)
+        # On the worker, so the window paints while the devices open; start_route and a failed
+        # start put their own notice on the status line.
+        self.engine_session.request_start("open")
 
     # Login startup and start-on-open start the saved route through these, so they
     # refuse, wait for and prepare the same route.
@@ -1843,7 +1833,7 @@ class MainWindow(QQuickView):
         for combo, identity, name in (
             (self.input_choice, saved_input, "microphone"), (self.output_choice, saved_output, "output device"),
         ):
-            if find_identity_index(self._combo_identities(combo), identity) < 0:
+            if self._find_combo_index_by_identity(combo, identity) < 0:
                 saved = f" ({identity.name})" if identity is not None else ""
                 return f"the saved {name}{saved} is not available"
         if records_own_microphone(saved_input):
@@ -1856,7 +1846,7 @@ class MainWindow(QQuickView):
         saved_input, saved_output = self._login_startup_route
         for combo, identity in ((self.input_choice, saved_input), (self.output_choice, saved_output)):
             blocked = combo.blockSignals(True)
-            combo.setCurrentIndex(find_identity_index(self._combo_identities(combo), identity))
+            combo.setCurrentIndex(self._find_combo_index_by_identity(combo, identity))
             combo.blockSignals(blocked)
         self._apply_input_preferences_for_current_route()
         self._apply_latency_compensation_for_current_devices()
@@ -1904,11 +1894,7 @@ class MainWindow(QQuickView):
         self.mute_hotkey_field.set_error(f"Not registered: {error}")
         self._describe_mute_hotkey("")
         if self._mute_hotkey_action is not None:
-            self._mute_hotkey_action.blockSignals(True)
-            self._mute_hotkey_action.setChecked(False)
-            self._mute_hotkey_action.blockSignals(False)
-            # The Settings row follows changed(), which the block suppressed.
-            self._mute_hotkey_action.changed.emit()
+            _set_checked_quietly(self._mute_hotkey_action, False)
         self.status_message.showMessage(
             f"Global mute shortcut unavailable: {error}",
             8000,

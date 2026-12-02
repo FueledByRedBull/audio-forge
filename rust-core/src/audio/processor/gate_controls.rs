@@ -40,7 +40,7 @@ impl AudioProcessor {
     /// Gain the gate applies, in dB (0 when open or off; -120 floor).
     pub fn get_gate_gain_db(&self) -> f32 {
         let gain = f32::from_bits(self.shared.gate.gain_meter.load(Ordering::Relaxed));
-        (20.0 * gain.max(1e-6).log10()).clamp(-120.0, 0.0)
+        (crate::dsp::util::linear_to_db(f64::from(gain), 1e-6) as f32).clamp(-120.0, 0.0)
     }
 
     /// Level the gate's detector measures, in dBFS (-120 while no run publishes it).

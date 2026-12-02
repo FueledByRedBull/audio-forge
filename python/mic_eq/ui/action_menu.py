@@ -33,9 +33,6 @@ class ActionMenu(QObject):
     def title(self) -> str:
         return self._menu_action.text()
 
-    def setTitle(self, title: str) -> None:
-        self._menu_action.setText(title)
-
     def menuAction(self) -> QAction:
         return self._menu_action
 
@@ -48,9 +45,6 @@ class ActionMenu(QObject):
     def submenu(self, action: QAction) -> ActionMenu | None:
         """The menu ``action`` opens, when it is a submenu's entry."""
         return self._submenus.get(action)
-
-    def submenus(self) -> list[ActionMenu]:
-        return [self._submenus[action] for action in self._entries if action in self._submenus]
 
     def addAction(self, item: str | QAction) -> QAction:
         action = QAction(item, self) if isinstance(item, str) else item

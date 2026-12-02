@@ -48,7 +48,7 @@ NOISE_SELECTION_DROPPED_WARNING = (
 )
 _BACKEND_STOPPED_WARNING = (
     "Noise suppression stopped working, so your voice is passing through unprocessed. "
-    "Choose another model on the Noise Suppression card."
+    "Choose another model in the Noise Suppression panel."
 )
 # Warn above this input peak; the advice aims for peaks around the target.
 INPUT_PEAK_WARN_DB = -3.0
@@ -56,7 +56,7 @@ INPUT_PEAK_TARGET_DB = -6.0
 # With the limiter off, the advice leaves this much room below full scale.
 OUTPUT_PEAK_TARGET_DB = -1.0
 # Where the settings the advice names are in the window; they are all behind an Advanced section.
-_WHERE_MAKEUP = " Makeup gain is under Advanced on the Compressor card."
+_WHERE_MAKEUP = " Makeup gain is under Advanced in the Compressor panel."
 
 STREAM_EVENT_COUNTERS = frozenset({
     "input_callback_error_count", "output_callback_error_count",
@@ -341,20 +341,20 @@ _ADVICE: tuple[tuple[str, Callable[[list[float]], str]], ...] = (
     ("Output: PEAK ABOVE CEILING", _plain(
         "The output went above the limiter ceiling for a moment, which can distort on some players. "
         "Turn on careful output mode or lower the makeup gain. Careful output mode is under Advanced "
-        f"on the Limiter card.{_WHERE_MAKEUP}")),
+        f"in the Limiter panel.{_WHERE_MAKEUP}")),
     ("Output: LITTLE HEADROOM", _headroom_advice),
     ("Output: VERY LOUD", lambda n: (
         f"The average output level is {n[0]:.0f} dB, which is extremely loud for speech and can overload "
         f"whatever receives it. Lower the makeup gain.{_WHERE_MAKEUP}")),
     ("Gate: CHATTERING", lambda n: (
         f"The gate opened and closed rapidly {plural(n[0], 'time')}, which makes your voice stutter. "
-        "Raise the hold time or lower the threshold. Hold time is under Advanced on the Noise Gate card.")),
+        "Raise the hold time or lower the threshold. Hold time is under Advanced in the Noise Gate panel.")),
     ("Gate: EASED", lambda n: (
         f"The gate eased its threshold by itself to stop chattering ({plural(n[0], 'time')} so far). "
         "Consider lowering the threshold yourself so it does not need to.")),
     ("Backend:", _plain(
         "Noise suppression is not running as selected, so your voice may be passing through unprocessed. "
-        "Check the Backend setting on the Noise Suppression card.")),
+        "Check the Backend setting in the Noise Suppression panel.")),
     ("Device activity:", _device_activity_advice),
     ("Dropouts:", lambda n: (
         f"Audio dropped out {plural(n[0], 'time')} because the output could not keep up, which sounds like gaps "

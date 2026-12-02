@@ -10,9 +10,9 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QRect, QSize, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
-from PySide6.QtWidgets import QMessageBox, QSystemTrayIcon, QWidget
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap, QWindow
 
+from mic_eq.ui import dialogs
 from mic_eq.ui.desktop_integration import (
     MOD_ALT,
     MOD_CONTROL,
@@ -117,14 +117,16 @@ def test_tray_close_keeps_audio_running_until_explicit_quit() -> None:
         _tray_icon=SimpleNamespace(isVisible=lambda: True, hide=Mock(), showMessage=Mock()),
         _close_to_tray_action=SimpleNamespace(isChecked=lambda: True), hide=Mock(),
         status_message=Mock(), _unregister_mute_hotkey=Mock(), config=SimpleNamespace(),
-        normalGeometry=lambda: QRect(0, 0, 1280, 850), isMaximized=lambda: False,
+        _normal_geometry=QRect(0, 0, 1280, 850), windowState=lambda: Qt.WindowState.WindowNoState,
         _save_ui_state=lambda: True, processor=Mock(),
         configuration=SimpleNamespace(confirm_discard=lambda: True), _engine=Mock(),
     )
     owner.engine_session = fake_session(owner.processor)
+    owner.handle_close = lambda event: MainWindow.handle_close(owner, event)
     owner._hide_to_tray = lambda: MainWindow._hide_to_tray(owner)
     owner._shutdown = lambda: MainWindow._shutdown(owner)
     owner._save_on_shutdown = lambda: MainWindow._save_on_shutdown(owner)
+    owner._quit_after_close = Mock()
     event = Mock()
     MainWindow.closeEvent(owner, event)
     owner.hide.assert_called_once()
@@ -260,9 +262,9 @@ def test_a_desktop_that_refuses_the_shortcut_still_clears_the_saved_setting(
 
 
 def test_failed_model_switch_retains_previous_model_and_strength(qapp, monkeypatch):
-    host = QWidget()
+    host = QWindow()
     warning = Mock()
-    monkeypatch.setattr("mic_eq.ui.main_window.QMessageBox.warning", warning)
+    monkeypatch.setattr("mic_eq.ui.dialogs.warning", warning)
     processor = SimpleNamespace(
         list_noise_models=lambda: [(model, model) for model in (
             "rnnoise", "deepfilter-ll", "deepfilter",
@@ -295,8 +297,8 @@ def test_the_tray_icon_carries_the_muted_badge_only_while_output_is_muted(
     window: Any = isolated_main_window
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
-    window.setWindowIcon(QIcon(base))
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window.setIcon(QIcon(base))
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
     tray = window._tray_icon
 
@@ -321,10 +323,10 @@ def test_the_tray_icon_carries_the_muted_badge_only_while_output_is_muted(
 def _tray_menu(window: Any, monkeypatch):
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
-    window.setWindowIcon(QIcon(base))
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window.setIcon(QIcon(base))
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
-    return window._tray_menu
+    return window._tray_icon.menu
 
 
 def test_tray_menu_keeps_its_items_and_mute_check(isolated_main_window, monkeypatch):
@@ -371,7 +373,7 @@ def test_the_presets_folder_opens_through_the_desktop_services_or_says_it_cannot
     opened: list[QUrl] = []
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
     shown: list[str] = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: shown.append(text))
+    monkeypatch.setattr(dialogs, "warning", lambda _parent, _title, text: shown.append(text))
 
     window._open_presets_folder()
 
@@ -400,7 +402,7 @@ def test_a_panel_that_starts_after_the_app_still_gets_the_tray(
     monkeypatch.setattr(QDBusConnection, "sessionBus", lambda: bus)
     window._tray_host_watcher = None  # the window was built with no bus to watch
     available = False
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: available)
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: available)
     window._setup_desktop_integration(tray_only=True)
     assert window._tray_icon is None
 
@@ -421,11 +423,8 @@ def test_a_panel_that_starts_after_the_app_still_gets_the_tray(
 
 def test_the_about_box_names_the_version_in_its_title(isolated_main_window, monkeypatch):
     from mic_eq import __version__
-    from mic_eq.ui import main_window as main_window_module
 
     shown = []
-    monkeypatch.setattr(
-        main_window_module.QMessageBox, "about", lambda _parent, title, text: shown.append((title, text))
-    )
+    monkeypatch.setattr(dialogs, "about", lambda _parent, title, text: shown.append((title, text)))
     isolated_main_window._show_about()
     assert shown and shown[0][0] == f"About AudioForge v{__version__}"

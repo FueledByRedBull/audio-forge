@@ -26,14 +26,14 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QDesktopServices,
+    QGuiApplication,
     QKeySequence,
     QPainter,
     QPen,
     QPolygonF,
 )
 from PySide6.QtQml import qmlRegisterType, qmlRegisterUncreatableType
-from PySide6.QtQuick import QQuickPaintedItem, QSGRendererInterface
-from PySide6.QtQuickWidgets import QQuickWidget
+from PySide6.QtQuick import QQuickPaintedItem, QQuickWindow, QSGRendererInterface
 
 from .announcements import announce
 from .chain_presentation import ChainInputs, ChainLine, describe_chain
@@ -447,8 +447,18 @@ class QuickBridge(QObject):
         # runs only while the window shows.
         window.installEventFilter(self)
         self._sync_trace_timer()
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            app.focusWindowChanged.connect(self.focusedChanged)
 
     model = Property(dict, lambda self: self._model, constant=True)
+
+    focusedChanged = Signal()
+    # The window itself has the keyboard, not a dialog over it. A QML window shortcut also fires
+    # while a transient child window is active, which a dialog's keys must never reach.
+    focused = Property(
+        bool, lambda self: QGuiApplication.focusWindow() is self._window, notify=focusedChanged,
+    )
 
     def release(self) -> None:
         """Release scene adapters when the scene is dropped."""
@@ -458,6 +468,10 @@ class QuickBridge(QObject):
         # The compact window shows this scene's proxies too.
         self._window.close_compact_window()
         self.deleteLater()
+
+    @Slot()
+    def drop_scene(self) -> None:
+        self._window.setSource(QUrl())
 
     levelsChanged = Signal()
     levels = Property(list, lambda self: list(self._levels), notify=levelsChanged)
@@ -531,16 +545,18 @@ class QuickBridge(QObject):
         def action(name: str):
             spec = ACTION_SPECS[name]
             command = getattr(w, name + "_action")
-            if spec.shortcut:
+            if spec.shortcut and command not in w.window_actions:
                 # No menu holds this action; the window owns its shortcut.
                 command.setShortcut(spec.shortcut)
                 # Holding the keys must not flap a live mute, as the global hotkey does not.
                 command.setAutoRepeat(False)
-                w.addAction(command)
-            return ActionControl(command, self, name=spec.name, locked_tip=spec.locked_tip, menu=command.menu())
+                w.window_actions.append(command)
+            return ActionControl(
+                command, self, name=spec.name, locked_tip=spec.locked_tip, menu=w.action_menus.get(name),
+            )
 
         def menu(target, label: str):
-            # QMenu/QAction are the shared native command owners.
+            # ActionMenu/QAction are the shared command owners.
             return ActionControl(target.menuAction(), self, name=label, text=label, menu=target)
 
         def control(section: str, key: str) -> SettingControl:
@@ -866,6 +882,11 @@ class QuickBridge(QObject):
                 {"keys": self.keycaps(w.user_mute_checkbox_action.shortcut()), "action": "Mute"},
                 {"keys": self.keycaps(PALETTE_SHORTCUT), "action": "Search"},
             ],
+            # The window's keyboard shortcuts, as the scene's Shortcuts run them; the palette's
+            # is its own, so it goes with the scene.
+            "keys": [
+                ActionControl(command, self) for command in (*w.window_actions, palette.action)
+            ],
             "meters": [w.input_meter, w.output_meter],
             "status": {
                 "message": w.status_message,
@@ -912,8 +933,7 @@ _GRAPHICS_APIS = {
 def graphics_api(window) -> str:
     """The graphics backend of the window's live scene, as a fixed lowercase word."""
 
-    scene = window.centralWidget()
-    interface = scene.quickWindow().rendererInterface() if isinstance(scene, QQuickWidget) else None
+    interface = window.rendererInterface() if isinstance(window, QQuickWindow) else None
     api = "unknown" if interface is None else _GRAPHICS_APIS.get(interface.graphicsApi(), "unknown")
     return "software_after_failure" if api == "software" and os.environ.get(RENDERER_RELAUNCH_ENV) else api
 
@@ -932,7 +952,7 @@ def register_qml_types() -> None:
 
 
 def install_quick_shell(window) -> None:
-    """Make the QML scene the window's content, or the error screen if it cannot start."""
+    """Load the QML scene into the window, or show the error screen if it cannot start."""
 
     register_qml_types()
     try:
@@ -941,33 +961,37 @@ def install_quick_shell(window) -> None:
         _LOG.exception("Qt Quick view could not be prepared")
         show_quick_error(window, "bridge_failed", f"{type(error).__name__}: {error}")
         return
-    view = QQuickWidget(window)
-    reason = load_scene(view, QML_DIR / "Main.qml", bridge._model["theme"], {"ui": bridge})
+    reason = load_scene(window, QML_DIR / "Main.qml", bridge._model["theme"], {"ui": bridge}, name="Main window content")
     if reason is not None:
         _LOG.error("Qt Quick view failed to load: %s", reason)
-        view.deleteLater()
+        window.setSource(QUrl())
         bridge.release()
         show_quick_error(window, "qml_not_ready", reason)
         return
 
-    window.setCentralWidget(view)
     window.quick_bridge = bridge
-    # Every text field of the scene is inside the view, so the palette's shortcut is kept here.
-    view.installEventFilter(bridge._model["palette"])
+    # Every text field of the scene is inside the window, so the palette's shortcut is kept here.
+    window.installEventFilter(bridge._model["palette"])
     # A scene that loads can still fail to render, for example without a
     # usable graphics adapter.
-    view.sceneGraphError.connect(lambda _error, message: _scene_stopped(window, message))
-    _watch_for_renderer(window, view)
+    window.sceneGraphError.connect(lambda _error, message: _scene_stopped(window, message))
+    _watch_for_renderer(window, bridge)
     # Left to interpreter shutdown, the scene is torn down in no fixed order
-    # and the process can crash on exit; delete it as the event loop ends.
+    # and the process can crash on exit; drop it as the event loop ends.
     app = QCoreApplication.instance()
     if app is not None:
-        app.aboutToQuit.connect(view.deleteLater)
+        app.aboutToQuit.connect(bridge.drop_scene)
 
 
 def _scene_stopped(window, reason: str) -> None:
     """Replace a scene that stopped rendering with the error screen."""
 
+    if not window.isSceneGraphInitialized():
+        # A graphics start that failed: a QQuickWindow reports it here on some platforms
+        # (Linux), silently on others. Either way the renderer watch relaunches in software
+        # rendering once the window has been on screen long enough.
+        _LOG.error("Qt Quick view could not start its renderer: %s", reason)
+        return
     bridge = window.__dict__.pop("quick_bridge", None)
     if bridge is None:
         return
@@ -977,23 +1001,40 @@ def _scene_stopped(window, reason: str) -> None:
     bridge.release()
 
 
-def _watch_for_renderer(window, view: QQuickWidget) -> None:
+def _renderer_ready(window: QQuickWindow) -> bool:
+    """True once Qt Quick has an initialised scene graph that can actually present frames.
+
+    With an RHI backend, Qt can initialise the scene graph and still fail to create the
+    window's swap chain (broken GPU driver, RDP, or offscreen D3D11), leaving the window
+    blank with an invalid render-target size while ``isSceneGraphInitialized()`` is True.
+    Software rendering has no swap chain and is ready as soon as the scene graph is.
+    """
+    if not window.isSceneGraphInitialized():
+        return False
+    swap_chain = window.swapChain()
+    if swap_chain is None:
+        return True
+    target = swap_chain.currentFrameRenderTarget()
+    return target is not None and target.pixelSize().isValid()
+
+
+def _watch_for_renderer(window, bridge: QuickBridge) -> None:
     """Catch a graphics start that failed silently.
 
-    Qt logs "Failed to get a QRhi", leaves the view Ready, emits no error and
-    tries no other backend. The scene graph never initialises; the window may
-    start hidden or minimized, so only a window on screen counts.
+    Qt logs "Failed to get a QRhi" or "Failed to build or resize swapchain", leaves the
+    view Ready, emits no error and tries no other backend. The window may start hidden or
+    minimized, so only a window on screen counts.
     """
 
     if os.environ.get("AUDIOFORGE_SMOKE_TEST"):
         return
-    timer = QTimer(view)
+    timer = QTimer(bridge)
     timer.setInterval(RENDERER_CHECK_MS)
     shown = 0
 
     def check() -> None:
         nonlocal shown
-        if view.quickWindow().isSceneGraphInitialized():
+        if _renderer_ready(window):
             timer.stop()
         elif not window.isVisible() or window.isMinimized():
             shown = 0

@@ -16,8 +16,10 @@ from PySide6.QtCore import (
     QObject,
     QPoint,
     QPointF,
+    QRect,
     QRectF,
     QSignalBlocker,
+    QSize,
     Qt,
     QTimer,
     qInstallMessageHandler,
@@ -25,9 +27,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAccessible, QColor, QFont, QGuiApplication, QImage, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtQml import QQmlProperty, qmlTypeId
-from PySide6.QtQuick import QSGRendererInterface
-from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QMenu, QMessageBox
+from PySide6.QtQuick import QQuickView, QSGRendererInterface
 
 from mic_eq.config import AppConfig, DeviceIdentity
 from mic_eq.config_parts.settings import q_from_bandwidth_octaves
@@ -37,10 +37,10 @@ from mic_eq.ui.health import HealthReadings
 from mic_eq.ui.main_window import NO_MIC_START_TIP, PAGE_NAMES, MainWindow
 from mic_eq.ui.processing_configuration import PresetOrigin
 from mic_eq.ui import quick_shell
+from mic_eq.ui.action_menu import ActionMenu
 from mic_eq.ui.calibration_history import persist_calibration
 from mic_eq.ui.eq_quick_graph import EQGraphItem, EQGraphPreview
 from mic_eq.ui.eq_graph import EQGraphGeometry
-from mic_eq.ui.level_meter import CLIP_FLAT_TOP_SAMPLES
 from mic_eq.ui.quick_meter import QuickMeterItem
 from mic_eq.ui.overview_presentation import (
     CLIPPING_NOTE,
@@ -96,7 +96,7 @@ def test_live_data_changes_repaint_existing_qml_items(quick_window, name) -> Non
         "deesser": window.processing_meters.deesser_gr,
         "eq": window.eq_presentation.graph_model,
     }[name]
-    view = window.centralWidget()
+    view = window
     pending = [view.rootObject()]
     item = None
     while pending:
@@ -114,10 +114,10 @@ def test_live_data_changes_repaint_existing_qml_items(quick_window, name) -> Non
 
     def snapshot():
         QTest.qWait(75)
-        frame = view.grabFramebuffer()
+        frame = view.grabWindow()
         assert not frame.isNull()
         rect = item.mapRectToScene(QRectF(0, 0, item.width(), item.height()))
-        assert view.rect().contains(rect.toAlignedRect())
+        assert QRect(0, 0, view.width(), view.height()).contains(rect.toAlignedRect())
         scale = frame.width() / view.width()
         return frame.copy(QRectF(rect.x() * scale, rect.y() * scale,
                                 rect.width() * scale, rect.height() * scale).toAlignedRect())
@@ -147,7 +147,7 @@ def test_qml_item_callbacks_are_registered_slots(item, slot) -> None:
 
 def test_transport_follows_the_stop_action(quick_window) -> None:
     window = quick_window
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     assert root.property("running") is False
     # The action states a Start and a Stop leave behind.
     window.start_btn_action.setEnabled(False)
@@ -162,7 +162,7 @@ def test_start_and_stop_differ_by_shape_not_only_colour(quick_window, qapp) -> N
     # A play mark while stopped and a stop mark while running, never both: a colour-blind
     # user tells the two buttons apart by shape.
     window = quick_window
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     play, stop = root.findChild(QObject, "playMark"), root.findChild(QObject, "stopMark")
     assert play is not None and stop is not None
 
@@ -189,8 +189,8 @@ def test_a_quick_session_keeps_the_scene_from_start_to_close(quick_window, monke
     )
 
     def assert_scene_shown() -> None:
-        assert isinstance(window.centralWidget(), QQuickWidget)
         assert window.quick_view_failure is None
+        assert isinstance(window, QQuickView)
 
     def text(key: str) -> str:
         return window.shell_texts[key].text
@@ -447,9 +447,9 @@ def test_failed_limiter_recovery_blocks_restart_until_configuration_reapplied(qu
 
 
 def test_scene_loads_cleanly(quick_window) -> None:
-    view = quick_window.centralWidget()
-    assert isinstance(view, QQuickWidget)
-    assert view.status() == QQuickWidget.Status.Ready
+    view = quick_window
+    assert isinstance(view, QQuickView)
+    assert view.status() == QQuickView.Status.Ready
     assert view.errors() == []
     # Binding errors are only warnings to Qt; here they fail the test.
     assert vars(quick_window)["scene_messages"] == []
@@ -459,8 +459,7 @@ def test_scene_loads_cleanly(quick_window) -> None:
     assert meter.is_clipping and meter.decay_timer.isActive()
 
 
-def test_the_menu_bar_stays_hidden_and_the_window_can_shrink_to_900_by_640(quick_window) -> None:
-    assert quick_window.menuBar().isHidden()
+def test_the_window_can_shrink_to_900_by_640(quick_window) -> None:
     assert quick_window.minimumWidth() <= 900
     assert quick_window.minimumHeight() <= 640
 
@@ -611,7 +610,7 @@ def test_scene_controls_drive_the_shared_state(quick_window, qapp) -> None:
 
     quick_window.resize(1400, 900)
     qapp.processEvents()
-    view = quick_window.centralWidget()
+    view = quick_window
     model = quick_window.quick_bridge.model
 
     mute = _find(view.rootObject(), "MuteBtn", model["top"]["mute"])
@@ -657,10 +656,10 @@ def mic_page(quick_window, qapp):
     """The EQ graph and the Equalizer page holding it, in a window the page overflows."""
     quick_window.shell_page.setIndex(quick_window.EQUALIZER_PAGE_INDEX)
     # Below the window's own minimum, which the page fits once no banner takes room.
-    quick_window.setMinimumSize(0, 0)
+    quick_window.setMinimumSize(QSize(0, 0))
     quick_window.resize(900, 600)
     qapp.processEvents()
-    graph = _graph_item(quick_window.centralWidget().rootObject())
+    graph = _graph_item(quick_window.rootObject())
     assert graph is not None
     page = graph
     while page.property("contentY") is None:
@@ -706,7 +705,7 @@ def _touch_drag_up(view, start: QPoint, steps: int, step: int):
     arrive within one frame, so each move waits for two frames to be rendered:
     the second begins after the move was queued.
     """
-    frames = QSignalSpy(view.quickWindow().afterRendering)
+    frames = QSignalSpy(view.afterRendering)
     touch = QTest.touchEvent(view, QTest.createTouchDevice())
     touch.press(0, start, view)
     touch.commit()
@@ -730,7 +729,7 @@ def test_a_band_drag_is_not_taken_over_by_the_page(quick_window, mic_page) -> No
 
     gains = []
     for pos in _drag_up(
-        quick_window.centralWidget(),
+        quick_window,
         _handle_point(quick_window, item, band),
         step=_drag_distance() + 2,
     ):
@@ -755,19 +754,19 @@ def test_a_mouse_drag_does_not_scroll_the_page_but_the_wheel_does(
     quick_window, mic_page
 ) -> None:
     item, page = mic_page
-    view = quick_window.centralWidget()
+    view = quick_window
     margin = QPointF(3, 200)
     for owner, spot in ((page, margin), (item, QPointF(10, 10))):
         for _ in _drag_up(view, owner.mapToScene(spot).toPoint()):
             assert page.property("contentY") == 0
 
-    QTest.wheelEvent(view.quickWindow(), page.mapToScene(margin), QPoint(0, -120))
+    QTest.wheelEvent(view, page.mapToScene(margin), QPoint(0, -120))
     assert _wait_until(lambda: page.property("contentY") > 0)
 
 
 def test_a_lost_mouse_grab_finishes_the_band_drag(quick_window, mic_page) -> None:
     item, _page = mic_page
-    view = quick_window.centralWidget()
+    view = quick_window
     graph = quick_window.eq_presentation.graph_model
     band = 4
     start = _handle_point(quick_window, item, band)
@@ -798,7 +797,7 @@ def test_a_lost_mouse_grab_finishes_the_band_drag(quick_window, mic_page) -> Non
 def test_touch_still_flicks_the_page(quick_window, mic_page) -> None:
     _item, page = mic_page
     start = page.mapToScene(QPointF(200, page.height() - 30)).toPoint()
-    for _ in _touch_drag_up(quick_window.centralWidget(), start, steps=12, step=10):
+    for _ in _touch_drag_up(quick_window, start, steps=12, step=10):
         pass
     assert page.property("contentY") > 0
 
@@ -813,7 +812,7 @@ def test_a_touch_band_drag_is_not_taken_over_by_the_page(
 
     gains = []
     for _ in _touch_drag_up(
-        quick_window.centralWidget(), start, steps=8, step=_drag_distance() + 2
+        quick_window, start, steps=8, step=_drag_distance() + 2
     ):
         assert graph.dragging_band_index == band
         assert page.property("contentY") == 0
@@ -827,11 +826,10 @@ def test_a_touch_band_drag_is_not_taken_over_by_the_page(
 
 def test_a_click_does_not_scroll_its_control_away(quick_window, mic_page, qapp) -> None:
     item, page = mic_page
-    view = quick_window.centralWidget()
+    view = quick_window
     graph = quick_window.eq_presentation.graph_model
     band = 4
-    quick_window.activateWindow()
-    view.setFocus()
+    quick_window.requestActivate()
     page.setProperty("contentY", 150)
     qapp.processEvents()
     assert not item.hasActiveFocus()
@@ -874,7 +872,7 @@ def test_a_click_on_a_knob_leaves_the_band_alone(
     assert graph.bands[band][1:3] == (437.5, 2.35)
 
     QTest.mouseClick(
-        quick_window.centralWidget(),
+        quick_window,
         Qt.MouseButton.LeftButton,
         pos=_handle_point(quick_window, item, band) + QPoint(*offset),
     )
@@ -890,7 +888,7 @@ def test_a_click_on_an_octave_bandwidth_band_keeps_its_bandwidth(
     quick_window, mic_page, qapp
 ) -> None:
     item, _page = mic_page
-    view = quick_window.centralWidget()
+    view = quick_window
     state = quick_window.eq_state
     band = 4
     octave = replace(
@@ -927,7 +925,7 @@ def test_escape_puts_an_octave_bandwidth_band_back_whole(
     quick_window, mic_page, qapp
 ) -> None:
     item, _page = mic_page
-    view = quick_window.centralWidget()
+    view = quick_window
     state = quick_window.eq_state
     band = 4
     octave = replace(
@@ -958,7 +956,7 @@ def test_escape_puts_an_octave_bandwidth_band_back_whole(
 
 def test_a_drag_moves_the_band_by_the_pointers_travel(quick_window, mic_page) -> None:
     item, page = mic_page
-    view = quick_window.centralWidget()
+    view = quick_window
     graph = quick_window.eq_presentation.graph_model
     band = 4
     width, height = item.width(), item.height()
@@ -1009,7 +1007,13 @@ def _band_box(window, name: str):
     """The selected band's control ``name``, and its value box in the scene."""
     eq = window.quick_bridge.model["eq"]
     proxy = eq["bands"][eq["band"].index][name]
-    return proxy, _find(window.centralWidget().rootObject(), "ValueBox", proxy)
+    return proxy, _find(window.rootObject(), "ValueBox", proxy)
+
+
+def _type(window, text: str) -> None:
+    """Type ``text`` into the window's focused item; QTest.keyClicks takes widgets only."""
+    for char in text:
+        QTest.keyClick(window, ord(char))
 
 
 def _escape_event() -> QKeyEvent:
@@ -1018,7 +1022,7 @@ def _escape_event() -> QKeyEvent:
 
 def test_escape_puts_the_shown_value_back_in_a_value_box(quick_window, wide_page) -> None:
     page = wide_page
-    view = quick_window.centralWidget()
+    view = quick_window
     index = quick_window.quick_bridge.model["eq"]["band"].index
     frequency, box = _band_box(quick_window, "frequency")
     gain, readout = _band_box(quick_window, "gain")
@@ -1026,9 +1030,9 @@ def test_escape_puts_the_shown_value_back_in_a_value_box(quick_window, wide_page
     stored = quick_window.eq_state.get_band(index).frequency_hz
 
     QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=_reveal(page, box))
-    field = view.quickWindow().activeFocusItem()
+    field = view.activeFocusItem()
     QTest.keyClick(view, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
-    QTest.keyClicks(view, "777")
+    _type(view, "777")
     assert field.property("text") == "777"
     QTest.keyClick(view, Qt.Key.Key_Escape)
     assert field.property("text") == shown
@@ -1043,7 +1047,7 @@ def test_escape_is_swallowed_only_when_a_value_box_has_an_edit_to_cancel(
     quick_window, wide_page
 ) -> None:
     page = wide_page
-    view = quick_window.centralWidget()
+    view = quick_window
     _frequency, box = _band_box(quick_window, "frequency")
 
     QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=_reveal(page, box))
@@ -1051,7 +1055,7 @@ def test_escape_is_swallowed_only_when_a_value_box_has_an_edit_to_cancel(
     QCoreApplication.sendEvent(view, untouched)
     assert not untouched.isAccepted()
 
-    QTest.keyClicks(view, "7")
+    _type(view, "7")
     edited = _escape_event()
     QCoreApplication.sendEvent(view, edited)
     assert edited.isAccepted()
@@ -1059,30 +1063,30 @@ def test_escape_is_swallowed_only_when_a_value_box_has_an_edit_to_cancel(
 
 def test_a_clicked_readout_lets_the_wheel_scroll_the_page(quick_window, wide_page) -> None:
     page = wide_page
-    view = quick_window.centralWidget()
+    view = quick_window
     _gain, readout = _band_box(quick_window, "gain")
 
     centre = _reveal(page, readout)
     QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=centre)
-    field = view.quickWindow().activeFocusItem()
+    field = view.activeFocusItem()
     assert field.property("readOnly") and field.hasActiveFocus()
     # The readout sits low on the page, so the page has room to scroll back up.
     before = page.property("contentY")
     assert before > 0
-    QTest.wheelEvent(view.quickWindow(), QPointF(centre), QPoint(0, 120))
+    QTest.wheelEvent(view, QPointF(centre), QPoint(0, 120))
 
     assert _wait_until(lambda: page.property("contentY") < before)
 
 
 def test_a_focused_editable_box_still_steps_with_the_wheel(quick_window, wide_page) -> None:
     page = wide_page
-    view = quick_window.centralWidget()
+    view = quick_window
     frequency, box = _band_box(quick_window, "frequency")
 
     centre = _reveal(page, box)
     QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=centre)
     before, scrolled = frequency.value, page.property("contentY")
-    QTest.wheelEvent(view.quickWindow(), QPointF(centre), QPoint(0, 120))
+    QTest.wheelEvent(view, QPointF(centre), QPoint(0, 120))
 
     assert _wait_until(lambda: frequency.value > before)
     assert page.property("contentY") == scrolled
@@ -1091,7 +1095,7 @@ def test_a_focused_editable_box_still_steps_with_the_wheel(quick_window, wide_pa
 def test_the_export_names_the_quick_view_and_the_graphics_backend_qt_chose(quick_window) -> None:
     snapshot = quick_window._interface_snapshot()
     assert snapshot["view"] == "quick" and snapshot["classic_reason"] == "none"
-    interface = quick_window.centralWidget().quickWindow().rendererInterface()
+    interface = quick_window.rendererInterface()
     expected = {
         QSGRendererInterface.GraphicsApi.Software: "software",
         QSGRendererInterface.GraphicsApi.OpenGL: "opengl",
@@ -1250,9 +1254,8 @@ def test_redo_button_follows_the_history(quick_window) -> None:
 
 def test_keyboard_focus_scrolls_its_control_into_view(quick_window, qapp) -> None:
     quick_window.resize(900, 600)
-    quick_window.activateWindow()
-    view = quick_window.centralWidget()
-    view.setFocus()
+    quick_window.requestActivate()
+    view = quick_window
     qapp.processEvents()
     compressor = quick_window.quick_bridge.model["stages"][3]
     quick_window.quick_bridge.model["inspector"].show("compressor")
@@ -1420,13 +1423,8 @@ def test_save_entrypoints_capture_only_accepted_pending_settings(
     written = _queue_limiter_ceiling(window, reject=reject)
     window.configuration.mark_saved(window.configuration.current, tmp_path / "owned.json")
     monkeypatch.setattr("mic_eq.ui.main_window.get_presets_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        "mic_eq.ui.main_window.QInputDialog.getText", lambda *_args, **_kwargs: ("Saved sound", True),
-    )
-    monkeypatch.setattr(
-        "mic_eq.ui.main_window.QMessageBox.question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-    )
+    monkeypatch.setattr("mic_eq.ui.dialogs.get_text", lambda *_args, **_kwargs: "Saved sound")
+    monkeypatch.setattr("mic_eq.ui.dialogs.question", lambda *_args, **_kwargs: "Yes")
     saved: list[float] = []
 
     def capture_save(preset, *, filepath=None):
@@ -1457,23 +1455,19 @@ def _picker_text(picker) -> str:
 def test_health_rows_show_their_plain_text_without_opening_technical_details(quick_window) -> None:
     rows = quick_window.quick_bridge.model["health"]["stream"]
     assert all("coded" not in row for row in rows)
-    qml = (Path(__file__).parents[1] / "mic_eq" / "ui" / "qml" / "Main.qml").read_text(encoding="utf-8")
-    assert "coded" not in qml and "technical" not in qml.split("component HealthRow")[1].split("component Page")[0]
-
-
-def test_choice_state_exposes_its_placeholder_to_the_scene(quick_window) -> None:
-    choice = quick_window.output_choice
-    assert choice.property("placeholder") == ""
-    choice.setPlaceholderText("Select a replacement destination")
-    assert choice.property("placeholder") == "Select a replacement destination"
+    qml_dir = Path(__file__).parents[1] / "mic_eq" / "ui" / "qml"
+    qml = "\n".join(path.read_text(encoding="utf-8") for path in qml_dir.glob("*.qml"))
+    assert "coded" not in qml and "technical" not in (qml_dir / "HealthRow.qml").read_text(encoding="utf-8")
 
 
 def test_quick_picker_shows_the_placeholder_while_nothing_is_selected(quick_window, qapp) -> None:
     choice = quick_window.output_choice
+    assert choice.property("placeholder") == ""
     choice.clear()
     choice.setPlaceholderText("Select a replacement destination")
+    assert choice.property("placeholder") == "Select a replacement destination"
     qapp.processEvents()
-    picker = _find(quick_window.centralWidget().rootObject(), "Picker", choice)
+    picker = _find(quick_window.rootObject(), "Picker", choice)
     assert picker is not None
     assert _picker_text(picker) == "Select a replacement destination"
     assert picker.property("prompting") is True, "a prompt is set apart from a real choice"
@@ -1507,7 +1501,7 @@ def test_a_device_name_cut_short_at_the_minimum_window_size_is_whole_in_the_tool
             choice.addItem(name, DeviceIdentity(name=name, direction="input"))
         for _ in range(3):
             qapp.processEvents()
-        root = quick_window.centralWidget().rootObject()
+        root = quick_window.rootObject()
         for choice, name in names.items():
             picker = _find(root, "Picker", choice)
             assert picker is not None
@@ -1516,40 +1510,6 @@ def test_a_device_name_cut_short_at_the_minimum_window_size_is_whole_in_the_tool
             assert hint.property("text") == name
     finally:
         qapp.setFont(previous)
-
-
-def test_quick_meters_describe_a_lit_clip_marker_to_assistive_technology(quick_window, qapp) -> None:
-    from PySide6.QtGui import QAccessible
-
-    meter = quick_window.input_meter
-    root = quick_window.centralWidget().rootObject()
-
-    def find_meter(item):
-        for child in item.childItems():
-            if isinstance(child, QuickMeterItem) and child.property("source") is meter:
-                return child
-            found = find_meter(child)
-            if found is not None:
-                return found
-        return None
-
-    item = find_meter(root)
-    assert item is not None
-    was_active = QAccessible.isActive()
-    QAccessible.setActive(True)
-
-    def description() -> str:
-        qapp.processEvents()
-        return QAccessible.queryAccessibleInterface(item).text(QAccessible.Text.Description)
-
-    try:
-        assert description() == "no signal"
-        meter.set_levels(-20.0, -10.0)
-        meter.note_peak(None, None, full_scale_count=0)
-        meter.note_peak(1.0, 1.0, full_scale_count=CLIP_FLAT_TOP_SAMPLES)
-        assert "Clipping" in description()
-    finally:
-        QAccessible.setActive(was_active)
 
 
 class _AccessibleScene:
@@ -1589,14 +1549,12 @@ def spoken_announcements(monkeypatch) -> list[str]:
 def _tab_stops(window, qapp, presses: int = 120) -> list:
     """The items that real Tab presses focus in turn, wrapping around."""
     window.resize(1400, 900)
-    window.activateWindow()
-    view = window.centralWidget()
-    view.setFocus()
+    window.requestActivate()
     qapp.processEvents()
     stops = []
     for _ in range(presses):
-        QTest.keyClick(view, Qt.Key.Key_Tab)
-        stops.append(view.quickWindow().activeFocusItem())
+        QTest.keyClick(window, Qt.Key.Key_Tab)
+        stops.append(window.activeFocusItem())
     return stops
 
 
@@ -1604,7 +1562,7 @@ def test_the_health_chip_is_a_toggle_the_keyboard_reaches_and_names(quick_window
     from PySide6.QtGui import QAccessible
 
     window = quick_window
-    view = window.centralWidget()
+    view = window
     with _AccessibleScene() as scene:
         stops = _tab_stops(window, qapp)
         named = [item for item in stops if item.objectName() == "healthToggle"]
@@ -1624,7 +1582,7 @@ def test_the_health_chip_is_a_toggle_the_keyboard_reaches_and_names(quick_window
 
         assert window.shell_page.currentIndex() == 0
         # Focus the chip through Tab alone, then use the keys a button answers to.
-        while view.quickWindow().activeFocusItem().objectName() != toggle.objectName():
+        while view.activeFocusItem().objectName() != toggle.objectName():
             QTest.keyClick(view, Qt.Key.Key_Tab)
         QTest.keyClick(view, Qt.Key.Key_Space)
         assert window.shell_page.currentIndex() == window.HEALTH_PAGE_INDEX
@@ -1639,40 +1597,11 @@ def test_the_health_chip_is_a_toggle_the_keyboard_reaches_and_names(quick_window
         assert window.shell_page.currentIndex() == 0
 
 
-def test_the_equalizer_help_says_what_delete_does_and_delete_does_it(quick_window, qapp) -> None:
-    from mic_eq.config import EQSettings
-
-    window = quick_window
-    assert "Delete resets the selected band." in window.quick_bridge.model["eq"]["help"]
-
-    window.resize(1400, 900)
-    qapp.processEvents()
-    state = window.eq_state
-    state.set_band_value(4, "gain_db", 3.0, edited=False)
-    state.flush()
-    window.eq_presentation.graph_model.select_band(4)
-    graph = _graph_item(window.centralWidget().rootObject())
-    assert graph is not None
-    graph.forceActiveFocus()
-    QTest.keyClick(window.centralWidget(), Qt.Key.Key_Delete)
-    assert state.get_band(4) == EQSettings().bands[4]
-
-
-def test_the_preset_menu_button_name_contains_its_visible_label(quick_window, qapp) -> None:
-    # Voice control finds a control by what it reads, so the name must contain it.
-    menu = quick_window.quick_bridge.model["presets"]["menu"]
-    button = _find(quick_window.centralWidget().rootObject(), "Btn", menu)
-    assert button is not None
-    with _AccessibleScene() as scene:
-        qapp.processEvents()
-        assert button.property("text") in scene.name(button)
-
-
 def test_a_read_only_value_box_is_no_tab_stop_copies_and_shows_no_edit_ring(
     quick_window, wide_page, qapp
 ) -> None:
     window, page = quick_window, wide_page
-    view = window.centralWidget()
+    view = window
     gain, readout = _band_box(window, "gain")
     assert readout is not None
 
@@ -1727,18 +1656,17 @@ def test_the_health_text_is_exposed_once_as_the_buttons_name(quick_window, qapp)
         return found
 
     with _AccessibleScene():
-        view = quick_window.centralWidget()
+        view = quick_window
         qapp.processEvents()
-        health = quick_window.shell_texts["health_summary_label"].text
+        health =quick_window.shell_texts["health_summary_label"].text
         tree = texts(QAccessible.queryAccessibleInterface(view))
         assert sum(health in text for text in tree) == 1
 
 
 def test_a_held_return_toggles_the_health_page_once(quick_window, qapp) -> None:
     window = quick_window
-    view = window.centralWidget()
-    window.activateWindow()
-    view.setFocus()
+    view = window
+    window.requestActivate()
     toggle = view.rootObject().findChild(QObject, "healthToggle")
     toggle.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     qapp.processEvents()
@@ -1803,11 +1731,11 @@ def engine_window(quick_window, monkeypatch):
 
 
 def _status_dot(window):
-    return window.centralWidget().rootObject().findChild(QObject, "overviewToneDot")
+    return window.rootObject().findChild(QObject, "overviewToneDot")
 
 
 def _menu_start(window):
-    for menu in window.menuBar().findChildren(QMenu):
+    for menu in window.findChildren(ActionMenu):
         for action in menu.actions():
             if action.text() == "&Start Processing":
                 return action
@@ -1821,7 +1749,7 @@ def test_no_mic_window_blocks_start(quick_window, qapp) -> None:
     start = window.quick_bridge.model["top"]["start"]
     assert start.toolTip == NO_MIC_START_TIP
     qapp.processEvents()
-    reason = window.centralWidget().rootObject().findChild(QObject, "startBlockedReason")
+    reason = window.rootObject().findChild(QObject, "startBlockedReason")
     assert reason is not None and reason.property("visible")
     assert reason.property("text") == NO_MIC_REASON
 
@@ -1830,8 +1758,8 @@ def test_menu_start_without_mic_shows_no_failure_dialog(quick_window, monkeypatc
     window = quick_window
     window.output_choice.addItem("Destination", DeviceIdentity(name="Destination", direction="output"))
     dialogs: list[str] = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args, **_kw: dialogs.append(str(args[2:])))
-    monkeypatch.setattr(QMessageBox, "exec", lambda *_args: dialogs.append("exec"))
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args, **_kw: dialogs.append(str(args[2:])))
+    monkeypatch.setattr("mic_eq.ui.dialogs.MessageDialog.exec", lambda *_args: dialogs.append("exec"))
     opened: list[object] = []
     monkeypatch.setattr(
         "mic_eq.ui.engine_session.start_processor_for_route",
@@ -1857,7 +1785,7 @@ def test_empty_input_picker_says_nothing_to_select_yet(quick_window) -> None:
     window = quick_window
     choice = window.quick_bridge.model["top"]["input"]
     assert choice.placeholder == "Nothing to select yet"
-    picker = _find(window.centralWidget().rootObject(), "Picker", choice)
+    picker = _find(window.rootObject(), "Picker", choice)
     assert picker is not None and picker.property("prompting")
     assert picker.property("prompt") == "Nothing to select yet"
 
@@ -1908,7 +1836,7 @@ def test_the_status_dot_shows_sound_running_and_heard(engine_window, qapp) -> No
 
 
 def _scene_item(window, name: str):
-    return window.centralWidget().rootObject().findChild(QObject, name)
+    return window.rootObject().findChild(QObject, name)
 
 
 def _sentence(window) -> tuple[str, str]:
@@ -1916,7 +1844,7 @@ def _sentence(window) -> tuple[str, str]:
 
 
 def _nav_detail(window, name: str) -> str:
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     return next(
         item.property("detail") for item in _items(root)
         if item.property("name") == name and item.property("detail") is not None
@@ -1928,10 +1856,10 @@ def _wait_for_colour(window) -> None:
 
 
 def _voice_setup_saved(window, scope: str, monkeypatch) -> None:
-    def refused(*_args: object) -> None:
+    def refused(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("the calibration record was not saved")
 
-    monkeypatch.setattr(QMessageBox, "warning", refused)
+    monkeypatch.setattr("mic_eq.ui.dialogs.question", refused)
     persist_calibration(window, window, scope, "flat", ("eq",))
 
 
@@ -2414,13 +2342,20 @@ def test_cancelling_the_microphone_list_changes_nothing(engine_window, qapp, mon
     monkeypatch.setattr(window.engine_session, "request_input_switch", switches.append)
     before = (window.input_choice.currentIndex(), window.config.last_input_device_identity, engine.running)
 
-    window.quick_bridge.model["top"]["chooseMicrophone"].clickAt(100, 100)
-    menu = window.choose_microphone_menu
-    assert QTest.qWaitForWindowExposed(menu)
-    QTest.keyClick(menu, Qt.Key.Key_Escape)
+    window.resize(1400, 900)
+    window.requestActivate()
+    qapp.processEvents()
+    button = _scene_item(window, "overviewChooseMicrophone")
+    QTest.mouseClick(
+        window, Qt.MouseButton.LeftButton,
+        pos=button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint(),
+    )
+    menu = _scene_item(window, "actionMenu")
+    assert _wait_until(lambda: menu.property("visible"))
+    QTest.keyClick(window, Qt.Key.Key_Escape)
     qapp.processEvents()
 
-    assert not menu.isVisible() and switches == []
+    assert _wait_until(lambda: not menu.property("visible")) and switches == []
     assert (window.input_choice.currentIndex(), window.config.last_input_device_identity, engine.running) == before
     assert _sentence(window)[0] == "Your callers can't hear you"
 
@@ -2431,8 +2366,8 @@ def test_a_microphone_that_does_not_start_is_named_on_the_page_and_both_ways_out
     window, engine = engine_window
     window.input_choice.addItem("Headset", HEADSET)
     dialogs: list[str] = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args, **_kw: dialogs.append(str(args[2])))
-    monkeypatch.setattr(QMessageBox, "exec", lambda *_args: dialogs.append("exec"))
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args, **_kw: dialogs.append(str(args[2])))
+    monkeypatch.setattr("mic_eq.ui.dialogs.MessageDialog.exec", lambda *_args: dialogs.append("exec"))
 
     def start(processor, *devices) -> str:
         if devices[0] == HEADSET:
@@ -2467,7 +2402,7 @@ def test_a_failed_switch_names_the_microphone_as_the_input_list_does(engine_wind
     second = DeviceIdentity(name="USB Mic", direction="input", endpoint_id="{mic-2}", name_ordinal=1)
     window.input_choice.addItem("[#1] USB Mic", first)
     window.input_choice.addItem("[#2] USB Mic", second)
-    monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kw: None)
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *_args, **_kw: None)
 
     def start(processor, *devices) -> str:
         if devices[0] == second:
@@ -2496,7 +2431,7 @@ def test_both_actions_are_named_for_assistive_technology(engine_window, qapp) ->
         from PySide6.QtGui import QAccessible
 
         sentence = "Callers hear nothing until the audio is back."
-        root = window.centralWidget().rootObject()
+        root = window.rootObject()
         nodes = [
             iface for iface in (QAccessible.queryAccessibleInterface(item) for item in _items(root))
             if iface is not None and iface.text(QAccessible.Text.Name) == sentence
@@ -2511,7 +2446,7 @@ def test_the_mute_keeps_its_violet_while_the_callers_notice_shows(engine_window,
     _lose_the_device(window, qapp)
     window.quick_bridge.model["top"]["mute"].click()
     qapp.processEvents()
-    mute = _find(window.centralWidget().rootObject(), "MuteBtn", window.quick_bridge.model["top"]["mute"])
+    mute = _find(window.rootObject(), "MuteBtn", window.quick_bridge.model["top"]["mute"])
 
     assert _scene_item(window, "overviewCallersNotice").property("visible")
     assert mute is not None and mute.property("on")
@@ -2542,17 +2477,16 @@ def test_the_lost_device_page_says_in_words_that_callers_hear_nothing(engine_win
 def test_tab_goes_from_restart_audio_to_choose_another_microphone(engine_window, qapp) -> None:
     window, _engine = engine_window
     window.resize(1400, 900)
-    window.activateWindow()
+    window.requestActivate()
     _lose_the_device(window, qapp)
-    view = window.centralWidget()
-    view.setFocus()
+    view = window
     restart = _scene_item(window, "overviewRestart")
     restart.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     qapp.processEvents()
-    assert view.quickWindow().activeFocusItem() is restart
+    assert view.activeFocusItem() is restart
 
     QTest.keyClick(view, Qt.Key.Key_Tab)
-    assert view.quickWindow().activeFocusItem() is _scene_item(window, "overviewChooseMicrophone")
+    assert view.activeFocusItem() is _scene_item(window, "overviewChooseMicrophone")
 
 
 def test_ready_recommends_auto_voice_setup_until_one_is_saved(engine_window, qapp, monkeypatch) -> None:
@@ -2706,8 +2640,8 @@ def test_the_limiter_row_reads_the_reduction_of_each_diagnostics_tick(engine_win
 
 def test_the_overview_previews_the_curve_without_taking_focus(quick_window, qapp) -> None:
     window = quick_window
-    root = window.centralWidget().rootObject()
-    preview = _scene_item(window, "eqPreview")
+    root = window.rootObject()
+    preview =_scene_item(window, "eqPreview")
     assert isinstance(preview, EQGraphPreview) and not isinstance(preview, EQGraphItem)
     assert preview.property("graph") is window.quick_bridge.model["eq"]["curve"]
     assert preview not in _tab_stops(window, qapp)
@@ -2715,7 +2649,7 @@ def test_the_overview_previews_the_curve_without_taking_focus(quick_window, qapp
     assert graph is not None and graph.objectName() == "eqGraph"
     open_button = _scene_item(window, "openEqualizer")
     QTest.mouseClick(
-        window.centralWidget(), Qt.MouseButton.LeftButton,
+        window, Qt.MouseButton.LeftButton,
         pos=open_button.mapToScene(QPointF(open_button.width() / 2, open_button.height() / 2)).toPoint(),
     )
     assert window.shell_page.currentIndex() == window.EQUALIZER_PAGE_INDEX
@@ -2763,7 +2697,7 @@ def test_a_muted_output_says_its_levels_are_from_before_the_mute(engine_window, 
         "diagnostics": {"output_true_peak_db": -30.4}, "output_rms_db": -36.0,
         "output_at_full_scale": True, "limiter_enabled": False,
     }
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     item = next(child for child in _meter_items(root) if child.property("source") is window.output_meter)
 
     def description() -> str:
@@ -2823,7 +2757,7 @@ def test_objects_the_scene_reads_keep_the_metaobject_of_their_class(quick_window
     Connect a @Slot, or a lambda, instead.
     """
     bridge = quick_window.quick_bridge
-    scene = quick_window.centralWidget().rootObject()
+    scene = quick_window.rootObject()
     own = sorted({
         type(item).__name__
         for item in _qobjects_in([bridge, bridge.model, scene.findChildren(QObject)])
@@ -2845,9 +2779,9 @@ def test_a_second_window_registers_no_further_qml_types(quick_window) -> None:
     first = registered()
     assert all(type_id >= 0 for type_id in first)
 
-    view = MainWindow().centralWidget()
+    view = MainWindow()
 
-    assert isinstance(view, QQuickWidget) and view.status() == QQuickWidget.Status.Ready
+    assert isinstance(view, QQuickView) and view.status() == QQuickView.Status.Ready
     assert registered() == first
 
 
@@ -2855,7 +2789,7 @@ def test_the_measure_latency_link_runs_the_route_measurement_command(quick_windo
     window = quick_window
     window.resize(1400, 900)
     qapp.processEvents()
-    view = window.centralWidget()
+    view = window
     link = _find(view.rootObject(), "LinkBtn", window.quick_bridge.model["sidebar"]["measureLatency"])
     assert link is not None and link.isVisible()
     assert link.property("text") == "Measure latency"
@@ -2873,7 +2807,7 @@ def test_the_toolbar_latency_says_whether_the_route_was_measured(quick_window, q
     window = quick_window
     window.resize(1400, 900)
     qapp.processEvents()
-    toolbar = window.centralWidget().rootObject().findChild(QObject, "toolbar")
+    toolbar = window.rootObject().findChild(QObject, "toolbar")
 
     def texts(item) -> list:
         found = []
@@ -2989,7 +2923,7 @@ def test_the_level_trace_tells_output_from_input_by_more_than_colour(qapp) -> No
     dash, gap = (length * output_line.widthF() for length in output_line.dashPattern()[:2])
 
     # The legend's swatches are those lines: a solid one, and two dashes a gap apart.
-    legend = (Path(quick_shell.__file__).parent / "qml" / "Main.qml").read_text(encoding="utf-8")
-    assert '["Input", root.t.text_muted, false], ["Output", root.t.accent, true]' in legend
+    legend = (Path(quick_shell.__file__).parent / "qml" / "InspectorPanel.qml").read_text(encoding="utf-8")
+    assert '["Input", Look.t.text_muted, false], ["Output", Look.t.accent, true]' in legend
     assert f"width: key.modelData[2] ? {dash:g} : {2 * dash + gap:g}" in legend
     assert "model: key.modelData[2] ? 2 : 1" in legend

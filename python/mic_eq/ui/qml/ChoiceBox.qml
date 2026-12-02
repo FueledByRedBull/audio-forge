@@ -24,7 +24,8 @@ ComboBox {
     property bool raised: false
     readonly property alias shown: shownText
     readonly property real windowHeight: Window.height
-    opacity: enabled ? 1 : 0.45
+    readonly property bool hcDisabled: !enabled && Look.t.highContrast
+    opacity: enabled || Look.t.highContrast ? 1 : 0.45
     implicitHeight: 32
     implicitWidth: 170
     leftPadding: 10 + (lead.width > 0 ? lead.width + 6 : 0)
@@ -34,7 +35,8 @@ ComboBox {
         id: shownText
         text: picker.prompting ? picker.prompt : picker.displayText
         textFormat: Text.PlainText
-        color: picker.hovered || picker.down ? Look.t.hover_text
+        color: picker.hcDisabled ? Look.t.action_disabled_text
+             : picker.hovered || picker.down ? Look.t.hover_text
              : picker.prompting ? Look.t.text_muted
              : picker.alert ? Look.t.status_warn_text : Look.t.text_primary
         font.pixelSize: Look.fsBody
@@ -50,14 +52,17 @@ ComboBox {
         textFormat: Text.PlainText
         font.family: Look.t.iconFont
         font.pixelSize: Look.fsCaption
-        color: picker.hovered || picker.down ? Look.t.hover_text : Look.t.text_muted
+        color: picker.hcDisabled ? Look.t.action_disabled_text
+             : picker.hovered || picker.down ? Look.t.hover_text : Look.t.text_muted
     }
     background: Rectangle {
         radius: picker.raised ? Look.t.radiusToolbarControl : Look.t.radiusControl
-        color: picker.hovered || picker.down ? Look.t.control_hover : Look.t.control_surface
-        gradient: picker.raised && !picker.hovered && !picker.down ? Look.raisedFill : null
+        color: picker.hcDisabled ? Look.t.action_disabled_surface
+             : picker.hovered || picker.down ? Look.t.control_hover : Look.t.control_surface
+        gradient: picker.raised && !picker.hovered && !picker.down && !picker.hcDisabled ? Look.raisedFill : null
         border.width: picker.alert ? 2 : 1
-        border.color: picker.prompting ? Look.t.status_warn_border
+        border.color: picker.hcDisabled ? Look.t.action_disabled_border
+                    : picker.prompting ? Look.t.status_warn_border
                     : picker.alert ? Look.t.status_warn_text : Look.t.control_edge
         FocusRing { control: picker }
         Row {
@@ -72,7 +77,7 @@ ComboBox {
                 textFormat: Text.PlainText
                 font.family: Look.t.iconFont
                 font.pixelSize: picker.raised ? Look.fsLead : Look.fsBody
-                color: Look.t.text_muted
+                color: picker.hcDisabled ? Look.t.action_disabled_text : Look.t.text_muted
             }
             Text {
                 visible: picker.key !== ""
@@ -80,7 +85,7 @@ ComboBox {
                 text: picker.key
                 textFormat: Text.PlainText
                 font.pixelSize: Look.fsBody
-                color: Look.t.text_muted
+                color: picker.hcDisabled ? Look.t.action_disabled_text : Look.t.text_muted
             }
         }
     }

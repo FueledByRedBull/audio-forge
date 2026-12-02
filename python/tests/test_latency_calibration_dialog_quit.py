@@ -7,7 +7,7 @@ import time
 from unittest.mock import Mock
 
 import numpy as np
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QWindow
 
 from mic_eq.ui import latency_calibration_dialog as latency_ui
 from capture_helpers import wired_latency_dialog
@@ -23,7 +23,7 @@ def test_application_quit_waits_for_a_running_latency_analysis(qapp, monkeypatch
         return None
 
     monkeypatch.setattr(latency_ui, "analyze_latency", slow_analysis)
-    owner = QWidget()
+    owner = QWindow()
     processor = Mock()
     setattr(owner, "processor", processor)
     processor.get_engine_latency_ms.return_value = 0.0

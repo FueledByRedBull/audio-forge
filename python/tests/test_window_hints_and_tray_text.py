@@ -7,9 +7,8 @@ from unittest.mock import Mock
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible
+from PySide6.QtGui import QAccessible, QWindow
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QWidget
 
 from mic_eq.ui.control_specs import control_label
 from mic_eq.ui.desktop_integration import TRAY_TOOLTIP_LIMIT, build_tray_tooltip
@@ -109,7 +108,7 @@ def test_health_advice_names_settings_by_the_labels_the_window_uses():
 
 
 def _latency_dialog(profile: dict | None = None) -> Any:
-    owner: Any = QWidget()
+    owner: Any = QWindow()
     owner.processor = Mock()
     owner.processor.get_engine_latency_ms.return_value = 0.0
     owner.processor.stop_raw_recording.return_value = np.zeros(10, dtype=np.float32)
@@ -119,7 +118,7 @@ def _latency_dialog(profile: dict | None = None) -> Any:
 
 
 def _scene_item(dialog: Any, name: str) -> Any:
-    pending = [dialog.quick_view.rootObject()]
+    pending = [dialog.rootObject()]
     while pending:
         parent = pending.pop()
         for child in parent.childItems():
@@ -131,7 +130,7 @@ def _scene_item(dialog: Any, name: str) -> Any:
 
 def _click_scene_item(dialog: Any, item: Any, qapp) -> None:
     centre = item.mapToScene(item.boundingRect().center()).toPoint()
-    QTest.mouseClick(dialog.quick_view, Qt.MouseButton.LeftButton, pos=centre)
+    QTest.mouseClick(dialog,Qt.MouseButton.LeftButton, pos=centre)
     qapp.processEvents()
 
 

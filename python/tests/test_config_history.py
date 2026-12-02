@@ -317,7 +317,7 @@ def test_main_window_wires_manual_preset_auto_eq_undo_and_redo(
         allowed_scope=("eq",),
     )
     monkeypatch.setattr(
-        "mic_eq.ui.calibration_dialog.QMessageBox.critical",
+        "mic_eq.ui.dialogs.critical",
         lambda _parent, _title, message: pytest.fail(message),
     )
     dialog.auto_eq_applied.connect(window.on_auto_eq_applied)
@@ -403,10 +403,10 @@ def test_the_calibration_context_follows_route_channel_and_cleanup(window, monke
 
 
 def test_a_preset_the_engine_refuses_is_reported_and_the_sound_kept(window, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
+    from mic_eq.ui import dialogs
 
     shown = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, title, text: shown.append((title, text)))
+    monkeypatch.setattr(dialogs, "critical", lambda _parent, title, text: shown.append((title, text)))
     previous = preset_payload(window.configuration.current)
     preset = window.configuration.current
     preset.rnnoise.model = "deepfilter"

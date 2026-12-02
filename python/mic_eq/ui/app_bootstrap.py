@@ -21,11 +21,11 @@ from PySide6.QtCore import (
     QCoreApplication, QEvent, QMessageLogContext, QSocketNotifier, QtMsgType, QTimer,
     qInstallMessageHandler,
 )
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
+from PySide6.QtGui import QGuiApplication, QIcon, QWindow
 
 from .. import configure_deepfilter_runtime_paths
 from ..app_logging import configure_app_logging, get_log_file
+from . import dialogs
 from .desktop_integration import (
     TOGGLE_MUTE_ARGUMENT,
     TOGGLE_MUTE_COMMAND,
@@ -34,8 +34,8 @@ from .desktop_integration import (
 )
 from .login_startup import APP_ID, LOGIN_STARTUP_ARGUMENT
 from .quick_scene import keep_import_paths
-from .theme import apply_application_theme
 from .virtual_microphone import VirtualMicrophoneWatch
+from .widget_style import apply_application_theme, create_application
 
 
 WINDOWS_APP_USER_MODEL_ID = "FueledByRedBull.AudioForge"
@@ -151,7 +151,7 @@ def _hide_bundle_from_child_processes() -> None:
 
 
 @contextlib.contextmanager
-def _quit_on_termination_signal(app: QApplication) -> Iterator[None]:
+def _quit_on_termination_signal(app: QGuiApplication) -> Iterator[None]:
     """On Linux, end the session cleanly on SIGTERM and SIGHUP, which is how a logout ends an app.
 
     Python only runs a signal handler between bytecodes, which Qt's event loop never reaches, so
@@ -238,7 +238,7 @@ def _send_message_w() -> Callable[..., int]:
     return send_message
 
 
-def apply_windows_window_icon(window: QMainWindow) -> None:
+def apply_windows_window_icon(window: QWindow) -> None:
     """Set native small/large window icons from the frozen executable resource."""
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return
@@ -269,7 +269,7 @@ def apply_windows_window_icon(window: QMainWindow) -> None:
     setattr(window, "_audioforge_native_icons", (hicon_large, hicon_small))
 
 
-def apply_windows_taskbar_properties(window: QMainWindow) -> None:
+def apply_windows_taskbar_properties(window: QWindow) -> None:
     """Set Explorer taskbar relaunch metadata for the top-level window."""
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return
@@ -505,7 +505,7 @@ def send_toggle_mute() -> int:
     return 0
 
 
-def run_qt_app(window_cls: Type[QMainWindow], *, smoke_test: bool = False) -> int:
+def run_qt_app(window_cls: Type[QWindow], *, smoke_test: bool = False) -> int:
     """Run the Qt application for the provided main window class."""
     if not smoke_test and TOGGLE_MUTE_ARGUMENT in sys.argv:
         return send_toggle_mute()
@@ -548,7 +548,7 @@ def run_qt_app(window_cls: Type[QMainWindow], *, smoke_test: bool = False) -> in
 
 
 def _run_qt_app(
-    window_cls: Type[QMainWindow],
+    window_cls: Type[QWindow],
     *,
     smoke_test: bool,
     enable_qt_log: Callable[[], None],
@@ -558,7 +558,10 @@ def _run_qt_app(
     configure_windows_app_id()
 
     login_startup = not smoke_test and LOGIN_STARTUP_ARGUMENT in sys.argv
-    app = QApplication([arg for arg in sys.argv if arg != LOGIN_STARTUP_ARGUMENT])
+    app = create_application([arg for arg in sys.argv if arg != LOGIN_STARTUP_ARGUMENT])
+    # The main window quits the app when it closes; the compact window, shown while it hides
+    # in the tray, would otherwise end the app as the last window to close.
+    app.setQuitOnLastWindowClosed(False)
     _hide_bundle_from_child_processes()
     # Wayland matches windows to the installed .desktop file by this id.
     app.setDesktopFileName(APP_ID)
@@ -584,19 +587,21 @@ def _run_qt_app(
                 instance.last_error or "unknown error",
             )
             if not login_startup:
-                QMessageBox.critical(
+                # Plain: nothing has shown that Qt Quick works yet.
+                dialogs.critical(
                     None,
                     "AudioForge Could Not Open",
                     "Another AudioForge session may already be running, but its window "
                     "could not be reached. Check the tray icon or close that session "
                     "before opening AudioForge again.\n\n"
                     + (instance.last_error or "The session lock could not be acquired."),
+                    plain=True,
                 )
             return 1
         app.aboutToQuit.connect(instance.close)
     # Claimed before the window is built, so a D-Bus launch finds the name
     # quickly; its calls queue until the event loop runs, after the window exists.
-    windows: list[QMainWindow] = []
+    windows: list[QWindow] = []
     bus_service = None
     if instance is not None and sys.platform.startswith("linux"):
         try:
@@ -621,7 +626,7 @@ def _run_qt_app(
         if not smoke_test:
             configure_virtual_microphone()
         window = (
-            cast(Callable[..., QMainWindow], window_cls)(login_startup=True)
+            cast(Callable[..., QWindow], window_cls)(login_startup=True)
             if login_startup else window_cls()
         )
         setattr(window, "single_instance", instance)
@@ -630,9 +635,13 @@ def _run_qt_app(
             setattr(window, "virtual_microphone_watch", VirtualMicrophoneWatch())
         windows.append(window)
         if not app_icon.isNull():
-            window.setWindowIcon(app_icon)
-        apply_windows_window_icon(window)
-        apply_windows_taskbar_properties(window)
+            window.setIcon(app_icon)
+        # The window on screen, which is the error screen's when Qt Quick could not draw.
+        surface_of = getattr(window, "surface", None)
+        candidate = surface_of() if callable(surface_of) else window
+        surface: QWindow = candidate if isinstance(candidate, QWindow) else window
+        apply_windows_window_icon(surface)
+        apply_windows_taskbar_properties(surface)
         if login_startup:
             getattr(window, "begin_login_startup")()
         else:
@@ -650,11 +659,13 @@ def _run_qt_app(
             return 1
         # The re-raise below is logged by _crash_diagnostics.
         if getattr(sys, "frozen", False) and not smoke_test:
-            QMessageBox.critical(
+            # Plain: the failure may be Qt Quick's own.
+            dialogs.critical(
                 None,
                 "AudioForge Could Not Start",
                 "AudioForge hit an error while starting and could not open. "
                 f"Details are in the log file:\n\n{log_file}",
+                plain=True,
             )
         raise
 
@@ -698,6 +709,6 @@ def _run_qt_app(
     return code
 
 
-def run_smoke_test(window_cls: Type[QMainWindow]) -> int:
+def run_smoke_test(window_cls: Type[QWindow]) -> int:
     """Construct the real window and event loop using isolated user data."""
     return run_qt_app(window_cls, smoke_test=True)

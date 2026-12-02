@@ -6,13 +6,13 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
+from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
 
 from engine_fakes import FakeEngine
-from mic_eq.ui import main_window
+from mic_eq.ui import dialogs, main_window
 from mic_eq.ui.main_window import MainWindow
 
 _CONFIRM_STOP = MainWindow._confirm_stop  # conftest replaces it for every other test
@@ -214,7 +214,7 @@ def test_only_a_button_or_menu_stop_asks(live):
 def test_ctrl_period_pressed_on_the_shown_window_reaches_the_question(live, qapp):
     window, engine, ask = live
     window.show()
-    window.activateWindow()
+    window.requestActivate()
     assert QTest.qWaitForWindowActive(window)
 
     QTest.keyClick(window, Qt.Key.Key_Period, Qt.KeyboardModifier.ControlModifier)
@@ -235,7 +235,7 @@ def test_the_quick_shell_stop_button_reaches_the_question(live, qapp):
 
 
 def test_the_box_closes_as_keep_running_when_the_audio_stops_on_its_own(
-    isolated_main_window, monkeypatch
+    isolated_main_window, monkeypatch, qapp
 ):
     window: Any = isolated_main_window
     engine = FakeEngine()
@@ -245,13 +245,14 @@ def test_the_box_closes_as_keep_running_when_the_audio_stops_on_its_own(
     monkeypatch.setattr(MainWindow, "_confirm_stop", _CONFIRM_STOP)
     closed: list[bool] = []
 
-    def exec_(box: QMessageBox) -> int:
+    def exec_(box: dialogs.MessageDialog) -> str:
         box.show()
         window.engine_session.request_stop("own_microphone")  # the audio stops while it is open
-        closed.append(not box.isVisible())
-        return 0
+        qapp.processEvents()
+        closed.append(box.window is not None and not box.window.isVisible())
+        return box.result()
 
-    monkeypatch.setattr(QMessageBox, "exec", exec_)
+    monkeypatch.setattr(dialogs.MessageDialog, "exec", exec_)
 
     _button(window)
 
@@ -266,25 +267,23 @@ def real_question(isolated_main_window, monkeypatch):
     seen: dict[str, Any] = {}
 
     def ask(press) -> bool:
-        def exec_(box: QMessageBox) -> int:
+        def exec_(box: dialogs.MessageDialog) -> str:
             seen.update(
-                text=box.text(),
-                buttons=[button.text() for button in box.buttons()],
-                default=box.defaultButton().text(),
-                escape=box.escapeButton().text(),
+                text=box.text, buttons=list(box.buttons), default=box.default, escape=box.escape
             )
             box.show()
+            assert box.window is not None and QTest.qWaitForWindowActive(box.window)
             press(box)
-            return 0
+            return box.result()
 
-        monkeypatch.setattr(QMessageBox, "exec", exec_)
+        monkeypatch.setattr(dialogs.MessageDialog, "exec", exec_)
         return isolated_main_window._confirm_stop()
 
     return ask, seen
 
 
 def _key(key: Qt.Key):
-    return lambda box: QTest.keyClick(box, key)
+    return lambda box: QTest.keyClick(box.window, key)
 
 
 def test_the_question_names_the_callers_and_both_buttons(real_question):
@@ -312,14 +311,28 @@ def test_escape_cancels(real_question):
 def test_closing_the_box_cancels(real_question):
     ask, _seen = real_question
 
-    assert ask(lambda box: box.close()) is False
+    assert ask(lambda box: box.window.close()) is False
 
 
 def test_clicking_each_button_answers_for_it(real_question):
     ask, _seen = real_question
 
     def click(text: str):
-        return lambda box: next(b for b in box.buttons() if b.text() == text).click()
+        def press(box: dialogs.MessageDialog) -> None:
+            # Repeater delegates have no QObject parent, so findChild misses them.
+            def items(item: QQuickItem):
+                for child in item.childItems():
+                    yield child
+                    yield from items(child)
+
+            window = box.window
+            assert isinstance(window, QQuickWindow)
+            name = f"messageButton{box.buttons.index(text)}"
+            item = next(i for i in items(window.contentItem()) if i.objectName() == name)
+            centre = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+            QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+
+        return press
 
     assert ask(click("Stop audio")) is True
     assert ask(click("Keep running")) is False

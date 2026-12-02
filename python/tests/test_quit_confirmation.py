@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtGui import QCloseEvent, QGuiApplication
-from PySide6.QtWidgets import QMessageBox
 
+from mic_eq.ui import dialogs
 from mic_eq.ui.main_window import MainWindow
 from test_eq_editing_state import eq_control
 
@@ -48,18 +48,18 @@ def answers(monkeypatch):
     asked: list[Any] = []
     reply = {"button": "Cancel", "dont_ask": False}
 
-    def exec_(box):
-        asked.append([button.text() for button in box.buttons()])
-        box.checkBox().setChecked(reply["dont_ask"])
-        next(button for button in box.buttons() if button.text() == reply["button"]).click()
-        return 0
+    def exec_(box: dialogs.MessageDialog) -> str:
+        asked.append(list(box.buttons))
+        box.checked = reply["dont_ask"]
+        box.click(reply["button"])
+        return box.result()
 
     def question(_parent, title, *_args, **_kwargs):
         asked.append(title)
-        return QMessageBox.StandardButton.Discard
+        return "Discard"
 
-    monkeypatch.setattr(QMessageBox, "exec", exec_)
-    monkeypatch.setattr(QMessageBox, "question", question)
+    monkeypatch.setattr(dialogs.MessageDialog, "exec", exec_)
+    monkeypatch.setattr(dialogs, "question", question)
     return SimpleNamespace(asked=asked, reply=reply)
 
 
@@ -96,7 +96,11 @@ def test_live_audio_asks_and_cancel_keeps_everything_running(live_window, answer
 
 
 def test_a_box_closed_without_a_button_and_no_tray_cancels_the_quit(live_window, monkeypatch):
-    monkeypatch.setattr(QMessageBox, "exec", lambda _box: 0)  # closed by the window manager
+    def closed_by_the_window_manager(box: dialogs.MessageDialog) -> str:
+        box.close()
+        return box.result()
+
+    monkeypatch.setattr(dialogs.MessageDialog, "exec", closed_by_the_window_manager)
 
     live_window._quit_from_tray()
 
@@ -116,7 +120,7 @@ def test_keep_running_hides_to_the_tray_for_this_close_only(live_window, answers
 
     assert not _close(live_window)
     assert answers.asked == [["Quit", "Keep Running in Tray", "Cancel"]]
-    assert live_window.processor.running and live_window.isHidden()
+    assert live_window.processor.running and not live_window.isVisible()
     tray.showMessage.assert_called_once()
     assert not live_window._close_to_tray_action.isChecked()
     assert not live_window.config.close_to_tray
@@ -233,7 +237,7 @@ def test_tray_quit_keep_running_hides_the_window(live_window, answers):
 
     live_window._quit_from_tray()
 
-    assert live_window.isHidden() and live_window.processor.running and not live_window._quitting
+    assert not live_window.isVisible() and live_window.processor.running and not live_window._quitting
 
 
 def _unsaved_change(window: Any) -> None:
@@ -249,9 +253,9 @@ def test_a_sign_out_with_unsaved_changes_never_asks_and_never_vetoes(
 
     def cancel(_parent, title, *_args, **_kwargs):
         asked.append(title)
-        return QMessageBox.StandardButton.Cancel
+        return "Cancel"
 
-    monkeypatch.setattr(QMessageBox, "question", cancel)
+    monkeypatch.setattr(dialogs, "question", cancel)
     _unsaved_change(live_window)
     qapp.commitDataRequest.emit(None)
 
@@ -281,7 +285,7 @@ def test_a_sign_out_while_hidden_in_the_tray_saves_and_stops_audio(
     tray = _tray(live_window, close_to_tray=True)
     live_window.show()
     live_window._hide_to_tray()
-    assert live_window.isHidden() and live_window.processor.running
+    assert not live_window.isVisible() and live_window.processor.running
     qapp.commitDataRequest.emit(None)  # Qt closes visible windows only, so nothing closes this one
 
     # Emitting the shared app's aboutToQuit would reach every other live object, so only

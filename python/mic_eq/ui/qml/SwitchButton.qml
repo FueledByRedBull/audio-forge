@@ -19,8 +19,8 @@ ModelButton {
             y: (parent.height - height) / 2
             // On is a filled light track, off an outline: the two differ by more than color.
             color: !toggle.live ? Look.t.action_disabled : toggle.on ? Look.t.switch_on : "transparent"
-            border.width: toggle.live && !toggle.on ? 1 : 0
-            border.color: Look.t.control_edge
+            border.width: (!toggle.live && Look.t.highContrast) || (toggle.live && !toggle.on) ? 1 : 0
+            border.color: !toggle.live ? Look.t.action_disabled_border : Look.t.control_edge
             Behavior on color { ColorAnimation { duration: Look.t.motionSwitch } }
             Rectangle {
                 objectName: "switchKnob"

@@ -14,8 +14,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from PySide6.QtCore import QObject
-from PySide6.QtGui import QAccessible
-from PySide6.QtWidgets import QMessageBox, QWidget
+from PySide6.QtGui import QAccessible, QWindow
 
 from mic_eq.config import (
     TARGET_CURVES,
@@ -28,6 +27,7 @@ from mic_eq.config import (
 )
 from capture_helpers import _render, finish_take
 from engine_fakes import fake_session, lend_audio
+from mic_eq.ui import dialogs
 from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.calibration_support import AutoEqCandidate, chain_settings
 from mic_eq.ui.platform_text import SOUND_SETTINGS
@@ -155,7 +155,7 @@ class _OwnerConfiguration:
         self.apply(checkpoint.preset, processing_mode=checkpoint.processing_mode)
 
 
-class _Owner(QWidget):
+class _Owner(QWindow):
     def __init__(self) -> None:
         super().__init__()
         self.processor = _ProcessorStub()
@@ -294,11 +294,7 @@ def test_retake_and_failed_next_analysis_cannot_apply_old_candidate(qapp, monkey
         assert dialog.eq_settings is not None
         assert dialog.view_model.shown["choicesEnabled"] is False
 
-        monkeypatch.setattr(
-            QMessageBox,
-            "question",
-            lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-        )
+        monkeypatch.setattr(dialogs, "question", lambda *_args, **_kwargs: "Yes")
         dialog._on_retake_clicked()
         assert dialog.recording_state == "idle"
         assert dialog.eq_settings is None
@@ -350,10 +346,9 @@ def test_apply_uses_captured_target_and_enables_eq_after_bands(qapp, monkeypatch
 def test_typed_tone_candidate_matches_audition_and_applied_configuration(
     qapp, monkeypatch
 ):
-    from PySide6.QtWidgets import QDialog
-
     from mic_eq.analysis import listening_comparison as analysis_comparison
     from mic_eq.ui import listening_comparison_dialog
+    from mic_eq.ui.quick_scene import DialogCode
 
     owner = _Owner()
     owner.preset = Preset(eq=_tone_eq())
@@ -366,7 +361,7 @@ def test_typed_tone_candidate_matches_audition_and_applied_configuration(
             captured_comparison.update(kwargs)
 
         def exec(self):
-            return int(QDialog.DialogCode.Accepted)
+            return int(DialogCode.Accepted)
 
         def deleteLater(self):
             return None
@@ -883,9 +878,7 @@ def test_the_abstention_tooltip_does_not_outlive_its_result(qapp, monkeypatch):
 
         _complete(dialog, monkeypatch, _no_correction(_over_the_rule(owner.preset.eq)))
         assert dialog.view_model.warning_tip != ""
-        monkeypatch.setattr(
-            QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes
-        )
+        monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Yes")
         dialog._on_retake_clicked()
         assert dialog.view_model.warning_tip == ""
 
@@ -922,7 +915,7 @@ def test_the_tone_modes_are_named_for_what_they_do_and_keep_their_stored_values(
             stored_by_label[label] = dialog.get_selected_target_mode()
         assert stored_by_label == {"Subtle": "adaptive", "Full strength": "static"}
         view.pickMode(0)
-        picker = dialog.quick_view.rootObject().findChild(QObject, "modePicker")
+        picker = dialog.rootObject().findChild(QObject, "modePicker")
         with _AccessibleScene() as scene:
             tip = scene.description(picker)  # what the Matching picker itself tells the user
         assert re.search(r"Subtle[^.]*never more than 2 dB", tip)  # a ceiling, for this mode
@@ -954,7 +947,7 @@ def test_the_tone_modes_are_named_for_what_they_do_and_keep_their_stored_values(
 
 def _scene_texts(dialog: CalibrationDialog) -> str:
     """Every text the scene holds, shown or not: labels, hints, choices and the help on hover."""
-    root = dialog.quick_view.rootObject()
+    root = dialog.rootObject()
     texts: list[str] = []
     for item in (root, *root.findChildren(QObject), *scene_items(root)):
         for name in ("text", "tip", "caption", "tipMode", "tipSmoothing", "tipCompare"):
@@ -1051,7 +1044,7 @@ def test_failed_typed_apply_does_not_enable_eq(qapp, monkeypatch):
         _capture(dialog, monkeypatch, "broadcast")
         generation = dialog._workers.generation
         dialog._on_analysis_complete(_candidate(), generation=generation)
-        monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(dialogs, "critical", lambda *_args, **_kwargs: None)
 
         dialog._on_start_clicked()
 
@@ -1111,7 +1104,7 @@ class _EqState:
         return None
 
 
-class _CalibrationOwner(QWidget):
+class _CalibrationOwner(QWindow):
     def __init__(self) -> None:
         super().__init__()
         self.processor = Mock()
@@ -1276,7 +1269,7 @@ def test_eq_apply_failure_restores_partial_native_mutation(qapp, monkeypatch) ->
     before = owner.eq_state.get_settings()
     try:
         _install_eq_candidate(dialog, owner)
-        monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(dialogs, "critical", lambda *_args, **_kwargs: None)
 
         dialog._apply_eq_settings()
 
@@ -1294,7 +1287,7 @@ def test_eq_apply_requires_snapshot_and_reports_restore_failure(qapp, monkeypatc
     try:
         _install_eq_candidate(dialog, owner)
         monkeypatch.setattr(
-            QMessageBox,
+            dialogs,
             "critical",
             lambda _parent, _title, message: messages.append(str(message)),
         )
@@ -1327,7 +1320,7 @@ def test_eq_apply_reads_back_accepted_values(qapp, monkeypatch) -> None:
     owner = _CalibrationOwner()
     owner.eq_state = _ReadbackEqState()
     dialog = CalibrationDialog(owner, configuration=owner.configuration)
-    monkeypatch.setattr(QMessageBox, "critical", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dialogs, "critical", lambda *_args, **_kwargs: None)
     try:
         _install_eq_candidate(
             dialog,
@@ -1353,7 +1346,7 @@ def test_eq_candidate_rejects_changed_route_context(qapp, monkeypatch) -> None:
     dialog = CalibrationDialog(owner, configuration=owner.configuration)
     messages: list[str] = []
     monkeypatch.setattr(
-        QMessageBox,
+        dialogs,
         "critical",
         lambda _parent, _title, message: messages.append(str(message)),
     )

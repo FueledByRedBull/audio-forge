@@ -1,7 +1,7 @@
 from unittest.mock import Mock, call
 
 import pytest
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QWindow
 
 from mic_eq.ui import capture_session
 from mic_eq.ui.calibration_dialog import CalibrationDialog
@@ -43,7 +43,7 @@ def test_stalled_capture_fails_and_releases_only_capture_owned_state(
     processor.recording_level_db.return_value = -60.0
     processor.get_input_peak_db.return_value = -60.0
     processor.is_recording_complete.return_value = False
-    owner = QWidget()
+    owner = QWindow()
     setattr(owner, "processor", processor)
     setattr(owner, "_calibration_context_key", lambda: "selected-route")
     session = fake_session(processor)
@@ -100,7 +100,7 @@ def test_stalled_capture_fails_and_releases_only_capture_owned_state(
 def test_a_take_refused_while_the_engine_is_busy_says_to_wait_not_to_check_devices(
     qapp, monkeypatch, dialog_type
 ):
-    owner = QWidget()
+    owner = QWindow()
     session = fake_session()
     setattr(owner, "processor", session.processor)
     setattr(owner, "engine_session", session)
@@ -108,7 +108,7 @@ def test_a_take_refused_while_the_engine_is_busy_says_to_wait_not_to_check_devic
     messages: list[str] = []
     module = calibration_dialog if dialog_type is CalibrationDialog else voice_setup_dialog
     monkeypatch.setattr(
-        module.QMessageBox, "critical", lambda _parent, _title, text: messages.append(text)
+        module.dialogs, "critical", lambda _parent, _title, text: messages.append(text)
     )
     dialog = dialog_type(parent=owner)
     try:
@@ -129,14 +129,14 @@ def test_a_take_refused_while_the_engine_is_busy_says_to_wait_not_to_check_devic
 def test_latency_calibration_refused_while_the_engine_is_busy_says_to_wait(qapp, monkeypatch):
     from mic_eq.ui import latency_calibration_dialog as latency_ui
 
-    owner = QWidget()
+    owner = QWindow()
     session = fake_session()
     setattr(owner, "processor", session.processor)
     setattr(owner, "engine_session", session)
     session.request_start("button")  # the start stays out: the fake tasks never run it
     messages: list[str] = []
     monkeypatch.setattr(
-        latency_ui.QMessageBox, "critical", lambda _parent, _title, text: messages.append(text)
+        latency_ui.dialogs, "critical", lambda _parent, _title, text: messages.append(text)
     )
     dialog = wired_latency_dialog(owner)
     try:
@@ -155,22 +155,22 @@ def test_a_switch_refused_because_the_engine_went_busy_says_to_wait(qapp, monkey
 
     engine = FakeEngine()
     engine.start("Headset", "Destination")  # running on another microphone than the selected one
-    owner = QWidget()
+    owner = QWindow()
     session = fake_session(engine)
     setattr(owner, "processor", engine)
     setattr(owner, "engine_session", session)
     module = calibration_dialog if dialog_type is CalibrationDialog else voice_setup_dialog
     messages: list[str] = []
     monkeypatch.setattr(
-        module.QMessageBox, "critical", lambda _parent, _title, text: messages.append(text)
+        module.dialogs, "critical", lambda _parent, _title, text: messages.append(text)
     )
 
-    def answer_yes_after_a_stop_went_out(*_args):
+    def answer_yes_after_a_stop_went_out(*_args, **_kwargs):
         # The question runs its own event loop: a Stop can go out before the user answers.
         session.request_stop("button")
-        return module.QMessageBox.StandardButton.Yes
+        return "Yes"
 
-    monkeypatch.setattr(module.QMessageBox, "question", answer_yes_after_a_stop_went_out)
+    monkeypatch.setattr(module.dialogs, "question", answer_yes_after_a_stop_went_out)
     dialog = dialog_type(parent=owner)
     try:
         if isinstance(dialog, CalibrationDialog):

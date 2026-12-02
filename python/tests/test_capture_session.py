@@ -6,7 +6,7 @@ from __future__ import annotations
 from unittest.mock import Mock, call
 
 import pytest
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QWindow
 
 from mic_eq.config import DeviceIdentity
 from mic_eq.ui.capture_session import (
@@ -205,7 +205,7 @@ def test_the_chain_snapshot_requires_no_processing_panels(qapp):
 
     from mic_eq.ui.calibration_support import chain_settings
 
-    owner = QWidget()
+    owner = QWindow()
     vars(owner)["eq_state"] = SimpleNamespace(get_settings=lambda: {})
     vars(owner)["deesser_state"] = SimpleNamespace(get_settings=lambda: {"enabled": True})
     vars(owner)["compressor_state"] = SimpleNamespace(get_settings=lambda: {"ratio": 3.5})

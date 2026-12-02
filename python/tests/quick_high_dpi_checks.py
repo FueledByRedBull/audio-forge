@@ -36,11 +36,11 @@ EXPECTED = float(os.environ["AUDIOFORGE_EXPECT_SCALE"])
 
 
 def test_the_window_really_runs_at_the_requested_scale(quick_window, qapp) -> None:  # noqa: F811
-    view = quick_window.centralWidget()
+    view = quick_window
     assert view.devicePixelRatio() == pytest.approx(EXPECTED)
     quick_window.resize(1200, 800)
     qapp.processEvents()
-    frame = view.grabFramebuffer()
+    frame = view.grabWindow()
     # Sizes in the scene stay logical; only the pixels behind them multiply.
     assert frame.width() == pytest.approx(view.width() * EXPECTED, abs=1)
     assert frame.height() == pytest.approx(view.height() * EXPECTED, abs=1)

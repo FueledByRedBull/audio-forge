@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QObject
+from PySide6.QtGui import QWindow
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QWidget
 
 from mic_eq.ui.first_run_setup_dialog import route_health_reason
 from mic_eq.ui.health import (
@@ -70,44 +70,29 @@ def test_presentation_timer_pauses_without_stopping_diagnostics(qapp):
         diagnostics_timer.stop()
 
 
-def test_window_state_change_pauses_and_restarts_fast_meter_timer(qapp):
-    from PySide6.QtCore import QEvent, QTimer
-    from PySide6.QtWidgets import QMainWindow
-
-    window = MainWindow.__new__(MainWindow)
-    QMainWindow.__init__(window)
-    state = {"minimized": False}
-    cast(Any, window).processor = SimpleNamespace(is_running=lambda: True)
-    window.engine_session = Mock(view=SimpleNamespace(in_use=False))
-    window.meter_timer = QTimer(window)
-    window.diagnostics_timer = QTimer(window)
-    window.diagnostics_timer.start(250)
-    window._invalidate_live_meters = Mock()
+def test_window_state_change_pauses_and_restarts_fast_meter_timer(isolated_main_window, qapp):
+    window = isolated_main_window
+    cast(Any, window).processor = SimpleNamespace(is_running=lambda: True, stop=lambda: None)
     window._note_meter_peaks = Mock()
-    window.isVisible = lambda: True
-    window.isMinimized = lambda: state["minimized"]
-    try:
-        MainWindow._sync_meter_timer(window)
-        assert window.meter_timer.isActive()
-        assert window.diagnostics_timer.isActive()
+    window.show()
+    qapp.processEvents()
+    assert window.meter_timer.isActive()
+    assert window.diagnostics_timer.isActive()
 
-        state["minimized"] = True
-        window.changeEvent(QEvent(QEvent.Type.WindowStateChange))
-        assert not window.meter_timer.isActive()
-        assert window.diagnostics_timer.isActive()
+    window.showMinimized()
+    qapp.processEvents()
+    assert window.isMinimized()
+    assert not window.meter_timer.isActive()
+    assert window.diagnostics_timer.isActive()
 
-        window._note_meter_peaks.reset_mock()
-        state["minimized"] = False
-        window.changeEvent(QEvent(QEvent.Type.WindowStateChange))
-        assert window.meter_timer.isActive()
-        assert window.diagnostics_timer.isActive()
-        window._note_meter_peaks.assert_called_once()
-        assert window._note_meter_peaks.call_args.kwargs == {"resumed": True}
-    finally:
-        window.meter_timer.stop()
-        window.diagnostics_timer.stop()
-        window.deleteLater()
-        qapp.processEvents()
+    window._note_meter_peaks.reset_mock()
+    window.showNormal()
+    qapp.processEvents()
+    assert not window.isMinimized()
+    assert window.meter_timer.isActive()
+    assert window.diagnostics_timer.isActive()
+    window._note_meter_peaks.assert_called_once()
+    assert window._note_meter_peaks.call_args.kwargs == {"resumed": True}
 
 
 def test_unavailable_vad_does_not_present_default_noise_floor(qapp):
@@ -693,7 +678,7 @@ def test_main_window_invalidates_all_live_meters_on_stop_and_getter_failure(qapp
             return True
 
     processor = Processor()
-    meter_host = QWidget()
+    meter_host = QWindow()
     gate_state = GateState(processor, meter_host)
     window: Any = SimpleNamespace(
         processor=processor,

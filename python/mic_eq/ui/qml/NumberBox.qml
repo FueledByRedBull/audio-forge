@@ -17,11 +17,12 @@ SpinBox {
     property real number: 0
     signal modified(real number)
     readonly property real factor: Math.pow(10, decimals)
+    readonly property bool hcDisabled: !enabled && Look.t.highContrast
     from: Math.round(low * factor)
     to: Math.round(high * factor)
     stepSize: factor
     editable: true
-    opacity: enabled ? 1 : 0.45
+    opacity: enabled || Look.t.highContrast ? 1 : 0.45
     implicitHeight: 32
     implicitWidth: 170
     leftPadding: 30
@@ -47,7 +48,7 @@ SpinBox {
         objectName: box.objectName + "Input"
         text: box.textFromValue(box.value, box.locale)
         font.pixelSize: Look.fsBody
-        color: Look.t.text_primary
+        color: box.hcDisabled ? Look.t.action_disabled_text : Look.t.text_primary
         selectionColor: Look.t.accent
         selectedTextColor: Look.t.text_on_accent
         verticalAlignment: Text.AlignVCenter
@@ -69,7 +70,7 @@ SpinBox {
             text: box.suffix
             textFormat: Text.PlainText
             font.pixelSize: Look.fsBody
-            color: Look.t.text_muted
+            color: box.hcDisabled ? Look.t.action_disabled_text : Look.t.text_muted
             verticalAlignment: Text.AlignVCenter
             Accessible.ignored: true
         }
@@ -85,7 +86,7 @@ SpinBox {
             text: "+"
             textFormat: Text.PlainText
             font.pixelSize: Look.fsLead
-            color: box.up.hovered ? Look.t.hover_text : Look.t.text_muted
+            color: box.hcDisabled ? Look.t.action_disabled_text : box.up.hovered ? Look.t.hover_text : Look.t.text_muted
         }
     }
     down.indicator: Rectangle {
@@ -98,13 +99,13 @@ SpinBox {
             text: "−"
             textFormat: Text.PlainText
             font.pixelSize: Look.fsLead
-            color: box.down.hovered ? Look.t.hover_text : Look.t.text_muted
+            color: box.hcDisabled ? Look.t.action_disabled_text : box.down.hovered ? Look.t.hover_text : Look.t.text_muted
         }
     }
     background: Rectangle {
         radius: Look.t.radiusControl
-        color: Look.t.control_surface
-        border.color: Look.t.control_edge
+        color: box.hcDisabled ? Look.t.action_disabled_surface : Look.t.control_surface
+        border.color: box.hcDisabled ? Look.t.action_disabled_border : Look.t.control_edge
         FocusRing { control: box }
     }
 }

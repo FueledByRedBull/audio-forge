@@ -5,8 +5,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
-from PySide6.QtWidgets import QMessageBox
-
 from mic_eq import __version__, config
 from mic_eq.config_parts.shared import _version_tuple
 from mic_eq.ui import main_window
@@ -32,11 +30,11 @@ def test_saved_custom_preset_uses_the_preset_format_version(monkeypatch, tmp_pat
     window._configuration_host = SimpleNamespace(mute_held=lambda _reason: False)
     window._save_preset_file = Mock(return_value=tmp_path / "saved.json")
     monkeypatch.setattr(
-        main_window.QMessageBox,
+        main_window.dialogs,
         "question",
-        Mock(return_value=QMessageBox.StandardButton.Yes),
+        Mock(return_value="Yes"),
     )
-    monkeypatch.setattr(main_window.QMessageBox, "information", Mock())
+    monkeypatch.setattr(main_window.dialogs, "information", Mock())
 
     MainWindow._prompt_save_current_preset(
         window,

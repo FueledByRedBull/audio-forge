@@ -10,9 +10,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import Property, QEvent, QObject, Qt, Signal, Slot
-from PySide6.QtGui import QAction, QKeyEvent, QKeySequence
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import Property, QEvent, QObject, Signal, Slot
+from PySide6.QtGui import QAction, QKeyEvent, QKeySequence, QWindow
 
 from .announcements import announce
 from .control_specs import control_label
@@ -136,7 +135,7 @@ class CommandPalette(QObject):
 
     changed = Signal()
 
-    def __init__(self, parent: QObject, window: QWidget, commands: list[Command], sources) -> None:
+    def __init__(self, parent: QObject, window: QWindow, commands: list[Command], sources) -> None:
         super().__init__(parent)
         self._window = window
         self._commands = commands
@@ -147,12 +146,11 @@ class CommandPalette(QObject):
         for signal in sources:
             signal.connect(self._sources_changed)
         # A window shortcut, never a global hotkey; it belongs to the palette so it goes with it.
+        # The scene runs it with the window's other shortcuts.
         self.action = QAction("Command palette", self)
         self.action.setShortcut(QKeySequence(SHORTCUT))
-        self.action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.action.setAutoRepeat(False)
         self.action.triggered.connect(self.show_palette)
-        window.addAction(self.action)
 
     shown = Property(bool, lambda self: self._shown, notify=changed)
     query = Property(str, lambda self: self._query, notify=changed)

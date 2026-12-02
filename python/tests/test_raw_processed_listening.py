@@ -9,8 +9,8 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from PySide6.QtGui import QWindow
 from PySide6.QtMultimedia import QMediaDevices
-from PySide6.QtWidgets import QWidget
 
 from mic_eq.analysis import listening_comparison as comparison
 from mic_eq.config import DeviceIdentity
@@ -41,7 +41,7 @@ def dialog(qapp, monkeypatch):
 
 def test_two_clip_dialog_offers_only_raw_and_processed(dialog):
     # test_listening_comparison_scene.py reads the buttons the scene shows and their names.
-    assert dialog.windowTitle() == "Test my sound"
+    assert dialog.title() == "Test my sound"
     assert dialog.view_model.play_labels == {"original": "Play Raw", "current": "Play Processed"}
     assert not dialog.view_model.shown["keepShown"]
     assert dialog.view_model.shown["rejectText"] == "Close"
@@ -130,7 +130,7 @@ class _Processor:
         return "off"
 
 
-class _Window(QWidget):
+class _Window(QWindow):
     def __init__(self, processor: _Processor | None) -> None:
         super().__init__()
         if processor is not None:
@@ -163,7 +163,7 @@ def harness(qapp, monkeypatch):
             pass
 
     monkeypatch.setattr(
-        module.QMessageBox,
+        module.dialogs,
         "warning",
         lambda _parent, _title, text: warnings.append(text),
     )

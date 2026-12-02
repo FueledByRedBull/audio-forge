@@ -216,6 +216,10 @@ Moving the hosts to QML is worth doing on its own under PySide6: it is the
 same work either way, it removes QtWidgets from the bundle, and it is the step
 that makes a later shell change mechanical.
 
+Update 2026-12-02: the hosts moved to QML under PySide6 (ADR 0004). QtWidgets
+stays in the bundle for the tray, the renderer-failure screen and its plain
+dialogs, so a cxx-qt build would still need a tray of its own.
+
 ## 4. Tests
 
 `pytest --collect-only` finds 6,675 tests in 170 files (67,050 lines, 2,535

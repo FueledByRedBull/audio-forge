@@ -101,7 +101,6 @@ a = Analysis(
         "PySide6.QtOpenGL",
         "PySide6.QtQml",
         "PySide6.QtQuick",
-        "PySide6.QtQuickWidgets",
         "PySide6.support.deprecated",
         "mic_eq.mic_eq_core",
         "mic_eq",
@@ -123,6 +122,7 @@ a = Analysis(
         "PyQt6",
         "PySide6.QtPdf",
         "PySide6.QtPdfWidgets",
+        "PySide6.QtQuickWidgets",
         "PySide6.QtMultimediaWidgets",
         "PySide6.QtVirtualKeyboard",
         # Linux builds would ship GPL libreadline for an interactive prompt the app never shows.

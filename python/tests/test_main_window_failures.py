@@ -7,13 +7,16 @@ from typing import Any
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QSystemTrayIcon
 
-from mic_eq.ui import main_window
+from mic_eq.ui import dialogs, main_window
+from mic_eq.ui.desktop_integration import activate_window
 from mic_eq.ui.main_window import MainWindow
+from mic_eq.ui.quick_scene import DialogCode, SceneDialog
 from test_eq_editing_state import eq_control
+from test_quick_shell import _load_config_without_devices
 
 
 class _BrokenProcessor:
@@ -124,11 +127,11 @@ def test_the_tray_tooltip_is_only_rewritten_when_its_text_changes(isolated_main_
     assert len(tray.tooltips) == 2 and "Muted" in tray.tooltips[-1]
 
 
-class _ProvisionalSettingsDialog(QDialog):
+class _ProvisionalSettingsDialog(SceneDialog):
     """Stands in for a setup dialog: rejecting it puts the earlier setting back."""
 
-    def __init__(self, parent, restore) -> None:
-        super().__init__(parent)
+    def __init__(self, owner, restore) -> None:
+        super().__init__(owner)
         self._restore = restore
 
     def reject(self) -> None:
@@ -136,8 +139,9 @@ class _ProvisionalSettingsDialog(QDialog):
         super().reject()
 
 
-def test_quitting_from_the_tray_during_setup_rolls_back_before_asking_to_save(
-    isolated_main_window, monkeypatch
+@pytest.mark.parametrize("under_a_message_box", [False, True], ids=["bare", "under a message box"])
+def test_quitting_from_the_tray_rolls_back_a_setup_dialog_before_asking_to_save(
+    isolated_main_window, monkeypatch, under_a_message_box
 ):
     window: Any = isolated_main_window
     gain = eq_control(window, "gain", 4)
@@ -148,49 +152,52 @@ def test_quitting_from_the_tray_during_setup_rolls_back_before_asking_to_save(
 
     def question(_parent, title, *_args, **_kwargs):
         prompts.append(title)
-        return QMessageBox.StandardButton.Discard
+        return "Discard"
 
-    monkeypatch.setattr(QMessageBox, "question", question)
+    monkeypatch.setattr(dialogs, "question", question)
     monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
     dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
-    dialog.setModal(True)
     dialog.show()
+    box = dialogs.MessageDialog(dialog, "Setup", "Something went wrong", icon="warning") if under_a_message_box else None
     try:
+        if box is not None:
+            box.show()
+            assert box.window is not None and box.window.isVisible()
+            assert box.window.transientParent() is dialog
         window._quit_from_tray()
+        if box is not None:
+            QCoreApplication.processEvents()
+            assert box.window is not None and not box.window.isVisible()
     finally:
+        if box is not None:
+            box.close()
         dialog.hide()
 
-    assert prompts == []
+    if not under_a_message_box:
+        assert prompts == []
     assert gain.value == saved_gain
 
 
-def test_quitting_from_the_tray_rolls_back_a_setup_dialog_under_a_message_box(
-    isolated_main_window, monkeypatch
-):
-    window: Any = isolated_main_window
-    gain = eq_control(window, "gain", 4)
-    saved_gain = gain.value
-    gain.setValue(saved_gain + 6.0)
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Discard)
-    monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
-    dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
-    dialog.setModal(True)
-    dialog.show()
-    box = QMessageBox(QMessageBox.Icon.Warning, "Setup", "Something went wrong", parent=dialog)
-    box.setModal(True)
-    box.show()
+def test_a_second_launch_brings_a_maximized_error_screen_back_maximized(qapp, monkeypatch, tmp_path):
+    _load_config_without_devices(monkeypatch)
+    monkeypatch.setattr("mic_eq.ui.quick_shell.QML_DIR", tmp_path)  # the scene cannot load
+    window = MainWindow()
     try:
-        assert QApplication.activeModalWidget() is box
-        window._quit_from_tray()
+        surface = window.surface()
+        assert surface is not window
+        window.showMaximized()
+        # Minimized from the title bar: the system keeps the maximized state under it.
+        surface.setWindowStates(Qt.WindowState.WindowMaximized | Qt.WindowState.WindowMinimized)
+
+        activate_window(window)  # a second launch, or Show AudioForge in the tray menu
+
+        assert window.windowState() == Qt.WindowState.WindowMaximized
     finally:
-        box.hide()
-        dialog.hide()
-
-    assert gain.value == saved_gain
+        window.hide()
 
 
-class _FakeSetupDialog(QDialog):
-    """A real dialog that returns from exec() at once; the heavy setup dialogs are not under test."""
+class _FakeSetupDialog(SceneDialog):
+    """A real dialog window that returns from exec() at once; the heavy setup dialogs are not under test."""
 
     setup_applied = Signal(str)
     auto_eq_applied = Signal(object)
@@ -199,7 +206,7 @@ class _FakeSetupDialog(QDialog):
         super().__init__(parent)
 
     def exec(self) -> int:
-        return int(QDialog.DialogCode.Rejected)
+        return int(DialogCode.Rejected)
 
 
 @pytest.mark.parametrize(

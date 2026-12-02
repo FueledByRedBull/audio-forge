@@ -1,7 +1,7 @@
 """Shared EQ graph model behavior through the Qt Quick adapter."""
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSizeF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSizeF, Qt
 from PySide6.QtGui import (
     QAccessible,
     QGuiApplication,
@@ -238,7 +238,7 @@ def test_the_real_scene_delivers_hover_and_double_click_to_the_graph(
     window.show()
     qapp.processEvents()
     QTest.qWait(50)
-    view = window.centralWidget()
+    view = window
     item = _find_graph_item(view.rootObject())
     assert item is not None
     model = window.eq_presentation.graph_model
@@ -246,7 +246,7 @@ def test_the_real_scene_delivers_hover_and_double_click_to_the_graph(
     window.eq_state.flush()
     x, y = model.band_handle_position(4, item.width(), item.height())
     handle = item.mapToScene(QPointF(x, y)).toPoint()
-    assert view.rect().contains(handle)
+    assert QRect(QPoint(0, 0), view.size()).contains(handle)
 
     QTest.mouseMove(view, handle + QPoint(0, 40))
     qapp.processEvents()
@@ -308,7 +308,7 @@ def test_a_double_click_in_the_real_scene_is_one_undo_step_after_a_jittered_pres
     window.show()
     qapp.processEvents()
     QTest.qWait(50)
-    view = window.centralWidget()
+    view = window
     item = _find_graph_item(view.rootObject())
     assert item is not None
     state = window.eq_state
@@ -367,7 +367,7 @@ def test_the_real_scene_describes_the_graph_after_a_drag_and_not_during_it(
     window.show()
     qapp.processEvents()
     QTest.qWait(50)
-    view = window.centralWidget()
+    view = window
     item = _find_graph_item(view.rootObject())
     assert item is not None
     model = window.eq_presentation.graph_model

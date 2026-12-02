@@ -23,8 +23,14 @@ from test_voice_setup import _full_voice_candidate_metadata
 
 def test_the_flow_module_does_not_import_the_widget_toolkit() -> None:
     script = (
-        "import sys\n"
-        "import mic_eq.ui.voice_setup_flow\n"
+        "import os, sys\n"
+        "os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')\n"
+        "from types import SimpleNamespace\n"
+        "from PySide6.QtGui import QGuiApplication\n"
+        "from mic_eq.ui.voice_setup_flow import VoiceSetupFlow\n"
+        "app = QGuiApplication([])\n"
+        "flow = VoiceSetupFlow(host=SimpleNamespace(), configuration=None, prompts=SimpleNamespace())\n"
+        "assert flow.view_model is not None\n"
         "print('PySide6.QtWidgets' in sys.modules)\n"
     )
     result = subprocess.run(

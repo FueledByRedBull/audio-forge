@@ -6,10 +6,9 @@ from itertools import combinations
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, qInstallMessageHandler
+from PySide6.QtCore import QEvent, QMetaObject, QObject, QPointF, QRectF, Qt, qInstallMessageHandler
 from PySide6.QtGui import QAccessible, QColor, QGuiApplication, QIcon, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QSystemTrayIcon
 from shiboken6 import Shiboken
 
 from mic_eq.ui import quick_shell
@@ -77,10 +76,10 @@ def patch(window):
 def _tray(window: Any, monkeypatch) -> Any:
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
-    window.setWindowIcon(QIcon(base))
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window.setIcon(QIcon(base))
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
-    return window._tray_menu
+    return window._tray_icon.menu
 
 
 def _tray_item(window: Any, monkeypatch, text: str):
@@ -101,13 +100,13 @@ def _items(root):
 
 
 def _item(compact: CompactWindow, name: str):
-    return next(item for item in _items(compact.quick_view.rootObject()) if item.objectName() == name)
+    return next(item for item in _items(compact.rootObject()) if item.objectName() == name)
 
 
 def _click(compact: CompactWindow, name: str, qapp) -> None:
     item = _item(compact, name)
     centre = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
-    QTest.mouseClick(compact.quick_view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+    QTest.mouseClick(compact, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
     qapp.processEvents()
 
 
@@ -116,10 +115,9 @@ def _name(item) -> str:
 
 
 def _tab_to(compact: CompactWindow, name: str) -> None:
-    view = compact.quick_view
     for _ in CONTROLS:
-        QTest.keyClick(view, Qt.Key.Key_Tab)
-        if view.quickWindow().activeFocusItem().objectName() == name:
+        QTest.keyClick(compact, Qt.Key.Key_Tab)
+        if compact.activeFocusItem().objectName() == name:
             return
     raise AssertionError(f"{name} is not a tab stop")
 
@@ -133,7 +131,7 @@ def _wait_until(condition, what: str = "the condition") -> None:
 
 
 def _shown_tip(compact: CompactWindow):
-    tip = compact.quick_view.rootObject().findChild(QObject, "compactTooltip")
+    tip = compact.rootObject().findChild(QObject, "compactTooltip")
     assert tip is not None
     _wait_until(lambda: tip.property("opened"), "the tooltip opening")
     return tip
@@ -142,77 +140,63 @@ def _shown_tip(compact: CompactWindow):
 def test_ctrl_shift_a_opens_it_from_the_main_window_and_closing_it_brings_the_main_window_back(
     window, qapp
 ) -> None:
-    window.activateWindow()
+    window.requestActivate()
     QTest.qWaitForWindowActive(window)
     QTest.keyClick(
-        window.centralWidget(), Qt.Key.Key_A,
+        window, Qt.Key.Key_A,
         Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
     )
     qapp.processEvents()
     compact = window.compact_window
     assert compact is not None and compact.isVisible()
     assert not window.isVisible()
-    assert compact.windowTitle() == "AudioForge"
-    # Its own top-level window, so the taskbar and Alt+Tab list it.
-    assert compact.parent() is None and compact.isWindow()
-    assert not compact.testAttribute(Qt.WidgetAttribute.WA_QuitOnClose)
+    assert compact.title() == "AudioForge"
+    # Its own top-level window, so the taskbar and Alt+Tab list it. (Closing it never quits the
+    # app: the bootstrap turns quit-on-last-window-closed off; test_app_bootstrap checks that.)
+    assert compact.parent() is None and compact.transientParent() is None
 
     # The same keys from the compact window close it again.
-    compact.activateWindow()
+    compact.requestActivate()
     QTest.qWaitForWindowActive(compact)
     QTest.keyClick(
-        compact.quick_view, Qt.Key.Key_A,
+        compact, Qt.Key.Key_A,
         Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
     )
     qapp.processEvents()
     assert window.isVisible() and not compact.isVisible()
 
 
-def test_the_tray_opens_it_and_closing_it_leaves_a_hidden_main_window_in_the_tray(
-    window, qapp, monkeypatch
-) -> None:
-    item = _tray_item(window, monkeypatch, "Compact window")
-    window.hide()
-    item.trigger()
-    qapp.processEvents()
-    compact = window.compact_window
-    assert compact is not None and compact.isVisible() and not window.isVisible()
-
-    # Opening it again while it shows keeps where it came from.
-    item.trigger()
-    compact.close()
-    qapp.processEvents()
-    assert not window.isVisible() and not compact.isVisible()
-
-
-def test_from_a_shown_main_window_it_hides_the_main_window_without_a_tray_notice(
-    window, qapp, monkeypatch, patch
+@pytest.mark.parametrize("start", ["hidden", "shown", "minimized"])
+def test_opening_it_from_the_tray_and_closing_it_puts_the_main_window_back_as_it_was(
+    window, qapp, monkeypatch, patch, start
 ) -> None:
     item = _tray_item(window, monkeypatch, "Compact window")
     notes: list[str] = []
     patch.setattr(window._tray_icon, "showMessage", lambda title, *_args: notes.append(title))
+    if start == "hidden":
+        window.hide()
+    elif start == "minimized":
+        window.showMinimized()
+        qapp.processEvents()
     item.trigger()
     qapp.processEvents()
-    assert not window.isVisible()
-    assert notes == [] and not window.__dict__.get("_hidden_to_tray")
-    assert "tray" not in window.status_message.text
-    window.compact_window.close()
-    qapp.processEvents()
-    assert window.isVisible() and not window.isMinimized()
-
-
-def test_a_minimized_main_window_goes_back_to_minimized(window, qapp) -> None:
-    window.showMinimized()
-    qapp.processEvents()
-    compact = _open(window, qapp)
-    assert compact.isVisible() and not window.isVisible()
+    compact = window.compact_window
+    assert compact is not None and compact.isVisible() and not window.isVisible()
+    if start == "shown":
+        assert notes == [] and not window.__dict__.get("_hidden_to_tray")
+        assert "tray" not in window.status_message.text
+    if start == "hidden":
+        # Opening it again while it shows keeps where it came from.
+        item.trigger()
     compact.close()
     qapp.processEvents()
-    assert window.isVisible() and window.isMinimized()
+    assert not compact.isVisible()
+    assert window.isVisible() is (start != "hidden")
+    assert window.isMinimized() is (start == "minimized")
 
 
 def test_without_a_tray_closing_it_brings_the_main_window_back(window, qapp, monkeypatch) -> None:
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: False)
     assert window._tray_icon is None
     compact = _open(window, qapp)
     compact.close()
@@ -252,15 +236,15 @@ def test_it_holds_the_status_health_meters_mute_preset_expand_latency_and_no_sto
     assert _item(compact, "compactHeadline").property("text") == model["overview"].headline
     assert _item(compact, "compactInputBar").property("source") is model["meters"][0]
     assert _item(compact, "compactOutputBar").property("source") is model["meters"][1]
-    every = list(_items(compact.quick_view.rootObject()))
+    every = list(_items(compact.rootObject()))
     assert not [item for item in every if item.property("proxy") in (model["top"]["stop"], model["top"]["start"])]
     assert not [item for item in every if item.property("text") in ("Stop", "Start")]
     # One state: the compact window adds no scene model of its own.
     assert window.compact_window_action.parent() is window
-    assert compact.quick_view.rootObject().property("ui") is window.quick_bridge
+    assert compact.rootObject().property("ui") is window.quick_bridge
 
 
-def test_mute_presets_and_expand_act_through_the_shared_commands(window, qapp, patch) -> None:
+def test_mute_presets_and_expand_act_through_the_shared_commands(window, qapp) -> None:
     compact = _open(window, qapp)
     _click(compact, "compactMute", qapp)
     assert window.user_mute_checkbox_action.isChecked()
@@ -269,14 +253,21 @@ def test_mute_presets_and_expand_act_through_the_shared_commands(window, qapp, p
     qapp.processEvents()
     assert not _item(compact, "compactMute").property("checked")
 
-    popped: list = []
-    patch.setattr(window.presets_menu, "popup", lambda position, *_args: popped.append(position))
+    menu = compact.rootObject().findChild(QObject, "compactMenu")
+    assert menu is not None and not menu.property("visible")
     presets = _item(compact, "compactPresets")
     assert presets.property("text") == window.shell_texts["preset_status_label"].data["name"]
     _click(compact, "compactPresets", qapp)
-    assert len(popped) == 1
-    below = presets.mapToGlobal(QPointF(0, presets.height() + 4))
-    assert (popped[0].x(), popped[0].y()) == (round(below.x()), round(below.y()))
+    _wait_until(lambda: menu.property("opened"), "the presets menu opening")
+    # The window's Presets menu, opened from the button; Qt Quick moves it to stay inside the
+    # window, which is as small as 320 x 200.
+    assert menu.property("source") is window.presets_menu
+    assert menu.property("parent") is presets
+    top_left = presets.mapToScene(QPointF(menu.property("x"), menu.property("y")))
+    shown = QRectF(top_left.x(), top_left.y(), menu.property("width"), menu.property("height"))
+    assert QRectF(0, 0, compact.width(), compact.height()).contains(shown)
+    QMetaObject.invokeMethod(menu, "close")
+    _wait_until(lambda: not menu.property("visible"), "the presets menu closing")
 
     _click(compact, "compactExpand", qapp)
     assert window.isVisible() and not compact.isVisible()
@@ -286,25 +277,24 @@ def test_keep_on_top_switches_the_window_flag_and_lasts_the_session(window, qapp
     patch.setattr(window, "processor", _Running(window.processor))
     compact = _open(window, qapp)
     flag = Qt.WindowType.WindowStaysOnTopHint
-    handle = compact.windowHandle()
-    assert compact.windowFlags() & flag and _item(compact, "compactKeepOnTop").property("checked")
-    assert handle.flags() & flag
+    native = compact.winId()
+    assert compact.flags() & flag and _item(compact, "compactKeepOnTop").property("checked")
     hides = _Hides()
     compact.installEventFilter(hides)
     _click(compact, "compactKeepOnTop", qapp)
-    assert not compact.windowFlags() & flag and not compact.keepOnTop
-    assert not handle.flags() & flag and compact.windowHandle() is handle
+    assert not compact.flags() & flag and not compact.keepOnTop
+    assert compact.winId() == native
     assert compact.isVisible() and not _item(compact, "compactKeepOnTop").property("checked")
-    assert not compact.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    assert not compact.flags() & Qt.WindowType.WindowTransparentForInput
     # The window is not recreated, so it never hides and the meters never pause.
     assert hides.count == 0 and window.meter_timer.isActive()
     compact.removeEventFilter(hides)
 
     compact.close()
     _open(window, qapp)
-    assert window.compact_window is compact and not compact.windowFlags() & flag
+    assert window.compact_window is compact and not compact.flags() & flag
     _click(compact, "compactKeepOnTop", qapp)
-    assert compact.windowFlags() & flag and compact.isVisible()
+    assert compact.flags() & flag and compact.isVisible()
 
 
 def test_the_meters_run_only_while_it_shows(window, qapp, patch) -> None:
@@ -323,25 +313,20 @@ def test_the_meters_run_only_while_it_shows(window, qapp, patch) -> None:
     window.meter_timer.stop()
 
 
-def test_quitting_closes_it(window, qapp, monkeypatch) -> None:
-    monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
-    item = _tray_item(window, monkeypatch, "Compact window")
-    window.hide()
-    item.trigger()
-    qapp.processEvents()
-    compact = window.compact_window
-    assert compact is not None and compact.isVisible()
-
-    window._quit_from_tray()
-    qapp.processEvents()
-    # Closed for good: it is deleted with the scene it shows.
-    assert window.compact_window is None and not window.isVisible()
-    assert not Shiboken.isValid(compact) or not compact.isVisible()
-
-
-def test_the_app_quitting_without_a_close_closes_it(window, qapp) -> None:
-    compact = _open(window, qapp)
-    window._on_about_to_quit()
+@pytest.mark.parametrize("trigger", ["tray quit", "app about to quit"])
+def test_quitting_closes_it(window, qapp, monkeypatch, trigger) -> None:
+    if trigger == "tray quit":
+        monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
+        item = _tray_item(window, monkeypatch, "Compact window")
+        window.hide()
+        item.trigger()
+        qapp.processEvents()
+        compact = window.compact_window
+        assert compact is not None and compact.isVisible()
+        window._quit_from_tray()
+    else:
+        compact = _open(window, qapp)
+        window._on_about_to_quit()
     qapp.processEvents()
     # Closed for good: it is deleted with the scene it shows.
     assert window.compact_window is None and not window.isVisible()
@@ -370,7 +355,7 @@ def test_at_its_minimum_size_nothing_overlaps_or_leaves_the_window(window, qapp)
     assert MINIMUM_HEIGHT <= compact.minimumHeight() <= MINIMUM_HEIGHT + 40
     compact.resize(compact.minimumSize())
     qapp.processEvents()
-    root = compact.quick_view.rootObject()
+    root = compact.rootObject()
     assert (root.width(), root.height()) == (compact.minimumWidth(), compact.minimumHeight())
     bounds = QRectF(0, 0, root.width(), root.height())
     rects = {}
@@ -386,7 +371,7 @@ def test_at_its_minimum_size_nothing_overlaps_or_leaves_the_window(window, qapp)
 
 def test_its_minimum_follows_the_scene_when_the_content_grows(window, qapp) -> None:
     compact = _open(window, qapp)
-    root = compact.quick_view.rootObject()
+    root = compact.rootObject()
     before = compact.minimumWidth()
     assert before == max(MINIMUM_WIDTH, root.property("minimumWidth"))
     window.shell_texts["latency_readout_label"].update(text="Measuring the latency of this route, please wait")
@@ -400,11 +385,10 @@ def test_its_minimum_follows_the_scene_when_the_content_grows(window, qapp) -> N
 
 def test_every_control_is_a_named_tab_stop_in_reading_order(window, qapp) -> None:
     compact = _open(window, qapp)
-    view = compact.quick_view
     stops = []
     for _ in range(len(CONTROLS) + 1):
-        QTest.keyClick(view, Qt.Key.Key_Tab)
-        stops.append(view.quickWindow().activeFocusItem().objectName())
+        QTest.keyClick(compact, Qt.Key.Key_Tab)
+        stops.append(compact.activeFocusItem().objectName())
     assert stops == [*CONTROLS, CONTROLS[0]]
     assert [_name(_item(compact, name)) for name in CONTROLS] == ["Mute output", "Presets", "Expand", "Keep on top"]
     for name in ("compactHeadline", "compactInputBar", "compactOutputBar"):
@@ -431,7 +415,7 @@ def test_the_mute_and_presets_buttons_explain_themselves_inside_the_window(windo
     _tab_to(compact, "compactPresets")
     tip = _shown_tip(compact)
     assert tip.property("text").startswith(long_name + "\n")
-    root = compact.quick_view.rootObject()
+    root = compact.rootObject()
     box = tip.property("contentItem").parentItem()
     rect = box.mapRectToScene(QRectF(0, 0, box.width(), box.height()))
     assert QRectF(0, 0, root.width(), root.height()).contains(rect)
@@ -440,9 +424,8 @@ def test_the_mute_and_presets_buttons_explain_themselves_inside_the_window(windo
 def test_escape_after_tabbing_changes_nothing(window, qapp) -> None:
     compact = _open(window, qapp)
     _tab_to(compact, "compactKeepOnTop")
-    view = compact.quick_view
-    QTest.keyClick(view, Qt.Key.Key_Escape)
+    QTest.keyClick(compact, Qt.Key.Key_Escape)
     qapp.processEvents()
     assert compact.isVisible() and not window.isVisible()
-    assert view.quickWindow().activeFocusItem().objectName() == "compactKeepOnTop"
+    assert compact.activeFocusItem().objectName() == "compactKeepOnTop"
     assert compact.keepOnTop and not window.user_mute_checkbox_action.isChecked()

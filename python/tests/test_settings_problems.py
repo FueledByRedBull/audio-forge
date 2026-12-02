@@ -273,8 +273,7 @@ def test_a_route_bound_preset_missing_for_another_reason_stays_unavailable(
 
 
 def _open_presets_menu(window: Any) -> None:
-    menu = window._refused_presets_action.associatedObjects()[0]
-    menu.aboutToShow.emit()
+    window.presets_menu.aboutToShow.emit()
 
 
 @pytest.fixture
@@ -282,9 +281,11 @@ def shown_boxes(monkeypatch):
     """The message boxes the window would have opened, as (text, format)."""
     boxes: list[tuple[str, Qt.TextFormat]] = []
     monkeypatch.setattr(
-        main_window.QMessageBox,
+        main_window.dialogs.MessageDialog,
         "exec",
-        lambda box: boxes.append((box.text(), box.textFormat())) or 0,
+        lambda box: boxes.append(
+            (box.text, Qt.TextFormat.RichText if box.rich else Qt.TextFormat.PlainText)
+        ) or box.result(),
     )
     return boxes
 
@@ -370,7 +371,7 @@ def test_a_route_preset_the_engine_refused_does_not_borrow_an_old_files_advice(
     _write_old_preset(get_presets_dir(), "old-warm.json", name="Warm")
     window = start_window(AppConfig())
     monkeypatch.setattr(main_window, "list_presets", lambda: [("Warm", good)])
-    monkeypatch.setattr(main_window.QMessageBox, "critical", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main_window.dialogs, "critical", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(window, "_current_device_route_key", lambda: "route")
     window.config.device_preset_bindings["route"] = DevicePresetBinding("custom:Warm")
 

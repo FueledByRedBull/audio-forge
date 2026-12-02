@@ -6,10 +6,11 @@ ModelButton {
     id: mute
     property var proxy
     property bool raised: false
+    readonly property bool hcDisabled: !enabled && Look.t.highContrast
     on: proxy ? proxy.checked : false
     enabled: proxy ? proxy.enabled : false
     onRequested: proxy.click()
-    opacity: enabled ? 1 : 0.45
+    opacity: enabled || Look.t.highContrast ? 1 : 0.45
     implicitWidth: muteMetrics.width + 28
     implicitHeight: 32
     Accessible.role: Accessible.Button
@@ -21,9 +22,11 @@ ModelButton {
     TextMetrics { id: muteMetrics; text: muteLabel.text; font.pixelSize: Look.fsBody; font.weight: Font.DemiBold }
     background: Rectangle {
         radius: mute.raised ? Look.t.radiusToolbarControl : Look.t.radiusControl
-        color: mute.on ? Look.t.mute_fill : mute.hovered ? Look.t.control_hover : Look.t.control_surface
-        gradient: mute.raised && !mute.on && !mute.hovered ? Look.raisedFill : null
-        border.color: mute.on ? Look.t.mute_edge : Look.t.control_edge
+        color: mute.hcDisabled ? Look.t.action_disabled_surface
+             : mute.on ? Look.t.mute_fill : mute.hovered ? Look.t.control_hover : Look.t.control_surface
+        gradient: mute.raised && !mute.on && !mute.hovered && !mute.hcDisabled ? Look.raisedFill : null
+        border.color: mute.hcDisabled ? Look.t.action_disabled_border
+                    : mute.on ? Look.t.mute_edge : Look.t.control_edge
         Behavior on color { ColorAnimation { duration: Look.t.motionRow } }
         FocusRing { control: mute }
     }
@@ -31,7 +34,8 @@ ModelButton {
         id: muteLabel
         text: "Mute"
         textFormat: Text.PlainText
-        color: mute.on ? Look.t.mute_text : mute.hovered ? Look.t.hover_text : Look.t.text_primary
+        color: mute.hcDisabled ? Look.t.action_disabled_text
+             : mute.on ? Look.t.mute_text : mute.hovered ? Look.t.hover_text : Look.t.text_primary
         font.pixelSize: Look.fsBody
         font.weight: mute.on ? Font.DemiBold : Font.Normal
         horizontalAlignment: Text.AlignHCenter

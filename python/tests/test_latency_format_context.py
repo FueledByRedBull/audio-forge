@@ -7,8 +7,8 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtWidgets import QComboBox
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import QObject
+from PySide6.QtGui import QWindow
 
 from mic_eq.config import (
     AppConfig,
@@ -18,6 +18,8 @@ from mic_eq.config import (
 )
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.latency_calibration_dialog import LatencyCalibrationLoadError
+from mic_eq.ui.quick_scene import DialogCode
+from mic_eq.ui.shell_state import ChoiceState
 from engine_fakes import fake_session
 from capture_helpers import wired_latency_dialog
 
@@ -41,8 +43,9 @@ def _owner(
     config: Any | None = None,
 ) -> Any:
     owner = cast(Any, MainWindow.__new__(MainWindow))
-    owner.input_choice = QComboBox()
-    owner.output_choice = QComboBox()
+    owner.choice_host = QObject()
+    owner.input_choice = ChoiceState(owner.choice_host)
+    owner.output_choice = ChoiceState(owner.choice_host)
     owner.input_choice.addItem(input_identity.name, input_identity)
     owner.output_choice.addItem(output_identity.name, output_identity)
     route_key = build_device_route_key(input_identity, output_identity)
@@ -63,8 +66,7 @@ def _latency_readout(owner: Any) -> Mock:
 
 
 def _close_owner(owner: Any, qapp) -> None:
-    owner.input_choice.deleteLater()
-    owner.output_choice.deleteLater()
+    owner.choice_host.deleteLater()
     qapp.processEvents()
 
 
@@ -125,7 +127,7 @@ def test_latency_profile_write_failure_preserves_previous_profile_and_allows_ret
 
 
 def test_latency_dialog_waits_for_successful_save_before_accepting(qapp):
-    owner = cast(Any, QWidget())
+    owner = cast(Any, QWindow())
     owner.processor = Mock()
     owner._current_device_route_key = lambda: "route"
     owner._current_capture_format_context = lambda: (48_000, 1, 48_000, 2)
@@ -135,13 +137,13 @@ def test_latency_dialog_waits_for_successful_save_before_accepting(qapp):
     dialog = wired_latency_dialog(owner, existing_profile=profile)
     try:
         dialog._on_accept_clicked()
-        assert dialog.result() == dialog.DialogCode.Rejected
+        assert dialog.result() == DialogCode.Rejected
         assert dialog._latest_profile == profile
         assert "could not be saved" in dialog.view_model.status_text
 
         owner._on_latency_calibration_saved.return_value = True
         dialog._on_accept_clicked()
-        assert dialog.result() == dialog.DialogCode.Accepted
+        assert dialog.result() == DialogCode.Accepted
         owner._on_latency_calibration_saved.assert_called_with(profile)
     finally:
         dialog.close()
@@ -184,7 +186,7 @@ def test_a_latency_dialog_that_cannot_load_tells_the_user_and_reports_nothing_sa
 
     shown: list[tuple] = []
     monkeypatch.setattr("mic_eq.ui.main_window.LatencyCalibrationDialog", broken)
-    monkeypatch.setattr("mic_eq.ui.main_window.QMessageBox.critical", lambda *args: shown.append(args))
+    monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args: shown.append(args))
     assert MainWindow._on_latency_calibration_clicked(cast(Any, owner)) is False
     assert owner._calibration_dialog_open is False
     assert len(shown) == 1 and "could not open" in shown[0][2]
@@ -206,7 +208,8 @@ def test_same_route_with_changed_sample_rate_or_channels_drops_old_compensation(
             sample_rate=44_100,
             channels=2,
         )
-        owner.input_choice.setItemData(0, changed_input)
+        owner.input_choice.clear()
+        owner.input_choice.addItem(changed_input.name, changed_input)
 
         assert MainWindow._current_device_route_key(owner) == build_device_route_key(
             input_identity, output_identity
@@ -352,7 +355,7 @@ def test_profile_context_parser_requires_positive_known_values():
 
 
 def test_dialog_rejects_result_after_route_context_changes(qapp):
-    class Owner(QWidget):
+    class Owner(QWindow):
         def __init__(self):
             super().__init__()
             self.processor = Mock()
@@ -388,7 +391,7 @@ def test_dialog_rejects_result_after_route_context_changes(qapp):
 def test_failed_retake_clears_old_profile_before_accept(qapp, monkeypatch):
     from mic_eq.ui import latency_calibration_dialog as latency_module
 
-    class Owner(QWidget):
+    class Owner(QWindow):
         def __init__(self):
             super().__init__()
             self.processor = Mock()
@@ -416,8 +419,8 @@ def test_failed_retake_clears_old_profile_before_accept(qapp, monkeypatch):
     )
     critical = Mock()
     information = Mock()
-    monkeypatch.setattr(latency_module.QMessageBox, "critical", critical)
-    monkeypatch.setattr(latency_module.QMessageBox, "information", information)
+    monkeypatch.setattr(latency_module.dialogs, "critical", critical)
+    monkeypatch.setattr(latency_module.dialogs, "information", information)
     owner.route = "route-b"
 
     dialog._on_run_clicked()
@@ -431,7 +434,7 @@ def test_failed_retake_clears_old_profile_before_accept(qapp, monkeypatch):
 
 
 def test_running_stream_on_different_route_is_rejected(qapp):
-    class Owner(QWidget):
+    class Owner(QWindow):
         def __init__(self):
             super().__init__()
             self.processor = Mock()
@@ -442,8 +445,8 @@ def test_running_stream_on_different_route_is_rejected(qapp):
             self.processor.get_active_output_device.return_value = "Cable A"
             self.processor.get_active_output_device_endpoint_id.return_value = "out-a"
             self.processor.get_active_output_device_name_ordinal.return_value = 0
-            self.input_choice = QComboBox()
-            self.output_choice = QComboBox()
+            self.input_choice = ChoiceState(self)
+            self.output_choice = ChoiceState(self)
             self.input_choice.addItem(
                 "Mic B",
                 DeviceIdentity(
@@ -489,8 +492,9 @@ def test_running_stream_on_different_route_is_rejected(qapp):
 
 def test_calibration_context_tracks_endpoint_format_without_changing_route_key(qapp) -> None:
     owner = cast(Any, MainWindow.__new__(MainWindow))
-    owner.input_choice = QComboBox()
-    owner.output_choice = QComboBox()
+    owner.choice_host = QObject()
+    owner.input_choice = ChoiceState(owner.choice_host)
+    owner.output_choice = ChoiceState(owner.choice_host)
     owner.config = SimpleNamespace(
         input_channel_mode="phase_safe_mono", input_cleanup_mode="off"
     )
@@ -501,8 +505,9 @@ def test_calibration_context_tracks_endpoint_format_without_changing_route_key(q
     try:
         route_key = MainWindow._current_device_route_key(owner)
         context_before = MainWindow._calibration_context_key(owner)
-        owner.input_choice.setItemData(
-            0,
+        owner.input_choice.clear()
+        owner.input_choice.addItem(
+            "Mic",
             DeviceIdentity(
                 name="Mic",
                 endpoint_id="input-route",
@@ -516,6 +521,5 @@ def test_calibration_context_tracks_endpoint_format_without_changing_route_key(q
         assert MainWindow._current_device_route_key(owner) == route_key
         assert MainWindow._calibration_context_key(owner) != context_before
     finally:
-        owner.input_choice.deleteLater()
-        owner.output_choice.deleteLater()
+        owner.choice_host.deleteLater()
         qapp.processEvents()

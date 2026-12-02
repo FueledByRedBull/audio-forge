@@ -9,11 +9,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from PySide6.QtCore import QPointF, Qt, qInstallMessageHandler
+from PySide6.QtCore import QObject, QPointF, Qt, qInstallMessageHandler
 from PySide6.QtGui import QAccessible, QColor, QFont
-from PySide6.QtQuickWidgets import QQuickWidget
+from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog
 from shiboken6 import delete
 
 from capture_helpers import finish_take
@@ -22,6 +21,7 @@ from mic_eq.ui import voice_setup_flow
 from mic_eq.ui.calibration_support import RAINBOW_PASSAGE
 from mic_eq.ui.capture_session import LIVE_OUTPUT_MUTED_NOTICE
 from mic_eq.ui.level_check import TakeRule
+from mic_eq.ui.quick_scene import DialogCode
 from mic_eq.ui.theme import PALETTE, contrast_ratio, flatten
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.ui.voice_setup_flow import VoiceSetupFlow
@@ -31,7 +31,7 @@ from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, pres
 from test_quick_shell import _AccessibleScene, spoken_announcements
 from test_setup_level_check_flow import HOT, _Session
 
-REJECTED = int(QDialog.DialogCode.Rejected)
+REJECTED = int(DialogCode.Rejected)
 EVERYTHING = {
     "recordingShown": True, "meterShown": True, "reviewShown": True, "summaryShown": True,
     "eqCompareShown": True, "retakeShown": True, "compareShown": True, "compareEnabled": True,
@@ -72,8 +72,7 @@ def open_dialog(qapp):
             dialog.flow.view_model.set_page(**EVERYTHING)
         dialog.show()
         qapp.processEvents()
-        dialog.activateWindow()
-        dialog.quick_view.setFocus()
+        dialog.requestActivate()
         qapp.processEvents()
         return dialog
 
@@ -86,13 +85,13 @@ def open_dialog(qapp):
 
 
 def _focus_name(dialog: Any) -> str:
-    return dialog.quick_view.quickWindow().activeFocusItem().objectName()
+    return dialog.activeFocusItem().objectName()
 
 
 def _tab_walk(dialog: Any) -> list[str]:
     visited: list[str] = []
     for _ in range(24):
-        QTest.keyClick(dialog.quick_view, Qt.Key.Key_Tab)
+        QTest.keyClick(dialog, Qt.Key.Key_Tab)
         if _focus_name(dialog) in visited:
             break
         visited.append(_focus_name(dialog))
@@ -111,10 +110,10 @@ def test_an_opened_dialog_gives_the_keyboard_to_the_scene(qapp) -> None:
     try:
         dialog.show()
         qapp.processEvents()
-        dialog.activateWindow()
+        dialog.requestActivate()
         qapp.processEvents()
-        assert dialog.focusWidget() is dialog.quick_view  # no click needed first
-        QTest.keyClick(dialog.quick_view, Qt.Key.Key_Tab)
+        assert dialog.activeFocusItem() is not None  # no click needed first
+        QTest.keyClick(dialog, Qt.Key.Key_Tab)
         assert _focus_name(dialog) == "contentScroll"
     finally:
         dialog.hide()
@@ -125,7 +124,7 @@ def test_an_opened_dialog_gives_the_keyboard_to_the_scene(qapp) -> None:
 
 def test_the_scene_loads_and_every_control_has_its_accessible_name(open_dialog) -> None:
     dialog = open_dialog(everything=True)
-    assert dialog.quick_view.status() == QQuickWidget.Status.Ready and dialog.quick_view.errors() == []
+    assert dialog.status() == QQuickView.Status.Ready and dialog.errors() == []
     names = {
         "stepHeader": "Step 1 of 5: Target",
         "contentScroll": "Auto Voice Setup page",
@@ -152,9 +151,10 @@ def test_the_scene_loads_and_every_control_has_its_accessible_name(open_dialog) 
     }
     with _AccessibleScene() as scene:
         assert {key: scene.name(scene_item(dialog, key)) for key in names} == names
-        assert QAccessible.queryAccessibleInterface(dialog.quick_view).text(QAccessible.Text.Name) == (
+        assert QAccessible.queryAccessibleInterface(dialog.rootObject()).text(QAccessible.Text.Name) == (
             "Auto Voice Setup content"
         )
+        assert QAccessible.queryAccessibleInterface(dialog).text(QAccessible.Text.Name) == dialog.title()
         assert scene.description(scene_item(dialog, "lufsNumber")) == (
             "Loudness target is independent of the selected tone curve."
         )
@@ -203,7 +203,7 @@ def test_a_text_that_changes_is_read_with_its_new_text(open_dialog) -> None:
     assert scene_item(dialog, "overallChip").property("tone") == "ok"
     assert scene_item(dialog, "issueChip0").property("tone") == "warn"
     view.set_issues([])
-    assert not [i for i in scene_items(dialog.quick_view.rootObject()) if i.objectName() == "issueChip0"]
+    assert not [i for i in scene_items(dialog.rootObject()) if i.objectName() == "issueChip0"]
 
 
 def test_the_review_shows_the_five_lines_in_order_and_only_with_a_summary(open_dialog) -> None:
@@ -311,12 +311,12 @@ def test_the_custom_limits_are_left_out_of_the_tab_order_until_custom_is_chosen(
 def test_enter_presses_the_focused_button_and_escape_closes_the_dialog(open_dialog, qapp) -> None:
     dialog = open_dialog()
     scene_item(dialog, "cancelButton").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert not dialog.isVisible() and dialog.result() == REJECTED
 
     again = open_dialog()
-    QTest.keyClick(again.quick_view, Qt.Key.Key_Escape)
+    QTest.keyClick(again, Qt.Key.Key_Escape)
     qapp.processEvents()
     assert not again.isVisible() and again.result() == REJECTED
 
@@ -327,10 +327,10 @@ def test_enter_outside_a_button_does_what_the_main_button_says(open_dialog, monk
     monkeypatch.setattr(VoiceSetupFlow, "start", lambda self: calls.append("start"))
     dialog = open_dialog()
     scene_item(dialog, "contentScroll").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, key)
+    QTest.keyClick(dialog, key)
     assert calls == ["start"]
     dialog.flow.view_model.set_page(startEnabled=False, startText="Recording Noise...")
-    QTest.keyClick(dialog.quick_view, key)
+    QTest.keyClick(dialog, key)
     assert calls == ["start"], "the main button is not available"
 
 
@@ -351,7 +351,7 @@ def test_space_and_a_click_on_each_button_run_the_dialogs_command(
     monkeypatch.setattr(VoiceSetupFlow, command, lambda self: calls.append(command))
     dialog = open_dialog(everything=True)
     scene_item(dialog, button).forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Space)
+    QTest.keyClick(dialog, Qt.Key.Key_Space)
     assert calls == [command]
     press(dialog, button)
     qapp.processEvents()
@@ -376,20 +376,20 @@ def test_the_pickers_choose_from_the_keyboard_and_the_dialog_reads_the_choice(op
 
 def test_the_dynamics_choice_and_the_limits_are_kept_in_the_settings(open_dialog) -> None:
     dialog = open_dialog()
-    config = dialog.parent().config
+    config = dialog.owner.config
     choose(dialog, "dynamicsPicker", DYNAMICS_KEYS.index("custom"))
     assert config.voice_setup_dynamics_intensity == "custom"
     assert (config.voice_setup_custom_p95_db, config.voice_setup_custom_peak_cap_db) == (3.5, 8.0)
     box = scene_item(dialog, "p95Number")
     box.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Up)
+    QTest.keyClick(dialog, Qt.Key.Key_Up)
     assert dialog.flow.view_model.number("p95") == 4.5 and config.voice_setup_custom_p95_db == 4.5
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
     assert dialog.flow.view_model.number("p95") == 2.5 and config.voice_setup_custom_p95_db == 2.5
     # The loudness target is not part of the dynamics setting.
     scene_item(dialog, "lufsNumber").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Up)
+    QTest.keyClick(dialog, Qt.Key.Key_Up)
     assert dialog.flow.view_model.number("lufs") == -17.0
     assert not hasattr(config, "voice_setup_target_lufs")
 
@@ -400,17 +400,18 @@ def test_a_number_is_stepped_from_the_keyboard_typed_and_held_in_its_range(open_
     box = scene_item(dialog, "peakNumber")
     box.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     for _ in range(10):
-        QTest.keyClick(dialog.quick_view, Qt.Key.Key_Up)
+        QTest.keyClick(dialog, Qt.Key.Key_Up)
     assert view.number("peak") == 12.0, "the top of the range"
     for _ in range(20):
-        QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
+        QTest.keyClick(dialog, Qt.Key.Key_Down)
     assert view.number("peak") == 1.5, "the bottom of the range"
     # Typing replaces the value; Enter in the field is not the main button's.
     started: list[int] = []
     view._commands["start"] = lambda: started.append(1)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
-    QTest.keyClicks(dialog.quick_view, "6.25")
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Tab)
+    QTest.keyClick(dialog, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    for character in "6.25":  # QTest.keyClicks takes a widget only
+        QTest.keyClick(dialog, ord(character))
+    QTest.keyClick(dialog, Qt.Key.Key_Tab)
     qapp.processEvents()
     assert view.number("peak") == 6.25
     assert scene_item(dialog, "peakNumber").property("value") == 625
@@ -455,15 +456,15 @@ def test_enter_on_a_closed_picker_does_what_the_main_button_says_but_in_its_open
     dialog = open_dialog()
     picker = scene_item(dialog, "curvePicker")
     picker.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Space)
+    QTest.keyClick(dialog, Qt.Key.Key_Space)
     qapp.processEvents()
     assert picker.property("down") is True, "the list is open"
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert picker.property("down") is False and calls == [], "Enter in the open list only chose"
     assert dialog.flow.get_selected_curve() == list(TARGET_CURVES)[1]
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     assert calls == ["start"]
 
 
@@ -474,9 +475,9 @@ def test_enter_in_a_number_field_commits_what_was_typed_and_does_what_the_main_b
     monkeypatch.setattr(VoiceSetupFlow, "start", lambda self: calls.append(self.view_model.number("p95")))
     dialog = open_dialog(custom=True)
     scene_item(dialog, "p95Number").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
-    QTest.keyClicks(dialog.quick_view, "5")
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClick(dialog, ord("5"))
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert calls == [5.0], "the typed value is the one the run uses"
 
@@ -492,7 +493,7 @@ def test_nothing_is_cut_short_or_runs_off_a_small_dialog(open_dialog, qapp, larg
         dialog = open_dialog(everything=True, custom=True)
         dialog.flow.view_model.set_warning(LONG_WARNING, state="warn", strong=True)
         assert dialog.minimumWidth() >= min(
-            dialog.quick_view.rootObject().property("minimumWidth"), dialog.screen().availableGeometry().width() - 48
+            dialog.rootObject().property("minimumWidth"), dialog.screen().availableGeometry().width() - 48
         )
         # Judged at the scene's own minimum, which a small or font-less screen cannot hold.
         at_scene_minimum(dialog, qapp)
@@ -518,7 +519,7 @@ def test_nothing_is_cut_short_or_runs_off_a_small_dialog(open_dialog, qapp, larg
             xs = [scene_item(dialog, key).mapToScene(QPointF(0, 0)).x() for key in shown]
             edges = [scene_item(dialog, key).mapToScene(QPointF(scene_item(dialog, key).width(), 0)).x()
                      for key in shown]
-            assert xs == sorted(xs) and xs[0] >= 0 and edges[-1] <= dialog.quick_view.width(), row
+            assert xs == sorted(xs) and xs[0] >= 0 and edges[-1] <= dialog.width(), row
             assert all(edges[i] <= xs[i + 1] for i in range(len(shown) - 1)), row
             assert cut_short_texts(dialog) == [], row
     finally:
@@ -539,7 +540,7 @@ def test_every_main_button_label_fits_beside_the_other_buttons(open_dialog, qapp
         left = start.mapToScene(QPointF(0, 0)).x()
         compare = scene_item(dialog, "compareButton")
         assert compare.mapToScene(QPointF(compare.width(), 0)).x() <= left, label
-        assert edge <= dialog.quick_view.width(), label
+        assert edge <= dialog.width(), label
     assert cut_short_texts(dialog) == []
 
 
@@ -551,13 +552,13 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_message(open_dial
     scroll, hint = scene_item(dialog, "contentScroll"), scene_item(dialog, "reviewHint")
     assert not _within_page(dialog, hint)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
     assert 0 < scroll.property("contentY") < scroll.height()
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_End)
+    QTest.keyClick(dialog, Qt.Key.Key_End)
     qapp.processEvents()
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, hint)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Home)
+    QTest.keyClick(dialog, Qt.Key.Key_Home)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 
@@ -608,7 +609,7 @@ def test_the_eq_comparison_is_described_and_painted_without_scene_messages(open_
     with _AccessibleScene() as scene:
         description = scene.description(scene_item(dialog, "eqCompare"))
     assert description == dialog.flow.eq_compare.description() and description.startswith("Largest change: +")
-    assert dialog.quick_view.grabFramebuffer().isNull() is False
+    assert dialog.grabWindow().isNull() is False
 
 
 def test_the_main_button_is_named_by_what_it_says_at_each_step(open_dialog, monkeypatch) -> None:
@@ -713,7 +714,7 @@ def test_the_level_bar_marks_where_each_check_judges_the_level(open_dialog) -> N
     assert [mark["text"] for mark in marks] == ["-60", "-40 too quiet", "-3 clip"]
     assert [mark["at"] for mark in marks] == sorted(mark["at"] for mark in marks)
     assert marks[0]["at"] == 0.0 and 0.0 < marks[-1]["at"] < 1.0
-    shown = [i.property("text") for i in scene_items(dialog.quick_view.rootObject()) if i.objectName() == "meterMark"]
+    shown = [i.property("text") for i in scene_items(dialog.rootObject()) if i.objectName() == "meterMark"]
     assert shown == ["-60", "-40 too quiet", "-3 clip"]
 
 
@@ -759,7 +760,7 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
     clicks.clear()
     closes.clear()
     again = open_dialog()
-    QTest.keyClick(again.quick_view, Qt.Key.Key_Escape)
+    QTest.keyClick(again, Qt.Key.Key_Escape)
     qapp.processEvents()
     assert (len(clicks), closes) == (0, [False])
     assert not again.isVisible() and again.result() == REJECTED
@@ -770,14 +771,14 @@ def test_the_passage_is_shown_whole_and_never_scrolled_inside_the_page(open_dial
     dialog.flow.setup_state = "level_check"  # the passage is read from the level check on
     dialog.resize(520, 700)
     qapp.processEvents()
-    passages = [i for i in scene_items(dialog.quick_view.rootObject()) if i.property("text") == RAINBOW_PASSAGE]
+    passages = [i for i in scene_items(dialog.rootObject()) if i.property("text") == RAINBOW_PASSAGE]
     assert len(passages) == 1
     passage = passages[0]
     assert passage.objectName() == "passageText" and passage.property("lineCount") > 1  # it wraps
     assert not passage.property("truncated")
     # Tall enough for every wrapped line, and the page is the only thing that scrolls.
     assert passage.height() >= passage.property("contentHeight") - 1
-    scrolling = [i for i in scene_items(dialog.quick_view.rootObject()) if i.property("contentHeight") is not None]
+    scrolling = [i for i in scene_items(dialog.rootObject()) if i.property("contentHeight") is not None]
     assert [i.objectName() for i in scrolling if i.property("contentY") is not None] == ["contentScroll"]
 
 
@@ -863,8 +864,8 @@ def test_a_scene_that_does_not_load_says_so_and_closes_without_starting_anything
     quitting = SimpleNamespace(aboutToQuit=SimpleNamespace(connect=connected.append))
     module = "mic_eq.ui.voice_setup_dialog"
     monkeypatch.setattr("mic_eq.ui.voice_setup_flow.QCoreApplication", SimpleNamespace(instance=lambda: quitting))
-    monkeypatch.setattr(f"{module}.load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(f"{module}.QMessageBox.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
+    monkeypatch.setattr(f"{module}.load_scene", lambda *_args, **_kwargs: "no such file")
+    monkeypatch.setattr(f"{module}.dialogs.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
     owner = _Owner()
     dialog = VoiceSetupDialog(owner, configuration=owner.configuration)
     assert dialog.load_error == "no such file"
@@ -914,16 +915,16 @@ def test_the_width_budget_holds_every_label_the_main_and_override_buttons_can_sh
 
 
 def test_the_dialog_asks_the_advisory_question_with_no_as_the_default(monkeypatch) -> None:
-    from mic_eq.ui import voice_setup_dialog
-    from PySide6.QtWidgets import QMessageBox
+    from mic_eq.ui import dialogs
 
     asked: list[tuple[Any, ...]] = []
 
-    def question(*args: Any) -> QMessageBox.StandardButton:
-        asked.append(args)
-        return QMessageBox.StandardButton.No
+    def exec_(box: dialogs.MessageDialog) -> str:
+        asked.append((box.parent, box.title, box.text, box.buttons, box.default))
+        box.click("No")
+        return box.result()
 
-    monkeypatch.setattr(voice_setup_dialog.QMessageBox, "question", question)
+    monkeypatch.setattr(dialogs.MessageDialog, "exec", exec_)
     answer = VoiceSetupDialog.ask_defaulting_no(
         cast(VoiceSetupDialog, None), "Apply Suggested Settings?", "Apply them?"
     )
@@ -931,8 +932,8 @@ def test_the_dialog_asks_the_advisory_question_with_no_as_the_default(monkeypatc
     assert answer is False
     [(_parent, title, text, buttons, default)] = asked
     assert (title, text) == ("Apply Suggested Settings?", "Apply them?")
-    assert buttons == QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-    assert default == QMessageBox.StandardButton.No
+    assert buttons == ["Yes", "No"]
+    assert default == "No"
 
 
 def test_a_new_phase_and_status_are_announced_once_and_a_tick_is_not(open_dialog, qapp, monkeypatch) -> None:
@@ -970,7 +971,11 @@ def test_a_view_destroyed_with_an_announcement_pending_says_nothing_and_raises_n
     spoken = spoken_announcements(monkeypatch)
     errors: list[object] = []
     monkeypatch.setattr(sys, "excepthook", lambda *args: errors.append(args))
+    # The announcements come from the dialog's window, which owns the announcer; a stand-in
+    # source that goes away while one is pending shows what the announcer does then.
+    source = QObject()
+    dialog.flow.view_model.announcer.attach(source)
     dialog.flow.view_model.set_page(phaseText="Capturing speech")
-    delete(dialog.quick_view)
+    delete(source)
     qapp.processEvents()
     assert spoken == [] and errors == []

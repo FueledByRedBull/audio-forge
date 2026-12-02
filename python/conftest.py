@@ -8,21 +8,15 @@ import sys
 import pytest
 
 
-# Run Qt tests headlessly by default.
+# Run Qt tests headlessly by default, with the same GUI-thread render loop the app uses.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QSG_RENDER_LOOP", "basic")
 
-from PySide6.QtWidgets import (
-    QApplication,
-    QColorDialog,
-    QFileDialog,
-    QFontDialog,
-    QInputDialog,
-    QMessageBox,
-)
+from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QCoreApplication, QEvent, QLocale
 from PySide6.QtGui import QFont
 
-from mic_eq.ui.theme import apply_application_theme
+from mic_eq.ui.widget_style import apply_application_theme
 
 
 @pytest.fixture(scope="session")
@@ -199,36 +193,28 @@ def isolated_main_window(qapp, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def discard_unsaved_test_windows(monkeypatch, guard_violations):
-    """Discard test edits during window cleanup; refuse every other static modal dialog.
+    """Discard test edits during window cleanup; refuse every other message, prompt and picker.
 
     Offscreen there is nobody to answer a modal, so an unpatched one would hang the
-    test. A test that expects a dialog patches that entry point itself. Dialog
-    instances are not guarded: tests close their own with timers, so a hang there is
+    test. Every one waits in ``dialogs._wait``, so refusing there covers them all; a test
+    that expects a dialog patches its entry point in ``mic_eq.ui.dialogs`` itself. The
+    setup dialogs are not guarded: tests close their own with timers, so a hang there is
     left to ``hung_test_traceback``.
     """
+    from mic_eq.ui import dialogs
 
     def refuse(*_args, **_kwargs):
         _refuse(guard_violations, "test opened a modal dialog; patch the dialog entry point it expects")
 
-    for owner, names in (
-        (QMessageBox, ("information", "warning", "critical", "about", "aboutQt")),
-        (QFileDialog, (
-            "getOpenFileName", "getOpenFileNames", "getSaveFileName", "getExistingDirectory",
-            "getOpenFileUrl", "getOpenFileUrls", "getSaveFileUrl", "getExistingDirectoryUrl",
-        )),
-        (QInputDialog, ("getText", "getInt", "getDouble", "getItem", "getMultiLineText")),
-        (QColorDialog, ("getColor",)),
-        (QFontDialog, ("getFont",)),
-    ):
-        for name in names:
-            monkeypatch.setattr(owner, name, refuse)
+    monkeypatch.setattr(dialogs, "_wait", refuse)
+    question = dialogs.question
 
     def answer(parent, title, *args, **kwargs):
         if title == "Unsaved Sound Changes":
-            return QMessageBox.StandardButton.Discard
-        return refuse()
+            return "Discard"
+        return question(parent, title, *args, **kwargs)
 
-    monkeypatch.setattr(QMessageBox, "question", answer)
+    monkeypatch.setattr(dialogs, "question", answer)
 
 
 @pytest.fixture(autouse=True)
@@ -257,6 +243,16 @@ def collect_the_last_module_garbage():
 _window_garbage = False
 
 
+def _test_windows(app: QApplication) -> set:
+    """Every top-level window: the widgets (the tray menu, the error screen, a plain box) and
+    each window that is not a widget's own (the main window, the compact window, the dialogs,
+    and a window a QML scene declares)."""
+    return set(app.topLevelWidgets()) | {
+        window for window in app.topLevelWindows()
+        if window.metaObject().className() != "QWidgetWindow"
+    }
+
+
 @pytest.fixture(autouse=True)
 def dispose_test_windows(monkeypatch):
     """Destroy each test's Qt parents through the event loop before Python GC."""
@@ -280,14 +276,23 @@ def dispose_test_windows(monkeypatch):
 
     monkeypatch.setattr(MainWindow, "__init__", note_the_window)
     app = QApplication.instance()
-    existing = set(app.topLevelWidgets()) if isinstance(app, QApplication) else set()
+    existing = _test_windows(app) if isinstance(app, QApplication) else set()
+    quit_on_last_window = QApplication.quitOnLastWindowClosed()
     yield
+    # The bootstrap turns this off for the tray; the next test's windows must not inherit it.
+    QApplication.setQuitOnLastWindowClosed(quit_on_last_window)
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         return
-    created = set(app.topLevelWidgets()) - existing
-    for widget in created:
-        widget.deleteLater()
+    from mic_eq.ui import dialogs
+
+    dialogs.close_all()
+    created = _test_windows(app) - existing
+    for window in created:
+        # Hidden first: a modal window left on screen until the deletion would block input
+        # to the next test's windows.
+        window.hide()
+        window.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     if _window_garbage:
         # Qt lets go of the window's Python callbacks one event round later. A window held by

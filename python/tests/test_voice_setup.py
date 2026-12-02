@@ -1813,7 +1813,7 @@ def test_candidate_uses_live_controls_and_restores_on_failure_and_close(
         patch.setattr(dialog.flow, "show_summary", lambda _result: None)
         dialog.flow.analysis_finished(dialog.flow.setup_result)
     monkeypatch.setattr(
-        "mic_eq.ui.voice_setup_dialog.QMessageBox.critical",
+        "mic_eq.ui.dialogs.critical",
         Mock(side_effect=AssertionError("unexpected voice setup error dialog")),
     )
     assert not scene_item(dialog, "curvePicker").isEnabled()
@@ -1844,7 +1844,7 @@ def test_candidate_uses_live_controls_and_restores_on_failure_and_close(
 
     with monkeypatch.context() as patch:
         show_error = Mock()
-        patch.setattr("mic_eq.ui.voice_setup_dialog.QMessageBox.critical", show_error)
+        patch.setattr("mic_eq.ui.dialogs.critical", show_error)
         patch.setattr(owner.eq_state, "set_settings",
                       Mock(side_effect=RuntimeError("sentinel apply failure")))
         dialog.flow.apply()
@@ -1957,7 +1957,7 @@ def test_incomplete_candidate_offers_retake_instead_of_apply(
         assert "Apply" not in dialog.flow.view_model.shown["startText"]
 
         show_error = Mock()
-        monkeypatch.setattr("mic_eq.ui.voice_setup_dialog.QMessageBox.critical", show_error)
+        monkeypatch.setattr("mic_eq.ui.dialogs.critical", show_error)
         dialog.flow.apply()
         show_error.assert_called_once()
         assert show_error.call_args.args[1] == "Incomplete Voice Setup"

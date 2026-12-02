@@ -5,13 +5,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 
 import pytest
-from PySide6.QtCore import QObject, QRectF, qInstallMessageHandler
+from PySide6.QtCore import QObject, QRectF, QSize, qInstallMessageHandler
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtQuick import QQuickItem
-from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtTest import QTest
 
 from mic_eq.config import AppConfig
@@ -52,7 +50,7 @@ def build_minimum_window(
         window.gate_state.set_settings({"threshold_db": window.gate_state.get_settings()["threshold_db"] + 1})
         window.configuration.commit_edit()
     # The platform minimum is clamped to the offscreen screen; ask for the real one.
-    window.setMinimumSize(MINIMUM_WINDOW_WIDTH, MINIMUM_WINDOW_HEIGHT)
+    window.setMinimumSize(QSize(MINIMUM_WINDOW_WIDTH, MINIMUM_WINDOW_HEIGHT))
     window.resize(width, MINIMUM_WINDOW_HEIGHT)
     window.show()
     window.status_message.showMessage(status)
@@ -97,7 +95,7 @@ def scene_rect(item: QQuickItem) -> QRectF:
 
 
 def named(window: MainWindow, name: str) -> QQuickItem:
-    item = cast(QQuickWidget, window.centralWidget()).rootObject().findChild(QObject, name)
+    item = window.rootObject().findChild(QObject, name)
     assert isinstance(item, QQuickItem), name
     return item
 
@@ -113,12 +111,12 @@ def shown_items(item: QQuickItem):
 @pytest.mark.parametrize("minimum_window", ["short", "short-unsaved"], indirect=True)
 def test_the_scene_is_built_at_its_minimum_width(minimum_window) -> None:
     assert named(minimum_window, "sidebar").width() > 0
-    assert minimum_window.centralWidget().width() == MINIMUM_WINDOW_WIDTH
+    assert minimum_window.width() == MINIMUM_WINDOW_WIDTH
 
 
 def test_nothing_in_the_main_pane_runs_into_the_sidebar_or_off_the_window(minimum_window) -> None:
     sidebar_right = scene_rect(named(minimum_window, "sidebar")).right()
-    window_right = float(minimum_window.centralWidget().width())
+    window_right = float(minimum_window.width())
     pane = named(minimum_window, "mainPane")
     overflowing = [
         f"{item.metaObject().className()} {item.objectName()!r} "
@@ -161,7 +159,7 @@ def test_an_elided_status_caption_has_its_full_text_as_its_tip(minimum_window) -
 def test_the_calibration_text_wraps_whole_under_the_health_chip(qapp, monkeypatch, segoe_font, width) -> None:
     window = build_minimum_window(qapp, monkeypatch, "DaBest", "Loaded preset: DaBest", width=width)
     try:
-        assert window.centralWidget().width() == width
+        assert window.width() == width
         calibration = status_caption(window, STALE_CALIBRATION)
         assert calibration.property("truncated") is False
         assert calibration.property("lineCount") > 1

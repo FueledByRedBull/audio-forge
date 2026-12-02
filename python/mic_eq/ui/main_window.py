@@ -6,19 +6,9 @@ Adapted from Spectral Workbench project.
 DEBUG: Added terminal logging for processor state tracking
 """
 
-from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QMainWindow,
-    QDialog,
-    QMessageBox,
-    QFileDialog,
-    QInputDialog,
-    QMenu,
-    QSystemTrayIcon,
-)
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QRect, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QIcon
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QIcon, QWindow
+from PySide6.QtQuick import QQuickView
 import os
 import sys
 import json
@@ -32,6 +22,8 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import dialogs
+from .action_menu import ActionMenu
 from .components import plain_label
 from .eq_presentation import EQPresentation
 from .eq_state import EQState
@@ -104,7 +96,9 @@ from .engine_session import (
     StopSource,
 )
 from .engine_tasks import EngineTasks, attempt
-from .theme import contrast_theme_changed, muted_icon, themed_menu
+from .theme import contrast_theme_changed, muted_icon
+from .tray import QSystemTrayIcon, TrayIcon, tray_available
+from .quick_scene import DialogCode, SceneDialog, open_dialogs
 from .overview_presentation import NO_MIC_REASON
 from .processing_mode_state import ProcessingModeState
 from .undo_chip import UndoChip
@@ -134,7 +128,12 @@ from .startup_presets import (
     startup_preset_display_name as _startup_preset_display_name,
     startup_preset_selection as _startup_preset_selection,
 )
-from .desktop_integration import GlobalMuteHotkey, activate_window, build_tray_tooltip
+from .desktop_integration import (
+    GlobalMuteHotkey,
+    activate_window,
+    build_tray_tooltip,
+    show_in_state,
+)
 from . import login_startup
 from .. import AudioProcessor, __version__, list_input_devices, list_output_devices
 from ..runtime_snapshot import RuntimeSnapshot
@@ -233,8 +232,8 @@ def _level_reading(processor, name: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _exec_and_release(dialog: QDialog) -> int:
-    """Run a modal dialog, then release it: parented to the window, it would otherwise live as long as the window."""
+def _exec_and_release(dialog: SceneDialog) -> int:
+    """Run a modal dialog, then release its window, which would otherwise outlive the run."""
     try:
         return dialog.exec()
     finally:
@@ -346,8 +345,13 @@ class _WindowConfigurationHost:
         self._window._update_history_actions()
 
 
-class MainWindow(QMainWindow):
-    """Main application window for AudioForge."""
+class MainWindow(QQuickView):
+    """Main application window for AudioForge: the Qt Quick window of the main scene.
+
+    It keeps the name it had as a widget window, as the bootstrap, the dialogs and the tests
+    know it. When Qt Quick cannot draw, a widget screen (quick_error_screen.py) stands in for
+    it; the window calls below then act on that screen.
+    """
 
     # TextState fields are Qt properties, which type checkers cannot read.
     shell_texts: dict[str, Any]
@@ -372,11 +376,20 @@ class MainWindow(QMainWindow):
     HEALTH_PAGE_INDEX = 1
     SETTINGS_PAGE_INDEX = 2
     EQUALIZER_PAGE_INDEX = 3
-    _stop_box: QMessageBox | None = None  # the open Stop question, for a stop that happens meanwhile
+    _stop_box: dialogs.MessageDialog | None = None  # the open Stop question, for a stop that happens meanwhile
+    error_screen: Any = None  # set on the instance only when Qt Quick cannot render
 
     def __init__(self, *, login_startup: bool = False):
         super().__init__()
-        self.setWindowTitle("AudioForge - Microphone Audio Processor")
+        self.setTitle("AudioForge - Microphone Audio Processor")
+        # The commands whose shortcuts work anywhere in the window (the scene's Shortcuts, or
+        # the error screen's actions); no menu bar holds them.
+        self.window_actions: list[QAction] = []
+        # The restored size and place, kept while the window is neither maximized nor minimized.
+        self._normal_geometry = QRect()
+        for changed in (self.xChanged, self.yChanged, self.widthChanged, self.heightChanged):
+            changed.connect(self._note_normal_geometry)
+        self.windowStateChanged.connect(lambda _state: self._sync_meter_timer())
 
         # Create audio processor
         self.processor = AudioProcessor()
@@ -446,11 +459,10 @@ class MainWindow(QMainWindow):
         self._problems: dict[str, str] = {}  # on the warning banner until resolved
         self._quitting = False
         self._quit_dont_ask = False
-        self._tray_icon: QSystemTrayIcon | None = None
+        self._tray_icon: TrayIcon | None = None
         self._tray_host_watcher: QObject | None = None  # Linux: waits for a late panel
         self._tray_host_retries = 0
         self._tray_icons: tuple[QIcon, QIcon] = (QIcon(), QIcon())  # heard, muted
-        self._tray_menu: QMenu | None = None
         self._tray_mute_action: QAction | None = None
         self._mute_hotkey: GlobalMuteHotkey | None = None
         self._close_to_tray_action: QAction | None = None
@@ -481,6 +493,8 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             logger.exception("Initial gate settings could not be applied")
 
+        # Before the scene, so a screen that stands in for it takes the same size and place.
+        self._apply_initial_window_geometry()
         self._finish_shell()
         self._setup_desktop_integration()
         self.engine_session.set_user_muted(bool(self.config.user_muted))
@@ -502,8 +516,6 @@ class MainWindow(QMainWindow):
         self.input_cleanup_mode_choice.currentIndexChanged.connect(
             self._on_input_cleanup_mode_changed
         )
-
-        self._apply_initial_window_geometry()
 
         # Restore settings from config
         self._restore_from_config()
@@ -541,22 +553,24 @@ class MainWindow(QMainWindow):
         )
         # setGeometry() places the client area; leave room for the title bar.
         # The frame margins are known once the native window exists.
-        self.winId()
-        frame = self.windowHandle().frameMargins()
+        self.create()
+        frame = self.frameMargins()
         fitted = _fit_window_geometry_to_screens(
             self.config.window_geometry,
             [screen.availableGeometry().marginsRemoved(frame) for screen in ordered_screens],
         )
         if fitted is None:
-            self.setMinimumSize(MINIMUM_WINDOW_WIDTH, MINIMUM_WINDOW_HEIGHT)
+            self.setMinimumSize(QSize(MINIMUM_WINDOW_WIDTH, MINIMUM_WINDOW_HEIGHT))
             self.resize(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+            self._normal_geometry = self.geometry()
             return
 
-        self.setMinimumSize(
+        self.setMinimumSize(QSize(
             min(MINIMUM_WINDOW_WIDTH, fitted.width()),
             min(MINIMUM_WINDOW_HEIGHT, fitted.height()),
-        )
+        ))
         self.setGeometry(fitted)
+        self._normal_geometry = QRect(fitted)
         saved = self.config.window_geometry
         if saved is not None:
             geometry = {
@@ -579,17 +593,12 @@ class MainWindow(QMainWindow):
             for row in self._settings_value_rows:
                 row.changed.emit()
 
-    def _settings_card(self, title: str, menu: QMenu, *, skip: QMenu | None = None) -> dict:
+    def _settings_card(self, title: str, menu: ActionMenu, *, skip: ActionMenu | None = None) -> dict:
         """List a menu's entries as the rows the settings page shows: switches, actions and submenus."""
 
         rows = []
-        # QAction.menu() hands PySide a wrapper that can delete the menu, so
-        # submenus are looked up from the parent instead.
-        submenus = menu.findChildren(
-            QMenu, options=Qt.FindChildOption.FindDirectChildrenOnly
-        )
         for action in menu.actions():
-            submenu = next((m for m in submenus if m.menuAction() is action), None)
+            submenu = menu.submenu(action)
             if action.isSeparator() or (skip is not None and submenu is skip):
                 continue
             value = self._settings_choice_values.get(submenu) if submenu is not None else None
@@ -642,10 +651,10 @@ class MainWindow(QMainWindow):
             "user_mute_checkbox": self._on_user_mute_toggled,
         }
         # Lists the Input picker's own devices each time it opens.
-        self.choose_microphone_menu = QMenu(self)
+        self.choose_microphone_menu = ActionMenu("Choose microphone", self)
         self.choose_microphone_menu.aboutToShow.connect(self._refresh_choose_microphone_menu)
         # Buttons that open a menu run no command of their own.
-        menus = {"choose_microphone_btn": self.choose_microphone_menu}
+        self.action_menus = {"choose_microphone_btn": self.choose_microphone_menu}
         for key, action_spec in ACTION_SPECS.items():
             action = QAction(action_spec.text, self)
             action.setToolTip(action_spec.tip)
@@ -654,9 +663,7 @@ class MainWindow(QMainWindow):
             if key == "user_mute_checkbox":
                 action.setChecked(bool(self.config.user_muted))
             setattr(self, key + "_action", action)
-            if key in menus:
-                action.setMenu(menus[key])
-            else:
+            if key not in self.action_menus:
                 (action.toggled if action_spec.checkable else action.triggered).connect(commands[key])
         self.shell_page = PageState(self, len(PAGE_NAMES))
         self.shell_page.selected.connect(self._on_page_changed)
@@ -664,17 +671,24 @@ class MainWindow(QMainWindow):
     def _finish_shell(self) -> None:
         """Own the menu actions, then show the Qt Quick view or the error screen."""
 
-        menubar = self.menuBar()
-        for menu in menubar.findChildren(
-            QMenu, options=Qt.FindChildOption.FindDirectChildrenOnly
-        ):
-            # A hidden menu bar disables its shortcuts unless the window owns
-            # the actions too.
-            self.addActions(menu.actions())
-        menubar.hide()
+        from .compact_window import COMPACT_SHORTCUT
+        from .quick_shell import install_quick_shell
+
+        # The menus' shortcuts work anywhere in the window, as a menu bar's did.
+        for menu in (self._file_menu, self._edit_menu, self.presets_menu, self._help_menu, self._options_menu):
+            self.window_actions.extend(
+                action for action in menu.actions() if not action.shortcut().isEmpty()
+            )
+        # The tray menu holds it too; the shortcut belongs to this window, not the desktop.
+        self.compact_window_action = QAction("Compact window", self)
+        self.compact_window_action.setShortcut(COMPACT_SHORTCUT)
+        self.compact_window_action.setAutoRepeat(False)
+        self.compact_window_action.setToolTip("Show a small window to keep beside a call")
+        self.compact_window_action.triggered.connect(self._open_compact_window)
+        self.window_actions.append(self.compact_window_action)
 
         # Rows that open a menu of choices show the choice that is current.
-        def checked(menu: QMenu, *, skip: QAction | None = None) -> Callable[[], str]:
+        def checked(menu: ActionMenu, *, skip: QAction | None = None) -> Callable[[], str]:
             return lambda: next(
                 (plain_label(a.text()) for a in menu.actions() if a.isChecked() and a is not skip), ""
             )
@@ -692,18 +706,7 @@ class MainWindow(QMainWindow):
             self._settings_card("Tray and background", self._tray_background_menu),
             self._settings_card("Help", self._help_menu),
         ]
-
-        from .compact_window import COMPACT_SHORTCUT
-        from .quick_shell import install_quick_shell
-
         install_quick_shell(self)
-        # The tray menu holds it too; the shortcut belongs to this window, not the desktop.
-        self.compact_window_action = QAction("Compact window", self)
-        self.compact_window_action.setShortcut(COMPACT_SHORTCUT)
-        self.compact_window_action.setAutoRepeat(False)
-        self.compact_window_action.setToolTip("Show a small window to keep beside a call")
-        self.compact_window_action.triggered.connect(self._open_compact_window)
-        self.addAction(self.compact_window_action)
 
     def _set_health_chip(self, key: str, text: str, state: str) -> None:
         self.shell_texts[key].update(text=text, status=state)
@@ -1049,13 +1052,10 @@ class MainWindow(QMainWindow):
         return False
 
     def _setup_menubar(self):
-        """Setup menu bar."""
-        menubar = self.menuBar()
-        assert menubar is not None
+        """The window's command menus; the scene shows Presets, the Settings page the others."""
 
         # File menu
-        file_menu = menubar.addMenu("&File")
-        assert file_menu is not None
+        file_menu = self._file_menu = ActionMenu("&File", self)
 
         start_action = QAction("&Start Processing", self)
         start_action.setShortcut("Ctrl+Return")
@@ -1077,8 +1077,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(exit_action)
 
         # Edit menu
-        edit_menu = menubar.addMenu("&Edit")
-        assert edit_menu is not None
+        edit_menu = self._edit_menu = ActionMenu("&Edit", self)
 
         self._undo_action = QAction("&Undo", self)
         self._undo_action.setShortcut("Ctrl+Z")
@@ -1093,9 +1092,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self._redo_action)
 
         # Presets menu
-        presets_menu = menubar.addMenu("&Presets")
-        assert presets_menu is not None
-        self.presets_menu = presets_menu
+        presets_menu = self.presets_menu = ActionMenu("&Presets", self)
 
         save_preset_action = QAction("&Save Preset", self)
         save_preset_action.setShortcut("Ctrl+S")
@@ -1115,7 +1112,6 @@ class MainWindow(QMainWindow):
 
         # Built-in presets submenu
         builtin_menu = presets_menu.addMenu("&Complete Sound Presets")
-        assert builtin_menu is not None
         self.builtin_presets_menu = builtin_menu
         for key, preset in BUILTIN_PRESETS.items():
             action = QAction(preset.name, self)
@@ -1141,9 +1137,7 @@ class MainWindow(QMainWindow):
         presets_menu.aboutToShow.connect(self._refresh_refused_presets_action)
 
         # Help menu
-        help_menu = menubar.addMenu("&Help")
-        assert help_menu is not None
-        self._help_menu = help_menu
+        help_menu = self._help_menu = ActionMenu("&Help", self)
 
         diagnostics_action = QAction("Export &Diagnostics...", self)
         diagnostics_action.setShortcut("Ctrl+Shift+D")
@@ -1159,23 +1153,13 @@ class MainWindow(QMainWindow):
         licenses_action.triggered.connect(self._show_licenses)
         help_menu.addAction(licenses_action)
 
-        qt_action = QAction("About &Qt", self)
-        qt_action.triggered.connect(lambda: QMessageBox.aboutQt(self))
-        help_menu.addAction(qt_action)
-
         about_action = QAction("&About", self)
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
 
     def _setup_options_menu(self):
         """Setup Options menu with startup preset selector."""
-        menubar = self.menuBar()
-        assert menubar is not None
-
-        # Options menu
-        options_menu = menubar.addMenu("&Options")
-        assert options_menu is not None
-        self._options_menu = options_menu
+        options_menu = self._options_menu = ActionMenu("&Options", self)
 
         setup_action = QAction("Run Guided &Setup...", self)
         setup_action.setToolTip(
@@ -1187,7 +1171,6 @@ class MainWindow(QMainWindow):
 
         # Startup Preset submenu
         startup_menu = options_menu.addMenu("Startup &Preset...")
-        assert startup_menu is not None
         self._startup_preset_menu = startup_menu
         self._startup_custom_actions: list[QAction] = []
 
@@ -1220,7 +1203,6 @@ class MainWindow(QMainWindow):
         options_menu.addSeparator()
 
         device_preset_menu = options_menu.addMenu("Preset for Current &Route")
-        assert device_preset_menu is not None
         self._device_preset_menu = device_preset_menu
         self._device_preset_actions: dict[str, QAction] = {}
         self._device_custom_actions: list[QAction] = []
@@ -1293,7 +1275,6 @@ class MainWindow(QMainWindow):
         options_menu.addSeparator()
 
         desktop_menu = options_menu.addMenu("Tray &Background")
-        assert desktop_menu is not None
         self._tray_background_menu = desktop_menu
         self._close_to_tray_action = QAction(
             "Keep running in tray when window is closed", self
@@ -1501,7 +1482,7 @@ class MainWindow(QMainWindow):
         configured_hotkey = str(getattr(self.config, "mute_hotkey", "") or "")
         if configured_hotkey and not tray_only:
             self._register_mute_hotkey(configured_hotkey)
-        if not QSystemTrayIcon.isSystemTrayAvailable():
+        if not tray_available():
             if self._close_to_tray_action is not None:
                 self._close_to_tray_action.setEnabled(False)
                 self._close_to_tray_action.blockSignals(True)
@@ -1520,35 +1501,29 @@ class MainWindow(QMainWindow):
             # The Settings row follows changed(), which the block suppressed.
             self._close_to_tray_action.changed.emit()
 
-        icon = self.windowIcon()
+        icon = self.icon()
         if icon.isNull() and isinstance(app, QGuiApplication):
             icon = app.windowIcon()
         if icon.isNull():
             icon = QIcon.fromTheme("audio-card")
         self._tray_icons = (icon, muted_icon(icon))
-        self._tray_icon = QSystemTrayIcon(icon, self)
-        self._tray_icon.setToolTip("AudioForge microphone processor")
-        self._tray_menu = themed_menu(self)
 
         show_action = QAction("Show AudioForge", self)
         show_action.triggered.connect(self._show_from_tray)
-        self._tray_menu.addAction(show_action)
-        self._tray_menu.addAction(self.compact_window_action)
-
         self._tray_mute_action = QAction("Mute Output", self)
         self._tray_mute_action.setCheckable(True)
         self._tray_mute_action.setChecked(self.engine_session.view.user_muted)
         self._tray_mute_action.toggled.connect(self._on_tray_mute_toggled)
-        self._tray_menu.addAction(self._tray_mute_action)
-        self._tray_menu.addSeparator()
-
-        if self._close_to_tray_action is not None:
-            self._tray_menu.addAction(self._close_to_tray_action)
-        self._tray_menu.addSeparator()
         quit_action = QAction("Quit AudioForge", self)
         quit_action.triggered.connect(self._quit_from_tray)
-        self._tray_menu.addAction(quit_action)
-        self._tray_icon.setContextMenu(self._tray_menu)
+        entries: list[QAction | None] = [
+            show_action, self.compact_window_action, self._tray_mute_action, None,
+        ]
+        if self._close_to_tray_action is not None:
+            entries.append(self._close_to_tray_action)
+        entries += [None, quit_action]
+        self._tray_icon = TrayIcon(icon, self, entries)
+        self._tray_icon.setToolTip("AudioForge microphone processor")
         self._tray_icon.activated.connect(self._on_tray_activated)
         self._tray_icon.show()
         self._update_session_summary()
@@ -1614,7 +1589,7 @@ class MainWindow(QMainWindow):
                 logger.exception("Compact window could not be shown")
                 self.status_message.showMessage("The compact window could not be shown", 5000)
                 return
-            compact.setWindowIcon(self.windowIcon())
+            compact.setIcon(self.icon())
             compact.shownChanged.connect(self._sync_meter_timer)
             compact.expandRequested.connect(self._expand_compact_window)
             compact.closed.connect(self._on_compact_window_closed)
@@ -1642,10 +1617,10 @@ class MainWindow(QMainWindow):
                 return
             state = Qt.WindowState.WindowNoState
         self.setWindowState(state)
-        self.show()
+        show_in_state(self, state)
         if not state & Qt.WindowState.WindowMinimized:
             self.raise_()
-            self.activateWindow()
+            self.requestActivate()
 
     def close_compact_window(self) -> None:
         """Close the compact window for good: the scene it shows is being dropped.
@@ -1763,12 +1738,10 @@ class MainWindow(QMainWindow):
     def _quit_from_tray(self) -> None:
         # An open setup dialog holds provisional settings and puts the old ones back when it
         # is rejected; do that before the unsaved-changes prompt can offer to save them.
-        # A message box on top of the setup dialog is rejected first, then the dialog under it.
-        for _ in range(8):
-            modal = QApplication.activeModalWidget()
-            if not isinstance(modal, QDialog) or modal is self:
-                break
-            modal.reject()
+        # A message box on top of the setup dialog is closed first, then the dialog under it.
+        dialogs.close_all()
+        for dialog in reversed(open_dialogs()):
+            dialog.reject()
         choice = self._quit_choice()
         if choice == "tray":
             self._hide_to_tray()
@@ -1791,29 +1764,23 @@ class MainWindow(QMainWindow):
         )
 
     def _ask_to_quit(self) -> QuitChoice:
-        box = QMessageBox(
-            QMessageBox.Icon.Question,
+        tray = self._tray_icon is not None and self._tray_icon.isVisible()
+        box = dialogs.MessageDialog(
+            self,
             "Stop Audio and Quit?",
             "AudioForge is processing audio. Quitting stops it.",
-            parent=self,
+            ("Quit", "Keep Running in Tray", "Cancel") if tray else ("Quit", "Cancel"),
+            default="Cancel",
+            escape="Cancel",
+            check="Don't ask again",
         )
-        quit_button = box.addButton("Quit", QMessageBox.ButtonRole.AcceptRole)
-        tray_button = None
-        if self._tray_icon is not None and self._tray_icon.isVisible():
-            tray_button = box.addButton("Keep Running in Tray", QMessageBox.ButtonRole.AcceptRole)
-        cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
-        box.setDefaultButton(cancel_button)
-        box.setEscapeButton(cancel_button)
-        dont_ask = QCheckBox("Don't ask again")
-        box.setCheckBox(dont_ask)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is quit_button:
+        clicked = box.exec()
+        if clicked == "Quit":
             # closeEvent applies it once the quit goes ahead, and saves the config on the way out.
-            self._quit_dont_ask = dont_ask.isChecked()
+            self._quit_dont_ask = box.checked
             return "quit"
-        # A box closed without a button answers None, which is no tray button that was never added.
-        return "tray" if tray_button is not None and clicked is tray_button else "cancel"
+        # A box closed without a button answers Cancel.
+        return "tray" if clicked == "Keep Running in Tray" else "cancel"
 
     def _hide_to_tray(self) -> None:
         assert self._tray_icon is not None
@@ -1921,7 +1888,7 @@ class MainWindow(QMainWindow):
             )
         except FirstRunSetupLoadError as error:
             logger.error("Guided Setup did not open: %s", error)
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Guided Setup",
                 "The setup window could not open. The log has the details.",
@@ -2294,13 +2261,13 @@ class MainWindow(QMainWindow):
             )
         except LatencyCalibrationLoadError as error:
             logger.error("Latency calibration did not open: %s", error)
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Latency Calibration",
                 "The latency calibration window could not open. The log has the details.",
             )
             return False
-        return self._exec_setup_dialog(dialog, commits_edits=False) == QDialog.DialogCode.Accepted
+        return self._exec_setup_dialog(dialog, commits_edits=False) == DialogCode.Accepted
 
     def _on_latency_calibration_saved(self, profile_data: dict) -> bool:
         previous = dict(self.config.latency_calibration_profiles)
@@ -2694,17 +2661,14 @@ class MainWindow(QMainWindow):
         shown = [item.name for item in refused[:MAX_LISTED_REFUSED_PRESETS]]
         if len(refused) > len(shown):
             shown.append(f"and {len(refused) - len(shown)} more")
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle("Presets That Can't Be Opened")
-        # Names come from files; plain text keeps any markup in them inert.
-        box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText(
+        # Names come from files; a message is plain text, so any markup in them stays inert.
+        dialogs.information(
+            self,
+            "Presets That Can't Be Opened",
             "These presets are in a format this version no longer converts. "
             f"To keep one, open it in AudioForge {LAST_CONVERTING_VERSION} and save it "
-            "again.\n\n" + "\n".join(shown)
+            "again.\n\n" + "\n".join(shown),
         )
-        box.exec()
 
     def _on_device_changed(self, changed: ChoiceState | None = None):
         """Save the route; only the picker the user changed, as the other may show a stand-in.
@@ -2844,22 +2808,19 @@ class MainWindow(QMainWindow):
         self.engine_session.request_stop(source)
 
     def _confirm_stop(self) -> bool:
-        box = QMessageBox(
-            QMessageBox.Icon.Question,
+        box = dialogs.MessageDialog(
+            self,
             "Stop Audio?",
             "Callers will hear nothing until audio is started again.",
-            parent=self,
+            ("Stop audio", "Keep running"),
+            default="Stop audio",
+            escape="Keep running",
         )
-        stop_button = box.addButton("Stop audio", QMessageBox.ButtonRole.AcceptRole)
-        keep_button = box.addButton("Keep running", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(stop_button)
-        box.setEscapeButton(keep_button)
         self._stop_box = box
         try:
-            box.exec()
+            return box.exec() == "Stop audio"
         finally:
             self._stop_box = None
-        return box.clickedButton() is stop_button
 
     def _cancel_login_startup_for_click(self) -> None:
         if self.engine_session.view.busy is None and self.__dict__.get("_login_startup_deadline") is not None:
@@ -2962,7 +2923,7 @@ class MainWindow(QMainWindow):
                 if source == "own_microphone":
                     self._report_problem("own_microphone", OWN_MICROPHONE_MESSAGE)
             case StopFailed(error=error, source=source):
-                QMessageBox.critical(self, "Error", f"Failed to stop processing:\n{error}")
+                dialogs.critical(self, "Error", f"Failed to stop processing:\n{error}")
                 if source == "own_microphone":
                     self._report_problem("own_microphone", OWN_MICROPHONE_MESSAGE)
             case Restarted(reason=reason):
@@ -3014,7 +2975,7 @@ class MainWindow(QMainWindow):
                 "2. Check that no other app is using the audio device"
             )
         if interactive:
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Error Starting Processing",
                 # Refreshing the lists cannot help; the message says what does.
@@ -3067,7 +3028,7 @@ class MainWindow(QMainWindow):
         """Stop the engine after a failed configuration; a start or recovery on the worker may hold the lock."""
         self.engine_session.stop_in_background()
 
-    def _exec_setup_dialog(self, dialog: QDialog, *, commits_edits: bool) -> int:
+    def _exec_setup_dialog(self, dialog: SceneDialog, *, commits_edits: bool) -> int:
         """Run a setup dialog inside the configuration's dialog session, the open flag, the recovery pause.
 
         With ``commits_edits`` the session commits a pending edit first, while calibration
@@ -3164,7 +3125,7 @@ class MainWindow(QMainWindow):
             undone_label = self.configuration.undo()
         except Exception as error:
             logger.warning("Configuration undo failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Undo Failed",
                 f"The previous configuration could not be restored:\n{error}",
@@ -3182,7 +3143,7 @@ class MainWindow(QMainWindow):
             redone_label = self.configuration.redo()
         except Exception as error:
             logger.warning("Configuration redo failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Redo Failed",
                 f"The next configuration could not be restored:\n{error}",
@@ -3202,14 +3163,7 @@ class MainWindow(QMainWindow):
         preset_name: str,
         description: str,
     ) -> None:
-        reply = QMessageBox.question(
-            self,
-            title,
-            question,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if dialogs.question(self, title, question, default="Yes") != "Yes":
             return
 
         preset = self._get_saveable_preset()
@@ -3236,14 +3190,13 @@ class MainWindow(QMainWindow):
             try:
                 filepath = save_preset(preset, filepath=filepath, overwrite=filepath is not None)
             except FileExistsError:
-                confirm_reply = QMessageBox.question(
+                confirm_reply = dialogs.question(
                     self,
                     "Overwrite Preset?",
                     f"A preset file for '{preset.name}' already exists. Overwrite?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
+                    default="No",
                 )
-                if confirm_reply != QMessageBox.StandardButton.Yes:
+                if confirm_reply != "Yes":
                     return None
                 filepath = save_preset(preset, overwrite=True)
 
@@ -3258,7 +3211,7 @@ class MainWindow(QMainWindow):
             return filepath
         except (IOError, OSError, TypeError, ValueError) as exc:
             logger.warning("Preset save failed", exc_info=True)
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Error",
                 f"Failed to save preset:\n{exc}\n\n"
@@ -3322,12 +3275,84 @@ class MainWindow(QMainWindow):
         try:
             state.set_value("model", models[index][0])
         except RuntimeError as error:
-            QMessageBox.warning(self, "Model Switch Failed", str(error))
+            dialogs.warning(self, "Model Switch Failed", str(error))
         else:
             self.status_message.showMessage(f"Switched to {models[index][1]}")
 
+    # While the error screen stands in for the scene, the window calls act on it.
+    def surface(self) -> QWindow:
+        """The window on screen: this one, or the error screen's."""
+        screen = self.__dict__.get("error_screen")
+        return self if screen is None else screen.windowHandle()
+
+    def _on_surface(self, name: str, *args: Any) -> Any:
+        """Call the QWindow method ``name`` on the surface: this window's own, or the screen's."""
+        surface = self.surface()
+        return getattr(QQuickView, name)(self, *args) if surface is self else getattr(surface, name)(*args)
+
+    def show(self) -> None:
+        state = self.windowState()
+        if state & Qt.WindowState.WindowMinimized:
+            self.showMinimized()
+        elif state & Qt.WindowState.WindowMaximized:
+            self.showMaximized()
+        elif state & Qt.WindowState.WindowFullScreen:
+            self.showFullScreen()
+        else:
+            self._on_surface("show")
+
+    def showNormal(self) -> None:
+        self._on_surface("showNormal")
+
+    def showMaximized(self) -> None:
+        self._on_surface("showMaximized")
+
+    def showMinimized(self) -> None:
+        self._on_surface("showMinimized")
+
+    def showFullScreen(self) -> None:
+        self._on_surface("showFullScreen")
+
+    def hide(self) -> None:
+        self._on_surface("hide")
+
+    def close(self) -> bool:
+        return self._on_surface("close")
+
+    def isVisible(self) -> bool:
+        return self._on_surface("isVisible")
+
+    def windowState(self) -> Qt.WindowState:
+        return self._on_surface("windowState")
+
+    def setWindowState(self, state: Qt.WindowState) -> None:
+        self._on_surface("setWindowState", state)
+
+    def windowStates(self) -> Qt.WindowState:
+        return self._on_surface("windowStates")
+
+    def setWindowStates(self, states: Qt.WindowState) -> None:
+        self._on_surface("setWindowStates", states)
+
+    def raise_(self) -> None:
+        self._on_surface("raise_")
+
+    def requestActivate(self) -> None:
+        self._on_surface("requestActivate")
+
+    def isMinimized(self) -> bool:
+        return bool(self.windowState() & Qt.WindowState.WindowMinimized)
+
+    def _note_normal_geometry(self) -> None:
+        if QQuickView.windowState(self) == Qt.WindowState.WindowNoState:
+            self._normal_geometry = self.geometry()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self.on_shown()
+
+    def on_shown(self) -> None:
+        """The window, or the screen standing in for it, came on screen."""
         self.engine_session.reopen()
         watch = self.__dict__.get("virtual_microphone_watch")
         if watch is not None:
@@ -3338,15 +3363,13 @@ class MainWindow(QMainWindow):
         super().hideEvent(event)
         self._sync_meter_timer()
 
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange:
-            self._sync_meter_timer()
-        elif (
-            event.type() == QEvent.Type.ThemeChange
-            and "status_message" in self.__dict__
-            and contrast_theme_changed()
-        ):
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ThemeChange:
+            self.on_theme_changed()
+        return super().event(event)
+
+    def on_theme_changed(self) -> None:
+        if "status_message" in self.__dict__ and contrast_theme_changed():
             self.status_message.showMessage(
                 "Restart AudioForge to match the new Windows contrast colors", 8000
             )
@@ -3398,7 +3421,7 @@ class MainWindow(QMainWindow):
             self.health_monitor.memory = replace(self.health_monitor.memory, backend_warning=None)
             self._reset_health_labels()
             return
-        if self.__dict__.get("_hidden_to_tray") and self.isHidden() and not _compact_shown(self):
+        if self.__dict__.get("_hidden_to_tray") and not self.isVisible() and not _compact_shown(self):
             return
         self._live_meters_invalidated = False
 
@@ -3596,11 +3619,11 @@ class MainWindow(QMainWindow):
 
     def _export_diagnostics(self) -> None:
         """Export an allowlisted support snapshot off the realtime path."""
-        filepath, _selected_filter = QFileDialog.getSaveFileName(
+        filepath = dialogs.save_file_name(
             self,
             "Export AudioForge Diagnostics",
             diagnostics_filename(__version__),
-            "JSON Files (*.json);;All Files (*)",
+            ["JSON Files (*.json)", "All Files (*)"],
         )
         if not filepath:
             return
@@ -3631,7 +3654,7 @@ class MainWindow(QMainWindow):
             write_diagnostics_snapshot(filepath, snapshot)
         except Exception:
             logger.exception("Diagnostics export failed")
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Diagnostics Export Failed",
                 "AudioForge could not create the diagnostics file. Check that the folder "
@@ -3649,7 +3672,7 @@ class MainWindow(QMainWindow):
                 " It lists the outcome, reason codes and numbers of your last Voice Setup or "
                 "Auto-EQ run, but not the messages shown to you."
             )
-        QMessageBox.information(self, "Diagnostics Exported", text)
+        dialogs.information(self, "Diagnostics Exported", text)
 
     def _interface_snapshot(self) -> dict[str, str | None]:
         """Which view is showing and why, as fixed words for the diagnostics export."""
@@ -3670,7 +3693,7 @@ class MainWindow(QMainWindow):
         if not (notices / "THIRD_PARTY_NOTICES.md").is_file() or not QDesktopServices.openUrl(
             QUrl.fromLocalFile(str(notices))
         ):
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "License Notices",
                 f"Unable to open the bundled license notices. Check: {notices}",
@@ -3678,7 +3701,7 @@ class MainWindow(QMainWindow):
 
     def _show_about(self):
         """Show about dialog."""
-        QMessageBox.about(
+        dialogs.about(
             self,
             # The version is in the title too: UI Automation reads a window title
             # reliably, but not the rich text of a message box.
@@ -3715,7 +3738,7 @@ class MainWindow(QMainWindow):
         configuration = self.configuration
         if outcome.status is LoadStatus.NOT_APPLIED and not outcome.read_failed:
             if configuration.history_started and self.__dict__.get("_login_startup_deadline") is None:
-                QMessageBox.critical(self, "Preset Not Applied", str(outcome.error))
+                dialogs.critical(self, "Preset Not Applied", str(outcome.error))
             else:
                 self.config.load_warning = "\n".join(filter(None, (
                     self.config.load_warning, f"Could not restore preset: {outcome.error}"
@@ -3745,16 +3768,15 @@ class MainWindow(QMainWindow):
         question = "Save your sound changes before continuing?"
         if self._processing_mode() == "raw":
             question += "\nRaw Monitor is session-only and will not be restored from a preset."
-        reply = QMessageBox.question(
+        reply = dialogs.question(
             self, "Unsaved Sound Changes",
             question,
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
-            | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Save,
+            ("Save", "Discard", "Cancel"),
+            default="Save",
         )
-        if reply == QMessageBox.StandardButton.Save:
+        if reply == "Save":
             return self._save_preset()
-        return reply == QMessageBox.StandardButton.Discard
+        return reply == "Discard"
 
     def _save_preset(self) -> bool:
         """Update an owned preset; imported and built-in sounds require Save As."""
@@ -3771,10 +3793,8 @@ class MainWindow(QMainWindow):
 
     def _save_preset_as(self) -> bool:
         identity = self.configuration.identity
-        name, ok = QInputDialog.getText(
-            self, "Save Preset As", "Preset name:", text=identity.name,
-        )
-        if not ok or not name.strip():
+        name = dialogs.get_text(self, "Save Preset As", "Preset name:", identity.name)
+        if name is None or not name.strip():
             return False
         preset = self._get_saveable_preset()
         if preset is None:
@@ -3787,11 +3807,11 @@ class MainWindow(QMainWindow):
         """Load a preset from file."""
         presets_dir = get_presets_dir()
 
-        filepath, _ = QFileDialog.getOpenFileName(
+        filepath = dialogs.open_file_name(
             self,
             "Load Preset",
             str(presets_dir),
-            "JSON Files (*.json);;All Files (*.*)",
+            ["JSON Files (*.json)", "All Files (*.*)"],
         )
 
         if not filepath:
@@ -3808,7 +3828,7 @@ class MainWindow(QMainWindow):
         except PresetValidationError as e:
             # Actionable error for validation failures
             logger.warning("Preset validation failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Invalid Preset",
                 f"Could not load preset:\n\n{e}\n\n"
@@ -3817,7 +3837,7 @@ class MainWindow(QMainWindow):
         except json.JSONDecodeError as e:
             # Actionable error for malformed JSON
             logger.warning("Preset JSON decode failed", exc_info=True)
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Invalid Preset File",
                 f"The preset file is not valid JSON:\n\n"
@@ -3827,7 +3847,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             # Fallback for unexpected errors with actionable guidance
             logger.exception("Preset load failed")
-            QMessageBox.critical(
+            dialogs.critical(
                 self,
                 "Error Loading Preset",
                 f"Failed to load preset:\n\n{type(e).__name__}: {e}\n\n"
@@ -3841,14 +3861,17 @@ class MainWindow(QMainWindow):
         """Open the presets folder in the file explorer."""
         presets_dir = get_presets_dir()
         if not presets_dir.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(presets_dir))):
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Presets Folder",
                 f"Unable to open the presets folder. Check: {presets_dir}",
             )
 
     def closeEvent(self, event):
-        """Handle window close."""
+        self.handle_close(event)
+
+    def handle_close(self, event):
+        """Close the window, or the error screen standing in for it."""
         # A Windows sign-out or shutdown waits on this close, so it never asks or refuses.
         session_ending = _session_is_ending()
         if not self._quitting and not session_ending:
@@ -3875,12 +3898,22 @@ class MainWindow(QMainWindow):
         self._quitting = True
         saved = self._shutdown()
         if not saved and not session_ending:
-            QMessageBox.warning(
+            dialogs.warning(
                 self,
                 "Settings Not Saved",
                 "Audio processing has stopped, but window settings could not be saved.",
             )
         event.accept()
+        app = QGuiApplication.instance()
+        if app is not None and not QGuiApplication.quitOnLastWindowClosed():
+            # The app quits by itself only with this window: the compact window and the tray stay
+            # up while it is hidden. Not at once, so a renderer relaunch that fails can show it again.
+            QTimer.singleShot(0, self._quit_after_close)
+
+    def _quit_after_close(self) -> None:
+        app = QGuiApplication.instance()
+        if app is not None and self._quitting and not self.isVisible():
+            app.quit()
 
     def _shutdown(self) -> bool:
         """Save the settings and stop audio; closeEvent and an app quit without a close share this."""
@@ -3900,14 +3933,15 @@ class MainWindow(QMainWindow):
         if self._tray_icon is not None:
             self._tray_icon.hide()
         # The client area, as setGeometry() restores it, and unaffected by maximizing.
-        normal = self.normalGeometry()
+        screen = self.__dict__.get("error_screen")
+        normal = self._normal_geometry if screen is None else screen.normalGeometry()
         geometry = {
             "x": normal.x(),
             "y": normal.y(),
             "width": normal.width(),
             "height": normal.height(),
         }
-        if self.isMaximized():
+        if self.windowState() & Qt.WindowState.WindowMaximized:
             geometry["maximized"] = True
         self.config.window_geometry = geometry
         return self._save_ui_state()
@@ -3917,7 +3951,10 @@ def _compact_shown(window) -> bool:
     """Whether the compact window is on screen; its meters run on this window's timer."""
     # Read through __dict__: the meter tick also runs on test doubles of the window.
     compact = window.__dict__.get("compact_window")
-    return compact is not None and compact.isVisible() and not compact.isMinimized()
+    return (
+        compact is not None and compact.isVisible()
+        and not compact.windowState() & Qt.WindowState.WindowMinimized
+    )
 
 
 def _close_compact_window(window) -> None:

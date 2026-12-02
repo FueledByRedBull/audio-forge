@@ -13,7 +13,9 @@ from typing import cast
 from uuid import uuid4
 
 import pytest
-from PySide6.QtWidgets import QMainWindow
+from shiboken6 import Shiboken
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QWindow
 
 from mic_eq.ui import app_bootstrap, desktop_integration
 from engine_fakes import fake_session
@@ -43,21 +45,26 @@ def test_tray_tooltip_reflects_processing_mute_health_and_route():
 
 
 def test_activate_window_shows_a_hidden_or_minimized_window_at_its_last_size(qapp):
-    window = QMainWindow()
+    window = QWindow()
+    maximized = Qt.WindowState.WindowMaximized
+    minimized = Qt.WindowState.WindowMinimized
     try:
         window.showMaximized()
         window.hide()
         desktop_integration.activate_window(window)
-        assert window.isVisible() and window.isMaximized()
+        assert window.isVisible() and window.windowState() & maximized
 
-        window.showMinimized()
+        # Minimizing a maximized window keeps both flags on the desktop; QWindow.showMinimized()
+        # alone clears WindowMaximized (unlike QWidget.showMinimized()).
+        window.setWindowStates(maximized | minimized)
         desktop_integration.activate_window(window)
-        assert window.isVisible() and window.isMaximized() and not window.isMinimized()
+        assert window.isVisible() and window.windowStates() & maximized
+        assert not window.windowStates() & minimized
 
         window.showNormal()
         window.showMinimized()
         desktop_integration.activate_window(window)
-        assert window.isVisible() and not window.isMinimized() and not window.isMaximized()
+        assert window.isVisible() and not window.windowState() & (minimized | maximized)
     finally:
         window.close()
         window.deleteLater()
@@ -329,7 +336,7 @@ def test_smoke_test_skips_single_instance_coordinator(monkeypatch):
         lambda _window_cls, *, smoke_test, enable_qt_log: 0 if smoke_test else 1,
     )
 
-    assert app_bootstrap.run_qt_app(cast(type[QMainWindow], object), smoke_test=True) == 0
+    assert app_bootstrap.run_qt_app(cast(type[QWindow], object), smoke_test=True) == 0
 
 
 def test_failed_instance_lock_shows_error_before_audio_setup(qapp, monkeypatch):
@@ -338,15 +345,15 @@ def test_failed_instance_lock_shows_error_before_audio_setup(qapp, monkeypatch):
     )
     factory = Mock(return_value=instance, ACQUIRED="acquired", FORWARDED="forwarded")
     monkeypatch.setattr(app_bootstrap, "SingleInstanceCoordinator", factory)
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: qapp)
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: qapp)
     monkeypatch.setattr(app_bootstrap, "configure_app_logging", lambda: None)
     monkeypatch.setattr(app_bootstrap, "configure_windows_app_id", lambda: None)
     audio_setup = Mock()
     monkeypatch.setattr(app_bootstrap, "configure_deepfilter_env", audio_setup)
     message = Mock()
-    monkeypatch.setattr(app_bootstrap.QMessageBox, "critical", message)
+    monkeypatch.setattr(app_bootstrap.dialogs, "critical", message)
 
-    assert app_bootstrap._run_qt_app(QMainWindow, smoke_test=False, enable_qt_log=lambda: None) == 1
+    assert app_bootstrap._run_qt_app(QWindow, smoke_test=False, enable_qt_log=lambda: None) == 1
     audio_setup.assert_not_called()
     assert "owner unavailable" in message.call_args.args[2]
 
@@ -364,7 +371,7 @@ def test_login_bootstrap_never_shows_window_or_modal_and_uses_quiet_lock(qapp, m
     )
     seen = []
 
-    class QuietWindow(QMainWindow):
+    class QuietWindow(QWindow):
         def __init__(self, *, login_startup=False):
             super().__init__()
             seen.append(login_startup)
@@ -381,18 +388,20 @@ def test_login_bootstrap_never_shows_window_or_modal_and_uses_quiet_lock(qapp, m
 
     monkeypatch.setattr(app_bootstrap.sys, "argv", ["AudioForge.exe", "--login-startup"])
     monkeypatch.setattr(app_bootstrap, "SingleInstanceCoordinator", factory)
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: qapp)
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: qapp)
     for name in ("configure_app_logging", "configure_windows_app_id",
                  "configure_deepfilter_env", "configure_vad_env",
                  "apply_windows_window_icon", "apply_windows_taskbar_properties"):
         monkeypatch.setattr(app_bootstrap, name, lambda *_: None)
     message = Mock(side_effect=AssertionError("Login must not display a modal"))
-    monkeypatch.setattr(app_bootstrap.QMessageBox, "critical", message)
-    previous = qapp.quitOnLastWindowClosed()
+    monkeypatch.setattr(app_bootstrap.dialogs, "critical", message)
+    previous =qapp.quitOnLastWindowClosed()
     try:
         assert app_bootstrap._run_qt_app(QuietWindow, smoke_test=False, enable_qt_log=lambda: None) == 0
         assert seen == [True, False]
         instance.acquire.assert_called_once_with(activate_existing=False)
+        # The main window quits the app when it closes for real; the last window closing does not.
+        assert not qapp.quitOnLastWindowClosed()
     finally:
         qapp.setQuitOnLastWindowClosed(previous)
 
@@ -413,9 +422,10 @@ def test_login_lifecycle_keeps_hidden_session_alive_and_releases_lock_on_quit(
                    FORWARDED=primary.FORWARDED, ALREADY_RUNNING=primary.ALREADY_RUNNING)
     events = []
 
-    class LoginWindow(QMainWindow):
+    class LoginWindow(QWindow):
         def __init__(self, *, login_startup=False):
             super().__init__()
+            self._normal_geometry = QRect()
             self._quitting = False
             self._quit_dont_ask = False
             self._hidden_to_tray = True
@@ -450,15 +460,21 @@ def test_login_lifecycle_keeps_hidden_session_alive_and_releases_lock_on_quit(
                 QTimer.singleShot(10, self.quit_from_tray)
 
         def quit_from_tray(self):
-            events.append(("tray_session_alive", self.isHidden()))
+            events.append(("tray_session_alive", not self.isVisible()))
             MainWindow._quit_from_tray(cast(MainWindow, self))
 
         def closeEvent(self, event):
-            MainWindow.closeEvent(cast(MainWindow, self), event)
+            MainWindow.handle_close(cast(MainWindow, self), event)
+
+        def _quit_after_close(self):
+            # The explicit quit from the tray ends the loop first, so this queued call can
+            # run in a later test's loop, after the bootstrap deleted the window.
+            if Shiboken.isValid(self):
+                MainWindow._quit_after_close(cast(MainWindow, self))
 
     monkeypatch.setattr(app_bootstrap.sys, "argv", ["AudioForge.exe", "--login-startup"])
     monkeypatch.setattr(app_bootstrap, "SingleInstanceCoordinator", factory)
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: qapp)
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: qapp)
     for name in ("configure_app_logging", "configure_windows_app_id",
                  "configure_deepfilter_env", "configure_vad_env",
                  "apply_windows_window_icon", "apply_windows_taskbar_properties"):
@@ -471,7 +487,6 @@ def test_login_lifecycle_keeps_hidden_session_alive_and_releases_lock_on_quit(
         server_name=server_name, lock_path=lock_path
     )
     try:
-        qapp.setQuitOnLastWindowClosed(True)
         watchdog.start(1000)
         assert app_bootstrap._run_qt_app(LoginWindow, smoke_test=False, enable_qt_log=lambda: None) == 0
         expected = [("initially_hidden", True), ("tray_after_close", close_to_tray)]
@@ -494,13 +509,13 @@ def test_login_duplicate_exits_before_window_or_audio_setup(qapp, monkeypatch):
     )
     monkeypatch.setattr(app_bootstrap.sys, "argv", ["AudioForge.exe", "--login-startup"])
     monkeypatch.setattr(app_bootstrap, "SingleInstanceCoordinator", factory)
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: qapp)
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: qapp)
     monkeypatch.setattr(app_bootstrap, "configure_app_logging", lambda: None)
     monkeypatch.setattr(app_bootstrap, "configure_windows_app_id", lambda: None)
     audio_setup = Mock()
     monkeypatch.setattr(app_bootstrap, "configure_deepfilter_env", audio_setup)
     window = Mock()
-    assert app_bootstrap._run_qt_app(cast(type[QMainWindow], window), smoke_test=False, enable_qt_log=lambda: None) == 0
+    assert app_bootstrap._run_qt_app(cast(type[QWindow], window), smoke_test=False, enable_qt_log=lambda: None) == 0
     audio_setup.assert_not_called()
     window.assert_not_called()
 
@@ -515,10 +530,10 @@ def test_login_construction_error_is_logged_and_exits_without_exception_dialog(q
     )
     monkeypatch.setattr(app_bootstrap.sys, "argv", ["AudioForge.exe", "--login-startup"])
     monkeypatch.setattr(app_bootstrap, "SingleInstanceCoordinator", factory)
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: qapp)
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: qapp)
     for name in ("configure_app_logging", "configure_windows_app_id",
                  "configure_deepfilter_env", "configure_vad_env"):
         monkeypatch.setattr(app_bootstrap, name, lambda *_: None)
     window = Mock(side_effect=RuntimeError("saved configuration failed"))
-    assert app_bootstrap._run_qt_app(cast(type[QMainWindow], window), smoke_test=False, enable_qt_log=lambda: None) == 1
+    assert app_bootstrap._run_qt_app(cast(type[QWindow], window), smoke_test=False, enable_qt_log=lambda: None) == 1
     instance.close.assert_called_once()

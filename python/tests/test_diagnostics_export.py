@@ -566,17 +566,17 @@ def test_main_window_export_uses_privacy_safe_builder(
     destination = tmp_path / "ui-support.json"
     messages: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        main_window.QFileDialog,
-        "getSaveFileName",
-        lambda *_args, **_kwargs: (str(destination), "JSON Files (*.json)"),
+        main_window.dialogs,
+        "save_file_name",
+        lambda *_args, **_kwargs: str(destination),
     )
     monkeypatch.setattr(
-        main_window.QMessageBox,
+        main_window.dialogs,
         "information",
         lambda _parent, title, text: messages.append((title, text)),
     )
     monkeypatch.setattr(
-        main_window.QMessageBox,
+        main_window.dialogs,
         "critical",
         lambda *_args, **_kwargs: pytest.fail("export unexpectedly failed"),
     )
@@ -608,17 +608,17 @@ def test_main_window_export_survives_a_failed_level_read(tmp_path, monkeypatch) 
     destination = tmp_path / "ui-support.json"
     messages: list[str] = []
     monkeypatch.setattr(
-        main_window.QFileDialog,
-        "getSaveFileName",
-        lambda *_args, **_kwargs: (str(destination), "JSON Files (*.json)"),
+        main_window.dialogs,
+        "save_file_name",
+        lambda *_args, **_kwargs: str(destination),
     )
     monkeypatch.setattr(
-        main_window.QMessageBox,
+        main_window.dialogs,
         "information",
         lambda _parent, title, _text: messages.append(title),
     )
     monkeypatch.setattr(
-        main_window.QMessageBox,
+        main_window.dialogs,
         "critical",
         lambda *_args, **_kwargs: pytest.fail("one failed read lost the whole report"),
     )
@@ -745,15 +745,14 @@ def test_snapshot_exports_the_setup_result_as_codes_and_numbers_only() -> None:
 def test_main_window_keeps_the_most_recent_setup_result_and_exports_it(tmp_path, monkeypatch) -> None:
     destination = tmp_path / "setup.json"
     monkeypatch.setattr(
-        main_window.QFileDialog, "getSaveFileName",
-        lambda *_args, **_kwargs: (str(destination), "JSON Files (*.json)"),
+        main_window.dialogs, "save_file_name", lambda *_args, **_kwargs: str(destination)
     )
     dialogs: list[str] = []
     monkeypatch.setattr(
-        main_window.QMessageBox, "information", lambda _parent, _title, text: dialogs.append(text)
+        main_window.dialogs, "information", lambda _parent, _title, text: dialogs.append(text)
     )
     monkeypatch.setattr(
-        main_window.QMessageBox, "critical",
+        main_window.dialogs, "critical",
         lambda *_args, **_kwargs: pytest.fail("export unexpectedly failed"),
     )
     window = _FakeWindow()

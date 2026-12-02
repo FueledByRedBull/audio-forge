@@ -9,7 +9,7 @@ import threading
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QByteArray, QBuffer, QCoreApplication, QIODevice, QThread, QTimer, Signal, Slot
 from PySide6.QtMultimedia import (
     QtAudio,
     QAudioDevice,
@@ -17,8 +17,6 @@ from PySide6.QtMultimedia import (
     QAudioSink,
     QMediaDevices,
 )
-from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QVBoxLayout
 
 from ..analysis.cancellation import AnalysisCancelled
 from ..analysis.listening_comparison import (
@@ -30,6 +28,7 @@ from ..analysis.listening_comparison import (
     render_comparison,
 )
 from ..config import save_config
+from . import dialogs
 from .calibration_support import chain_settings
 from .capture_session import (
     CaptureSession,
@@ -38,9 +37,8 @@ from .capture_session import (
 )
 from .components import session_is_ending
 from .engine_session import AudioLease, AudioUnavailable, RouteMismatch, unavailable_text
-from .layout_constants import configure_resizable_dialog
 from .listening_comparison_view import ListeningComparisonView, RecordingProgressView
-from .quick_scene import QML_DIR, load_scene, quick_theme
+from .quick_scene import QML_DIR, DialogCode, SceneDialog, load_scene, quick_theme
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +64,10 @@ def _parent_config(widget: Any) -> Any:
         config = getattr(current, "config", None)
         if config is not None:
             return config
+        if hasattr(current, "owner"):
+            # A setup dialog: what it opened over.
+            current = getattr(current, "owner")
+            continue
         parent = getattr(current, "parent", None)
         current = parent() if callable(parent) else None
     return None
@@ -270,7 +272,7 @@ class ListeningComparisonWorker(QThread):
             self.failed.emit(f"{type(error).__name__}: {error}")
 
 
-class ListeningComparisonDialog(QDialog):
+class ListeningComparisonDialog(SceneDialog):
     """Play one capture as original, current, or proposed processing."""
 
     _CLIPS: tuple[tuple[str, str], ...] = (
@@ -278,6 +280,8 @@ class ListeningComparisonDialog(QDialog):
         ("current", "Current settings"),
         ("proposed", "Proposed settings"),
     )
+    _TITLE = "Before/After Listening Comparison"
+    _CONTENT_NAME = "Listening comparison content"
 
     def __init__(
         self,
@@ -292,9 +296,7 @@ class ListeningComparisonDialog(QDialog):
         playback_device: QAudioDevice | None = None,
         playback_device_key: str | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Before/After Listening Comparison")
-        self.setModal(True)
+        super().__init__(parent, self._TITLE)
         self._audio_data = np.ascontiguousarray(audio_data, dtype=np.float32).copy()
         self._sample_rate = int(sample_rate)
         self._current_settings = dict(current_settings)
@@ -338,9 +340,8 @@ class ListeningComparisonDialog(QDialog):
             return
         self._media_devices.audioOutputsChanged.connect(self._on_audio_outputs_changed)
         # The scene's own minimum grows with the text size; the dialog opens at least that wide.
-        minimum_width = max(480, int(self.quick_view.rootObject().property("minimumWidth")))
-        configure_resizable_dialog(
-            self,
+        minimum_width = max(480, int(self.rootObject().property("minimumWidth")))
+        self.fit_to_screen(
             preferred_width=max(680, minimum_width),
             preferred_height=560,
             minimum_width=minimum_width,
@@ -348,7 +349,7 @@ class ListeningComparisonDialog(QDialog):
         )
         self._refresh_playback_devices()
         self._start_render()
-        app = QApplication.instance()
+        app = QCoreApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._wait_for_worker)
 
@@ -370,28 +371,23 @@ class ListeningComparisonDialog(QDialog):
             "proposal or close to discard it.",
             scopeWarning="Each processed clip follows its configured mode and enabled stages.",
         )
-        self.quick_view = QQuickWidget(self)
-        reason = load_scene(
-            self.quick_view,
+        return load_scene(
+            self,
             QML_DIR / "ListeningComparison.qml",
             quick_theme(),
             {"vm": self.view_model},
+            name=self._CONTENT_NAME,
         )
-        self.quick_view.setAccessibleName("Listening comparison content")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.quick_view)
-        return reason
 
     def exec(self) -> int:
         if self._load_error is not None:
-            QMessageBox.critical(
-                self.parentWidget(),
-                self.windowTitle(),
+            dialogs.critical(
+                self.owner,
+                self.title(),
                 f"This window could not open.\n\n{self._load_error}",
             )
             self._decision = False
-            return int(QDialog.DialogCode.Rejected)
+            return int(DialogCode.Rejected)
         return super().exec()
 
     def _refresh_playback_devices(self) -> None:
@@ -723,7 +719,7 @@ class ListeningComparisonDialog(QDialog):
         self._result = None
         self._decision = self._close_result
         self._close_requested = False
-        QDialog.done(self, int(QDialog.DialogCode.Accepted if self._close_result else QDialog.DialogCode.Rejected))
+        SceneDialog.done(self, int(DialogCode.Accepted if self._close_result else DialogCode.Rejected))
 
     def closeEvent(self, event) -> None:
         if session_is_ending():
@@ -754,6 +750,8 @@ class RawProcessedDialog(ListeningComparisonDialog):
     """Play one capture raw or through the current settings; nothing to decide."""
 
     _CLIPS = (("original", "Raw"), ("current", "Processed"))
+    _TITLE = "Test my sound"
+    _CONTENT_NAME = "Test my sound content"
 
     def __init__(
         self,
@@ -780,7 +778,6 @@ class RawProcessedDialog(ListeningComparisonDialog):
             playback_device=playback_device,
             playback_device_key=playback_device_key,
         )
-        self.setWindowTitle("Test my sound")
 
     def _setup_ui(self) -> str | None:
         reason = super()._setup_ui()
@@ -795,7 +792,6 @@ class RawProcessedDialog(ListeningComparisonDialog):
             rejectText="Close",
             rejectName="Close test my sound",
         )
-        self.quick_view.setAccessibleName("Test my sound content")
         return reason
 
     def _play_clip(self, key: str, *, start_sample: int = 0) -> None:
@@ -848,24 +844,23 @@ TEST_CAPTURE_SECONDS = 5.0
 _TEST_MY_SOUND_REASON = "test_my_sound"
 
 
-def _show_recording_progress(dialog: QDialog) -> RecordingProgressView:
+def _show_recording_progress(dialog: SceneDialog) -> RecordingProgressView:
     """Give the recording window its scene; raise when the scene does not load."""
-    dialog.setWindowTitle("Test my sound")
-    dialog.setModal(True)
     view = RecordingProgressView(
         prompt=f"Recording. Speak normally for {TEST_CAPTURE_SECONDS:.0f} seconds.",
         cancel=dialog.reject,
         parent=dialog,
     )
-    quick_view = QQuickWidget(dialog)
-    reason = load_scene(quick_view, QML_DIR / "RecordingProgress.qml", quick_theme(), {"vm": view})
+    reason = load_scene(
+        dialog,
+        QML_DIR / "RecordingProgress.qml",
+        quick_theme(),
+        {"vm": view},
+        name="Test my sound recording",
+    )
     if reason is not None:
         raise RuntimeError(f"The recording window could not open: {reason}")
-    quick_view.setAccessibleName("Test my sound recording")
-    quick_view.setMinimumSize(quick_view.sizeHint())
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.addWidget(quick_view)
+    dialog.setMinimumSize(dialog.initialSize())
     return view
 
 
@@ -874,7 +869,7 @@ def _record_test_clip(window: Any, lease: AudioLease) -> np.ndarray | None:
     session = CaptureSession(window.processor, lease)
     session.start(TEST_CAPTURE_SECONDS, before_cleanup=True)
 
-    dialog = QDialog(window)
+    dialog = SceneDialog(window, "Test my sound")
     failures: list[str] = []
     timer = QTimer(dialog)
     timer.setInterval(50)
@@ -898,7 +893,7 @@ def _record_test_clip(window: Any, lease: AudioLease) -> np.ndarray | None:
 
         timer.timeout.connect(poll)
         timer.start()
-        accepted = dialog.exec() == int(QDialog.DialogCode.Accepted)
+        accepted = dialog.exec() == int(DialogCode.Accepted)
         if failures:
             raise RuntimeError(failures[0])
         if not accepted:
@@ -915,7 +910,7 @@ def open_test_my_sound(window: Any) -> None:
     """Record a short clip, then let the user play it raw and processed."""
 
     def fail(message: str) -> None:
-        QMessageBox.warning(window, "Test my sound", message)
+        dialogs.warning(window, "Test my sound", message)
 
     processor = getattr(window, "processor", None)
     if processor is None:

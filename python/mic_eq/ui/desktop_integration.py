@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication, QLockFile, QObject, Qt, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QWindow
 
 from .login_startup import APP_ID, LOGIN_STARTUP_ARGUMENT
 
@@ -376,14 +376,28 @@ def _shorten(text: str, room: int) -> str:
     return text if len(text) <= room else text[: max(room - 3, 0)] + "..."
 
 
-def activate_window(window: QWidget) -> None:
+def show_in_state(window: QWindow, state: Qt.WindowState) -> None:
+    """Show ``window`` in ``state``; ``QWindow.show()`` alone resets it to normal."""
+
+    if state & Qt.WindowState.WindowMinimized:
+        window.showMinimized()
+    elif state & Qt.WindowState.WindowMaximized:
+        window.showMaximized()
+    elif state & Qt.WindowState.WindowFullScreen:
+        window.showFullScreen()
+    else:
+        window.showNormal()
+
+
+def activate_window(window: QWindow) -> None:
     """Show and focus a hidden/minimized Qt window after a second launch."""
 
     # Only un-minimize; showNormal() would also shrink a maximized window.
-    window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
-    window.show()
+    state = window.windowStates() & ~Qt.WindowState.WindowMinimized
+    window.setWindowStates(state)
+    show_in_state(window, state)
     window.raise_()
-    window.activateWindow()
+    window.requestActivate()
 
 
 def _private_directory() -> Path | None:

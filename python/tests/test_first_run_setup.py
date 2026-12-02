@@ -9,9 +9,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent, QWindow
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QCheckBox, QComboBox, QWidget
 
 from mic_eq.config import AppConfig, DeviceIdentity
 from mic_eq.config_parts.app_config import FIRST_RUN_SETUP_STEPS
@@ -20,7 +19,7 @@ from mic_eq.ui.first_run_setup_dialog import (
     route_health_reason,
 )
 from mic_eq.ui.main_window import MainWindow
-from mic_eq.ui.shell_state import TextState
+from mic_eq.ui.shell_state import ChoiceState, TextState
 from mic_eq.ui.theme import PALETTE
 
 
@@ -65,7 +64,7 @@ class _MeterState:
         self.peak_db = peak_db
 
 
-class _Owner(QWidget):
+class _Owner(QWindow):
     def __init__(self, config: AppConfig, processor: _Processor):
         super().__init__()
         self.config = config
@@ -76,7 +75,7 @@ class _Owner(QWidget):
             direction="input",
             name_ordinal=0,
         )
-        self.input_choice = QComboBox()
+        self.input_choice = ChoiceState(self)
         self.input_choice.addItem(input_identity.name, input_identity)
         output_identity = DeviceIdentity(
             name="Cable",
@@ -84,7 +83,7 @@ class _Owner(QWidget):
             direction="output",
             name_ordinal=0,
         )
-        self.output_choice = QComboBox()
+        self.output_choice = ChoiceState(self)
         self.output_choice.addItem(output_identity.name, output_identity)
         self.latency_saved = False
         self.voice_applied = False
@@ -101,7 +100,8 @@ class _Owner(QWidget):
             state.update(status="ok")
         self._temporary_mute_reasons = {"calibration"}
         self.mute_toggles = []
-        self.user_mute_checkbox = QCheckBox(self)
+        self.user_mute_checkbox = QAction(self)
+        self.user_mute_checkbox.setCheckable(True)
         self.user_mute_checkbox_action = self.user_mute_checkbox
         self.user_mute_checkbox.toggled.connect(self._on_user_mute_toggled)
         self.start_calls = 0
@@ -182,8 +182,7 @@ def opening_setup_dialogs(qapp):
         made.append(dialog)
         dialog.show()
         qapp.processEvents()
-        dialog.activateWindow()
-        dialog.quick_view.setFocus()
+        dialog.requestActivate()
         qapp.processEvents()
         return dialog
 
@@ -209,7 +208,7 @@ def scene_items(root: Any, *, only_visible: bool = False):
 
 def scene_item(dialog: Any, name: str) -> Any:
     item = next(
-        (i for i in scene_items(dialog.quick_view.rootObject()) if i.objectName() == name), None
+        (i for i in scene_items(dialog.rootObject()) if i.objectName() == name), None
     )
     assert item is not None, name
     return item
@@ -225,7 +224,7 @@ def at_scene_minimum(dialog: Any, qapp: Any) -> None:
     The dialog is never wider than its screen, and a screen without fonts (the offscreen one)
     cannot hold the scene's minimum; the scene is judged at its own minimum all the same.
     """
-    width = max(dialog.minimumWidth(), int(dialog.quick_view.rootObject().property("minimumWidth")))
+    width = max(dialog.minimumWidth(), int(dialog.rootObject().property("minimumWidth")))
     dialog.resize(width, dialog.minimumHeight())
     qapp.processEvents()
     qapp.processEvents()
@@ -235,16 +234,29 @@ def cut_short_texts(dialog: Any) -> list[tuple[str, str]]:
     """The visible texts of the scene that show an ellipsis: (item name, text)."""
     return [
         (item.objectName(), item.property("text"))
-        for item in scene_items(dialog.quick_view.rootObject(), only_visible=True)
+        for item in scene_items(dialog.rootObject(), only_visible=True)
         if item.property("truncated")
     ]
 
 
 def press(dialog: Any, name: str) -> None:
-    """Click the middle of a scene item, as a mouse does."""
+    """Click the middle of a scene item, as a mouse does.
+
+    A window lays its scene out with its next frame, so the item is clicked where it has come
+    to rest, as a person clicks what they see.
+    """
     item = scene_item(dialog, name)
-    centre = item.mapToScene(item.boundingRect().center()).toPoint()
-    QTest.mouseClick(dialog.quick_view, Qt.MouseButton.LeftButton, pos=centre)
+
+    def middle():
+        return item.mapToScene(item.boundingRect().center()).toPoint()
+
+    centre = middle()
+    for _ in range(50):
+        QTest.qWait(20)
+        if middle() == centre:
+            break
+        centre = middle()
+    QTest.mouseClick(dialog, Qt.MouseButton.LeftButton, pos=centre)
 
 
 def choose(dialog: Any, picker: str, index: int) -> None:
@@ -253,7 +265,7 @@ def choose(dialog: Any, picker: str, index: int) -> None:
     item.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     key = Qt.Key.Key_Down if index > item.property("currentIndex") else Qt.Key.Key_Up
     for _ in range(abs(index - item.property("currentIndex"))):
-        QTest.keyClick(dialog.quick_view, key)
+        QTest.keyClick(dialog, key)
     assert item.property("currentIndex") == index
 
 
@@ -773,7 +785,7 @@ def test_route_feedback_mirrors_main_window_and_stops_timers_when_leaving(
     assert scroll.property("contentHeight") > scroll.height()
     action = scene_item(dialog, "actionButton")
     assert action.height() >= action.property("implicitHeight")
-    assert action.mapToScene(action.boundingRect().bottomRight()).y() <= dialog.quick_view.height()
+    assert action.mapToScene(action.boundingRect().bottomRight()).y() <= dialog.height()
     dialog.hide()
     assert not dialog._route_feedback_timer.isActive()
     assert not input_meter.decay_timer.isActive()
@@ -831,10 +843,10 @@ def test_closing_rerun_setup_restores_completed_state(
         lambda config: saved_states.append(config.first_run_setup_state) or True,
     )
     monkeypatch.setattr(
-        "mic_eq.ui.first_run_setup_dialog.QMessageBox.information",
+        "mic_eq.ui.dialogs.information",
         lambda *_args: None,
     )
-    outcome = "skipped" if entry_state == "completed_with_skips" else "completed"
+    outcome ="skipped" if entry_state == "completed_with_skips" else "completed"
     config = AppConfig(
         first_run_setup_state=entry_state,
         first_run_setup_steps={"devices": outcome, "route": "completed",
@@ -907,7 +919,7 @@ def test_rerun_resumes_paused_progress_from_settings(qapp, monkeypatch, how):
         lambda config: saved_states.append(config.first_run_setup_state) or True,
     )
     monkeypatch.setattr(
-        "mic_eq.ui.first_run_setup_dialog.QMessageBox.information",
+        "mic_eq.ui.dialogs.information",
         lambda *_args: None,
     )
     config = AppConfig(
@@ -1001,17 +1013,17 @@ def test_rerun_failed_save_messages_do_not_promise_a_launch_prompt(qapp, monkeyp
 
 
 def test_onboarding_route_check_stops_for_user_mute(qapp, save_config_ok) -> None:
-    class Owner(QWidget):
+    class Owner(QWindow):
         def __init__(self) -> None:
             super().__init__()
             self.config = _route_step_config()
             self.user_muted = True
             self.start_calls = 0
-            self.input_choice = QComboBox()
+            self.input_choice = ChoiceState(self)
             self.input_choice.addItem(
                 "Mic", DeviceIdentity(name="Mic", endpoint_id="in", direction="input")
             )
-            self.output_choice = QComboBox()
+            self.output_choice = ChoiceState(self)
             self.output_choice.addItem(
                 "Cable",
                 DeviceIdentity(name="Cable", endpoint_id="out", direction="output"),

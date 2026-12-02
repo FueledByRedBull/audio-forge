@@ -34,7 +34,7 @@ def test_license_action_reports_missing_notices_or_viewer_failure(monkeypatch, t
         (tmp_path / "licenses/THIRD_PARTY_NOTICES.md").write_text("notices", encoding="utf-8")
     opened, warnings = [], []
     monkeypatch.setattr(main_window.QDesktopServices, "openUrl", lambda url: opened.append(url) or False)
-    monkeypatch.setattr(main_window.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(main_window.dialogs, "warning", lambda *args: warnings.append(args[2]))
     main_window.MainWindow._show_licenses(cast(Any, SimpleNamespace()))
     assert bool(opened) is present
     assert len(warnings) == 1

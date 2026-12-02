@@ -8,6 +8,8 @@ QtObject {
     readonly property var t: theme
     readonly property bool hasIcons: t.iconFont !== ""
     readonly property bool reducedMotion: t.reducedMotion
+    // The check drawn wherever something passed, on LineIcon's 12-unit grid.
+    readonly property string checkPath: "M2.5 6.5L5 9l4.5-5.5"
     // The fill of a raised control in the top bar, lit from above; one object every such
     // control shares, so a control that is not raised makes none.
     readonly property Gradient raisedFill: Gradient {

@@ -15,9 +15,9 @@ from unittest.mock import Mock
 import pytest
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QMessageBox
 
 from mic_eq.config import DeviceIdentity
+from mic_eq.ui import dialogs
 from mic_eq.ui import main_window
 from mic_eq.ui.engine_tasks import attempt
 
@@ -207,7 +207,7 @@ def test_a_start_that_fails_is_reported_as_before(engine_window, qapp, monkeypat
     engine.start_error = RuntimeError("audio device is busy")
     shown: list[str] = []
     monkeypatch.setattr(
-        QMessageBox, "critical", lambda _parent, title, text: shown.append(f"{title}: {text}")
+        dialogs, "critical", lambda _parent, title, text: shown.append(f"{title}: {text}")
     )
 
     window.start_btn_action.trigger()
@@ -227,7 +227,7 @@ def test_a_stop_that_fails_with_any_error_is_reported(engine_window, qapp, monke
     window.engine_session.start_now()
     engine.stop_error = OSError("device lost")
     shown: list[str] = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
+    monkeypatch.setattr(dialogs, "critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
 
     window.stop_btn_action.trigger()
     wait_until(qapp, lambda: bool(shown))

@@ -62,10 +62,26 @@ Rectangle {
         }
     }
 
+    // The menu a button opens (the presets).
+    ActionMenuPopup {
+        id: actionMenu
+        objectName: "compactMenu"
+    }
+
+    // The shortcut that opened the window closes it again.
+    Shortcut {
+        sequence: root.host.closeControl.shortcut
+        autoRepeat: root.host.closeControl.autoRepeat
+        context: Qt.WindowShortcut
+        onActivated: root.host.closeControl.click()
+    }
+
     // Menus that belong to a button open under it, also from the keyboard.
     function press(item, proxy) {
-        const below = item.mapToGlobal(0, item.height + 4)
-        proxy.clickAt(below.x, below.y)
+        if (proxy.menu && proxy.enabled)
+            actionMenu.openUnder(item, proxy.menu)
+        else
+            proxy.click()
     }
 
     // A PushButton that acts through a shared command.

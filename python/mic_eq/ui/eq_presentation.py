@@ -1,11 +1,10 @@
 """Shared EQ graph data and menus, rendered by the Qt Quick view."""
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
-from PySide6.QtWidgets import QWidget
 
+from .action_menu import ActionMenu
 from .eq_graph import EQGraphModel
 from .eq_state import EQState
-from .theme import themed_menu
 from ..config_parts.app_config import INPUT_CLEANUP_MODES
 
 
@@ -19,8 +18,7 @@ class EQPresentation(QObject):
         super().__init__(parent)
         self.eq_state = state
         self.graph_model = EQGraphModel(self)
-        widget_parent = parent if isinstance(parent, QWidget) else None
-        tone_menu = themed_menu(widget_parent)
+        tone_menu = ActionMenu("Tone preset", self)
         for name, tooltip, handler in (
             (
                 "Voice",
@@ -52,12 +50,10 @@ class EQPresentation(QObject):
             action = tone_menu.addAction(name.replace("&", "&&"))
             action.setToolTip(tooltip)
             action.triggered.connect(handler)
-        tone_menu.setToolTipsVisible(True)
-        tone_menu.setTitle("Tone preset")
         self.tone_menu = tone_menu
 
         # The page's More menu: the tone presets, the layer resets, then the help.
-        options_menu = themed_menu(widget_parent)
+        options_menu = ActionMenu("Equalizer options", self)
         options_menu.addMenu(tone_menu)
         options_menu.addSeparator()
         clear_action = options_menu.addAction("Clear Auto-EQ")
@@ -72,7 +68,6 @@ class EQPresentation(QObject):
         help_action = options_menu.addAction("How the graph works")
         help_action.setToolTip("What each line of the graph shows, and the keys that edit a band")
         help_action.triggered.connect(self.helpRequested)
-        options_menu.setToolTipsVisible(True)
         self.options_menu = options_menu
 
         self.graph_model.bandSelected.connect(state.select_band)
@@ -95,11 +90,6 @@ class EQPresentation(QObject):
         self._conditioning_timer.setInterval(300)
         self._conditioning_timer.timeout.connect(self.sync_input_conditioning)
         self._conditioning_timer.start()
-        for owned in (
-            self.tone_menu,
-            self.options_menu,
-        ):
-            self.destroyed.connect(owned.deleteLater)
         self._render_curve()
 
     @Slot()

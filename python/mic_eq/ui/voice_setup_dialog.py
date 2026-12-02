@@ -6,29 +6,25 @@ import logging
 from typing import Any
 
 from PySide6.QtCore import Signal
-from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QDialog, QMessageBox, QVBoxLayout
 
+from . import dialogs
 from .components import session_is_ending
-from .layout_constants import configure_resizable_dialog
 from .processing_configuration import ProcessingConfiguration
-from .quick_scene import QML_DIR, load_scene, quick_theme
+from .quick_scene import QML_DIR, DialogCode, SceneDialog, load_scene, quick_theme
 from .quick_shell import register_qml_types
 from .voice_setup_flow import VoiceSetupFlow
 
 logger = logging.getLogger(__name__)
 
 
-class VoiceSetupDialog(QDialog):
+class VoiceSetupDialog(SceneDialog):
     """The window around a ``VoiceSetupFlow``: its scene, its message boxes, its close."""
 
     # The flow's ``setup_applied``, for the main window.
     setup_applied = Signal(str)
 
     def __init__(self, parent=None, *, configuration: ProcessingConfiguration | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Auto Voice Setup")
-        self.setModal(True)
+        super().__init__(parent, "Auto Voice Setup")
         self.flow = VoiceSetupFlow(
             host=parent, configuration=configuration, prompts=self, parent=self
         )
@@ -41,16 +37,15 @@ class VoiceSetupDialog(QDialog):
             return
         self.flow.watch_application_quit()
         # The scene's own minimum grows with the text size; the dialog opens at least that wide.
-        minimum_width = max(500, int(self.quick_view.rootObject().property("minimumWidth")))
-        configure_resizable_dialog(
-            self,
+        minimum_width = max(500, int(self.rootObject().property("minimumWidth")))
+        self.fit_to_screen(
             preferred_width=max(760, minimum_width),
             preferred_height=820,
             minimum_width=minimum_width,
             minimum_height=380,
         )
         # Only what changes from here on is announced; the first page is read as the window opens.
-        self.flow.view_model.announcer.attach(self.quick_view)
+        self.flow.view_model.announcer.attach(self)
 
     @property
     def load_error(self) -> str | None:
@@ -59,56 +54,41 @@ class VoiceSetupDialog(QDialog):
 
     def exec(self) -> int:
         if self._load_error is not None:
-            QMessageBox.critical(
-                self.parentWidget(),
-                self.windowTitle(),
+            dialogs.critical(
+                self.owner,
+                self.title(),
                 f"This window could not open.\n\n{self._load_error}",
             )
-            return int(QDialog.DialogCode.Rejected)
+            return int(DialogCode.Rejected)
         return super().exec()
 
     def _setup_ui(self) -> str | None:
         """Load the scene over the flow's view model; return why it did not load, or None."""
         register_qml_types()
-        self.quick_view = QQuickWidget(self)
-        reason = load_scene(
-            self.quick_view,
+        return load_scene(
+            self,
             QML_DIR / "VoiceSetup.qml",
             quick_theme(),
             {"vm": self.flow.view_model},
+            name="Auto Voice Setup content",
         )
-        self.quick_view.setAccessibleName("Auto Voice Setup content")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.quick_view)
-        return reason
 
     def ask(self, title: str, text: str) -> bool:
         """The ``SetupPrompts`` answer the flow passes to ``borrow_audio_for``, with ``fail``."""
-        reply = QMessageBox.question(
-            self, title, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        return reply == QMessageBox.StandardButton.Yes
+        return dialogs.question(self, title, text) == "Yes"
 
     def fail(self, title: str, text: str) -> None:
-        QMessageBox.critical(self, title, text)
+        dialogs.critical(self, title, text)
 
     def ask_defaulting_no(self, title: str, text: str) -> bool:
         """``ask`` with No as the default button, so Enter does not say yes."""
-        reply = QMessageBox.question(
-            self,
-            title,
-            text,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return reply == QMessageBox.StandardButton.Yes
+        return dialogs.question(self, title, text, default="No") == "Yes"
 
     def inform(self, title: str, text: str) -> None:
-        QMessageBox.information(self, title, text)
+        dialogs.information(self, title, text)
 
     def warn(self, title: str, text: str) -> None:
-        QMessageBox.warning(self, title, text)
+        dialogs.warning(self, title, text)
 
     def show_comparison(self, **comparison: Any) -> bool | None:
         """Show the listening comparison: whether the proposal was kept, or None when the
@@ -117,7 +97,7 @@ class VoiceSetupDialog(QDialog):
 
         dialog = ListeningComparisonDialog(**comparison, parent=self)
         try:
-            keep = dialog.exec() == int(QDialog.DialogCode.Accepted)
+            keep = dialog.exec() == int(DialogCode.Accepted)
             # A window that could not open says so itself; it is not an answer.
             if not keep and dialog.load_error is not None:
                 return None
@@ -133,7 +113,7 @@ class VoiceSetupDialog(QDialog):
         persist_calibration(self, owner, scope, curve, stages)
 
     def _done(self, accepted: bool) -> None:
-        QDialog.done(self, int(QDialog.DialogCode.Accepted if accepted else QDialog.DialogCode.Rejected))
+        SceneDialog.done(self, int(DialogCode.Accepted if accepted else DialogCode.Rejected))
 
     def closeEvent(self, event) -> None:
         if session_is_ending():

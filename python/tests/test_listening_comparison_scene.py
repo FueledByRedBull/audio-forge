@@ -10,24 +10,24 @@ from typing import Any
 import numpy as np
 import pytest
 from PySide6.QtCore import QPointF, Qt, QTimer, qInstallMessageHandler
-from PySide6.QtGui import QAccessible, QColor, QFont
+from PySide6.QtGui import QAccessible, QColor, QFont, QGuiApplication
 from PySide6.QtMultimedia import QAudioDevice, QMediaDevices
-from PySide6.QtQuickWidgets import QQuickWidget
+from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
 
 from mic_eq.analysis.listening_comparison import ComparisonRenderResult, RenderedComparisonClip
 from mic_eq.ui.capture_session import LIVE_OUTPUT_MUTED_NOTICE
 from mic_eq.ui import listening_comparison_dialog as module
 from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog, RawProcessedDialog
 from mic_eq.ui.listening_comparison_view import ListeningComparisonView
+from mic_eq.ui.quick_scene import DialogCode, open_dialogs
 from mic_eq.ui.theme import PALETTE
 from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text
 from test_listening_comparison import _settings
 from test_quick_shell import _AccessibleScene, _wait_until
 from test_raw_processed_listening import _Processor, _Window
 
-REJECTED, ACCEPTED = int(QDialog.DialogCode.Rejected), int(QDialog.DialogCode.Accepted)
+REJECTED, ACCEPTED = int(DialogCode.Rejected), int(DialogCode.Accepted)
 PLAYS = {False: ["originalPlayButton", "currentPlayButton", "proposedPlayButton"],
          True: ["originalPlayButton", "currentPlayButton"]}
 LONG_STATUS = "Offline comparison: current normal processing; proposed normal processing. " * 3
@@ -81,8 +81,7 @@ def open_dialog(qapp, monkeypatch):
             dialog._on_render_ready(_result())
         dialog.show()
         qapp.processEvents()
-        dialog.activateWindow()
-        dialog.quick_view.setFocus()
+        dialog.requestActivate()
         qapp.processEvents()
         return dialog
 
@@ -94,13 +93,13 @@ def open_dialog(qapp, monkeypatch):
 
 
 def _focus_name(dialog: Any) -> str:
-    return dialog.quick_view.quickWindow().activeFocusItem().objectName()
+    return dialog.activeFocusItem().objectName()
 
 
 def _tab_walk(dialog: Any) -> list[str]:
     visited: list[str] = []
     for _ in range(20):
-        QTest.keyClick(dialog.quick_view, Qt.Key.Key_Tab)
+        QTest.keyClick(dialog, Qt.Key.Key_Tab)
         if _focus_name(dialog) in visited:
             break
         visited.append(_focus_name(dialog))
@@ -116,7 +115,7 @@ def _within_page(dialog: Any, item: Any) -> bool:
 @pytest.mark.parametrize("test_my_sound", [False, True])
 def test_the_scene_loads_and_every_control_has_its_accessible_name(open_dialog, test_my_sound) -> None:
     dialog = open_dialog(test_my_sound=test_my_sound, ready=True)
-    assert dialog.quick_view.status() == QQuickWidget.Status.Ready and dialog.quick_view.errors() == []
+    assert dialog.status() == QQuickView.Status.Ready and dialog.errors() == []
     title = "Test my sound" if test_my_sound else "Listening comparison"
     names = {
         "contentScroll": f"{title} page",
@@ -133,14 +132,15 @@ def test_the_scene_loads_and_every_control_has_its_accessible_name(open_dialog, 
         names["keepButton"] = "Keep proposed settings"
     with _AccessibleScene() as scene:
         assert {key: scene.name(scene_item(dialog, key)) for key in names} == names
-        assert QAccessible.queryAccessibleInterface(dialog.quick_view).text(QAccessible.Text.Name) == f"{title} content"
+        assert QAccessible.queryAccessibleInterface(dialog.rootObject()).text(QAccessible.Text.Name) == f"{title} content"
+        assert QAccessible.queryAccessibleInterface(dialog).text(QAccessible.Text.Name) == dialog.title()
         assert scene.description(scene_item(dialog, "refreshButton")) == "Refresh available playback devices."
         switch = QAccessible.queryAccessibleInterface(scene_item(dialog, "levelMatchSwitch"))
         assert switch.role() == QAccessible.Role.CheckBox and switch.state().checkable
     labels = ["Play Raw", "Play Processed"] if test_my_sound else [
         "Play Original recording", "Play Current settings", "Play Proposed settings"]
     assert [scene_text(dialog, key) for key in PLAYS[test_my_sound]] == labels
-    shown = {i.objectName() for i in scene_items(dialog.quick_view.rootObject())}
+    shown = {i.objectName() for i in scene_items(dialog.rootObject())}
     assert ("proposedPlayButton" in shown) is not test_my_sound
     assert scene_item(dialog, "keepButton").isVisible() is not test_my_sound
     assert scene_text(dialog, "rejectButton") == ("Close" if test_my_sound else "Reject Proposed")
@@ -180,12 +180,12 @@ def test_tab_visits_the_page_then_reject_and_keep_left_to_right(open_dialog, tes
 def test_enter_presses_the_focused_button_and_escape_closes_the_dialog(open_dialog, qapp) -> None:
     dialog = open_dialog(ready=True)
     scene_item(dialog, "rejectButton").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert not dialog.isVisible() and dialog.result() == REJECTED and dialog.decision is False
 
     again = open_dialog(ready=True)
-    QTest.keyClick(again.quick_view, Qt.Key.Key_Escape)
+    QTest.keyClick(again, Qt.Key.Key_Escape)
     qapp.processEvents()
     assert not again.isVisible() and again.result() == REJECTED and again.decision is False
 
@@ -193,11 +193,11 @@ def test_enter_presses_the_focused_button_and_escape_closes_the_dialog(open_dial
 @pytest.mark.parametrize("test_my_sound", [False, True])
 def test_enter_outside_a_button_keeps_the_proposal_once_it_can_be_kept(open_dialog, qapp, test_my_sound) -> None:
     dialog = open_dialog(test_my_sound=test_my_sound)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     assert dialog.isVisible(), "nothing is rendered to keep yet"
     dialog._on_render_ready(_result())
     scene_item(dialog, "contentScroll").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Enter)
+    QTest.keyClick(dialog, Qt.Key.Key_Enter)
     qapp.processEvents()
     assert dialog.isVisible() is test_my_sound, "Test my sound has nothing to keep"
     if not test_my_sound:
@@ -226,7 +226,7 @@ def test_space_and_a_click_on_each_control_run_the_dialogs_command(
     calls.clear()
     item = scene_item(dialog, button)
     item.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Space)
+    QTest.keyClick(dialog, Qt.Key.Key_Space)
     assert calls == [args]
     if button == "levelMatchSwitch":
         args = (False,)
@@ -271,7 +271,7 @@ def test_nothing_is_cut_short_or_runs_off_a_small_dialog(open_dialog, qapp, larg
         dialog = open_dialog(ready=True)
         dialog.view_model.set_status(LONG_STATUS, "warn")
         assert dialog.minimumWidth() >= min(
-            dialog.quick_view.rootObject().property("minimumWidth"), dialog.screen().availableGeometry().width() - 48
+            dialog.rootObject().property("minimumWidth"), dialog.screen().availableGeometry().width() - 48
         )
         # Judged at the scene's own minimum, which a small or font-less screen cannot hold.
         at_scene_minimum(dialog, qapp)
@@ -284,26 +284,27 @@ def test_nothing_is_cut_short_or_runs_off_a_small_dialog(open_dialog, qapp, larg
         ] == []
         assert scroll.property("contentHeight") > scroll.height()
         keep = scene_item(dialog, "keepButton")
-        assert keep.mapToScene(QPointF(keep.width(), 0)).x() <= dialog.quick_view.width()
+        assert keep.mapToScene(QPointF(keep.width(), 0)).x() <= dialog.width()
     finally:
         qapp.setFont(previous)
 
 
 def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(open_dialog, qapp) -> None:
     dialog = open_dialog(ready=True)
-    dialog.resize(480, 360)
+    # As small as the window goes: a window manager keeps it from the scene's minimum width.
+    dialog.resize(max(480, dialog.minimumWidth()), 360)
     qapp.processEvents()
     qapp.processEvents()
     scroll, status = scene_item(dialog, "contentScroll"), scene_item(dialog, "statusText")
     assert not _within_page(dialog, status)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
     assert 0 < scroll.property("contentY") < scroll.height()
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_End)
+    QTest.keyClick(dialog, Qt.Key.Key_End)
     qapp.processEvents()
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, status) and _within_page(dialog, scene_item(dialog, "mutedNotice"))
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Home)
+    QTest.keyClick(dialog, Qt.Key.Key_Home)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 
@@ -352,9 +353,9 @@ def test_a_scene_that_does_not_load_says_so_and_closes_without_rendering(
     shown: list[str] = []
     quitting = SimpleNamespace(aboutToQuit=SimpleNamespace(connect=connected.append))
     module = "mic_eq.ui.listening_comparison_dialog"
-    monkeypatch.setattr(f"{module}.QApplication", SimpleNamespace(instance=lambda: quitting))
-    monkeypatch.setattr(f"{module}.load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(f"{module}.QMessageBox.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
+    monkeypatch.setattr(f"{module}.QCoreApplication", SimpleNamespace(instance=lambda: quitting))
+    monkeypatch.setattr(f"{module}.load_scene", lambda *_args, **_kwargs: "no such file")
+    monkeypatch.setattr(f"{module}.dialogs.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: rendered.append(self))
     capture = {"audio_data": np.zeros(480, dtype=np.float32), "sample_rate": 48_000}
     dialog = (
@@ -377,11 +378,10 @@ def _while_recording(qapp: Any, action: Any) -> tuple[Any, _Window]:
     window.processor.progress = 0.5
 
     def act() -> None:
-        dialog: Any = QApplication.activeModalWidget()
-        quick = dialog.findChild(QQuickWidget)
-        quick.setFocus()
+        scene: Any = open_dialogs()[-1]
+        scene.requestActivate()
         qapp.processEvents()
-        action(SimpleNamespace(quick_view=quick, dialog=dialog))
+        action(scene)
 
     QTimer.singleShot(100, act)
     return _record_with_lease(window), window
@@ -400,18 +400,19 @@ def test_the_recording_window_loads_names_its_parts_and_shows_the_progress(qapp)
     seen: dict[str, Any] = {}
 
     def look(scene: Any) -> None:
-        assert scene.quick_view.status() == QQuickWidget.Status.Ready
+        assert scene.status() == QQuickView.Status.Ready
         assert _wait_until(lambda: scene_item(scene, "progressBar").property("fraction") > 0)
         seen["focus"] = _focus_name(scene)
         with _AccessibleScene() as access:
             seen["names"] = {key: access.name(scene_item(scene, key)) for key in
                              ("promptText", "mutedNotice", "progressBar", "cancelButton")}
             seen["progress"] = access.description(scene_item(scene, "progressBar"))
-            seen["view"] = QAccessible.queryAccessibleInterface(scene.quick_view).text(QAccessible.Text.Name)
+            seen["view"] = QAccessible.queryAccessibleInterface(scene.rootObject()).text(QAccessible.Text.Name)
+            seen["window"] = QAccessible.queryAccessibleInterface(scene).text(QAccessible.Text.Name)
         seen["fraction"] = scene_item(scene, "progressBar").property("fraction")
         seen["banner"] = (QColor(scene_item(scene, "mutedNotice").property("color")).name(QColor.NameFormat.HexArgb),
                           scene_item(scene, "mutedLead").property("text"))
-        scene.dialog.reject()
+        scene.reject()
 
     audio, window = _while_recording(qapp, look)
     assert audio is None
@@ -422,6 +423,7 @@ def test_the_recording_window_loads_names_its_parts_and_shows_the_progress(qapp)
         "cancelButton": "Cancel",
     }
     assert seen["view"] == "Test my sound recording" and seen["focus"] == "cancelButton"
+    assert seen["window"] == "Test my sound"
     assert (seen["progress"], seen["fraction"]) == ("50 percent", 0.5)
     assert seen["banner"] == (PALETTE.mute_fill, "Live output muted.")
     assert window.mutes == [(True, "test_my_sound"), (False, "test_my_sound")], "the capture is released"
@@ -436,10 +438,10 @@ def test_the_recording_window_cancels_by_keyboard_or_mouse(qapp, how) -> None:
         if how == "click":
             press(scene, "cancelButton")
         else:
-            QTest.keyClick(scene.quick_view, keys[how])
+            QTest.keyClick(scene, keys[how])
 
     audio, window = _while_recording(qapp, cancel)
-    assert audio is None and QApplication.activeModalWidget() is None
+    assert audio is None and QGuiApplication.modalWindow() is None
     assert window.processor.calls == ["record 5 before_cleanup=True", "stop_raw_recording"]
     assert window.mutes == [(True, "test_my_sound"), (False, "test_my_sound")]
 
@@ -452,12 +454,12 @@ def test_the_recording_window_fits_its_text_at_a_large_size(qapp) -> None:
     seen: dict[str, Any] = {}
 
     def measure(scene: Any) -> None:
-        root = scene.quick_view.rootObject()
+        root = scene.rootObject()
         seen["cut"] = cut_short_texts(scene)
         seen["wide"] = [i.objectName() for i in scene_items(root, only_visible=True)
-                        if i.mapToScene(QPointF(i.width(), 0)).x() > scene.quick_view.width() + 0.5]
-        seen["tall"] = root.property("implicitHeight") > scene.quick_view.height() + 0.5
-        scene.dialog.reject()
+                        if i.mapToScene(QPointF(i.width(), 0)).x() > scene.width() + 0.5]
+        seen["tall"] = root.property("implicitHeight") > scene.height() + 0.5
+        scene.reject()
 
     try:
         _while_recording(qapp, measure)
@@ -467,20 +469,20 @@ def test_the_recording_window_fits_its_text_at_a_large_size(qapp) -> None:
 
 
 def test_a_recording_window_that_does_not_load_releases_the_capture(qapp, monkeypatch) -> None:
-    monkeypatch.setattr(module, "load_scene", lambda *_args: "no such file")
+    monkeypatch.setattr(module, "load_scene", lambda *_args, **_kwargs: "no such file")
     window = _Window(_Processor())
     with pytest.raises(RuntimeError, match="The recording window could not open: no such file"):
         _record_with_lease(window)
     assert window.mutes == [(True, "test_my_sound"), (False, "test_my_sound")]
-    assert QApplication.activeModalWidget() is None
+    assert QGuiApplication.modalWindow() is None
 
 
 def test_a_recording_window_that_does_not_load_is_reported_and_stops_the_audio_it_started(
     qapp, monkeypatch
 ) -> None:
     warnings: list[str] = []
-    monkeypatch.setattr(module, "load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(module.QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    monkeypatch.setattr(module, "load_scene", lambda *_args, **_kwargs: "no such file")
+    monkeypatch.setattr(module.dialogs, "warning", lambda _parent, _title, text: warnings.append(text))
     processor = _Processor(running=False)
     window = _Window(processor)
     module.open_test_my_sound(window)
@@ -489,7 +491,7 @@ def test_a_recording_window_that_does_not_load_is_reported_and_stops_the_audio_i
     assert "The recording window could not open: no such file" in warnings[0]
     assert processor.calls == ["start", "record 5 before_cleanup=True", "stop_raw_recording", "stop"]
     assert window.mutes == [(True, "test_my_sound"), (False, "test_my_sound")]
-    assert QApplication.activeModalWidget() is None
+    assert QGuiApplication.modalWindow() is None
 
 
 @pytest.mark.parametrize("test_my_sound", [False, True])
@@ -509,7 +511,7 @@ def test_the_stop_button_hands_the_keyboard_on_when_it_disables_itself(
     dialog = open_dialog(test_my_sound=test_my_sound, ready=True)
     dialog.view_model.set_page(stopEnabled=True)
     scene_item(dialog, "stopButton").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Space)
+    QTest.keyClick(dialog, Qt.Key.Key_Space)
     qapp.processEvents()
     assert dialog.view_model.shown["stopEnabled"] is False
     assert _focus_name(dialog) == "levelMatchSwitch"
@@ -530,15 +532,15 @@ def test_enter_on_the_closed_output_picker_keeps_the_proposal_but_in_its_open_li
     dialog = open_dialog(devices=2, ready=True)
     picker = scene_item(dialog, "outputPicker")
     picker.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Space)
+    QTest.keyClick(dialog, Qt.Key.Key_Space)
     qapp.processEvents()
     assert picker.property("down") is True, "the list is open"
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert picker.property("down") is False
     assert dialog.isVisible() and dialog.decision is None, "Enter in the open list only chose"
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert dialog.result() == ACCEPTED and dialog.decision is True
 
@@ -579,7 +581,7 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
 
     dialog = open_dialog(test_my_sound=test_my_sound)
     title = "Test my sound" if test_my_sound else "Before/After Listening Comparison"
-    assert scene_text(dialog, "dialogTitle") == title == dialog.windowTitle()
+    assert scene_text(dialog, "dialogTitle") == title == dialog.title()
     assert scene_text(dialog, "scopeText") == dialog.view_model.shown["scope"] != ""
     with _AccessibleScene() as scene:
         close = scene_item(dialog, "closeButton")
@@ -591,7 +593,7 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
 
     closes.clear()
     again = open_dialog(test_my_sound=test_my_sound)
-    QTest.keyClick(again.quick_view, Qt.Key.Key_Escape)
+    QTest.keyClick(again, Qt.Key.Key_Escape)
     qapp.processEvents()
     assert closes == [False]
     assert not again.isVisible() and again.result() == REJECTED

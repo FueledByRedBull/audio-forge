@@ -10,16 +10,14 @@ from typing import Any
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtQuick import QQuickItem
-from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QDialog, QMessageBox, QVBoxLayout
 
 from ..config import coerce_device_identity, save_config
 from ..config_parts.app_config import FIRST_RUN_SETUP_STEPS
 from ..runtime_snapshot import RuntimeSnapshot
+from . import dialogs
 from .first_run_setup_view import FirstRunSetupView
 from .health import RecentStreamHealth
-from .layout_constants import configure_resizable_dialog
-from .quick_scene import QML_DIR, load_scene, quick_theme
+from .quick_scene import QML_DIR, SceneDialog, load_scene, quick_theme
 from .quick_shell import register_qml_types
 
 
@@ -156,7 +154,7 @@ class FirstRunSetupLoadError(RuntimeError):
     """The dialog's Qt Quick scene did not load, so there is nothing to show."""
 
 
-class FirstRunSetupDialog(QDialog):
+class FirstRunSetupDialog(SceneDialog):
     """Persisted setup flow for selecting a route and running checks."""
 
     def __init__(
@@ -171,13 +169,10 @@ class FirstRunSetupDialog(QDialog):
         """The ``run_*`` callables open Voice Setup and latency calibration and say whether each
         applied or saved; without ``run_latency`` the setup offers no latency calibration.
         """
-        super().__init__(owner)
-        self.owner = owner
+        super().__init__(owner, "AudioForge Setup")
         self._device_changed = device_changed
         self._run_voice_setup = run_voice_setup
         self._run_latency = run_latency
-        self.setWindowTitle("AudioForge Setup")
-        self.setModal(True)
         # The scene comes first: if it cannot load, the saved progress is left as it was.
         self._setup_ui()
         monitor = getattr(owner, "health_monitor", None)
@@ -243,17 +238,16 @@ class FirstRunSetupDialog(QDialog):
         self._render_step()
         # The scene's own minimum grows with the text size; the dialog opens at least that wide.
         # Its header stands above the page, which keeps the height it needs.
-        scene = self.quick_view.rootObject()
+        scene = self.rootObject()
         minimum_width = max(440, int(scene.property("minimumWidth")))
-        configure_resizable_dialog(
-            self,
+        self.fit_to_screen(
             preferred_width=max(620, minimum_width),
             preferred_height=660,
             minimum_width=minimum_width,
             minimum_height=340 + int(scene.property("headerHeight")),
         )
         # Only what changes from here on is announced; the first step is read as the window opens.
-        self.view_model.announcer.attach(self.quick_view)
+        self.view_model.announcer.attach(self)
 
     def _setup_ui(self) -> None:
         input_choice, output_choice = self.owner.input_choice, self.owner.output_choice
@@ -284,21 +278,16 @@ class FirstRunSetupDialog(QDialog):
             latencyEnabled=self._run_latency is not None
         )
         register_qml_types()
-        self.quick_view = QQuickWidget(self)
         reason = load_scene(
-            self.quick_view,
+            self,
             QML_DIR / "FirstRunSetup.qml",
             quick_theme(),
             {"vm": self.view_model},
+            name="Audio setup content",
         )
         if reason is not None:
-            # Nothing is connected yet; leave the parent without a half-built child.
-            self.setParent(None)
+            # Nothing is connected yet; the half-built window goes with this exception.
             raise FirstRunSetupLoadError(f"The setup view did not load: {reason}")
-        self.quick_view.setAccessibleName("Audio setup content")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.quick_view)
 
     def _initial_step_index(self) -> int:
         current = self.config.first_run_setup_step
@@ -605,12 +594,12 @@ class FirstRunSetupDialog(QDialog):
             self._set_status(reason, "bad")
 
     def _scene_focus(self) -> QQuickItem | None:
-        return self.quick_view.quickWindow().activeFocusItem()
+        return self.activeFocusItem()
 
     def _restore_scene_focus(self, item: QQuickItem | None) -> None:
         """Hiding the dialog drops the scene's focus; give it back to the button that was used."""
         if item is None or not item.isVisible() or not item.isEnabled():
-            item = self.quick_view.rootObject().findChild(QQuickItem, "actionButton")
+            item = self.rootObject().findChild(QQuickItem, "actionButton")
         if item is not None:
             keyboard = bool(item.property("visualFocus"))  # the focus ring follows the keyboard
             item.forceActiveFocus(Qt.FocusReason.TabFocusReason if keyboard else Qt.FocusReason.OtherFocusReason)
@@ -688,7 +677,7 @@ class FirstRunSetupDialog(QDialog):
             if not self._save_progress():
                 self._render_step()
                 return False
-            QMessageBox.information(
+            dialogs.information(
                 self,
                 "Setup paused",
                 "Some steps are still pending. Progress was saved and can be resumed later.",

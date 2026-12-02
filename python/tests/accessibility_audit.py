@@ -1,28 +1,28 @@
-"""Deterministic widget-tree audit shared by the accessibility tests."""
+"""Deterministic scene audit shared by the accessibility tests."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtWidgets import (
-    QAbstractButton,
-    QComboBox,
-    QDoubleSpinBox,
-    QProgressBar,
-    QSlider,
-    QSpinBox,
-    QTextEdit,
-    QWidget,
-)
+from PySide6.QtGui import QAccessible
+from PySide6.QtQuick import QQuickWindow
 
 
-NAMED_CONTROL_TYPES = (
-    QComboBox,
-    QDoubleSpinBox,
-    QProgressBar,
-    QSlider,
-    QSpinBox,
-    QTextEdit,
+Role = QAccessible.Role
+Text = QAccessible.Text
+
+# The roles a person operates or reads a value from: each needs a name.
+NAMED_ROLES = (
+    Role.Button,
+    Role.CheckBox,
+    Role.ComboBox,
+    Role.EditableText,
+    Role.PageTab,
+    Role.ProgressBar,
+    Role.RadioButton,
+    Role.ScrollBar,
+    Role.Slider,
+    Role.SpinBox,
 )
 
 
@@ -33,30 +33,36 @@ class AccessibilityIssue:
     object_name: str
 
 
-def _button_has_name(widget: QAbstractButton) -> bool:
-    return bool(widget.accessibleName().strip() or widget.text().replace("&", "").strip())
+def audit_scene_tree(root: QQuickWindow) -> tuple[AccessibilityIssue, ...]:
+    """Return missing-name issues for the user-operable items of a scene window.
 
-
-def audit_widget_tree(root: QWidget) -> tuple[AccessibilityIssue, ...]:
-    """Return missing-name/focus issues for user-operable descendants."""
+    Reads the names the way assistive technology does, through Qt's accessibility layer. A
+    window that is not shown counts as hidden to that layer, so every item is judged, shown or not.
+    """
 
     issues: list[AccessibilityIssue] = []
-    widgets = [root, *root.findChildren(QWidget)]
-    for widget in widgets:
-        if widget.objectName().startswith("qt_"):
-            continue
-        if isinstance(widget, QAbstractButton):
-            named = _button_has_name(widget)
-        elif isinstance(widget, NAMED_CONTROL_TYPES):
-            named = bool(widget.accessibleName().strip())
-        else:
-            continue
-        if not named:
-            issues.append(
-                AccessibilityIssue(
-                    kind="missing-accessible-name",
-                    widget_type=type(widget).__name__,
-                    object_name=widget.objectName(),
+    was_active = QAccessible.isActive()
+    QAccessible.setActive(True)
+    try:
+        pending = [QAccessible.queryAccessibleInterface(root)]
+        while pending:
+            interface = pending.pop()
+            if interface is None:
+                continue
+            obj = interface.object()
+            if (
+                interface.role() in NAMED_ROLES
+                and not interface.text(Text.Name).strip()
+                and not (obj is not None and obj.objectName().startswith("qt_"))
+            ):
+                issues.append(
+                    AccessibilityIssue(
+                        kind="missing-accessible-name",
+                        widget_type=type(obj).__name__,
+                        object_name="" if obj is None else obj.objectName(),
+                    )
                 )
-            )
+            pending.extend(interface.child(i) for i in range(interface.childCount()))
+    finally:
+        QAccessible.setActive(was_active)
     return tuple(issues)

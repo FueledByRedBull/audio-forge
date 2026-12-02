@@ -12,13 +12,14 @@ from typing import cast
 
 import pytest
 from PySide6.QtCore import QByteArray, QUrl
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtWidgets import QMessageBox
 
-from mic_eq.ui import theme
+from mic_eq.ui import theme, widget_style
 from mic_eq.ui.quick_scene import QML_DIR, quick_theme
+from mic_eq.ui.widget_style import application_stylesheet, themed_menu
 from mic_eq.ui.theme import (
     MENU_HOVER_WHITE,
     MOTION,
@@ -29,8 +30,7 @@ from mic_eq.ui.theme import (
     TYPE_FLOOR_PX,
     TYPE_SCALE_PX,
     TYPE_TICK_PX,
-    application_stylesheet,
-    themed_menu,
+    application_palette,
     build_palette,
     contrast_ratio,
     control_boundary_pairs,
@@ -427,7 +427,7 @@ def test_scene_animations_take_their_length_from_the_motion_tokens() -> None:
     # The meter's reading interval is the only length that is not a theme token.
     token = r"\bt\.motion[A-Z]\w*\b"
     assert [(name, d) for name, d in timed if not re.search(token, d) and "m.levelIntervalMs" not in d] == []
-    assert {name for name, d in timed if "levelIntervalMs" in d} == {"Main.qml"}
+    assert {name for name, d in timed if "levelIntervalMs" in d} == {"OverviewPage.qml"}
 
 
 def test_moving_animations_go_through_movement() -> None:
@@ -499,10 +499,17 @@ def test_message_boxes_and_menus_use_the_theme_surfaces(qapp) -> None:
     menu.close()
 
 
-def test_the_widget_dialogs_and_menus_still_follow_the_contrast_theme(monkeypatch) -> None:
+def test_the_widget_palette_dialogs_and_menus_follow_the_contrast_theme(monkeypatch) -> None:
     dark = SemanticPalette()
     monkeypatch.setattr(theme, "PALETTE", build_palette(SYSTEM_COLORS))
+    monkeypatch.setattr(widget_style, "PALETTE", theme.PALETTE)
+    palette = application_palette()
+    assert palette.color(QPalette.ColorRole.Window).name() == SYSTEM_COLORS["window"]
+    assert palette.color(QPalette.ColorRole.WindowText).name() == SYSTEM_COLORS["window_text"]
+    assert palette.color(QPalette.ColorRole.Highlight).name() == SYSTEM_COLORS["highlight"]
     sheet = application_stylesheet()
+    assert SYSTEM_COLORS["window_text"] in sheet
+    assert dark.accent not in sheet
     for name in ("pane_surface", "app_surface", "accent_edge", "control_hover"):
         assert getattr(dark, name) not in sheet, name
     assert flatten(dark.glass_solid, dark.app_surface) not in sheet

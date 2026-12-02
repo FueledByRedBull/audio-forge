@@ -163,11 +163,13 @@ class CaptureSession:
             self.lease.mute(False)
 
 
-def find_processor_owner(widget: object) -> Any | None:
-    parent: Any = widget
-    while parent and not hasattr(parent, "processor"):
-        parent = parent.parent()
-    return parent
+def find_processor_owner(start: object) -> Any | None:
+    """The first of ``start`` and what it opened over (a setup dialog's ``owner``, else its Qt
+    parent) that holds the audio processor."""
+    node: Any = start
+    while node is not None and not hasattr(node, "processor"):
+        node = node.owner if hasattr(node, "owner") else node.parent()
+    return node
 
 
 def processor_sample_rate(owner: Any) -> int:

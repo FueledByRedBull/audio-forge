@@ -27,12 +27,17 @@ CTRL_SHIFT = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModi
 BAND = 4  # Pressing its handle also selects it, so the editor row shows this band.
 
 
+def _type(window, text: str) -> None:
+    for character in text:  # QTest.keyClicks takes a widget only
+        QTest.keyClick(window, ord(character))
+
+
 class Scene:
     """The mic page of a window the keyboard shortcuts reach."""
 
     def __init__(self, window, page, graph, qapp):
         self.window, self.page, self.graph, self.qapp = window, page, graph, qapp
-        self.view = window.centralWidget()
+        self.view = window
         self.history = window.configuration.history
         self.graph_model = window.eq_presentation.graph_model
 
@@ -83,12 +88,11 @@ class Scene:
 @pytest.fixture
 def scene(quick_window, wide_page, qapp):  # noqa: F811
     window = quick_window
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     # The debounce that merges a gesture's edits is the clock stand-in: only
     # an explicit commit, undo or redo closes a numeric edit.
     window._history_timer.setInterval(600_000)
-    window.activateWindow()
-    window.centralWidget().setFocus()
+    window.requestActivate()
     qapp.processEvents()
     return Scene(window, wide_page, graph, qapp)
 
@@ -221,7 +225,7 @@ def test_a_typed_value_undoes_to_the_value_it_replaced(scene) -> None:
     _proxy, box, field = scene.box("frequency")
     QTest.mouseClick(scene.view, Qt.MouseButton.LeftButton, pos=_reveal(scene.page, box))
     QTest.keyClick(scene.view, Qt.Key.Key_A, CTRL)
-    QTest.keyClicks(scene.view, "2500")
+    _type(scene.view, "2500")
     QTest.keyClick(scene.view, Qt.Key.Key_Return)
     scene.qapp.processEvents()
     assert scene.band().frequency_hz == 2500
@@ -248,7 +252,7 @@ def test_keyboard_and_wheel_steps_in_a_value_box_undo_one_at_a_time(scene) -> No
     QTest.mouseClick(scene.view, Qt.MouseButton.LeftButton, pos=centre)
     QTest.keyClick(scene.view, Qt.Key.Key_Up)
     scene.commit()
-    QTest.wheelEvent(scene.view.quickWindow(), QPointF(centre), QPoint(0, 120))
+    QTest.wheelEvent(scene.view, QPointF(centre), QPoint(0, 120))
     scene.qapp.processEvents()
     assert scene.band().frequency_hz == start.frequency_hz + 20
 
@@ -437,7 +441,7 @@ def test_ctrl_z_in_a_value_box_undoes_the_typing_not_the_configuration(scene) ->
     _proxy, box, field = scene.box("frequency")
     QTest.mouseClick(scene.view, Qt.MouseButton.LeftButton, pos=_reveal(scene.page, box))
     QTest.keyClick(scene.view, Qt.Key.Key_A, CTRL)
-    QTest.keyClicks(scene.view, "777")
+    _type(scene.view, "777")
     assert field.property("text") == "777"
 
     scene.undo()
@@ -453,7 +457,7 @@ def test_ctrl_z_right_after_entering_a_value_takes_it_back(scene) -> None:
     _proxy, box, _field = scene.box("frequency")
     QTest.mouseClick(scene.view, Qt.MouseButton.LeftButton, pos=_reveal(scene.page, box))
     QTest.keyClick(scene.view, Qt.Key.Key_A, CTRL)
-    QTest.keyClicks(scene.view, "2500")
+    _type(scene.view, "2500")
     QTest.keyClick(scene.view, Qt.Key.Key_Return)
     scene.commit()
     assert scene.band().frequency_hz == 2500

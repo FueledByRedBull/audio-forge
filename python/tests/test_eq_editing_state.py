@@ -135,7 +135,7 @@ def test_catalog_tone_presets_reuse_values_and_preserve_enabled_state(quick_wind
 
 def _drag(window, item, band_index: int, target: QPoint, while_dragging=lambda: None) -> None:
     """Press the band's handle and drag to ``target`` (graph coordinates) in the scene."""
-    view = window.centralWidget()
+    view = window
     handle = window.eq_presentation.graph_model.band_handle_position(
         band_index, item.width(), item.height()
     )
@@ -190,7 +190,7 @@ def test_eq_graph_pass_filter_is_horizontal_only_and_clamped(quick_window, qapp)
     window.shell_page.setIndex(window.EQUALIZER_PAGE_INDEX)
     qapp.processEvents()
     QTest.qWait(50)
-    item = _graph_item(window.centralWidget().rootObject())
+    item = _graph_item(window.rootObject())
     assert item is not None
     band_index = 3
     window.eq_state.set_band_value(band_index, "gain_db", 5.0)

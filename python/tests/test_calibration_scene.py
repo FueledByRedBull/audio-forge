@@ -10,9 +10,8 @@ from typing import Any
 import pytest
 from PySide6.QtCore import QPointF, Qt, qInstallMessageHandler
 from PySide6.QtGui import QAccessible, QColor, QFont
-from PySide6.QtQuickWidgets import QQuickWidget
+from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog
 
 from capture_helpers import finish_take
 from mic_eq.config import TARGET_CURVES, EQSettings, build_eq_candidate_settings
@@ -21,13 +20,14 @@ from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.calibration_support import RAINBOW_PASSAGE
 from mic_eq.ui.calibration_view import CalibrationView
 from mic_eq.ui.capture_session import LIVE_OUTPUT_MUTED_NOTICE
+from mic_eq.ui.quick_scene import DialogCode
 from mic_eq.ui.theme import PALETTE, contrast_ratio, flatten
 from test_auto_eq_candidate_lifecycle import _Owner
 from test_setup_level_check_flow import HOT, _Session
 from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text
 from test_quick_shell import _AccessibleScene, spoken_announcements
 
-REJECTED = int(QDialog.DialogCode.Rejected)
+REJECTED = int(DialogCode.Rejected)
 EVERYTHING = {
     "recordingShown": True, "meterShown": True, "diagnosticsShown": True, "eqCompareShown": True,
     "retakeShown": True, "compareShown": True, "compareEnabled": True, "overrideShown": True,
@@ -63,8 +63,7 @@ def open_dialog(qapp):
             dialog.view_model.set_page(**EVERYTHING)
         dialog.show()
         qapp.processEvents()
-        dialog.activateWindow()
-        dialog.quick_view.setFocus()
+        dialog.requestActivate()
         qapp.processEvents()
         return dialog
 
@@ -77,13 +76,19 @@ def open_dialog(qapp):
 
 
 def _focus_name(dialog: Any) -> str:
-    return dialog.quick_view.quickWindow().activeFocusItem().objectName()
+    return dialog.activeFocusItem().objectName()
+
+
+def _resize(dialog: Any, width: int, height: int) -> None:
+    """Resize as a window manager does: never below the dialog's minimum (the offscreen platform
+    does not enforce it)."""
+    dialog.resize(max(width, dialog.minimumWidth()), max(height, dialog.minimumHeight()))
 
 
 def _tab_walk(dialog: Any) -> list[str]:
     visited: list[str] = []
     for _ in range(20):
-        QTest.keyClick(dialog.quick_view, Qt.Key.Key_Tab)
+        QTest.keyClick(dialog, Qt.Key.Key_Tab)
         if _focus_name(dialog) in visited:
             break
         visited.append(_focus_name(dialog))
@@ -102,10 +107,10 @@ def test_an_opened_dialog_gives_the_keyboard_to_the_scene(qapp) -> None:
     try:
         dialog.show()
         qapp.processEvents()
-        dialog.activateWindow()
+        dialog.requestActivate()
         qapp.processEvents()
-        assert dialog.focusWidget() is dialog.quick_view  # no click needed first
-        QTest.keyClick(dialog.quick_view, Qt.Key.Key_Tab)
+        assert dialog.activeFocusItem() is not None  # no click needed first
+        QTest.keyClick(dialog, Qt.Key.Key_Tab)
         assert _focus_name(dialog) == "contentScroll"
     finally:
         dialog.hide()
@@ -116,7 +121,7 @@ def test_an_opened_dialog_gives_the_keyboard_to_the_scene(qapp) -> None:
 
 def test_the_scene_loads_and_every_control_has_its_accessible_name(open_dialog) -> None:
     dialog = open_dialog(everything=True)
-    assert dialog.quick_view.status() == QQuickWidget.Status.Ready and dialog.quick_view.errors() == []
+    assert dialog.status() == QQuickView.Status.Ready and dialog.errors() == []
     names = {
         "stepHeader": "Step 1 of 3: Set up",
         "contentScroll": "Auto-EQ page",
@@ -139,7 +144,10 @@ def test_the_scene_loads_and_every_control_has_its_accessible_name(open_dialog) 
     }
     with _AccessibleScene() as scene:
         assert {key: scene.name(scene_item(dialog, key)) for key in names} == names
-        assert QAccessible.queryAccessibleInterface(dialog.quick_view).text(QAccessible.Text.Name) == "Auto-EQ content"
+        assert QAccessible.queryAccessibleInterface(dialog.rootObject()).text(QAccessible.Text.Name) == (
+            "Auto-EQ content"
+        )
+        assert QAccessible.queryAccessibleInterface(dialog).text(QAccessible.Text.Name) == dialog.title()
         assert scene.description(scene_item(dialog, "modePicker")).startswith("Subtle aims for small tone changes")
         assert scene.description(scene_item(dialog, "smoothingPicker")).startswith("Conservative smoothing ignores")
         assert scene.description(scene_item(dialog, "compareButton")) == (
@@ -236,12 +244,12 @@ def test_tab_visits_the_page_and_its_fields_then_the_buttons_left_to_right(open_
 def test_enter_presses_the_focused_button_and_escape_closes_the_dialog(open_dialog, qapp) -> None:
     dialog = open_dialog()
     scene_item(dialog, "cancelButton").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert not dialog.isVisible() and dialog.result() == REJECTED
 
     again = open_dialog()
-    QTest.keyClick(again.quick_view, Qt.Key.Key_Escape)
+    QTest.keyClick(again, Qt.Key.Key_Escape)
     qapp.processEvents()
     assert not again.isVisible() and again.result() == REJECTED
 
@@ -252,10 +260,10 @@ def test_enter_outside_a_button_does_what_the_main_button_says(open_dialog, monk
     monkeypatch.setattr(CalibrationDialog, "_on_start_clicked", lambda self: calls.append("start"))
     dialog = open_dialog()
     scene_item(dialog, "contentScroll").forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, key)
+    QTest.keyClick(dialog, key)
     assert calls == ["start"]
     dialog.view_model.set_page(startEnabled=False, startText="Recording...")
-    QTest.keyClick(dialog.quick_view, key)
+    QTest.keyClick(dialog, key)
     assert calls == ["start"], "the main button is not available"
 
 
@@ -276,7 +284,7 @@ def test_space_and_a_click_on_each_button_run_the_dialogs_command(
     monkeypatch.setattr(CalibrationDialog, command, lambda self: calls.append(command))
     dialog = open_dialog(everything=True)
     scene_item(dialog, button).forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Space)
+    QTest.keyClick(dialog, Qt.Key.Key_Space)
     assert calls == [command]
     press(dialog, button)
     qapp.processEvents()
@@ -315,15 +323,15 @@ def test_enter_on_a_closed_picker_does_what_the_main_button_says_but_in_its_open
     dialog = open_dialog()
     picker = scene_item(dialog, "curvePicker")
     picker.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Space)
+    QTest.keyClick(dialog, Qt.Key.Key_Space)
     qapp.processEvents()
     assert picker.property("down") is True, "the list is open"
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     qapp.processEvents()
     assert picker.property("down") is False and calls == [], "Enter in the open list only chose"
     assert dialog.get_selected_curve() == list(TARGET_CURVES)[1]
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Return)
+    QTest.keyClick(dialog, Qt.Key.Key_Return)
     assert calls == ["start"]
 
 
@@ -338,7 +346,7 @@ def test_nothing_is_cut_short_or_runs_off_a_small_dialog(open_dialog, qapp, larg
         dialog = open_dialog(everything=True)
         dialog.view_model.set_warning(LONG_WARNING, state="warn", strong=True)
         assert dialog.minimumWidth() >= min(
-            dialog.quick_view.rootObject().property("minimumWidth"), dialog.screen().availableGeometry().width() - 48
+            dialog.rootObject().property("minimumWidth"), dialog.screen().availableGeometry().width() - 48
         )
         # Judged at the scene's own minimum, which a small or font-less screen cannot hold.
         at_scene_minimum(dialog, qapp)
@@ -364,7 +372,7 @@ def test_nothing_is_cut_short_or_runs_off_a_small_dialog(open_dialog, qapp, larg
             xs = [scene_item(dialog, key).mapToScene(QPointF(0, 0)).x() for key in shown]
             edges = [scene_item(dialog, key).mapToScene(QPointF(scene_item(dialog, key).width(), 0)).x()
                      for key in shown]
-            assert xs == sorted(xs) and xs[0] >= 0 and edges[-1] <= dialog.quick_view.width(), row
+            assert xs == sorted(xs) and xs[0] >= 0 and edges[-1] <= dialog.width(), row
             assert all(edges[i] <= xs[i + 1] for i in range(len(shown) - 1)), row
             assert cut_short_texts(dialog) == [], row
     finally:
@@ -373,19 +381,19 @@ def test_nothing_is_cut_short_or_runs_off_a_small_dialog(open_dialog, qapp, larg
 
 def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_message(open_dialog, qapp) -> None:
     dialog = open_dialog(everything=True)
-    dialog.resize(480, 360)
+    _resize(dialog, 480, 360)
     qapp.processEvents()
     qapp.processEvents()
     scroll, hint = scene_item(dialog, "contentScroll"), scene_item(dialog, "resultHint")
     assert not _within_page(dialog, hint)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Down)
+    QTest.keyClick(dialog, Qt.Key.Key_Down)
     assert 0 < scroll.property("contentY") < scroll.height()
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_End)
+    QTest.keyClick(dialog, Qt.Key.Key_End)
     qapp.processEvents()
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, hint)
-    QTest.keyClick(dialog.quick_view, Qt.Key.Key_Home)
+    QTest.keyClick(dialog, Qt.Key.Key_Home)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 
@@ -431,7 +439,7 @@ def test_the_eq_comparison_is_described_and_painted_without_scene_messages(open_
     with _AccessibleScene() as scene:
         description = scene.description(scene_item(dialog, "eqCompare"))
     assert description == dialog.eq_compare.description() and description.startswith("Largest change: +")
-    assert dialog.quick_view.grabFramebuffer().isNull() is False
+    assert dialog.grabWindow().isNull() is False
 
 
 def test_the_main_button_is_named_by_what_it_says_at_each_step(open_dialog, monkeypatch) -> None:
@@ -461,16 +469,16 @@ def test_muted_banner_uses_the_mute_role_and_says_so_in_words(open_dialog) -> No
 
 def test_the_passage_is_shown_whole_and_never_scrolled_inside_the_page(open_dialog, qapp) -> None:
     dialog = open_dialog()
-    dialog.resize(520, 700)
+    _resize(dialog, 520, 700)
     qapp.processEvents()
-    passages = [i for i in scene_items(dialog.quick_view.rootObject()) if i.property("text") == RAINBOW_PASSAGE]
+    passages = [i for i in scene_items(dialog.rootObject()) if i.property("text") == RAINBOW_PASSAGE]
     assert len(passages) == 1
     passage = passages[0]
     assert passage.objectName() == "passageText" and passage.property("lineCount") > 1  # it wraps
     assert not passage.property("truncated")
     # Tall enough for every wrapped line, and the page is the only thing that scrolls.
     assert passage.height() >= passage.property("contentHeight") - 1
-    scrolling = [i for i in scene_items(dialog.quick_view.rootObject()) if i.property("contentHeight") is not None]
+    scrolling = [i for i in scene_items(dialog.rootObject()) if i.property("contentHeight") is not None]
     assert [i.objectName() for i in scrolling if i.property("contentY") is not None] == ["contentScroll"]
 
 
@@ -522,9 +530,9 @@ def test_a_scene_that_does_not_load_says_so_and_closes_without_starting_anything
     shown: list[str] = []
     quitting = SimpleNamespace(aboutToQuit=SimpleNamespace(connect=connected.append))
     module = "mic_eq.ui.calibration_dialog"
-    monkeypatch.setattr(f"{module}.QApplication", SimpleNamespace(instance=lambda: quitting))
-    monkeypatch.setattr(f"{module}.load_scene", lambda *_args: "no such file")
-    monkeypatch.setattr(f"{module}.QMessageBox.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
+    monkeypatch.setattr(f"{module}.QCoreApplication", SimpleNamespace(instance=lambda: quitting))
+    monkeypatch.setattr(f"{module}.load_scene", lambda *_args, **_kwargs: "no such file")
+    monkeypatch.setattr(f"{module}.dialogs.critical", lambda _parent, title, text: shown.append(f"{title}: {text}"))
     owner = _Owner()
     dialog = CalibrationDialog(owner, configuration=owner.configuration)
     assert dialog.load_error == "no such file"
@@ -596,7 +604,7 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
     clicks.clear()
     closes.clear()
     again = open_dialog()
-    QTest.keyClick(again.quick_view, Qt.Key.Key_Escape)
+    QTest.keyClick(again, Qt.Key.Key_Escape)
     qapp.processEvents()
     assert (len(clicks), closes) == (0, [False])
     assert not again.isVisible() and again.result() == REJECTED

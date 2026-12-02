@@ -589,7 +589,7 @@ class VoiceSetupFlow(QObject):
         self.recording_timer.setInterval(100)
         self.recording_timer.timeout.connect(self._poll_recording_progress)
 
-        # Imported here: its module brings in the widget toolkit through the theme, and this
+        # Imported here: its module brings in QtGui through the theme, and this
         # module needs only QtCore.
         from .voice_setup_view import VoiceSetupView
 

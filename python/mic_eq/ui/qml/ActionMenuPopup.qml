@@ -50,6 +50,17 @@ Menu {
     rightPadding: 6
     overlap: 4
     delegate: Entry {}
+    // As wide as the widest entry, so no label or shortcut is cut off; the list itself
+    // reports no width of its own.
+    contentWidth: {
+        let widest = 0
+        for (let i = 0; i < count; ++i) {
+            const entry = itemAt(i)
+            if (entry)
+                widest = Math.max(widest, entry.implicitWidth)
+        }
+        return widest
+    }
 
     background: Rectangle {
         implicitWidth: 220
@@ -70,7 +81,8 @@ Menu {
         property var row: null
         property var owner: null
         readonly property string tipText: row ? row.toolTip : ""
-        text: row ? row.text : ""
+        // A submenu's own entry has no row: it shows the submenu's title.
+        text: row ? row.text : subMenu ? subMenu.title : ""
         enabled: row ? row.enabled : true
         checkable: row ? row.checkable : false
         checked: row ? row.checked : false

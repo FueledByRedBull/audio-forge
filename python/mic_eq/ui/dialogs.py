@@ -413,8 +413,11 @@ class FilePicker(_QuickDialog):
         ):
             return  # the system picker
         # Qt's own picker is a popup inside its parent window, which must be a Qt Quick
-        # window: open it in this one.
+        # window: open it in this one. Closing it here is no answer: its rejected signal would
+        # end the dialog before it shows.
+        picker.blockSignals(True)
         QMetaObject.invokeMethod(picker, "close")
+        picker.blockSignals(False)
         picker.setProperty("parentWindow", window)
         window.show()
         window.requestActivate()

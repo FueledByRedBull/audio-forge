@@ -41,7 +41,7 @@ def dialog(qapp, monkeypatch):
 
 def test_two_clip_dialog_offers_only_raw_and_processed(dialog):
     # test_listening_comparison_scene.py reads the buttons the scene shows and their names.
-    assert dialog.windowTitle() == "Test my sound"
+    assert dialog.title() == "Test my sound"
     assert dialog.view_model.play_labels == {"original": "Play Raw", "current": "Play Processed"}
     assert not dialog.view_model.shown["keepShown"]
     assert dialog.view_model.shown["rejectText"] == "Close"

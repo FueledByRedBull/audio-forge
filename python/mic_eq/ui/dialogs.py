@@ -1,12 +1,14 @@
 """Message boxes, text prompts and file pickers, as Qt Quick windows behind one seam.
 
 Every call blocks the way ``QDialog.exec()`` does: it shows a window modal to the
-application, transient for ``parent`` (a widget host or a ``QWindow``), and runs a local
-event loop until the window closes. Tests patch the functions and classes here, never Qt's.
+application, transient for ``parent`` (a ``QWindow``), and runs a local event loop until the
+window closes. Tests patch the functions and classes here, never Qt's.
 
 A window whose Qt Quick view failed (``quick_view_failure``) cannot draw these windows, so
-its dialogs are QtWidgets boxes; so are those asked for with ``plain=True``, before Qt Quick
-is known to work.
+its dialogs are QtWidgets boxes over the error screen that stands in for it; so are those
+asked for with ``plain=True``, before Qt Quick is known to work. That screen keeps the
+window's shortcuts, so every kind is reachable there: Export diagnostics picks a file to
+save, Ctrl+O one to open, and Ctrl+Shift+S asks for a preset's name.
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ from .components import Glyph
 from .quick_scene import QML_DIR, add_import_paths, quick_theme
 
 Icon = Literal["information", "warning", "critical", "question", "about"]
-Parent = QWidget | QWindow | None
+Parent = QWindow | None
 
 _GLYPHS: dict[str, str] = {
     "information": Glyph.INFO,
@@ -132,21 +134,13 @@ def _create(source: str, properties: dict) -> QWindow:
     return window
 
 
-def _host_window(parent: Parent) -> QWindow | None:
-    if isinstance(parent, QWindow):
-        return parent
-    if isinstance(parent, QWidget):
-        return parent.window().windowHandle()
-    return None
-
-
 def _quick_failed(parent: Parent) -> bool:
-    """Whether ``parent`` sits in a window whose Qt Quick view could not start or render."""
-    widget = parent if isinstance(parent, QWidget) else None
-    while widget is not None:
-        if widget.__dict__.get("quick_view_failure") is not None:
+    """Whether ``parent`` is, or is over, a window whose Qt Quick view could not start or render."""
+    window = parent
+    while window is not None:
+        if window.__dict__.get("quick_view_failure") is not None:
             return True
-        widget = widget.parentWidget()
+        window = window.transientParent()
     return False
 
 
@@ -184,7 +178,9 @@ class _QuickDialog:
         raise NotImplementedError
 
     def _plain_parent(self) -> QWidget | None:
-        return self.parent if isinstance(self.parent, QWidget) else None
+        """The error screen standing in for the parent's scene, which a plain box sits over."""
+        screen = self.parent.__dict__.get("error_screen") if self.parent is not None else None
+        return screen if isinstance(screen, QWidget) else None
 
     def _ensure_window(self) -> QWindow:
         self._remember()
@@ -192,10 +188,9 @@ class _QuickDialog:
             self.window = _create(
                 self.SOURCE, {"vm": self.reply, "title": self.title, **self._properties()}
             )
-            host = _host_window(self.parent)
-            if host is not None:
-                self.window.setTransientParent(host)
-            self._place(self.window, host)
+            if self.parent is not None:
+                self.window.setTransientParent(self.parent)
+            self._place(self.window, self.parent)
         return self.window
 
     def show(self) -> None:
@@ -410,8 +405,7 @@ class FilePicker(_QuickDialog):
             return
         window = self._ensure_window()
         picker = self.picker()
-        host = _host_window(self.parent)
-        picker.setProperty("parentWindow", host if host is not None else window)
+        picker.setProperty("parentWindow", self.parent if self.parent is not None else window)
         QMetaObject.invokeMethod(picker, "open")
         if not any(
             child.metaObject().className() == "QQuickPlatformFileDialog"

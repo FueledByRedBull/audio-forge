@@ -8,14 +8,15 @@ import sys
 import pytest
 
 
-# Run Qt tests headlessly by default.
+# Run Qt tests headlessly by default, with the same GUI-thread render loop the app uses.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QSG_RENDER_LOOP", "basic")
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QCoreApplication, QEvent, QLocale
 from PySide6.QtGui import QFont
 
-from mic_eq.ui.theme import apply_application_theme
+from mic_eq.ui.widget_style import apply_application_theme
 
 
 @pytest.fixture(scope="session")
@@ -242,6 +243,16 @@ def collect_the_last_module_garbage():
 _window_garbage = False
 
 
+def _test_windows(app: QApplication) -> set:
+    """Every top-level window: the widgets (the tray menu, the error screen, a plain box) and
+    each window that is not a widget's own (the main window, the compact window, the dialogs,
+    and a window a QML scene declares)."""
+    return set(app.topLevelWidgets()) | {
+        window for window in app.topLevelWindows()
+        if window.metaObject().className() != "QWidgetWindow"
+    }
+
+
 @pytest.fixture(autouse=True)
 def dispose_test_windows(monkeypatch):
     """Destroy each test's Qt parents through the event loop before Python GC."""
@@ -265,14 +276,20 @@ def dispose_test_windows(monkeypatch):
 
     monkeypatch.setattr(MainWindow, "__init__", note_the_window)
     app = QApplication.instance()
-    existing = set(app.topLevelWidgets()) if isinstance(app, QApplication) else set()
+    existing = _test_windows(app) if isinstance(app, QApplication) else set()
     yield
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         return
-    created = set(app.topLevelWidgets()) - existing
-    for widget in created:
-        widget.deleteLater()
+    from mic_eq.ui import dialogs
+
+    dialogs.close_all()
+    created = _test_windows(app) - existing
+    for window in created:
+        # Hidden first: a modal window left on screen until the deletion would block input
+        # to the next test's windows.
+        window.hide()
+        window.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     if _window_garbage:
         # Qt lets go of the window's Python callbacks one event round later. A window held by

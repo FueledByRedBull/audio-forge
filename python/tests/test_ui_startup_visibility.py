@@ -1,6 +1,7 @@
 """Constructing the main window must not flash unparented desktop controls."""
 
 from PySide6.QtCore import QEvent, QObject
+from PySide6.QtGui import QWindow
 from PySide6.QtWidgets import QWidget
 
 from mic_eq.config import AppConfig
@@ -18,8 +19,14 @@ def test_startup_shows_only_the_completed_main_window(qapp, monkeypatch):
 
     class WindowShows(QObject):
         def eventFilter(self, obj, event):
-            if event.type() == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow():
+            if event.type() != QEvent.Type.Show:
+                return False
+            if isinstance(obj, QWidget) and obj.isWindow():
                 shown.append((type(obj).__name__, obj.accessibleName()))
+            elif isinstance(obj, QWindow) and type(obj) is not QWindow:
+                # A widget window's native QWindow is a plain QWindow; the
+                # Qt Quick windows are the app's own subclasses.
+                shown.append((type(obj).__name__, ""))
             return False
 
     observer = WindowShows()

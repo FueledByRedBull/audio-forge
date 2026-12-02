@@ -455,7 +455,7 @@ Page {
                         m: equalizerPage.m
                         proxy: equalizerPage.band.q
                         visible: proxy.shown
-                        opacity: proxy.enabled ? 1 : 0.45
+                        opacity: proxy.enabled || Look.t.highContrast ? 1 : 0.45
                         implicitWidth: 56
                     }
                     Caption { text: "Slope"; font.pixelSize: Look.fsCaption; visible: equalizerPage.band.slope.shown; Layout.leftMargin: 6 }

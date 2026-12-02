@@ -27,6 +27,7 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/PySide6/plugins/multimedia/windowsmediaplugin.dll",
     # The main window, the setup dialogs, Auto-EQ, Voice Setup and the listening comparison are Qt Quick scenes
     # using the Basic controls style; the shared types beside them need their qmldir.
+    "_internal/mic_eq/ui/qml/ActionMenuPopup.qml",
     "_internal/mic_eq/ui/qml/AutoEqCalibration.qml",
     "_internal/mic_eq/ui/qml/BodyText.qml",
     "_internal/mic_eq/ui/qml/Btn.qml",

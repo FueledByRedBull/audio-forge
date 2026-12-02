@@ -17,8 +17,9 @@ from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtWidgets import QMessageBox
 
-from mic_eq.ui import theme
+from mic_eq.ui import theme, widget_style
 from mic_eq.ui.quick_scene import QML_DIR, quick_theme
+from mic_eq.ui.widget_style import application_stylesheet, themed_menu
 from mic_eq.ui.theme import (
     MENU_HOVER_WHITE,
     MOTION,
@@ -29,8 +30,6 @@ from mic_eq.ui.theme import (
     TYPE_FLOOR_PX,
     TYPE_SCALE_PX,
     TYPE_TICK_PX,
-    application_stylesheet,
-    themed_menu,
     build_palette,
     contrast_ratio,
     control_boundary_pairs,
@@ -501,7 +500,7 @@ def test_message_boxes_and_menus_use_the_theme_surfaces(qapp) -> None:
 
 def test_the_widget_dialogs_and_menus_still_follow_the_contrast_theme(monkeypatch) -> None:
     dark = SemanticPalette()
-    monkeypatch.setattr(theme, "PALETTE", build_palette(SYSTEM_COLORS))
+    monkeypatch.setattr(widget_style, "PALETTE", build_palette(SYSTEM_COLORS))
     sheet = application_stylesheet()
     for name in ("pane_surface", "app_surface", "accent_edge", "control_hover"):
         assert getattr(dark, name) not in sheet, name

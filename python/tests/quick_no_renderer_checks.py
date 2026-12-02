@@ -15,13 +15,14 @@ import sys
 
 import pytest
 from PySide6.QtCore import QTimer
+from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QPlainTextEdit, QSystemTrayIcon
-from PySide6.QtQuickWidgets import QQuickWidget
+from PySide6.QtWidgets import QPlainTextEdit
 
 from mic_eq.ui import desktop_integration, quick_shell
 from mic_eq.ui.desktop_integration import RENDERER_RELAUNCH_ENV, SingleInstanceCoordinator
 from mic_eq.ui.main_window import MainWindow
+from mic_eq.ui.tray import TrayIcon
 from mic_eq.ui.virtual_microphone import VirtualMicrophoneWatch
 from quick_child import BusName
 from test_quick_shell import _load_config_without_devices
@@ -47,9 +48,8 @@ def spawned(qapp, monkeypatch):
 
 def _window() -> MainWindow:
     window = MainWindow()
-    view = window.centralWidget()
     # The reproduction: loaded and Ready, but nothing will ever draw it.
-    assert isinstance(view, QQuickWidget) and view.status() == QQuickWidget.Status.Ready
+    assert isinstance(window, QQuickView) and window.status() == QQuickView.Status.Ready
     return window
 
 
@@ -195,10 +195,10 @@ def _guard(window: MainWindow, tmp_path) -> tuple[SingleInstanceCoordinator, dic
     return guard, names
 
 
-def _visible_tray(window: MainWindow, *, close_to_tray: bool) -> QSystemTrayIcon:
+def _visible_tray(window: MainWindow, *, close_to_tray: bool) -> TrayIcon:
     """A shown tray icon; with close_to_tray a plain close() only hides the window to it."""
 
-    tray = QSystemTrayIcon(window)
+    tray = TrayIcon(window.icon(), window, [])
     window._tray_icon = tray
     tray.show()
     assert window._close_to_tray_action is not None
@@ -254,7 +254,7 @@ def test_a_spawn_that_fails_keeps_the_app_and_its_guard_and_shows_the_error_scre
     assert state["snapshot"]["view"] == "error" and state["snapshot"]["classic_reason"] == "no_renderer"
     assert state["tray_visible"] and registered == ["Ctrl+Alt+M"]
     assert state["watch_stopped"] is False  # the close stopped the microphone watch; the kept app needs it
-    shown = window.centralWidget().findChild(QPlainTextEdit)
+    shown = window.error_screen.findChild(QPlainTextEdit)
     assert shown is not None and "could not restart itself with software rendering" in shown.toPlainText()
     rival = SingleInstanceCoordinator(**names)
     assert rival.acquire(activate_existing=False) == SingleInstanceCoordinator.ALREADY_RUNNING

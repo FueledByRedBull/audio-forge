@@ -34,7 +34,7 @@ from mic_eq.ui.theme import PALETTE
 def test_the_scene_renders_with_the_software_adapter_and_without_shadows(quick_window) -> None:  # noqa: F811
     # The request reached this process, and the live scene reports software.
     assert os.environ["QT_QUICK_BACKEND"] == "software"
-    root = quick_window.centralWidget().rootObject()
+    root = quick_window.rootObject()
     assert graphics_api(quick_window) == "software"
     assert quick_window._interface_snapshot()["graphics_api"] == "software"
 
@@ -50,7 +50,7 @@ def test_the_scene_renders_with_the_software_adapter_and_without_shadows(quick_w
             assert item.property("shadows") is False
         pending.extend(item.childItems())
     assert cards > 0
-    assert not quick_window.centralWidget().grabFramebuffer().isNull()
+    assert not quick_window.grabWindow().isNull()
 
 
 def test_glass_panel_is_solid_under_software(quick_window, qapp) -> None:  # noqa: F811
@@ -58,7 +58,7 @@ def test_glass_panel_is_solid_under_software(quick_window, qapp) -> None:  # noq
         quick_window.resize(width, 900)
         quick_window.quick_bridge.model["inspector"].show("compressor")
         QTest.qWait(400)
-        root = quick_window.centralWidget().rootObject()
+        root = quick_window.rootObject()
         glass = root.findChild(QObject, "inspector")
         assert glass.isVisible() and glass.property("effectsOn") is False
         assert glass.findChild(QObject, "glassBlur").property("active") is False
@@ -69,13 +69,13 @@ def test_glass_panel_is_solid_under_software(quick_window, qapp) -> None:  # noq
             item = pending.pop()
             assert "MultiEffect" not in item.metaObject().className()
             pending.extend(item.childItems())
-    assert not quick_window.centralWidget().grabFramebuffer().isNull()
+    assert not quick_window.grabWindow().isNull()
 
 
 def test_a_click_on_the_health_chip_switches_the_page_and_back(quick_window, qapp) -> None:  # noqa: F811
     quick_window.resize(1400, 900)
     qapp.processEvents()
-    view = quick_window.centralWidget()
+    view = quick_window
     toggle = view.rootObject().findChild(QObject, "healthToggle")
     mic = view.rootObject().findChild(QObject, "overviewPage")
     assert toggle is not None and mic is not None

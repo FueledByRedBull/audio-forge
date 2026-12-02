@@ -11,8 +11,9 @@ KeyButton {
     property string hint: proxy ? proxy.toolTip : ""
     // On a filled square, for a button that stands apart from the text around it.
     property bool filled: false
+    readonly property bool hcDisabled: !enabled && Look.t.highContrast
     enabled: proxy ? proxy.enabled : true
-    opacity: enabled ? 1 : 0.4
+    opacity: enabled || Look.t.highContrast ? 1 : 0.4
     implicitWidth: Math.max(filled ? 32 : 30, face.implicitWidth + 16)
     implicitHeight: filled ? 32 : 30
     onClicked: if (proxy) Scene.press(this, proxy)
@@ -22,7 +23,10 @@ KeyButton {
     Hint { text: iconBtn.hint }
     background: Rectangle {
         radius: iconBtn.filled ? Look.t.radiusControl + 4 : Look.t.radiusControl
-        color: iconBtn.hovered ? Look.t.control_hover : iconBtn.filled ? Look.t.control_surface : "transparent"
+        color: iconBtn.hcDisabled ? Look.t.action_disabled_surface
+             : iconBtn.hovered ? Look.t.control_hover : iconBtn.filled ? Look.t.control_surface : "transparent"
+        border.width: iconBtn.hcDisabled && iconBtn.filled ? 1 : 0
+        border.color: Look.t.action_disabled_border
         FocusRing { control: iconBtn }
     }
     contentItem: Text {
@@ -31,7 +35,8 @@ KeyButton {
         textFormat: Text.PlainText
         font.family: Look.hasIcons ? Look.t.iconFont : Application.font.family
         font.pixelSize: Look.hasIcons ? Look.fsLead : Look.fsBody
-        color: iconBtn.hovered ? Look.t.hover_text : Look.t.text_muted
+        color: iconBtn.hcDisabled ? Look.t.action_disabled_text
+             : iconBtn.hovered ? Look.t.hover_text : Look.t.text_muted
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
     }

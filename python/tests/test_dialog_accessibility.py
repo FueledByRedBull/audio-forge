@@ -44,8 +44,7 @@ def _open(dialog, qapp) -> None:
     """Show the dialog and give its scene the keyboard."""
     dialog.show()
     qapp.processEvents()
-    dialog.activateWindow()
-    dialog.quick_view.setFocus()
+    dialog.requestActivate()
     qapp.processEvents()
 
 
@@ -117,11 +116,10 @@ def test_the_first_run_dialog_visits_top_to_bottom_then_its_buttons_left_to_righ
     dialog, _owner = _first_run(monkeypatch, step)
     dialog.view_model.set_page(backEnabled=True)
     _open(dialog, qapp)
-    view = dialog.quick_view
     visited: list[str] = []
     for _ in range(20):
-        QTest.keyClick(view, Qt.Key.Key_Tab)
-        name = view.quickWindow().activeFocusItem().objectName()
+        QTest.keyClick(dialog, Qt.Key.Key_Tab)
+        name = dialog.activeFocusItem().objectName()
         if name in visited:
             break
         visited.append(name)

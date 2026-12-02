@@ -1,5 +1,6 @@
 // What the controls of the main window share besides the look: the one tooltip, and the menus
-// that open under their button. Main.qml hands over the tooltip and the state of the pointer.
+// that open under their button. Main.qml hands over the tooltip, the menu and the state of the
+// pointer.
 pragma Singleton
 import QtQuick
 
@@ -7,6 +8,8 @@ QtObject {
     id: scene
     // The one tooltip, so long help text wraps and matches the theme.
     property Tip tip: null
+    // The one menu a button opens.
+    property ActionMenuPopup menu: null
     // True while a pointer button is down anywhere in the scene.
     property bool pressing: false
     // When the last tooltip closed; the next one opens at once if it follows closely.
@@ -35,7 +38,9 @@ QtObject {
 
     // Menus that belong to a button open under it, also from the keyboard.
     function press(item, proxy) {
-        const below = item.mapToGlobal(0, item.height + 4)
-        proxy.clickAt(below.x, below.y)
+        if (proxy.menu && proxy.enabled)
+            menu.openUnder(item, proxy.menu)
+        else
+            proxy.click()
     }
 }

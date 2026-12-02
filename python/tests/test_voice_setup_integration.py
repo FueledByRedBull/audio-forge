@@ -16,7 +16,6 @@ import numpy as np
 import pytest
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtCore import QElapsedTimer, QEventLoop, QThread, QTimer
-from PySide6.QtWidgets import QDialog
 
 from mic_eq.analysis.voice_setup import (
     VoiceSetupRequest,
@@ -27,6 +26,7 @@ from mic_eq.config import TARGET_CURVES, EQSettings, Preset, build_eq_candidate_
 from mic_eq.ui import dialogs
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.processing_configuration import Checkpoint
+from mic_eq.ui.quick_scene import DialogCode
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.ui.voice_setup_flow import _PreSetup
 from capture_helpers import finish_take
@@ -266,7 +266,7 @@ def test_accepted_full_voice_setup_is_one_undo_transaction(
                 pass
 
             def exec(self):
-                return int(QDialog.DialogCode.Accepted)
+                return int(DialogCode.Accepted)
 
             def deleteLater(self):
                 pass
@@ -574,7 +574,7 @@ def test_the_verified_box_carries_the_dulling_advice_past_the_comparison(
             pass
 
         def exec(self):
-            return int(QDialog.DialogCode.Accepted)
+            return int(DialogCode.Accepted)
 
         def deleteLater(self):
             pass
@@ -1039,7 +1039,7 @@ def _comparison_dialog(
             return load_error
 
         def exec(self):
-            return int(QDialog.DialogCode.Accepted if keep else QDialog.DialogCode.Rejected)
+            return int(DialogCode.Accepted if keep else DialogCode.Rejected)
 
         def deleteLater(self):
             pass

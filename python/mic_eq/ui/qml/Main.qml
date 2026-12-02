@@ -69,6 +69,26 @@ Rectangle {
         Component.onCompleted: Scene.tip = tip
     }
 
+    // The menu a button opens (the presets, the microphones, a settings row's choices).
+    ActionMenuPopup {
+        id: actionMenu
+        objectName: "actionMenu"
+        Component.onCompleted: Scene.menu = actionMenu
+    }
+
+    // The window's keyboard shortcuts, each through the action its menu entry or button uses.
+    Instantiator {
+        model: root.m.keys
+        delegate: Shortcut {
+            required property var modelData
+            sequence: modelData.shortcut
+            enabled: modelData.enabled && root.ui.focused
+            autoRepeat: modelData.autoRepeat
+            context: Qt.WindowShortcut
+            onActivated: modelData.click()
+        }
+    }
+
     // A chain row opens its own page, or else its stage's inspector beside the Overview; the row of
     // the open inspector closes it.
     function openChainRow(row, button) {

@@ -15,16 +15,16 @@ import time
 import numpy as np
 import pytest
 from PySide6.QtCore import QThread
-from PySide6.QtWidgets import QDialog
 
 from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog
+from mic_eq.ui.quick_scene import DialogCode
 from test_listening_comparison import _settings
 from test_setup_level_check_flow import voice  # noqa: F401  (a fixture)
 from test_voice_setup_integration import real_main_window  # noqa: F401  (a fixture)
 from capture_helpers import wired_latency_dialog
 
-REJECTED = int(QDialog.DialogCode.Rejected)
+REJECTED = int(DialogCode.Rejected)
 
 
 @pytest.fixture

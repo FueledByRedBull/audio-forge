@@ -1,13 +1,18 @@
-"""What every Qt Quick scene of the app shares: its theme tokens and how it is loaded."""
+"""What every Qt Quick scene of the app shares: its theme tokens, how it is loaded, and the
+window a setup dialog's scene shows in."""
 
 from __future__ import annotations
 
 from dataclasses import asdict
+from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
-from PySide6.QtCore import QUrl
-from PySide6.QtQml import QQmlEngine
-from PySide6.QtQuickWidgets import QQuickWidget
+from PySide6.QtCore import QEventLoop, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QAccessible, QCloseEvent, QGuiApplication, QHideEvent, QKeyEvent, QWindow
+from PySide6.QtQml import QQmlEngine, QQmlProperty
+from PySide6.QtQuick import QQuickView
+import shiboken6
 
 from .components import icon_font
 from .theme import (
@@ -93,16 +98,186 @@ def add_import_paths(engine: QQmlEngine) -> None:
         engine.addImportPath(path)
 
 
-def load_scene(view: QQuickWidget, source: Path, theme: dict, properties: dict) -> str | None:
-    """Load ``source`` into ``view``; return why it did not load, or ``None`` once it is ready."""
+def load_scene(
+    view: QQuickView, source: Path, theme: dict, properties: dict, *, name: str = ""
+) -> str | None:
+    """Load ``source`` into ``view``; return why it did not load, or ``None`` once it is ready.
+
+    ``name`` names the scene for assistive technology: one pane inside the window, which
+    the window's title names.
+    """
 
     engine = view.engine()
     add_import_paths(engine)
-    view.setResizeMode(QQuickWidget.ResizeMode.SizeRootObjectToView)
-    view.setClearColor(qcolor(PALETTE.app_surface))
+    view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    view.setColor(qcolor(PALETTE.app_surface))
     view.rootContext().setContextProperty("theme", theme)
     view.setInitialProperties(properties)
     view.setSource(QUrl.fromLocalFile(str(source)))
-    if view.status() == QQuickWidget.Status.Ready:
-        return None
-    return "; ".join(error.toString() for error in view.errors()) or "no details were reported"
+    if view.status() != QQuickView.Status.Ready:
+        return "; ".join(error.toString() for error in view.errors()) or "no details were reported"
+    if name:
+        root = view.rootObject()
+        context = QQmlEngine.contextForObject(root)
+        QQmlProperty(root, "Accessible.role", context).write(QAccessible.Role.Pane.value)
+        QQmlProperty(root, "Accessible.name", context).write(name)
+    return None
+
+
+def window_handle(owner: object) -> QWindow | None:
+    """The window ``owner`` shows in: itself when it is one, else what its ``windowHandle()``
+    says (the main window, a widget)."""
+
+    if owner is None or isinstance(owner, QWindow):
+        return owner
+    handle = getattr(owner, "windowHandle", None)
+    result = handle() if callable(handle) else None
+    return result if isinstance(result, QWindow) else None
+
+
+class DialogCode(IntEnum):
+    """How a setup dialog ended, as ``exec()`` returns it."""
+
+    Rejected = 0
+    Accepted = 1
+
+
+# The setup dialogs open now, oldest first; quitting rejects them newest first.
+_open_dialogs: list[SceneDialog] = []
+
+
+def open_dialogs() -> list[SceneDialog]:
+    """The setup dialogs shown and not yet done, oldest first."""
+    return [dialog for dialog in _open_dialogs if shiboken6.isValid(dialog)]
+
+
+class SceneDialog(QQuickView):
+    """A setup dialog: a window of its own for one scene, modal to the application, over its
+    owner (the main window or another dialog).
+
+    It ends as a ``QDialog`` does: ``done()`` hides it, says how it ended and ends a running
+    ``exec()``; closing the window or an Esc no control took rejects it. The caller loads the
+    scene (``load_scene``) and releases the window (``deleteLater``) when it is done with it.
+    """
+
+    finished = Signal(int)
+    accepted = Signal()
+    rejected = Signal()
+
+    def __init__(self, owner: Any = None, title: str = "") -> None:
+        super().__init__()
+        # What the dialog opened over: the main window, another dialog, or what a test stands in.
+        self.owner: Any = owner
+        self.setTitle(title)
+        self.setFlags(Qt.WindowType.Dialog)
+        self.setModality(Qt.WindowModality.ApplicationModal)
+        self._dialog_host = window_handle(owner)
+        if self._dialog_host is not None:
+            self.setTransientParent(self._dialog_host)
+        self._dialog_result = DialogCode.Rejected
+        self._dialog_loop: QEventLoop | None = None
+        self._dialog_placed = False
+
+    def fit_to_screen(
+        self,
+        *,
+        preferred_width: int,
+        preferred_height: int,
+        minimum_width: int = 420,
+        minimum_height: int = 320,
+    ) -> None:
+        """Clamp the first and the smallest size to the screen the dialog opens on."""
+
+        host = self._dialog_host
+        screen = (host.screen() if host is not None else None) or QGuiApplication.primaryScreen()
+        if screen is None:
+            self.setMinimumSize(QSize(minimum_width, minimum_height))
+            self.resize(preferred_width, preferred_height)
+            return
+        available = screen.availableGeometry()
+        width = min(preferred_width, max(320, available.width() - 48))
+        height = min(preferred_height, max(240, available.height() - 48))
+        self.setMinimumSize(QSize(min(minimum_width, width), min(minimum_height, height)))
+        self.resize(width, height)
+
+    def show(self) -> None:
+        if not self._dialog_placed:
+            # Centred over the owner the first time, as a dialog opens.
+            self._dialog_placed = True
+            host = self._dialog_host
+            area = (
+                host.geometry() if host is not None and host.isVisible()
+                else (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+            )
+            frame = self.geometry()
+            frame.moveCenter(area.center())
+            self.setPosition(frame.topLeft())
+        if self not in _open_dialogs:
+            _open_dialogs.append(self)
+        super().show()
+        self.requestActivate()
+
+    def open(self) -> None:
+        """Show modal to the owner only, without waiting for the answer."""
+        self.setModality(Qt.WindowModality.WindowModal)
+        self.show()
+
+    def exec(self) -> int:
+        """Show modal to the application and wait until the dialog is done; return how it ended."""
+        self.setModality(Qt.WindowModality.ApplicationModal)
+        self._dialog_result = DialogCode.Rejected
+        self.show()
+        if self.isVisible():
+            loop = QEventLoop()
+            self._dialog_loop = loop
+            try:
+                loop.exec()
+            finally:
+                self._dialog_loop = None
+        return int(self._dialog_result)
+
+    def result(self) -> int:
+        return int(self._dialog_result)
+
+    def done(self, code: int) -> None:
+        self._dialog_result = DialogCode(code)
+        self.hide()
+        self._stop_waiting()
+        self.finished.emit(int(code))
+        if code == DialogCode.Accepted:
+            self.accepted.emit()
+        else:
+            self.rejected.emit()
+
+    def accept(self) -> None:
+        self.done(DialogCode.Accepted)
+
+    def reject(self) -> None:
+        self.done(DialogCode.Rejected)
+
+    def _stop_waiting(self) -> None:
+        if self in _open_dialogs:
+            _open_dialogs.remove(self)
+        if self._dialog_loop is not None:
+            self._dialog_loop.quit()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        # Hidden is done, as a QDialog: a running exec() returns the result it has.
+        self._stop_waiting()
+        super().hideEvent(event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        # The window's close button and Alt+F4 answer as Cancel; a dialog that stays open
+        # (its reject asked first, or refused) keeps its window.
+        if self.isVisible():
+            self.reject()
+            if self.isVisible():
+                event.ignore()
+                return
+        event.accept()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        super().keyPressEvent(event)
+        if not event.isAccepted() and event.key() == Qt.Key.Key_Escape:
+            event.accept()
+            self.reject()

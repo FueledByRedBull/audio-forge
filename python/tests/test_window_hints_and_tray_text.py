@@ -119,7 +119,7 @@ def _latency_dialog(profile: dict | None = None) -> Any:
 
 
 def _scene_item(dialog: Any, name: str) -> Any:
-    pending = [dialog.quick_view.rootObject()]
+    pending = [dialog.rootObject()]
     while pending:
         parent = pending.pop()
         for child in parent.childItems():
@@ -131,7 +131,7 @@ def _scene_item(dialog: Any, name: str) -> Any:
 
 def _click_scene_item(dialog: Any, item: Any, qapp) -> None:
     centre = item.mapToScene(item.boundingRect().center()).toPoint()
-    QTest.mouseClick(dialog.quick_view, Qt.MouseButton.LeftButton, pos=centre)
+    QTest.mouseClick(dialog,Qt.MouseButton.LeftButton, pos=centre)
     qapp.processEvents()
 
 

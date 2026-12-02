@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, QSize, Qt
 from PySide6.QtGui import QAccessible, QKeyEvent
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
@@ -199,7 +199,7 @@ def test_a_band_that_is_off_or_an_equalizer_that_is_off_says_so() -> None:
 
 
 def _find(window, name: str) -> QQuickItem:
-    item = window.centralWidget().rootObject().findChild(QObject, name)
+    item = window.rootObject().findChild(QObject, name)
     assert isinstance(item, QQuickItem), name
     return item
 
@@ -237,7 +237,7 @@ def _centre(item):
 
 def _key(window, kind: QEvent.Type, key: Qt.Key, text: str, *, repeat: bool = False) -> None:
     QCoreApplication.sendEvent(
-        window.centralWidget(), QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier, text, repeat, 1)
+        window, QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier, text, repeat, 1)
     )
     QCoreApplication.processEvents()
 
@@ -251,7 +251,7 @@ def _held(window) -> bool:
 def test_the_button_holds_while_the_mouse_is_down(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    view = window.centralWidget()
+    view = window
     QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=_centre(button))
     qapp.processEvents()
     assert _held(window)
@@ -263,7 +263,7 @@ def test_the_button_holds_while_the_mouse_is_down(live, qapp) -> None:
 def test_a_release_outside_the_button_still_returns(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    view = window.centralWidget()
+    view = window
     QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=_centre(button))
     qapp.processEvents()
     assert _held(window)
@@ -275,7 +275,7 @@ def test_a_release_outside_the_button_still_returns(live, qapp) -> None:
 def test_a_lost_mouse_grab_returns(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    QTest.mousePress(window.centralWidget(), Qt.MouseButton.LeftButton, pos=_centre(button))
+    QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=_centre(button))
     qapp.processEvents()
     assert _held(window)
     button.ungrabMouse()
@@ -298,7 +298,7 @@ def test_space_on_the_focused_button_holds_and_ignores_auto_repeat(live, qapp) -
 
 def test_b_on_the_focused_graph_holds_and_ignores_auto_repeat(live, qapp) -> None:
     window = live
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     _focus(window, graph, qapp)
     _key(window, QEvent.Type.KeyPress, Qt.Key.Key_B, "b")
     assert _held(window)
@@ -324,7 +324,7 @@ def test_b_on_the_focused_button_holds_as_its_keycap_says(live, qapp) -> None:
 
 def test_b_is_no_window_shortcut(live, qapp) -> None:
     window = live
-    view = window.centralWidget()
+    view = window
     more = _with_proxy(window, "Btn", window.quick_bridge.model["eq"]["menu"])
     _focus(window, more, qapp)
     _key(window, QEvent.Type.KeyPress, Qt.Key.Key_B, "b")
@@ -341,7 +341,7 @@ def test_b_is_no_window_shortcut(live, qapp) -> None:
 def test_moving_the_focus_returns(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     _focus(window, button, qapp)
     _key(window, QEvent.Type.KeyPress, Qt.Key.Key_Space, " ")
     assert _held(window)
@@ -360,7 +360,7 @@ def test_moving_the_focus_returns(live, qapp) -> None:
 
 
 def _hold(window, qapp) -> None:
-    _focus(window, _graph_item(window.centralWidget().rootObject()), qapp)
+    _focus(window, _graph_item(window.rootObject()), qapp)
     _key(window, QEvent.Type.KeyPress, Qt.Key.Key_B, "b")
     assert _held(window)
 
@@ -556,7 +556,7 @@ def test_disabled_while_the_equalizer_is_off(live, qapp) -> None:
     compare = _compare(window)
     assert not compare.enabled and not _find(window, "holdOriginal").isEnabled()
     assert compare.toolTip == f"{EQ_OFF_REASON} {HOLD_TIP}"
-    _focus(window, _graph_item(window.centralWidget().rootObject()), qapp)
+    _focus(window, _graph_item(window.rootObject()), qapp)
     _key(window, QEvent.Type.KeyPress, Qt.Key.Key_B, "b")
     assert not compare.held
     _key(window, QEvent.Type.KeyRelease, Qt.Key.Key_B, "b")
@@ -573,7 +573,7 @@ def test_the_pill_says_in_words_what_is_playing(live, qapp) -> None:
     with _AccessibleScene() as scene:
         assert scene.name(pill) == PILL
         assert QAccessible.queryAccessibleInterface(pill).role() == QAccessible.Role.AlertMessage
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     assert graph is not None and _rect(graph).contains(_rect(pill))
     # On the region strip, clear of the plot and of a handle at the top of its range.
     top = _rect(graph).top()
@@ -641,7 +641,7 @@ def test_the_header_and_the_band_sentence_keep_clear_at_the_minimum_width(
     segoe_font, quick_window, qapp, width  # noqa: F811
 ) -> None:
     window = quick_window
-    window.setMinimumSize(width, MINIMUM_WINDOW_HEIGHT)
+    window.setMinimumSize(QSize(width, MINIMUM_WINDOW_HEIGHT))
     window.resize(width, MINIMUM_WINDOW_HEIGHT)
     window.shell_page.setIndex(EQUALIZER)
     window.eq_state.set_band_value(9, "frequency_hz", 15000.5)
@@ -650,7 +650,7 @@ def test_the_header_and_the_band_sentence_keep_clear_at_the_minimum_width(
     window.history_chip.refresh()
     window.eq_state.select_band(9)
     qapp.processEvents()
-    right = window.centralWidget().width()
+    right = window.width()
     header = [item for item in _find(window, "holdOriginal").parentItem().childItems() if item.isVisible()]
     assert _find(window, "undoHistory") in header
     for index, item in enumerate(header):
@@ -736,7 +736,7 @@ def test_a_latched_original_ends_wherever_a_hold_ends(live, qapp) -> None:
 def test_a_latched_original_survives_the_focus_leaving_and_the_window_deactivating(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     with _AccessibleScene():
         _focus(window, button, qapp)
         _perform(button, "pressAction")
@@ -756,7 +756,7 @@ def test_a_latched_original_survives_the_focus_leaving_and_the_window_deactivati
 def test_a_hold_still_ends_on_the_focus_leaving_and_the_window_deactivating_beside_a_latch(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     with _AccessibleScene():
         _perform(button, "pressAction")
         qapp.processEvents()
@@ -778,7 +778,7 @@ def test_a_hold_still_ends_on_the_focus_leaving_and_the_window_deactivating_besi
 def test_a_press_on_the_button_ends_a_latch_and_starts_no_hold(live, qapp, how) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    view = window.centralWidget()
+    view = window
     with _AccessibleScene():
         _perform(button, "pressAction")
         qapp.processEvents()
@@ -814,7 +814,7 @@ def test_leaving_the_equalizer_page_ends_a_latch(live, qapp) -> None:
 def test_the_description_says_to_return_only_while_the_original_is_latched(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    view = window.centralWidget()
+    view = window
     with _AccessibleScene() as scene:
         QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=_centre(button))
         qapp.processEvents()
@@ -831,7 +831,7 @@ def test_the_description_says_to_return_only_while_the_original_is_latched(live,
 def test_holding_with_the_pointer_or_space_is_unchanged_beside_the_latch(live, qapp) -> None:
     window = live
     button = _find(window, "holdOriginal")
-    view = window.centralWidget()
+    view = window
     QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=_centre(button))
     qapp.processEvents()
     assert _held(window)

@@ -2,13 +2,13 @@
 
 Date: 2026-12-02
 
-**Decision:** every window and dialog is a QML `Window` (the main window an
-`ApplicationWindow`) loaded by a QML engine, not a `QMainWindow` or `QDialog`
-holding a `QQuickWidget`. Message boxes, the preset-name prompt and file pickers
-are QML (`QtQuick.Dialogs` for files) behind one Python dialog service, which
-keeps the synchronous call shape the flows already use by running a local event
-loop, as `QDialog.exec()` did. Window shortcuts are QML `Shortcut`s. `Main.qml`
-is split into page, inspector and control components.
+**Decision:** every window and dialog is a `QQuickView` (`QQuickWindow`) loaded
+by a QML engine, not a `QMainWindow` or `QDialog` holding a `QQuickWidget`.
+Message boxes, the preset-name prompt and file pickers are QML (`QtQuick.Dialogs`
+for files) behind one Python dialog service, which keeps the synchronous call
+shape the flows already use by running a local event loop, as `QDialog.exec()`
+did. Window shortcuts are QML `Shortcut`s. `Main.qml` is split into page,
+inspector and control components.
 
 QtWidgets remains in exactly two places, and a test fails on any other import:
 

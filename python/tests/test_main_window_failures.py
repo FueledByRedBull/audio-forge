@@ -9,10 +9,11 @@ import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QDialog, QSystemTrayIcon
+from PySide6.QtWidgets import QSystemTrayIcon
 
 from mic_eq.ui import dialogs, main_window
 from mic_eq.ui.main_window import MainWindow
+from mic_eq.ui.quick_scene import DialogCode, SceneDialog
 from test_eq_editing_state import eq_control
 
 
@@ -124,11 +125,11 @@ def test_the_tray_tooltip_is_only_rewritten_when_its_text_changes(isolated_main_
     assert len(tray.tooltips) == 2 and "Muted" in tray.tooltips[-1]
 
 
-class _ProvisionalSettingsDialog(QDialog):
+class _ProvisionalSettingsDialog(SceneDialog):
     """Stands in for a setup dialog: rejecting it puts the earlier setting back."""
 
-    def __init__(self, parent, restore) -> None:
-        super().__init__(parent)
+    def __init__(self, owner, restore) -> None:
+        super().__init__(owner)
         self._restore = restore
 
     def reject(self) -> None:
@@ -153,7 +154,6 @@ def test_quitting_from_the_tray_during_setup_rolls_back_before_asking_to_save(
     monkeypatch.setattr(dialogs, "question", question)
     monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
     dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
-    dialog.setModal(True)
     dialog.show()
     try:
         window._quit_from_tray()
@@ -174,13 +174,12 @@ def test_quitting_from_the_tray_rolls_back_a_setup_dialog_under_a_message_box(
     monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Discard")
     monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
     dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
-    dialog.setModal(True)
     dialog.show()
     box = dialogs.MessageDialog(dialog, "Setup", "Something went wrong", icon="warning")
     box.show()
     try:
         assert box.window is not None and box.window.isVisible()
-        assert box.window.transientParent() is dialog.windowHandle()
+        assert box.window.transientParent() is dialog
         window._quit_from_tray()
         QCoreApplication.processEvents()
         assert not box.window.isVisible()
@@ -191,8 +190,8 @@ def test_quitting_from_the_tray_rolls_back_a_setup_dialog_under_a_message_box(
     assert gain.value == saved_gain
 
 
-class _FakeSetupDialog(QDialog):
-    """A real dialog that returns from exec() at once; the heavy setup dialogs are not under test."""
+class _FakeSetupDialog(SceneDialog):
+    """A real dialog window that returns from exec() at once; the heavy setup dialogs are not under test."""
 
     setup_applied = Signal(str)
     auto_eq_applied = Signal(object)
@@ -201,7 +200,7 @@ class _FakeSetupDialog(QDialog):
         super().__init__(parent)
 
     def exec(self) -> int:
-        return int(QDialog.DialogCode.Rejected)
+        return int(DialogCode.Rejected)
 
 
 @pytest.mark.parametrize(

@@ -9,10 +9,10 @@ from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QAccessible, QColor, QKeyEvent
 from PySide6.QtQml import QQmlEngine, QQmlExpression
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QDialog
 
 from mic_eq.config import BUILTIN_PRESETS
 from mic_eq.ui.command_palette import CALLERS_LINE, CALLERS_MUTED_LINE, NO_MATCH_TEXT, stage_setting
+from mic_eq.ui.quick_scene import SceneDialog
 from test_quick_accessibility import _perform, no_qml_warnings  # noqa: F401  (an autouse fixture)
 from test_quick_shell import _AccessibleScene
 from test_quick_shell import quick_window as shell_window  # noqa: F401  (a fixture)
@@ -29,26 +29,26 @@ def _palette(window):
 
 
 def _scene(window, name: str):
-    found = window.centralWidget().rootObject().findChild(QObject, name)
+    found = window.rootObject().findChild(QObject, name)
     if found is not None:
         return found
-    return window.centralWidget().quickWindow().contentItem().findChild(QObject, name)
+    return window.contentItem().findChild(QObject, name)
 
 
 def _show(window, qapp) -> None:
     window.resize(1400, 900)
-    window.activateWindow()
-    window.centralWidget().setFocus()
+    window.requestActivate()
     qapp.processEvents()
 
 
 def _press(window, key, qapp, modifiers=Qt.KeyboardModifier.NoModifier) -> None:
-    QTest.keyClick(window.centralWidget(), key, modifiers)
+    QTest.keyClick(window, key, modifiers)
     qapp.processEvents()
 
 
 def _type(window, text: str, qapp) -> None:
-    QTest.keyClicks(window.centralWidget(), text)
+    for character in text:  # QTest.keyClicks takes a widget only
+        QTest.keyClick(window, ord(character))
     qapp.processEvents()
 
 
@@ -317,7 +317,7 @@ def test_the_callers_line_is_on_exactly_the_rows_that_change_what_callers_hear(q
 def test_ctrl_k_opens_the_palette_esc_closes_it_and_focus_returns(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp)
-    quick = window.centralWidget().quickWindow()
+    quick = window
     _press(window, Qt.Key.Key_Tab, qapp)
     origin = quick.activeFocusItem()
     assert origin is not None and origin.property("visualFocus") is True
@@ -337,13 +337,15 @@ def test_ctrl_k_opens_the_palette_esc_closes_it_and_focus_returns(quick_window, 
     action = _palette(window).action
     assert action.shortcut().toString() == "Ctrl+K"
     assert action.shortcutContext() == Qt.ShortcutContext.WindowShortcut
-    assert action.autoRepeat() is False and action in window.actions()
+    # The scene runs it as a Shortcut, beside the window's other shortcuts.
+    assert action.autoRepeat() is False
+    assert action in [control.action for control in window.quick_bridge.model["keys"]]
 
 
 def test_focus_goes_to_the_page_when_its_origin_is_hidden(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp)
-    quick = window.centralWidget().quickWindow()
+    quick = window
     _press(window, Qt.Key.Key_Tab, qapp)
     _press(window, Qt.Key.Key_Tab, qapp)
     origin = quick.activeFocusItem()
@@ -390,7 +392,7 @@ def test_a_click_selects_a_row_and_a_click_on_the_selected_row_runs_it(quick_win
     palette.clickAt(1)
     assert palette.shown and palette.current == 1
     # A real click on the first row selects it without running it.
-    view = window.centralWidget()
+    view = window
     first = _delegates(window)[0]
     centre = first.mapToScene(first.boundingRect().center()).toPoint()
     QTest.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
@@ -425,7 +427,7 @@ def test_a_second_ctrl_k_while_open_keeps_the_palette_as_it_is(quick_window, qap
     window = quick_window
     _show(window, qapp)
     palette = _palette(window)
-    quick = window.centralWidget().quickWindow()
+    quick = window
     _press(window, Qt.Key.Key_K, qapp, Qt.KeyboardModifier.ControlModifier)
     _type(window, "limiter", qapp)
     _press(window, Qt.Key.Key_Down, qapp)
@@ -440,7 +442,7 @@ def test_ctrl_k_from_a_text_field_opens_the_palette(quick_window, qapp) -> None:
     _show(window, qapp)
     window.shell_page.setIndex(window.EQUALIZER_PAGE_INDEX)
     qapp.processEvents()
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     field = next(
         item for item in _items(root)
         if item.metaObject().className().startswith("QQuickTextInput")
@@ -448,7 +450,7 @@ def test_ctrl_k_from_a_text_field_opens_the_palette(quick_window, qapp) -> None:
     )
     field.forceActiveFocus()
     qapp.processEvents()
-    quick = window.centralWidget().quickWindow()
+    quick = window
     assert quick.activeFocusItem() is field
     text = field.property("text")
     _press(window, Qt.Key.Key_K, qapp, Qt.KeyboardModifier.ControlModifier)
@@ -463,19 +465,17 @@ def test_ctrl_k_is_kept_from_a_field_that_would_take_it_as_an_edit_key(quick_win
     window = quick_window
     palette = _palette(window)
     override = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier)
-    assert palette.eventFilter(window.centralWidget(), override) is True
+    assert palette.eventFilter(window, override) is True
     assert not override.isAccepted()
     other = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_J, Qt.KeyboardModifier.ControlModifier)
-    assert palette.eventFilter(window.centralWidget(), other) is False
+    assert palette.eventFilter(window, other) is False
 
 
 def test_ctrl_k_under_a_modal_dialog_does_not_open_the_palette(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp)
-    dialog = QDialog(window)
-    dialog.setModal(True)
+    dialog = SceneDialog(window, "A modal dialog")
     dialog.show()
-    dialog.activateWindow()
     qapp.processEvents()
     try:
         QTest.keyClick(dialog, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier)
@@ -617,12 +617,12 @@ def test_command_palette_popup_is_modal_and_dismisses_on_outside_click(quick_win
     # Pressing on an enabled control outside the panel closes the modal popup without clicking through.
     mute_proxy = window.quick_bridge.model["top"]["mute"]
     mute_item = next(
-        item for item in _items(window.centralWidget().rootObject())
+        item for item in _items(window.rootObject())
         if item.property("proxy") is mute_proxy and item.isVisible()
     )
     before_muted = window.user_mute_checkbox_action.isChecked()
     QTest.mouseClick(
-        window.centralWidget(),
+        window,
         Qt.MouseButton.LeftButton,
         Qt.KeyboardModifier.NoModifier,
         _scene_rect(mute_item).center().toPoint(),
@@ -690,7 +690,7 @@ def test_every_text_on_a_hovered_row_reads_on_its_fill_in_each_theme(themed_wind
     number = next(i for i, row in enumerate(palette_model.rows) if i != 0 and row["enabled"])
     row, hovered = palette_model.rows[number], delegates[number]
     centre = hovered.parentItem().mapToScene(QPointF(hovered.x() + 40, hovered.y() + hovered.height() / 2)).toPoint()
-    view = window.centralWidget()
+    view = window
     QTest.mouseMove(view, QPoint(centre.x(), centre.y() - 1))
     QTest.mouseMove(view, centre)
     qapp.processEvents()

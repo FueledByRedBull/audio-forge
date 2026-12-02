@@ -84,7 +84,7 @@ def _items(root):
 
 
 def _of_kind(window, *kinds: str) -> list:
-    return [item for item in _items(window.centralWidget().rootObject()) if _kind(item) in kinds]
+    return [item for item in _items(window.rootObject()) if _kind(item) in kinds]
 
 
 def _with_proxy(window, kind: str, proxy):
@@ -106,7 +106,7 @@ def _named(window, name: str, *kinds: str):
 
 def _accessible_tree(window):
     """Every accessible interface under the window's scene, depth first."""
-    pending = [_iface(window.centralWidget())]
+    pending = [_iface(window)]
     while pending:
         interface = pending.pop()
         yield interface
@@ -117,8 +117,7 @@ def _accessible_tree(window):
 
 def _show(window, qapp, page: int = OVERVIEW, width: int = 1400) -> None:
     window.resize(width, 900)
-    window.activateWindow()
-    window.centralWidget().setFocus()
+    window.requestActivate()
     window.shell_page.setIndex(page)
     qapp.processEvents()
 
@@ -144,7 +143,7 @@ def _focus(window, item, qapp) -> None:
 
 
 def _press(window, key, qapp, modifiers=Qt.KeyboardModifier.NoModifier) -> None:
-    QTest.keyClick(window.centralWidget(), key, modifiers)
+    QTest.keyClick(window, key, modifiers)
     qapp.processEvents()
 
 
@@ -343,13 +342,13 @@ def test_the_equalizer_help_is_named_in_the_more_menu_and_opens_under_it(quick_w
     model = window.quick_bridge.model
     help_text = model["eq"]["help"]
     more = _with_proxy(window, "Btn", model["eq"]["menu"])
-    tip = window.centralWidget().rootObject().findChild(QObject, "tooltip")
+    tip = window.rootObject().findChild(QObject, "tooltip")
     assert more.isVisible() and more.property("text") == "More"
     # The menu keeps every action the header had: the tone presets, the resets and the help.
     menu = window.eq_presentation.options_menu
     titles = [action.text() for action in menu.actions() if not action.isSeparator()]
     assert titles == ["Tone preset", "Clear Auto-EQ", "Reset tone", "How the graph works"]
-    assert menu.actions()[0].menu() is window.eq_presentation.tone_menu
+    assert menu.submenu(menu.actions()[0]) is window.eq_presentation.tone_menu
     action = _eq_help_action(window)
     assert 0 < len(action.toolTip()) <= 90 and action.toolTip() != help_text
     action.trigger()
@@ -363,7 +362,7 @@ def test_chips_read_as_name_then_text_and_follow_the_text(quick_window, qapp) ->
     _show(window, qapp, HEALTH)
     with _AccessibleScene() as scene:
         texts = [
-            i for i in _items(window.centralWidget().rootObject())
+            i for i in _items(window.rootObject())
             if _kind(i) == "QQuickText" and _iface(i) is not None
         ]
         names = [scene.name(t) for t in texts if scene.name(t)]
@@ -427,7 +426,7 @@ def test_the_health_chip_exposes_whether_the_health_page_is_open(quick_window, q
     window = quick_window
     _show(window, qapp)
     with _AccessibleScene() as scene:
-        chip = window.centralWidget().rootObject().findChild(QObject, "healthToggle")
+        chip = window.rootObject().findChild(QObject, "healthToggle")
         assert not _iface(chip).state().checked
         assert scene.description(chip) == "Show audio health details"
         window.shell_page.setIndex(HEALTH)
@@ -442,7 +441,7 @@ def test_the_status_strip_texts_are_read_by_assistive_technology_without_being_t
 ) -> None:
     window = quick_window
     _show(window, qapp)
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     overview = window.quick_bridge.model["overview"]
     shown = {
         "statusMessage": lambda: window.status_message.text,
@@ -540,7 +539,7 @@ def test_names_are_short_labels_and_none_starts_with_a_colon(icon_window, qapp) 
 def test_the_eq_graph_is_named_described_and_follows_the_selected_band(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, EQUALIZER)
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     with _AccessibleScene() as scene:
         interface = _iface(graph)
         assert scene.name(graph) == "Equalizer graph"
@@ -567,7 +566,7 @@ def test_the_eq_graph_says_the_input_analyser_shows_only_while_it_does(quick_win
 
     window = quick_window
     _show(window, qapp, EQUALIZER)
-    graph = _graph_item(window.centralWidget().rootObject())
+    graph = _graph_item(window.rootObject())
     model = window.eq_presentation.graph_model
     with _AccessibleScene() as scene:
         assert ANALYSER_DESCRIPTION not in scene.description(graph)
@@ -587,11 +586,10 @@ def test_the_eq_graph_says_the_input_analyser_shows_only_while_it_does(quick_win
 def _tab_cycle(window, qapp, page: int = OVERVIEW, width: int = 1400) -> list:
     """The items real Tab presses focus in turn, until the cycle comes round again."""
     _show(window, qapp, page, width)
-    view = window.centralWidget()
     stops = []
     for _ in range(400):
-        QTest.keyClick(view, Qt.Key.Key_Tab)
-        item = view.quickWindow().activeFocusItem()
+        QTest.keyClick(window,Qt.Key.Key_Tab)
+        item = window.activeFocusItem()
         if item in stops:
             assert item is stops[0], "Tab fell into a loop that skips the start of the page"
             return stops
@@ -671,7 +669,7 @@ def test_tab_visits_the_page_in_reading_order(either_window, qapp, width) -> Non
     assert positions == sorted(positions), dict(zip(landmarks, positions))
     # Each stage's own switch comes before its controls. Tab starts again from the top.
     _inspect(either_window, qapp, "gate")
-    either_window.centralWidget().rootObject().forceActiveFocus()
+    either_window.rootObject().forceActiveFocus()
     names = _page_names(either_window, qapp, OVERVIEW, width, FRAME_LANDMARKS)
     assert names.index("Enable noise gate") < names.index("Gate manual threshold")
     assert names.index("Gate manual threshold") < names.index("Show Noise gate advanced")
@@ -801,7 +799,7 @@ def test_a_signal_chain_row_opens_its_page_or_its_stage_inspector(quick_window, 
     QTest.qWait(50)
     rows = {row["name"]: row for row in window.quick_bridge.model["sidebar"]["chain"]}
     inspector = window.quick_bridge.model["inspector"]
-    shown = window.centralWidget().rootObject().findChild(QObject, "inspector")
+    shown = window.rootObject().findChild(QObject, "inspector")
 
     def open_row(name: str) -> None:
         with _AccessibleScene():
@@ -849,10 +847,9 @@ def test_a_held_key_activates_a_button_once(quick_window, qapp) -> None:
     toggle = _with_proxy(window, "Toggle", band)
     _focus(window, toggle, qapp)
     start = window.eq_state.get_band(0).enabled
-    view = window.centralWidget()
     for repeat in (False, True, True, True):
         QCoreApplication.sendEvent(
-            view,
+            window,
             QKeyEvent(
                 QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier,
                 "\r", repeat, 1,
@@ -948,7 +945,7 @@ def test_a_value_box_steps_with_up_and_down(quick_window, qapp) -> None:
 def graph(quick_window, qapp):
     window = quick_window
     _show(window, qapp, EQUALIZER)
-    item = _graph_item(window.centralWidget().rootObject())
+    item = _graph_item(window.rootObject())
     window.eq_presentation.graph_model.select_band(4)
     _focus(window, item, qapp)
     return window, window.eq_state
@@ -1017,8 +1014,8 @@ def test_graph_keys_leave_other_bands_alone_and_pass_unrelated_keys_on(graph, qa
     assert [state.get_band(i) for i in range(10) if i != 4] == others
     # Tab is not the graph's: it moves on.
     _press(window, Qt.Key.Key_Tab, qapp)
-    assert window.centralWidget().quickWindow().activeFocusItem() is not _graph_item(
-        window.centralWidget().rootObject()
+    assert window.activeFocusItem() is not _graph_item(
+        window.rootObject()
     )
 
 
@@ -1054,15 +1051,14 @@ def test_the_focused_control_always_shows_where_focus_is(either_window, qapp, pa
     _show(window, qapp, page)
     if page == OVERVIEW:
         _inspect(window, qapp, "gate")
-    view = window.centralWidget()
     stops = _tab_cycle(window, qapp, page)
     # Walk the cycle again, judging each stop while it holds focus.
     unmarked = []
     seen = set()
     for _ in stops:
-        QTest.keyClick(view, Qt.Key.Key_Tab)
+        QTest.keyClick(window,Qt.Key.Key_Tab)
         qapp.processEvents()
-        item = view.quickWindow().activeFocusItem()
+        item = window.activeFocusItem()
         seen.add(_kind(item))
         if not _shows_focus(window, item):
             unmarked.append(f"{_kind(item)} {item.objectName()!r}")
@@ -1109,7 +1105,7 @@ def _scrolling_page(item):
 def test_a_health_row_is_one_tab_stop_that_reads_whole_and_shows_its_help_on_focus(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, HEALTH)
-    tip = window.centralWidget().rootObject().findChild(QObject, "tooltip")
+    tip = window.rootObject().findChild(QObject, "tooltip")
     rows = [row for row in _of_kind(window, "HealthRow") if row.isVisible()]
     assert len(rows) >= 6
     stops = _tab_cycle(window, qapp, HEALTH)
@@ -1132,7 +1128,7 @@ def test_a_health_row_is_one_tab_stop_that_reads_whole_and_shows_its_help_on_foc
 def test_a_caption_with_help_is_a_tab_stop_that_shows_it_on_focus(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, HEALTH)
-    tip = window.centralWidget().rootObject().findChild(QObject, "tooltip")
+    tip = window.rootObject().findChild(QObject, "tooltip")
     # The label of a settings row is no stop: its control shows the same help.
     labels = [c for c in _of_kind(window, "Caption") if c.property("tip") and c.isVisible()]
     assert labels == [] or all(c.property("focusable") is False for c in labels)
@@ -1256,7 +1252,7 @@ def test_no_text_in_the_scene_is_a_literal_pixel_size_or_smaller_than_twelve() -
 def test_text_sizes_follow_the_app_font_and_none_is_below_twelve(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp)
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     sizes = [root.property(name) for name in ("fsCaption", "fsBody", "fsLead", "fsHeading", "fsTitle")]
     assert sizes == sorted(sizes) and sizes[0] >= 12
     assert sizes[1] == round(13 * qapp.font().pointSizeF() / 9)
@@ -1392,7 +1388,7 @@ def test_the_navigation_is_a_named_group_and_the_meters_have_roles(quick_window,
 def test_a_help_tip_opened_by_the_keyboard_goes_when_focus_moves_on(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, EQUALIZER)
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     tip = root.findChild(QObject, "tooltip")
     help_text = window.quick_bridge.model["eq"]["help"]
     button = _with_proxy(window, "Btn", window.quick_bridge.model["eq"]["menu"])
@@ -1435,7 +1431,7 @@ def test_the_ribbon_takes_each_reading_and_slides_only_with_full_motion(request,
     window = request.getfixturevalue(f"{motion}_motion_window")
     _show(window, qapp)
     bridge = window.quick_bridge
-    ribbon = window.centralWidget().rootObject().findChild(QObject, "levelRibbon")
+    ribbon = window.rootObject().findChild(QObject, "levelRibbon")
     strip = ribbon.parentItem()
     # Readings come by hand here; the sampler would clear them, as no meter is measuring.
     bridge._trace_timer.stop()
@@ -1444,7 +1440,7 @@ def test_the_ribbon_takes_each_reading_and_slides_only_with_full_motion(request,
     QTest.qWait(25)
     assert len(ribbon.property("points")) == 5
     # Reduced motion shows the new reading at once; full motion slides it in over one reading.
-    scroll = window.centralWidget().rootObject().findChild(QObject, "ribbonScroll")
+    scroll = window.rootObject().findChild(QObject, "ribbonScroll")
     interval = bridge.model["levelIntervalMs"]
     assert scroll.property("duration") == (0 if motion == "reduced" else interval)
     if motion == "reduced":
@@ -1456,7 +1452,7 @@ def test_the_ribbon_slides_only_while_the_overview_shows(full_motion_window, qap
     _show(window, qapp, HEALTH)
     bridge = window.quick_bridge
     bridge._trace_timer.stop()
-    scroll = window.centralWidget().rootObject().findChild(QObject, "ribbonScroll")
+    scroll = window.rootObject().findChild(QObject, "ribbonScroll")
     # A slide started while the page showed may still be waiting for a frame; only new ones count.
     scroll.setProperty("running", False)
     bridge._levels.extend([[-20.0, -24.0]] * 3)
@@ -1503,7 +1499,7 @@ def test_the_gain_fader_keeps_room_beside_the_band_fields(quick_window, qapp, wi
 
 def _eq_item(window, name: str):
     return next(
-        item for item in _items(window.centralWidget().rootObject()) if item.objectName() == name
+        item for item in _items(window.rootObject()) if item.objectName() == name
     )
 
 
@@ -1512,7 +1508,7 @@ def test_the_legend_names_each_line_style_in_words(quick_window, qapp) -> None:
     _show(window, qapp, EQUALIZER)
     QTest.qWait(50)
     entries = [
-        item for item in _items(window.centralWidget().rootObject()) if item.objectName() == "legendEntry"
+        item for item in _items(window.rootObject()) if item.objectName() == "legendEntry"
     ]
     styles = {entry.property("lineStyle"): entry.property("text") for entry in entries}
     assert set(styles) == {"solid", "dashed", "dotted", "dot"}
@@ -1681,7 +1677,7 @@ def test_the_legend_lists_only_what_the_view_draws(quick_window, qapp, key) -> N
     _click(window, _eq_item(window, "eqShow_" + key), qapp)
     QTest.qWait(50)
     entries = sorted(
-        (item for item in _items(window.centralWidget().rootObject())
+        (item for item in _items(window.rootObject())
          if item.objectName() == "legendEntry" and item.isVisible()),
         key=_scene_x,
     )
@@ -1701,7 +1697,7 @@ def test_the_legend_names_the_input_analyser_first_while_the_stream_runs(quick_w
     def legend() -> list:
         QTest.qWait(50)
         return sorted(
-            (item for item in _items(window.centralWidget().rootObject())
+            (item for item in _items(window.rootObject())
              if item.objectName() == "legendEntry" and item.isVisible()),
             key=_scene_x,
         )
@@ -1810,7 +1806,7 @@ KEYS = {str(param.id): param.values[0] for param in ACTIVATION_KEYS}
 
 def _click(window, item, qapp) -> None:
     centre = item.mapToScene(item.boundingRect().center()).toPoint()
-    QTest.mouseClick(window.centralWidget(), Qt.MouseButton.LeftButton, pos=centre)
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=centre)
     qapp.processEvents()
 
 
@@ -1887,7 +1883,7 @@ def test_the_health_chip_follows_the_page_when_toggled_by_assistive_technology(
 ) -> None:
     window = quick_window
     _show(window, qapp)
-    chip = window.centralWidget().rootObject().findChild(QObject, "healthToggle")
+    chip = window.rootObject().findChild(QObject, "healthToggle")
     with _AccessibleScene():
         _perform(chip, "pressAction")
         qapp.processEvents()
@@ -2009,7 +2005,7 @@ def test_help_is_in_the_accessible_description_not_only_in_the_hover_tip(quick_w
 def test_keyboard_focus_shows_the_help_of_a_control_and_escape_closes_it(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp)
-    tip = window.centralWidget().rootObject().findChild(QObject, "tooltip")
+    tip = window.rootObject().findChild(QObject, "tooltip")
     mode = window.quick_bridge.model["top"]["mode"]
     picker = _with_proxy(window, "Picker", mode)
     _focus(window, picker, qapp)
@@ -2055,7 +2051,7 @@ def test_control_edges_and_tracks_draw_from_the_control_edge_token(quick_window,
 def test_the_stage_inspectors_are_opened_and_stacked_in_signal_order(quick_window, qapp, width) -> None:
     window = quick_window
     _show(window, qapp, width=width)
-    root = window.centralWidget().rootObject()
+    root = window.rootObject()
     stack = root.findChild(QObject, "inspectorStack")
     inspector = window.quick_bridge.model["inspector"]
     chain = [row for row in window.quick_bridge.model["sidebar"]["chain"] if row["card"]]
@@ -2063,7 +2059,6 @@ def test_the_stage_inspectors_are_opened_and_stacked_in_signal_order(quick_windo
     assert [panel.property("card")["key"] for panel in panels] == [row["key"] for row in chain] == [
         "cleanup", "gate", "suppression", "deesser", "compressor", "limiter",
     ]
-    view = window.centralWidget()
     with _AccessibleScene() as scene:
         for row in chain:
             _activate(window, _named(window, row["name"], *PLAIN_BUTTONS), Qt.Key.Key_Return, qapp)
@@ -2071,7 +2066,7 @@ def test_the_stage_inspectors_are_opened_and_stacked_in_signal_order(quick_windo
             assert inspector.stageKey == row["key"]
             assert [panel.isVisible() for panel in panels] == [p is panels[chain.index(row)] for p in panels]
             # The stage's own switch comes first; Input cleanup has none, so its close button does.
-            focused = view.quickWindow().activeFocusItem()
+            focused = window.activeFocusItem()
             expected = f"Enable {row['name'].lower()}" if row["toggle"] else f"Close {row['name']}"
             assert scene.name(focused) == expected
             assert QRectF(0, 0, width, 900).contains(
@@ -2080,7 +2075,7 @@ def test_the_stage_inspectors_are_opened_and_stacked_in_signal_order(quick_windo
 
 
 def _focused(window):
-    return window.centralWidget().quickWindow().activeFocusItem()
+    return window.activeFocusItem()
 
 
 @pytest.mark.parametrize("how", ["mouse", "space", "return"])
@@ -2098,7 +2093,7 @@ def test_a_stage_row_opens_its_inspector_and_escape_gives_focus_back(quick_windo
         QTest.qWait(400)
         assert (inspector.shown, inspector.stageKey) == (True, "compressor")
         assert _iface(row).state().selected
-        panel = window.centralWidget().rootObject().findChild(QObject, "inspector")
+        panel = window.rootObject().findChild(QObject, "inspector")
         assert scene.name(panel) == "Compressor inspector" and _iface(panel).role() == Role.Grouping
         # Focus goes to the stage's switch, wearing its ring only when the keyboard put it there.
         switch = _with_proxy(window, "Toggle", compressor["toggle"])
@@ -2194,7 +2189,7 @@ def test_focus_leaves_the_inspector_however_it_closes(quick_window, qapp, how) -
     window = quick_window
     _show(window, qapp)
     inspector = window.quick_bridge.model["inspector"]
-    panel = window.centralWidget().rootObject().findChild(QObject, "inspector")
+    panel = window.rootObject().findChild(QObject, "inspector")
     with _AccessibleScene():
         row = _named(window, "Compressor", *PLAIN_BUTTONS)
         overview = _named(window, "Overview", *PLAIN_BUTTONS)
@@ -2258,7 +2253,7 @@ def test_every_control_in_a_stage_inspector_is_reached_and_named(quick_window, q
 
 def _slide(window, qapp, act, limit_ms: int) -> tuple[int, list[tuple[int, float]]]:
     """How long the inspector takes to slide after ``act``, and its progress along the way."""
-    panel = window.centralWidget().rootObject().findChild(QObject, "inspector")
+    panel = window.rootObject().findChild(QObject, "inspector")
     start = panel.property("progress")
     timer = QElapsedTimer()
     timer.start()
@@ -2291,7 +2286,7 @@ def test_the_inspector_slides_on_the_panel_tokens(full_motion_window, qapp) -> N
 def test_under_reduced_motion_the_inspector_fades_without_sliding(reduced_motion_window, qapp) -> None:
     window = reduced_motion_window
     _show(window, qapp)
-    panel = window.centralWidget().rootObject().findChild(QObject, "inspector")
+    panel = window.rootObject().findChild(QObject, "inspector")
     window.quick_bridge.model["inspector"].show("gate")
     QTest.qWait(30)
     assert panel.property("progress") == 1
@@ -2379,7 +2374,6 @@ def test_dragging_a_fader_commits_each_move_once(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, EQUALIZER)
     QTest.qWait(50)  # the newly shown page lays out on the next frame
-    view = window.centralWidget()
     gain = window.quick_bridge.model["eq"]["bands"][0]["gain"]
     fader = _with_proxy(window, "Fader", gain)
     set_value, commits = gain.setValue, []
@@ -2389,11 +2383,11 @@ def test_dragging_a_fader_commits_each_move_once(quick_window, qapp) -> None:
         fader.mapToScene(QPointF(fader.width() * share, fader.height() / 2)).toPoint()
         for share in (0.6, 0.7, 0.8)
     ]
-    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=middle)
+    QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=middle)
     for point in stops:
-        QTest.mouseMove(view, point)
+        QTest.mouseMove(window, point)
         qapp.processEvents()
-    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=stops[-1])
+    QTest.mouseRelease(window,Qt.MouseButton.LeftButton, pos=stops[-1])
     # One commit per move, one for the press and one the slider sends on release; a second path
     # would double each move.
     assert len(stops) <= len(commits) <= len(stops) + 2 and commits == sorted(commits), commits

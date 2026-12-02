@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QComboBox, QWidget
+from PySide6.QtQuick import QQuickWindow
+from PySide6.QtWidgets import QComboBox
 
 from mic_eq.config_parts import app_config, presets
 from mic_eq.ui import main_window
@@ -144,9 +145,9 @@ def test_png_writer_failure_is_not_silent(monkeypatch, qapp, tmp_path: Path) -> 
         "tools.capture_repository_screenshots.QImageWriter",
         FailingWriter,
     )
-    widget = QWidget()
-    widget.resize(100, 100)
+    window = QQuickWindow()
+    window.resize(100, 100)
     with pytest.raises(RuntimeError, match="synthetic failure"):
-        _write_optimized_png(widget, tmp_path / "bad.png")
-    widget.deleteLater()
+        _write_optimized_png(window, tmp_path / "bad.png")
+    window.deleteLater()
     qapp.processEvents()

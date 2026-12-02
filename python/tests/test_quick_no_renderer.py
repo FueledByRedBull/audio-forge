@@ -172,7 +172,7 @@ def test_the_bootstrap_hands_the_window_the_instance_guard(qapp, monkeypatch) ->
     from unittest.mock import Mock
 
     from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QMainWindow
+    from PySide6.QtGui import QWindow
 
     from mic_eq.ui import app_bootstrap
 
@@ -181,9 +181,9 @@ def test_the_bootstrap_hands_the_window_the_instance_guard(qapp, monkeypatch) ->
         set_activation_callback=Mock(), set_command_callback=Mock(), last_error=None,
     )
     factory = Mock(return_value=instance, ACQUIRED="acquired")
-    windows: list[QMainWindow] = []
+    windows: list[QWindow] = []
 
-    class Window(QMainWindow):
+    class Window(QWindow):
         def _toggle_mute_from_hotkey(self) -> None:
             pass
 
@@ -192,7 +192,7 @@ def test_the_bootstrap_hands_the_window_the_instance_guard(qapp, monkeypatch) ->
             QTimer.singleShot(0, lambda: qapp.exit(0))
 
     monkeypatch.setattr(app_bootstrap, "SingleInstanceCoordinator", factory)
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: qapp)
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: qapp)
     for name in ("configure_app_logging", "configure_windows_app_id", "configure_deepfilter_env",
                  "configure_vad_env", "apply_windows_window_icon", "apply_windows_taskbar_properties"):
         monkeypatch.setattr(app_bootstrap, name, lambda *_: None)

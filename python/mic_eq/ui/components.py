@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QFont, QFontDatabase
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
 
 ICON_FONT_FAMILIES = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
 
@@ -48,5 +47,5 @@ def plain_label(text: str) -> str:
 def session_is_ending() -> bool:
     """Whether Windows is signing out or shutting down, which the main window says on the app."""
 
-    app = QApplication.instance()
+    app = QGuiApplication.instance()
     return app is not None and app.property("audioforge_session_ending") is True

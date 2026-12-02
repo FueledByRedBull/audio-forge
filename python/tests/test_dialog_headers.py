@@ -33,7 +33,7 @@ TITLES = {
 def _headers(dialog: Any) -> list[Any]:
     return [
         item
-        for item in scene_items(dialog.quick_view.rootObject())
+        for item in scene_items(dialog.rootObject())
         if item.metaObject().className().startswith("DialogHeader")
     ]
 
@@ -107,7 +107,7 @@ def test_test_my_sound_keeps_its_own_title_in_the_header(qapp, monkeypatch) -> N
         dialog.show()
         qapp.processEvents()
         (header,) = _headers(dialog)
-        assert header.property("title") == dialog.windowTitle() == "Test my sound"
+        assert header.property("title") == dialog.title() == "Test my sound"
     finally:
         dialog.hide()
         dialog.deleteLater()

@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QObject, Property, QPoint, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QCursor
-from PySide6.QtWidgets import QMenu, QWidget
+from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QKeySequence, QWindow
 
+from .action_menu import ActionMenu
 from .announcements import announce
 from .components import plain_label
 
@@ -57,7 +57,7 @@ class TextState(QObject):
             self.changed.emit()
         if self._alert and self._shown and self._text and (self._shown, self._text) != before:
             window = self.parent()
-            announce(window if isinstance(window, QWidget) else None, f"{self._name}: {self._text}")
+            announce(window if isinstance(window, QWindow) else None, f"{self._name}: {self._text}")
 
 
 class StatusState(TextState):
@@ -73,7 +73,7 @@ class StatusState(TextState):
         self._expiry.stop()
         # A status line changes without focus, so assistive technology is told about it.
         window = self.parent()
-        if message != self._text and isinstance(window, QWidget):
+        if message != self._text and isinstance(window, QWindow):
             announce(window, message)
         self.update(text=message)
         if timeout > 0:
@@ -171,14 +171,15 @@ class ChoiceState(QObject):
 
 
 class ActionControl(QObject):
-    """Expose Qt's shared command primitive to Quick, including anchored menus."""
+    """Expose Qt's shared command primitive to Quick: a button, a switch, a shortcut, or the
+    entry that opens a menu (which the scene opens under its button)."""
 
     changed = Signal()
 
     def __init__(self, action: QAction, parent: QObject, *, name: str = "", text: str | None = None,
-                 menu: QMenu | None = None, value: Callable[[], str] | None = None, locked_tip: str = ""):
+                 menu: ActionMenu | None = None, value: Callable[[], str] | None = None, locked_tip: str = ""):
         super().__init__(parent)
-        self.action, self._name, self.menu, self._locked_tip = action, name, menu, locked_tip
+        self.action, self._name, self._menu, self._locked_tip = action, name, menu, locked_tip
         self._text, self._value = text, value
         action.changed.connect(self.changed)
 
@@ -198,21 +199,18 @@ class ActionControl(QObject):
     enabled = Property(bool, lambda self: self.action.isEnabled(), notify=changed)
     shown = Property(bool, lambda self: self.action.isVisible(), notify=changed)
     checked = Property(bool, lambda self: self.action.isChecked(), notify=changed)
+    menu = Property(QObject, lambda self: self._menu, constant=True)
+    # The key that runs it from anywhere in its window, as Qt writes it; empty without one.
+    shortcut = Property(
+        str, lambda self: self.action.shortcut().toString(QKeySequence.SequenceFormat.PortableText), notify=changed,
+    )
+    autoRepeat = Property(bool, lambda self: self.action.autoRepeat(), notify=changed)
 
     @Slot()
     def click(self) -> None:
-        self._activate(QCursor.pos())
-
-    @Slot(float, float)
-    def clickAt(self, x: float, y: float) -> None:
-        self._activate(QPoint(round(x), round(y)))
-
-    def _activate(self, position: QPoint) -> None:
-        if self.action.isEnabled():
-            if self.menu is not None:
-                self.menu.popup(position)
-            else:
-                self.action.trigger()
+        """Run the command; an entry that opens a menu has none, the scene opens the menu."""
+        if self.action.isEnabled() and self._menu is None:
+            self.action.trigger()
         self.changed.emit()
 
 

@@ -18,6 +18,7 @@ from mic_eq.config import (
 )
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.latency_calibration_dialog import LatencyCalibrationLoadError
+from mic_eq.ui.quick_scene import DialogCode
 from engine_fakes import fake_session
 from capture_helpers import wired_latency_dialog
 
@@ -135,13 +136,13 @@ def test_latency_dialog_waits_for_successful_save_before_accepting(qapp):
     dialog = wired_latency_dialog(owner, existing_profile=profile)
     try:
         dialog._on_accept_clicked()
-        assert dialog.result() == dialog.DialogCode.Rejected
+        assert dialog.result() == DialogCode.Rejected
         assert dialog._latest_profile == profile
         assert "could not be saved" in dialog.view_model.status_text
 
         owner._on_latency_calibration_saved.return_value = True
         dialog._on_accept_clicked()
-        assert dialog.result() == dialog.DialogCode.Accepted
+        assert dialog.result() == DialogCode.Accepted
         owner._on_latency_calibration_saved.assert_called_with(profile)
     finally:
         dialog.close()

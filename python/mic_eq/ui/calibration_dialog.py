@@ -11,9 +11,7 @@ from copy import deepcopy
 from functools import partial
 from typing import Any
 
-from PySide6.QtCore import QTimer, Signal
-from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout
+from PySide6.QtCore import QCoreApplication, QTimer, Signal
 import numpy as np
 
 from ..config import (
@@ -39,7 +37,6 @@ from .auto_eq_explanation import (
 from . import dialogs
 from .calibration_view import CalibrationView
 from .components import session_is_ending
-from .layout_constants import configure_resizable_dialog
 from .level_check import (
     LEVEL_CHECK_SECONDS,
     LEVEL_HOLD_UPDATES,
@@ -75,7 +72,7 @@ from .calibration_support import (
     format_db as _format_db,
     format_percent as _format_percent,
 )
-from .quick_scene import QML_DIR, load_scene, quick_theme
+from .quick_scene import QML_DIR, DialogCode, SceneDialog, load_scene, quick_theme
 from .quick_shell import register_qml_types
 
 # Enable debug logging (set to False for production)
@@ -123,7 +120,7 @@ def _analyze_capture(raw_audio: np.ndarray, sample_rate: int) -> CaptureAnalysis
     return CaptureAnalysis(audio, capture_is_silent(audio))
 
 
-class CalibrationDialog(QDialog):
+class CalibrationDialog(SceneDialog):
     """Auto-EQ calibration dialog with target curve selection."""
 
     # Signal emitted when auto-EQ is applied (emits target curve name)
@@ -168,9 +165,7 @@ class CalibrationDialog(QDialog):
         )
 
     def __init__(self, parent=None, *, configuration: ProcessingConfiguration | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Auto-EQ Voice Tone")
-        self.setModal(True)  # Modal dialog - blocks main window
+        super().__init__(parent, "Auto-EQ Voice Tone")
         # Without one, Auto-EQ can measure and recommend but not apply.
         self._configuration = configuration
 
@@ -217,20 +212,19 @@ class CalibrationDialog(QDialog):
             # Nothing is recorded; exec() says why and closes.
             logger.error("Auto-EQ calibration did not open: %s", self._load_error)
             return
-        app = QApplication.instance()
+        app = QCoreApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._wait_for_analysis_workers)
         # The scene's own minimum grows with the text size; the dialog opens at least that wide.
-        minimum_width = max(480, int(self.quick_view.rootObject().property("minimumWidth")))
-        configure_resizable_dialog(
-            self,
+        minimum_width = max(480, int(self.rootObject().property("minimumWidth")))
+        self.fit_to_screen(
             preferred_width=max(720, minimum_width),
             preferred_height=800,
             minimum_width=minimum_width,
             minimum_height=360,
         )
         # Only what changes from here on is announced; the first page is read as the window opens.
-        self.view_model.announcer.attach(self.quick_view)
+        self.view_model.announcer.attach(self)
 
     @property
     def load_error(self) -> str | None:
@@ -240,11 +234,11 @@ class CalibrationDialog(QDialog):
     def exec(self) -> int:
         if self._load_error is not None:
             dialogs.critical(
-                self.parentWidget(),
-                self.windowTitle(),
+                self.owner,
+                self.title(),
                 f"This window could not open.\n\n{self._load_error}",
             )
-            return int(QDialog.DialogCode.Rejected)
+            return int(DialogCode.Rejected)
         return super().exec()
 
     def _setup_ui(self) -> str | None:
@@ -275,18 +269,13 @@ class CalibrationDialog(QDialog):
         self._on_curve_changed(0)
 
         register_qml_types()
-        self.quick_view = QQuickWidget(self)
-        reason = load_scene(
-            self.quick_view,
+        return load_scene(
+            self,
             QML_DIR / "AutoEqCalibration.qml",
             quick_theme(),
             {"vm": self.view_model},
+            name="Auto-EQ content",
         )
-        self.quick_view.setAccessibleName("Auto-EQ content")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.quick_view)
-        return reason
 
     def _on_curve_changed(self, index: int):
         """Update description when curve selection changes."""
@@ -342,7 +331,7 @@ class CalibrationDialog(QDialog):
             logger.debug("Applying EQ settings")
 
         configuration = self._configuration
-        parent = _find_processor_owner(self.parent())
+        parent = _find_processor_owner(self.owner)
 
         if configuration is None or not parent:
             dialogs.critical(
@@ -446,7 +435,7 @@ class CalibrationDialog(QDialog):
             or self.eq_settings is None
         ):
             return
-        owner = _find_processor_owner(self.parent())
+        owner = _find_processor_owner(self.owner)
         if owner is None:
             return
         error = self._candidate_identity_error(self.eq_settings, owner)
@@ -478,7 +467,7 @@ class CalibrationDialog(QDialog):
         )
         owner.engine_session.hold_mute("listening_comparison", True)
         try:
-            keep = dialog.exec() == int(QDialog.DialogCode.Accepted)
+            keep = dialog.exec() == int(DialogCode.Accepted)
         finally:
             owner.engine_session.hold_mute("listening_comparison", False)
             dialog.deleteLater()
@@ -564,7 +553,7 @@ class CalibrationDialog(QDialog):
         self._workers.cancel()
 
         # Get parent's processor (MainWindow has it)
-        parent = _find_processor_owner(self.parent())
+        parent = _find_processor_owner(self.owner)
 
         if not parent:
             dialogs.critical(
@@ -631,7 +620,7 @@ class CalibrationDialog(QDialog):
         if self.recording_state not in ("recording", "level_check"):
             return
 
-        parent = _find_processor_owner(self.parent())
+        parent = _find_processor_owner(self.owner)
 
         if not parent:
             self._on_recording_failed(plain_error("Could not find audio processor"))
@@ -659,7 +648,7 @@ class CalibrationDialog(QDialog):
             self.recording_timer.stop()
             return
 
-        parent = _find_processor_owner(self.parent())
+        parent = _find_processor_owner(self.owner)
 
         if not parent:
             self._on_recording_failed(plain_error("Could not find audio processor"))
@@ -733,7 +722,7 @@ class CalibrationDialog(QDialog):
     def _sample_rate_or_default(self) -> int:
         """The processor's rate; 48 kHz, the rate Voice Setup and Auto-EQ require, when it cannot be read."""
         try:
-            return _processor_sample_rate(_find_processor_owner(self.parent()))
+            return _processor_sample_rate(_find_processor_owner(self.owner))
         except Exception as error:
             logger.warning("Processor sample rate unreadable (%s); assuming 48000 Hz", error)
             return 48_000
@@ -861,7 +850,7 @@ class CalibrationDialog(QDialog):
         self._workers.cancel()
 
         # Get parent's processor for sample rate
-        parent = _find_processor_owner(self.parent())
+        parent = _find_processor_owner(self.owner)
 
         if not parent:
             self._on_analysis_failed(plain_error("Could not find audio processor"))
@@ -1380,7 +1369,7 @@ class CalibrationDialog(QDialog):
             measured["level_override"] = self._level_override
         self._reported = True
         report_setup_result(
-            _find_processor_owner(self.parent()),
+            _find_processor_owner(self.owner),
             "auto_eq",
             outcome,
             reason_codes=reason_codes,
@@ -1413,7 +1402,7 @@ class CalibrationDialog(QDialog):
         self._close_requested = False
         self.audio_data = None
         self.preview_audio_data = None
-        QDialog.done(self, int(QDialog.DialogCode.Accepted if self._close_result else QDialog.DialogCode.Rejected))
+        SceneDialog.done(self, int(DialogCode.Accepted if self._close_result else DialogCode.Rejected))
 
     # A real method, so Qt drops the aboutToQuit connection when the dialog is destroyed.
     def _wait_for_analysis_workers(self) -> None:

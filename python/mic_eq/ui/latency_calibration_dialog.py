@@ -11,13 +11,7 @@ from math import gcd
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import (
-    QApplication,
-    QDialog,
-    QVBoxLayout,
-)
+from PySide6.QtCore import QCoreApplication, QThread, QTimer, Signal
 from ..analysis.latency_calibration import (
     analyze_latency,
     generate_probe_signal,
@@ -37,8 +31,7 @@ from .capture_session import (
     processor_sample_rate as _capture_sample_rate,
 )
 from .engine_session import AudioLease, AudioUnavailable, EngineBusy, RouteMismatch
-from .layout_constants import configure_resizable_dialog
-from .quick_scene import QML_DIR, load_scene, quick_theme
+from .quick_scene import QML_DIR, DialogCode, SceneDialog, load_scene, quick_theme
 from .quick_shell import register_qml_types
 
 
@@ -147,7 +140,7 @@ class LatencyCalibrationLoadError(RuntimeError):
     """The dialog's Qt Quick scene did not load, so there is nothing to show."""
 
 
-class LatencyCalibrationDialog(QDialog):
+class LatencyCalibrationDialog(SceneDialog):
     """Dialog that runs and applies latency calibration."""
 
     def __init__(
@@ -159,9 +152,7 @@ class LatencyCalibrationDialog(QDialog):
         reset_profile: Callable[[], bool],
     ):
         """``save_profile`` stores a measured profile, ``reset_profile`` drops it; both say if that was saved."""
-        super().__init__(parent)
-        self.setWindowTitle("Latency Calibration")
-        self.setModal(True)
+        super().__init__(parent, "Latency Calibration")
         self._save_profile = save_profile
         self._reset_profile = reset_profile
 
@@ -188,7 +179,7 @@ class LatencyCalibrationDialog(QDialog):
         self._measurement_route_key: str | None = None
         self._measurement_format_context: tuple[int, int, int, int] | None = None
         self._measurement_context_key: str | None = None
-        owner = find_processor_owner(self.parent())
+        owner = find_processor_owner(self.owner)
         if owner is not None:
             context = capture_route_context(owner)
             self._measurement_route_key = context.route_key
@@ -200,9 +191,8 @@ class LatencyCalibrationDialog(QDialog):
 
         self._setup_ui(existing_profile)
         # The scene's own minimum grows with the text size; the dialog opens at least that wide.
-        minimum_width = max(460, int(self.quick_view.rootObject().property("minimumWidth")))
-        configure_resizable_dialog(
-            self,
+        minimum_width = max(460, int(self.rootObject().property("minimumWidth")))
+        self.fit_to_screen(
             preferred_width=max(620, minimum_width),
             preferred_height=620,
             minimum_width=minimum_width,
@@ -210,9 +200,9 @@ class LatencyCalibrationDialog(QDialog):
             minimum_height=380,
         )
         # Only what changes from here on is announced; the first page is read as the window opens.
-        self.view_model.announcer.attach(self.quick_view)
+        self.view_model.announcer.attach(self)
 
-        app = QApplication.instance()
+        app = QCoreApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._wait_for_worker)
 
@@ -229,27 +219,22 @@ class LatencyCalibrationDialog(QDialog):
             self._apply_profile_to_labels(existing_profile)
 
         register_qml_types()
-        self.quick_view = QQuickWidget(self)
         reason = load_scene(
-            self.quick_view,
+            self,
             QML_DIR / "LatencyCalibration.qml",
             quick_theme(),
             {"vm": self.view_model},
+            name="Latency calibration content",
         )
         if reason is not None:
-            # Nothing is connected yet; leave the parent without a half-built child.
-            self.setParent(None)
+            # Nothing is connected yet; the half-built window goes with this exception.
             raise LatencyCalibrationLoadError(f"The latency calibration view did not load: {reason}")
-        self.quick_view.setAccessibleName("Latency calibration content")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.quick_view)
 
     def _on_run_clicked(self):
         if self._close_requested or (self.worker is not None and self.worker.isRunning()):
             self.view_model.set_status("Wait for the previous latency analysis to stop.")
             return
-        owner = find_processor_owner(self.parent())
+        owner = find_processor_owner(self.owner)
         if owner is None:
             dialogs.critical(self, "Error", "Could not find audio processor.")
             return
@@ -330,7 +315,7 @@ class LatencyCalibrationDialog(QDialog):
         self._capture_timer.start()
 
     def _poll_capture(self):
-        owner = find_processor_owner(self.parent())
+        owner = find_processor_owner(self.owner)
         if owner is None:
             self._on_worker_failed("Could not find audio processor.")
             return
@@ -504,7 +489,7 @@ class LatencyCalibrationDialog(QDialog):
             dialogs.information(self, "No result", "Run calibration first.")
             return
 
-        owner = find_processor_owner(self.parent())
+        owner = find_processor_owner(self.owner)
         context = capture_route_context(owner)
         profile_context = _known_capture_format_context(
             self._latest_profile.get("capture_format_context")
@@ -528,7 +513,7 @@ class LatencyCalibrationDialog(QDialog):
         self.accept()
 
     def _on_reset_clicked(self):
-        if find_processor_owner(self.parent()) is None or not self._reset_profile():
+        if find_processor_owner(self.owner) is None or not self._reset_profile():
             self.view_model.set_status("Calibration reset could not be saved. Retry when settings can be saved.")
             return
         self._latest_profile = None
@@ -551,7 +536,7 @@ class LatencyCalibrationDialog(QDialog):
 
     def _teardown_worker(self):
         self._capture_timer.stop()
-        owner = find_processor_owner(self.parent())
+        owner = find_processor_owner(self.owner)
 
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop()
@@ -570,9 +555,9 @@ class LatencyCalibrationDialog(QDialog):
         if not self._close_requested or self.worker is not None:
             return
         self._close_requested = False
-        QDialog.done(
+        SceneDialog.done(
             self,
-            int(QDialog.DialogCode.Accepted if self._close_result else QDialog.DialogCode.Rejected),
+            int(DialogCode.Accepted if self._close_result else DialogCode.Rejected),
         )
 
     # A real method, so Qt drops the aboutToQuit connection when the dialog is destroyed.

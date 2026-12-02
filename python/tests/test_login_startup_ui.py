@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtWidgets import QSystemTrayIcon
 
 from mic_eq import mic_eq_core
 from mic_eq.config import AppConfig, DeviceIdentity, DevicePresetBinding, build_device_route_key
@@ -67,8 +66,9 @@ def startup_window(qapp, monkeypatch):
     monkeypatch.setattr(main_window, "list_output_devices", list_outputs)
     window = MainWindow(login_startup=True)
     window.processor = window.engine_session.processor = _engine()
-    window._tray_icon = QSystemTrayIcon(window)
-    window._tray_icon.show()
+    tray = main_window.TrayIcon(window.icon(), window, [])
+    window._tray_icon = tray
+    tray.show()
     # Tests drive updates directly instead of through the event loop.
     window.meter_timer.stop()
     window.diagnostics_timer.stop()

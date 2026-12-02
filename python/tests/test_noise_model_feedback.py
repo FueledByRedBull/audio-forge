@@ -6,7 +6,7 @@ import re
 
 import pytest
 from PySide6.QtQml import QQmlExpression
-from PySide6.QtQuickWidgets import QQuickWidget
+from PySide6.QtQuick import QQuickView
 
 from mic_eq.ui import main_window as main_window_module
 
@@ -66,10 +66,9 @@ def warnings(monkeypatch) -> list[tuple[str, str]]:
 
 def _pick(window, index: int) -> None:
     # The call the Backend picker makes from the scene.
-    scene = window.centralWidget()
-    assert isinstance(scene, QQuickWidget)
+    assert isinstance(window, QQuickView)
     call = QQmlExpression(
-        scene.rootContext(), scene.rootObject(), f"ui.model.stages[0].rows[0].proxy.setIndex({index})"
+        window.rootContext(), window.rootObject(), f"ui.model.stages[0].rows[0].proxy.setIndex({index})"
     )
     call.evaluate()
     assert not call.hasError()

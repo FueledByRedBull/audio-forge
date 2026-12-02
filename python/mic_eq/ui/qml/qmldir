@@ -1,4 +1,5 @@
 singleton Look 1.0 Look.qml
+ActionMenuPopup 1.0 ActionMenuPopup.qml
 BodyText 1.0 BodyText.qml
 Btn 1.0 Btn.qml
 Caption 1.0 Caption.qml

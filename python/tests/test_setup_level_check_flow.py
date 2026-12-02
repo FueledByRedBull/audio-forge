@@ -290,7 +290,7 @@ def test_auto_eq_nothing_heard_cannot_be_continued_past(auto_eq) -> None:
 
 
 def test_auto_eq_keeps_ownership_of_a_processor_it_started_for_the_check(auto_eq) -> None:
-    owner = auto_eq.parent()
+    owner = auto_eq.owner
     starts: list[bool] = []
     owner.processor.is_running = lambda: bool(starts)  # running once started
     owner.processor.start = lambda *_route, **_endpoints: starts.append(True)
@@ -371,7 +371,7 @@ def test_retake_room_noise_starts_the_room_noise_take_and_keeps_the_level_choice
     assert "A loud sound was picked up" in text
     assert "Record the room noise again" in text and "room is quiet" in text
     assert "play safe" not in text
-    assert voice.parent().last_setup_result["outcome"] == "refused"
+    assert voice.owner.last_setup_result["outcome"] == "refused"
 
     voice.flow.start()
     voice.flow._capture_start_timer.stop()

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from PySide6.QtGui import QWindow
 
 from mic_eq.app_logging import configure_app_logging, get_log_file
 from mic_eq.ui import app_bootstrap
@@ -374,9 +375,7 @@ def test_windows_taskbar_relaunch_command_quotes_executable_path(qapp, monkeypat
     executable = r"C:\Program Files\AudioForge\AudioForge.exe"
     monkeypatch.setattr(app_bootstrap.sys, "executable", executable)
 
-    from PySide6.QtWidgets import QMainWindow
-
-    window = QMainWindow()
+    window = QWindow()
     try:
         app_bootstrap.apply_windows_taskbar_properties(window)
     finally:
@@ -398,8 +397,8 @@ from pathlib import Path
 from typing import Any
 from PySide6.QtCore import QUrl
 from PySide6.QtQml import QQmlComponent, QQmlEngine
+from PySide6.QtGui import QWindow
 from PySide6.QtQuick import QQuickGraphicsConfiguration
-from PySide6.QtWidgets import QMainWindow
 from mic_eq.ui.app_bootstrap import run_smoke_test
 
 previous_cache = os.environ["QML_DISK_CACHE_PATH"]
@@ -420,7 +419,7 @@ class Processor:
     def is_running(self):
         return False
 
-class SmokeWindow(QMainWindow):
+class SmokeWindow(QWindow):
     def __init__(self):
         super().__init__()
         self.processor = Processor()
@@ -543,14 +542,14 @@ def test_packaged_startup_smoke_fails_when_the_eq_solver_module_cannot_load():
 import json
 import logging
 import sys
-from PySide6.QtWidgets import QMainWindow
+from PySide6.QtGui import QWindow
 from mic_eq.ui.app_bootstrap import run_smoke_test
 
 class Processor:
     def is_running(self):
         return False
 
-class SmokeWindow(QMainWindow):
+class SmokeWindow(QWindow):
     def __init__(self):
         super().__init__()
         self.processor = Processor()
@@ -685,7 +684,7 @@ def test_crash_file_cleanup_failure_does_not_change_the_run_result(
     monkeypatch.setattr(Path, "unlink", refuse)
     monkeypatch.setattr(app_bootstrap, "_run_qt_app", lambda *_args, **_kwargs: 0)
 
-    assert app_bootstrap.run_qt_app(app_bootstrap.QMainWindow) == 0
+    assert app_bootstrap.run_qt_app(QWindow) == 0
 
 
 @pytest.fixture
@@ -699,7 +698,7 @@ def startup_fakes(qapp, monkeypatch):
     )
     factory = Mock(return_value=instance, ACQUIRED="acquired", FORWARDED="forwarded")
     monkeypatch.setattr(app_bootstrap, "SingleInstanceCoordinator", factory)
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: qapp)
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: qapp)
     for name in (
         "configure_windows_app_id", "configure_deepfilter_env", "configure_vad_env",
         "_hide_bundle_from_child_processes",
@@ -895,9 +894,9 @@ def test_a_second_launch_never_opens_the_app_log_for_qt_messages(
     coordinator.return_value.acquire.side_effect = (
         lambda *_a, **_k: warn_then(coordinator.ALREADY_RUNNING)
     )
-    monkeypatch.setattr(app_bootstrap, "QApplication", lambda _args: warn_then(qapp))
+    monkeypatch.setattr(app_bootstrap, "create_application", lambda _args: warn_then(qapp))
 
-    assert app_bootstrap.run_qt_app(app_bootstrap.QMainWindow) == 0
+    assert app_bootstrap.run_qt_app(QWindow) == 0
 
     assert not get_log_file().exists()
     assert not [r for r in caplog.records if r.name == "qt"]
@@ -1027,7 +1026,7 @@ def test_a_hangup_ignored_before_start_stays_ignored(qapp):
 
 
 def test_qml_import_paths_taken_from_the_environment_reach_each_scene(qapp, monkeypatch, tmp_path):
-    from PySide6.QtQuickWidgets import QQuickWidget
+    from PySide6.QtQuick import QQuickView
 
     from mic_eq.ui import quick_scene
 
@@ -1042,7 +1041,7 @@ def test_qml_import_paths_taken_from_the_environment_reach_each_scene(qapp, monk
     assert "QML2_IMPORT_PATH" not in os.environ
     scene = tmp_path / "Scene.qml"
     scene.write_text("import QtQuick\nItem {}\n", encoding="utf-8")
-    view = QQuickWidget()
+    view = QQuickView()
     try:
         assert quick_scene.load_scene(view, scene, {}, {}) is None
         assert tmp_path.as_posix() in view.engine().importPathList()  # Qt reports paths with forward slashes

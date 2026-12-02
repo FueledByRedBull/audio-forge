@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 from PySide6.QtCore import QRect, QSize, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
-from PySide6.QtWidgets import QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QWidget
 
 from mic_eq.ui import dialogs
 from mic_eq.ui.desktop_integration import (
@@ -118,14 +118,16 @@ def test_tray_close_keeps_audio_running_until_explicit_quit() -> None:
         _tray_icon=SimpleNamespace(isVisible=lambda: True, hide=Mock(), showMessage=Mock()),
         _close_to_tray_action=SimpleNamespace(isChecked=lambda: True), hide=Mock(),
         status_message=Mock(), _unregister_mute_hotkey=Mock(), config=SimpleNamespace(),
-        normalGeometry=lambda: QRect(0, 0, 1280, 850), isMaximized=lambda: False,
+        _normal_geometry=QRect(0, 0, 1280, 850), windowState=lambda: Qt.WindowState.WindowNoState,
         _save_ui_state=lambda: True, processor=Mock(),
         configuration=SimpleNamespace(confirm_discard=lambda: True), _engine=Mock(),
     )
     owner.engine_session = fake_session(owner.processor)
+    owner.handle_close = lambda event: MainWindow.handle_close(owner, event)
     owner._hide_to_tray = lambda: MainWindow._hide_to_tray(owner)
     owner._shutdown = lambda: MainWindow._shutdown(owner)
     owner._save_on_shutdown = lambda: MainWindow._save_on_shutdown(owner)
+    owner._quit_after_close = Mock()
     event = Mock()
     MainWindow.closeEvent(owner, event)
     owner.hide.assert_called_once()
@@ -296,8 +298,8 @@ def test_the_tray_icon_carries_the_muted_badge_only_while_output_is_muted(
     window: Any = isolated_main_window
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
-    window.setWindowIcon(QIcon(base))
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window.setIcon(QIcon(base))
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
     tray = window._tray_icon
 
@@ -322,10 +324,10 @@ def test_the_tray_icon_carries_the_muted_badge_only_while_output_is_muted(
 def _tray_menu(window: Any, monkeypatch):
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
-    window.setWindowIcon(QIcon(base))
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    window.setIcon(QIcon(base))
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
-    return window._tray_menu
+    return window._tray_icon.menu
 
 
 def test_tray_menu_keeps_its_items_and_mute_check(isolated_main_window, monkeypatch):
@@ -401,7 +403,7 @@ def test_a_panel_that_starts_after_the_app_still_gets_the_tray(
     monkeypatch.setattr(QDBusConnection, "sessionBus", lambda: bus)
     window._tray_host_watcher = None  # the window was built with no bus to watch
     available = False
-    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: available)
+    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: available)
     window._setup_desktop_integration(tray_only=True)
     assert window._tray_icon is None
 

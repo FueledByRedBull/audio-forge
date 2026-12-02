@@ -17,7 +17,8 @@ RowLayout {
         tip: line.p.toolTip
         focusable: false
         visible: text !== "" && line.row.kind !== "toggle"
-        opacity: line.p.enabled ? 1 : 0.45
+        opacity: line.p.enabled || Look.t.highContrast ? 1 : 0.45
+        color: !line.p.enabled && Look.t.highContrast ? Look.t.action_disabled_text : Look.t.text_muted
         Layout.preferredWidth: 108
     }
     Loader {
@@ -31,7 +32,7 @@ RowLayout {
         id: fieldRow
         RowLayout {
             spacing: 12
-            opacity: line.p.enabled ? 1 : 0.45
+            opacity: line.p.enabled || Look.t.highContrast ? 1 : 0.45
             Fader { proxy: line.p; Layout.fillWidth: true }
             ValueBox { m: line.m; proxy: line.p; display: line.row.display }
         }
@@ -39,7 +40,7 @@ RowLayout {
     Component {
         id: numberRow
         RowLayout {
-            opacity: line.p.enabled ? 1 : 0.45
+            opacity: line.p.enabled || Look.t.highContrast ? 1 : 0.45
             Item { Layout.fillWidth: true }
             ValueBox { m: line.m; proxy: line.p }
         }

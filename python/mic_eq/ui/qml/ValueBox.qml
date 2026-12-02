@@ -10,11 +10,12 @@ Rectangle {
     // Shown muted after the value, outside the text that is edited.
     property string unit: ""
     readonly property var source: display ? display : proxy
+    readonly property bool hcDisabled: !(proxy ? proxy.enabled : false) && Look.t.highContrast
     implicitWidth: 92
     implicitHeight: 30
     radius: Look.t.radiusControl
-    color: Look.t.control_surface
-    border.color: Look.t.control_edge
+    color: box.hcDisabled ? Look.t.action_disabled_surface : Look.t.control_surface
+    border.color: box.hcDisabled ? Look.t.action_disabled_border : Look.t.control_edge
     Hint { text: box.proxy ? box.proxy.toolTip : ""; focused: input.activeFocus && !input.readOnly }
     FocusRing { visible: input.activeFocus && !input.readOnly }
     Text {
@@ -25,7 +26,7 @@ Rectangle {
         anchors.verticalCenter: parent.verticalCenter
         text: box.unit
         textFormat: Text.PlainText
-        color: Look.t.text_muted
+        color: box.hcDisabled ? Look.t.action_disabled_text : Look.t.text_muted
         font.pixelSize: Look.fsCaption
         Accessible.ignored: true
     }
@@ -41,7 +42,7 @@ Rectangle {
         // A display is read, not edited: no Tab stop. A click still focuses it, so Ctrl+C copies.
         activeFocusOnTab: !readOnly
         enabled: box.proxy ? box.proxy.enabled : false
-        color: Look.t.text_primary
+        color: box.hcDisabled ? Look.t.action_disabled_text : Look.t.text_primary
         selectionColor: Look.t.accent
         selectedTextColor: Look.t.text_on_accent
         selectByMouse: true

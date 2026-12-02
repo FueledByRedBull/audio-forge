@@ -273,8 +273,7 @@ def test_a_route_bound_preset_missing_for_another_reason_stays_unavailable(
 
 
 def _open_presets_menu(window: Any) -> None:
-    menu = window._refused_presets_action.associatedObjects()[0]
-    menu.aboutToShow.emit()
+    window.presets_menu.aboutToShow.emit()
 
 
 @pytest.fixture

@@ -6,10 +6,11 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QDialog, QWidget
+from PySide6.QtWidgets import QWidget
 
 from mic_eq.ui import dialogs
 from mic_eq.ui.calibration_dialog import CalibrationDialog
+from mic_eq.ui.quick_scene import DialogCode
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.config import EQSettings, Preset
 from mic_eq.ui.calibration_support import AutoEqCandidate
@@ -57,7 +58,7 @@ def test_comparison_uses_one_capture_and_existing_apply_path(qapp, monkeypatch, 
         dialog.flow.setup_state = "completed"
         monkeypatch.setattr(dialog.flow, "apply", apply)
     comparison = Mock()
-    comparison.exec.return_value = int(QDialog.DialogCode.Accepted if keep else QDialog.DialogCode.Rejected)
+    comparison.exec.return_value = int(DialogCode.Accepted if keep else DialogCode.Rejected)
     factory = Mock(return_value=comparison)
     monkeypatch.setattr(listening_comparison_dialog, "ListeningComparisonDialog", factory)
     try:

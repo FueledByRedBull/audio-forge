@@ -347,10 +347,9 @@ def test_apply_uses_captured_target_and_enables_eq_after_bands(qapp, monkeypatch
 def test_typed_tone_candidate_matches_audition_and_applied_configuration(
     qapp, monkeypatch
 ):
-    from PySide6.QtWidgets import QDialog
-
     from mic_eq.analysis import listening_comparison as analysis_comparison
     from mic_eq.ui import listening_comparison_dialog
+    from mic_eq.ui.quick_scene import DialogCode
 
     owner = _Owner()
     owner.preset = Preset(eq=_tone_eq())
@@ -363,7 +362,7 @@ def test_typed_tone_candidate_matches_audition_and_applied_configuration(
             captured_comparison.update(kwargs)
 
         def exec(self):
-            return int(QDialog.DialogCode.Accepted)
+            return int(DialogCode.Accepted)
 
         def deleteLater(self):
             return None
@@ -917,7 +916,7 @@ def test_the_tone_modes_are_named_for_what_they_do_and_keep_their_stored_values(
             stored_by_label[label] = dialog.get_selected_target_mode()
         assert stored_by_label == {"Subtle": "adaptive", "Full strength": "static"}
         view.pickMode(0)
-        picker = dialog.quick_view.rootObject().findChild(QObject, "modePicker")
+        picker = dialog.rootObject().findChild(QObject, "modePicker")
         with _AccessibleScene() as scene:
             tip = scene.description(picker)  # what the Matching picker itself tells the user
         assert re.search(r"Subtle[^.]*never more than 2 dB", tip)  # a ceiling, for this mode
@@ -949,7 +948,7 @@ def test_the_tone_modes_are_named_for_what_they_do_and_keep_their_stored_values(
 
 def _scene_texts(dialog: CalibrationDialog) -> str:
     """Every text the scene holds, shown or not: labels, hints, choices and the help on hover."""
-    root = dialog.quick_view.rootObject()
+    root = dialog.rootObject()
     texts: list[str] = []
     for item in (root, *root.findChildren(QObject), *scene_items(root)):
         for name in ("text", "tip", "caption", "tipMode", "tipSmoothing", "tipCompare"):

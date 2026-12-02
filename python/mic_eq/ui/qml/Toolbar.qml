@@ -285,10 +285,14 @@ Rectangle {
             background: Rectangle {
                 radius: Look.t.radiusToolbarControl
                 scale: transport.pressed ? 0.98 : 1
-                gradient: Gradient {
+                color: transport.hcDisabled ? Look.t.action_disabled_surface : "transparent"
+                border.color: transport.hcDisabled ? Look.t.action_disabled_border : "transparent"
+                Gradient {
+                    id: transportFill
                     GradientStop { position: 0; color: toolbar.running ? Look.t.stop_top : Look.t.start_top }
                     GradientStop { position: 1; color: toolbar.running ? Look.t.stop_bottom : Look.t.start_bottom }
                 }
+                gradient: transport.hcDisabled ? null : transportFill
                 // Hover lifts the face a little, whichever it is.
                 Rectangle {
                     anchors.fill: parent
@@ -305,7 +309,8 @@ Rectangle {
                     id: transportFace
                     anchors.centerIn: parent
                     spacing: 7
-                    readonly property color ink: toolbar.running ? Look.t.text_on_stop : Look.t.text_on_accent
+                    readonly property color ink: transport.hcDisabled ? Look.t.action_disabled_text
+                        : toolbar.running ? Look.t.text_on_stop : Look.t.text_on_accent
                     Item {
                         width: 12
                         height: 12

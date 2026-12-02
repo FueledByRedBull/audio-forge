@@ -214,7 +214,7 @@ def test_only_a_button_or_menu_stop_asks(live):
 def test_ctrl_period_pressed_on_the_shown_window_reaches_the_question(live, qapp):
     window, engine, ask = live
     window.show()
-    window.activateWindow()
+    window.requestActivate()
     assert QTest.qWaitForWindowActive(window)
 
     QTest.keyClick(window, Qt.Key.Key_Period, Qt.KeyboardModifier.ControlModifier)

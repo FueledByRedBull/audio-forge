@@ -14,6 +14,7 @@ from mic_eq.analysis.noise_reference import SILENT_REFERENCE_GUIDANCE
 from mic_eq.ui import calibration_dialog, voice_setup_flow
 from mic_eq.ui.calibration_dialog import CalibrationDialog
 from mic_eq.ui.calibration_support import filtered_capture_for_analysis
+from mic_eq.ui.quick_scene import DialogCode
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from capture_helpers import finish_take, settle
 from test_auto_eq_candidate_lifecycle import _Owner
@@ -197,7 +198,7 @@ def test_closing_voice_setup_while_a_take_is_checked_drops_the_result(voice, mon
     assert voice.flow.setup_state == "idle"
     assert voice.flow.voice_audio is None and voice.flow.preview_voice_audio is None
     assert not voice.flow._close_requested  # the close went through once the worker was done
-    assert voice.result() == voice.DialogCode.Rejected
+    assert voice.result() == DialogCode.Rejected
     assert not voice.flow._workers.workers
 
 
@@ -331,7 +332,7 @@ def test_closing_auto_eq_while_a_take_is_checked_drops_the_result(auto_eq, monke
     assert auto_eq.recording_state == "idle"
     assert auto_eq.audio_data is None and auto_eq.preview_audio_data is None
     assert not auto_eq._close_requested
-    assert auto_eq.result() == auto_eq.DialogCode.Rejected
+    assert auto_eq.result() == DialogCode.Rejected
     assert not auto_eq._workers.workers
 
 

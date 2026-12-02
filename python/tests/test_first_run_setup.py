@@ -182,8 +182,7 @@ def opening_setup_dialogs(qapp):
         made.append(dialog)
         dialog.show()
         qapp.processEvents()
-        dialog.activateWindow()
-        dialog.quick_view.setFocus()
+        dialog.requestActivate()
         qapp.processEvents()
         return dialog
 
@@ -209,7 +208,7 @@ def scene_items(root: Any, *, only_visible: bool = False):
 
 def scene_item(dialog: Any, name: str) -> Any:
     item = next(
-        (i for i in scene_items(dialog.quick_view.rootObject()) if i.objectName() == name), None
+        (i for i in scene_items(dialog.rootObject()) if i.objectName() == name), None
     )
     assert item is not None, name
     return item
@@ -225,7 +224,7 @@ def at_scene_minimum(dialog: Any, qapp: Any) -> None:
     The dialog is never wider than its screen, and a screen without fonts (the offscreen one)
     cannot hold the scene's minimum; the scene is judged at its own minimum all the same.
     """
-    width = max(dialog.minimumWidth(), int(dialog.quick_view.rootObject().property("minimumWidth")))
+    width = max(dialog.minimumWidth(), int(dialog.rootObject().property("minimumWidth")))
     dialog.resize(width, dialog.minimumHeight())
     qapp.processEvents()
     qapp.processEvents()
@@ -235,16 +234,29 @@ def cut_short_texts(dialog: Any) -> list[tuple[str, str]]:
     """The visible texts of the scene that show an ellipsis: (item name, text)."""
     return [
         (item.objectName(), item.property("text"))
-        for item in scene_items(dialog.quick_view.rootObject(), only_visible=True)
+        for item in scene_items(dialog.rootObject(), only_visible=True)
         if item.property("truncated")
     ]
 
 
 def press(dialog: Any, name: str) -> None:
-    """Click the middle of a scene item, as a mouse does."""
+    """Click the middle of a scene item, as a mouse does.
+
+    A window lays its scene out with its next frame, so the item is clicked where it has come
+    to rest, as a person clicks what they see.
+    """
     item = scene_item(dialog, name)
-    centre = item.mapToScene(item.boundingRect().center()).toPoint()
-    QTest.mouseClick(dialog.quick_view, Qt.MouseButton.LeftButton, pos=centre)
+
+    def middle():
+        return item.mapToScene(item.boundingRect().center()).toPoint()
+
+    centre = middle()
+    for _ in range(50):
+        QTest.qWait(20)
+        if middle() == centre:
+            break
+        centre = middle()
+    QTest.mouseClick(dialog, Qt.MouseButton.LeftButton, pos=centre)
 
 
 def choose(dialog: Any, picker: str, index: int) -> None:
@@ -253,7 +265,7 @@ def choose(dialog: Any, picker: str, index: int) -> None:
     item.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     key = Qt.Key.Key_Down if index > item.property("currentIndex") else Qt.Key.Key_Up
     for _ in range(abs(index - item.property("currentIndex"))):
-        QTest.keyClick(dialog.quick_view, key)
+        QTest.keyClick(dialog, key)
     assert item.property("currentIndex") == index
 
 
@@ -773,7 +785,7 @@ def test_route_feedback_mirrors_main_window_and_stops_timers_when_leaving(
     assert scroll.property("contentHeight") > scroll.height()
     action = scene_item(dialog, "actionButton")
     assert action.height() >= action.property("implicitHeight")
-    assert action.mapToScene(action.boundingRect().bottomRight()).y() <= dialog.quick_view.height()
+    assert action.mapToScene(action.boundingRect().bottomRight()).y() <= dialog.height()
     dialog.hide()
     assert not dialog._route_feedback_timer.isActive()
     assert not input_meter.decay_timer.isActive()

@@ -10,10 +10,10 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QMetaObject, QObject, QPointF, Qt, QTimer
-from PySide6.QtGui import QAccessible
+from PySide6.QtGui import QAccessible, QWindow
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QMessageBox, QWidget
+from PySide6.QtWidgets import QDialog, QMessageBox
 
 from mic_eq.ui import dialogs
 
@@ -26,13 +26,13 @@ def real_waits(monkeypatch):
 
 
 @pytest.fixture
-def host(qapp) -> Iterator[QWidget]:
-    widget = QWidget()
-    widget.resize(400, 300)
-    widget.show()
-    yield widget
-    widget.close()
-    widget.deleteLater()
+def host(qapp) -> Iterator[QWindow]:
+    window = QWindow()
+    window.resize(400, 300)
+    window.show()
+    yield window
+    window.close()
+    window.deleteLater()
 
 
 @pytest.fixture
@@ -100,7 +100,7 @@ def test_a_notice_shows_its_title_text_and_one_ok_button(host, answer, kind):
 
     assert seen == {
         "title": "Title", "text": "Body text", "buttons": ["OK"], "icon": kind,
-        "parent": host.windowHandle(),
+        "parent": host,
     }
     assert dialogs._open_dialogs == []
 
@@ -215,7 +215,7 @@ def test_the_default_and_escape_must_be_buttons_of_the_box(host):
         dialogs.MessageDialog(host, "Title", "Text", ())
 
 
-def test_a_parent_window_handle_is_accepted_as_well_as_a_widget(host, answer):
+def test_a_parent_window_or_none_sets_the_transient_parent(host, answer):
     parents: list[Any] = []
 
     def press(dialog: Any) -> None:
@@ -223,10 +223,10 @@ def test_a_parent_window_handle_is_accepted_as_well_as_a_widget(host, answer):
         QTest.keyClick(dialog.window, Qt.Key.Key_Return)
 
     answer(press)
-    dialogs.information(host.windowHandle(), "Title", "Text")
+    dialogs.information(host, "Title", "Text")
     answer(press)
     dialogs.information(None, "Title", "Text")
-    assert parents == [host.windowHandle(), None]
+    assert parents == [host, None]
 
 
 def test_close_all_dismisses_every_open_dialog_newest_first(host, qapp):
@@ -408,7 +408,8 @@ def test_a_window_whose_quick_view_failed_gets_plain_dialogs(host, monkeypatch):
         return 0
 
     monkeypatch.setattr(dialogs, "_wait", wait)
-    child = QWidget(host)
+    child = QWindow()
+    child.setTransientParent(host)
     host.__dict__["quick_view_failure"] = "no OpenGL"
     try:
         assert dialogs.question(child, "Question", "Go on?") == "No"
@@ -416,6 +417,7 @@ def test_a_window_whose_quick_view_failed_gets_plain_dialogs(host, monkeypatch):
         assert dialogs.open_file_name(child, "Load", ".", ["All Files (*)"]) is None
     finally:
         del host.__dict__["quick_view_failure"]
+        child.deleteLater()
     assert shown == ["QMessageBox", "QInputDialog", "QFileDialog"]
 
 

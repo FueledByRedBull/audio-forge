@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QObject, QPointF, Qt
+from PySide6.QtCore import QObject, QPointF, QSize, Qt
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
 
@@ -297,7 +297,7 @@ def test_a_snapshot_made_without_a_clock_has_no_time_and_equals_one_made_with(st
 
 
 def _find(window, name: str) -> QQuickItem:
-    item = window.centralWidget().rootObject().findChild(QObject, name)
+    item = window.rootObject().findChild(QObject, name)
     assert isinstance(item, QQuickItem), name
     return item
 
@@ -309,7 +309,7 @@ def _chip_text(window) -> str:
 
 def _click(window, qapp, item) -> None:
     centre = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
-    QTest.mouseClick(window.centralWidget(), Qt.MouseButton.LeftButton, pos=centre)
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=centre)
     qapp.processEvents()
 
 
@@ -402,7 +402,7 @@ def test_the_undo_group_keeps_clear_of_the_header_buttons_at_the_minimum_width(
 ) -> None:
     window = quick_window
     window.configuration.clock = Clock()
-    window.setMinimumSize(width, MINIMUM_WINDOW_HEIGHT)
+    window.setMinimumSize(QSize(width, MINIMUM_WINDOW_HEIGHT))
     window.resize(width, MINIMUM_WINDOW_HEIGHT)
     window.shell_page.setIndex(EQUALIZER)
     qapp.processEvents()
@@ -423,4 +423,4 @@ def test_the_undo_group_keeps_clear_of_the_header_buttons_at_the_minimum_width(
     rect = group.mapRectToScene(group.boundingRect())
     for other in others:
         assert not rect.intersects(other.mapRectToScene(other.boundingRect()))
-    assert rect.right() <= window.centralWidget().width()
+    assert rect.right() <= window.width()

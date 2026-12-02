@@ -8,11 +8,12 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtWidgets import QMainWindow, QMenu
 from PySide6.QtGui import QCloseEvent
+from PySide6.QtQuick import QQuickView
 
 from mic_eq.config import AppConfig, DevicePresetBinding, Preset
 from mic_eq.ui import main_window
+from mic_eq.ui.action_menu import ActionMenu
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.processing_configuration import PresetOrigin
 from test_eq_editing_state import eq_control
@@ -335,15 +336,10 @@ def test_a_load_that_cannot_be_remembered_says_so(isolated_main_window, monkeypa
     assert "could not be remembered" in str(window.status_message.text)
 
 
-def _submenu(window: QMainWindow, title: str) -> QMenu:
-    menubar = window.menuBar()
-    assert menubar is not None
-    for action in menubar.actions():
-        menu = QMenu.menuInAction(action)
-        if menu is None:
-            continue
+def _submenu(window: QQuickView, title: str) -> ActionMenu:
+    for menu in window.findChildren(ActionMenu):
         for child in menu.actions():
-            submenu = QMenu.menuInAction(child)
+            submenu = menu.submenu(child)
             if submenu is not None and submenu.title() == title:
                 return submenu
     raise AssertionError(f"missing submenu {title!r}")
@@ -353,7 +349,7 @@ def test_preset_menus_refresh_new_files_and_keep_selection(qapp, monkeypatch, tm
     presets: list[tuple[str, Path]] = []
     monkeypatch.setattr(main_window, "list_presets", lambda: list(presets))
     window = MainWindow.__new__(MainWindow)
-    QMainWindow.__init__(window)
+    QQuickView.__init__(window)
     selected_path = tmp_path / "selected.json"
     window.config = AppConfig(startup_preset=f"custom-file:{selected_path.name}")
     window._current_device_route_key = lambda: "route"
@@ -404,7 +400,7 @@ def test_route_preset_menu_normalizes_only_unambiguous_legacy_bindings(
     custom_presets = [("Fresh", tmp_path / filename) for filename in presets]
     monkeypatch.setattr(main_window, "list_presets", lambda: custom_presets)
     window = MainWindow.__new__(MainWindow)
-    QMainWindow.__init__(window)
+    QQuickView.__init__(window)
     window.config = AppConfig()
     window.config.device_preset_bindings["route"] = DevicePresetBinding(
         preset_id=binding_id,

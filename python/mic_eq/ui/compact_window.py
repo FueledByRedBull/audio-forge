@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import Property, QEvent, Qt, Signal, Slot
+from PySide6.QtCore import Property, QObject, QSize, Qt, Signal, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtQml import QQmlProperty
-from PySide6.QtQuickWidgets import QQuickWidget
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtQuick import QQuickView
 
 from .quick_scene import QML_DIR, load_scene
 from .quick_shell import register_qml_types
+from .shell_state import ActionControl
 
 COMPACT_SHORTCUT = "Ctrl+Shift+A"
 MINIMUM_WIDTH = 320
@@ -26,7 +26,7 @@ class CompactWindowLoadError(RuntimeError):
     """The compact scene did not load."""
 
 
-class CompactWindow(QWidget):
+class CompactWindow(QQuickView):
     """The compact call window over the main window's scene model.
 
     A top-level window of its own, so the taskbar and Alt+Tab list it while the main
@@ -40,62 +40,54 @@ class CompactWindow(QWidget):
     shownChanged = Signal()
 
     def __init__(self, bridge) -> None:
-        super().__init__(None, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
-        self.setWindowTitle("AudioForge")
-        # Closing it while the main window is hidden must not quit the app.
-        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        super().__init__()
+        self.setTitle("AudioForge")
+        self.setFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         register_qml_types()
-        self.quick_view = QQuickWidget(self)
-        reason = load_scene(
-            self.quick_view, QML_DIR / "CompactWindow.qml", bridge.model["theme"], {"ui": bridge, "host": self}
-        )
-        if reason is not None:
-            raise CompactWindowLoadError(f"The compact window did not load: {reason}")
-        self.quick_view.setAccessibleName("Compact window content")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.quick_view)
-        # The shortcut that opened it closes it again, back to where it came from.
+        # The shortcut that opened it closes it again, back to where it came from; the
+        # scene's Shortcut runs it.
         self.close_action = QAction("Close compact window", self)
         self.close_action.setShortcut(COMPACT_SHORTCUT)
         self.close_action.setAutoRepeat(False)
         self.close_action.triggered.connect(self.close)
-        self.addAction(self.close_action)
-        scene = self.quick_view.rootObject()
+        self.close_control = ActionControl(self.close_action, self)
+        reason = load_scene(
+            self, QML_DIR / "CompactWindow.qml", bridge.model["theme"], {"ui": bridge, "host": self},
+            name="Compact window content",
+        )
+        if reason is not None:
+            raise CompactWindowLoadError(f"The compact window did not load: {reason}")
+        scene = self.rootObject()
         follow = self.metaObject().indexOfMethod("_follow_scene_minimum()")
         for name in ("minimumWidth", "minimumHeight"):
             QQmlProperty(scene, name).connectNotifySignal(self, follow)
         self._follow_scene_minimum()
         self.resize(self.minimumSize())
+        self.visibleChanged.connect(self.shownChanged)
+        self.windowStateChanged.connect(self.shownChanged)
 
     @Slot()
     def _follow_scene_minimum(self) -> None:
-        scene = self.quick_view.rootObject()
-        self.setMinimumSize(
+        scene = self.rootObject()
+        self.setMinimumSize(QSize(
             max(MINIMUM_WIDTH, math.ceil(scene.property("minimumWidth"))),
             max(MINIMUM_HEIGHT, math.ceil(scene.property("minimumHeight"))),
-        )
+        ))
 
     keepOnTop = Property(
         bool,
-        lambda self: bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint),
+        lambda self: bool(self.flags() & Qt.WindowType.WindowStaysOnTopHint),
         notify=keepOnTopChanged,
     )
+
+    closeControl = Property(QObject, lambda self: self.close_control, constant=True)
 
     @Slot(bool)
     def setKeepOnTop(self, on: bool) -> None:
         if on == self.keepOnTop:
             return
-        flags = self.windowFlags()
-        flags = flags | Qt.WindowType.WindowStaysOnTopHint if on else flags & ~Qt.WindowType.WindowStaysOnTopHint
-        handle = self.windowHandle()
-        if handle is None:
-            self.setWindowFlags(flags)
-        else:
-            # QWidget.setWindowFlags would recreate the native window, which hides it and loses
-            # its place; the native window takes the hint as it is.
-            self.overrideWindowFlags(flags)
-            handle.setFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+        # The native window takes the hint as it is, without losing its place.
+        self.setFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         self.keepOnTopChanged.emit()
 
     @Slot()
@@ -105,16 +97,3 @@ class CompactWindow(QWidget):
     def closeEvent(self, event) -> None:
         super().closeEvent(event)
         self.closed.emit()
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self.shownChanged.emit()
-
-    def hideEvent(self, event) -> None:
-        super().hideEvent(event)
-        self.shownChanged.emit()
-
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange:
-            self.shownChanged.emit()

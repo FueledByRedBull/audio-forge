@@ -120,7 +120,7 @@ def test_keep_running_hides_to_the_tray_for_this_close_only(live_window, answers
 
     assert not _close(live_window)
     assert answers.asked == [["Quit", "Keep Running in Tray", "Cancel"]]
-    assert live_window.processor.running and live_window.isHidden()
+    assert live_window.processor.running and not live_window.isVisible()
     tray.showMessage.assert_called_once()
     assert not live_window._close_to_tray_action.isChecked()
     assert not live_window.config.close_to_tray
@@ -237,7 +237,7 @@ def test_tray_quit_keep_running_hides_the_window(live_window, answers):
 
     live_window._quit_from_tray()
 
-    assert live_window.isHidden() and live_window.processor.running and not live_window._quitting
+    assert not live_window.isVisible() and live_window.processor.running and not live_window._quitting
 
 
 def _unsaved_change(window: Any) -> None:
@@ -285,7 +285,7 @@ def test_a_sign_out_while_hidden_in_the_tray_saves_and_stops_audio(
     tray = _tray(live_window, close_to_tray=True)
     live_window.show()
     live_window._hide_to_tray()
-    assert live_window.isHidden() and live_window.processor.running
+    assert not live_window.isVisible() and live_window.processor.running
     qapp.commitDataRequest.emit(None)  # Qt closes visible windows only, so nothing closes this one
 
     # Emitting the shared app's aboutToQuit would reach every other live object, so only

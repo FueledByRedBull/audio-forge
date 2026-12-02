@@ -15,7 +15,6 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 from PySide6.QtQuick import QQuickWindow
-from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
@@ -50,12 +49,11 @@ def _scene_not_ready(window_class, monkeypatch, tmp_path):
 def _scene_graph_error(window_class, monkeypatch, tmp_path):
     window = window_class()
     window.show()
-    view = window.centralWidget()
-    assert isinstance(view, QQuickWidget)
+    assert isinstance(window, QQuickWindow) and "error_screen" not in vars(window)
     api = graphics_api(window)
     # The scene's backend, not the placeholder, is what the export must keep.
     assert api == "software"
-    view.sceneGraphError.emit(
+    window.sceneGraphError.emit(
         QQuickWindow.SceneGraphError.ContextNotAvailable, "no graphics adapter"
     )
     return window, "scene_graph_error", "no graphics adapter", api
@@ -75,27 +73,28 @@ one_failure = pytest.mark.parametrize("failed_window", [_bridge_raises], indirec
 
 
 def _label(window, name: str) -> QLabel:
-    label = window.centralWidget().findChild(QLabel, name)
+    label = window.error_screen.findChild(QLabel, name)
     assert label is not None
     return label
 
 
 def _reason(window) -> QPlainTextEdit:
-    box = window.centralWidget().findChild(QPlainTextEdit, "errorReason")
+    box = window.error_screen.findChild(QPlainTextEdit, "errorReason")
     assert box is not None
     return box
 
 
 def _button(window, text: str) -> QPushButton:
-    buttons = [b for b in window.centralWidget().findChildren(QPushButton) if b.text() == text]
+    buttons = [b for b in window.error_screen.findChildren(QPushButton) if b.text() == text]
     assert len(buttons) == 1
     return buttons[0]
 
 
 def test_the_window_shows_the_error_screen(failed_window) -> None:
     window = failed_window
-    screen = window.centralWidget()
-    assert isinstance(screen, QWidget) and not isinstance(screen, QQuickWidget)
+    screen = window.error_screen
+    assert isinstance(screen, QWidget) and screen.isWindow()
+    assert window.surface() is screen.windowHandle() and window.surface() is not window
     assert window.quick_view_failure == window.code
     assert "quick_bridge" not in vars(window)
 
@@ -147,18 +146,19 @@ def test_the_quit_button_quits(failed_window, monkeypatch) -> None:
 
 def test_a_scene_that_stops_rendering_is_replaced_once(quick_window) -> None:  # noqa: F811
     window = quick_window
-    scene = window.centralWidget()
-    assert isinstance(scene, QQuickWidget)
-    scene.sceneGraphError.emit(QQuickWindow.SceneGraphError.ContextNotAvailable, "first")
-    screen = window.centralWidget()
-    assert screen is not scene
+    bridge = window.quick_bridge
+    window.sceneGraphError.emit(QQuickWindow.SceneGraphError.ContextNotAvailable, "first")
+    screen = window.error_screen
+    assert window.surface() is screen.windowHandle()
+    # The dead scene is off screen: the error screen is the only window shown.
+    assert not QQuickWindow.isVisible(window) and screen.isVisible()
     # A second report from the dead scene changes nothing.
-    scene.sceneGraphError.emit(QQuickWindow.SceneGraphError.ContextNotAvailable, "second")
-    assert window.centralWidget() is screen
+    window.sceneGraphError.emit(QQuickWindow.SceneGraphError.ContextNotAvailable, "second")
+    assert window.error_screen is screen
     assert _reason(window).toPlainText() == "first"
-    # The dead scene is deleted, not left behind a second central widget.
+    # The dead scene's bridge is deleted, not left behind.
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    assert not isValid(scene)
+    assert not isValid(bridge)
 
 
 @one_failure
@@ -170,7 +170,7 @@ def test_enter_presses_the_focused_button(failed_window, monkeypatch) -> None:
     failed_window.show()
     QCoreApplication.processEvents()
     export, quit_button = _button(failed_window, "Export diagnostics"), _button(failed_window, "Quit")
-    assert failed_window.focusWidget() is export
+    assert failed_window.error_screen.focusWidget() is export
     for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
         QTest.keyClick(export, key)
     QTest.keyClick(quit_button, Qt.Key.Key_Return)
@@ -188,7 +188,8 @@ def test_the_reason_is_read_only_selectable_and_cannot_push_the_buttons_off_scre
     assert flags & Qt.TextInteractionFlag.TextSelectableByMouse
 
     box.setPlainText("\n".join(f"Main.qml:{line}: Cannot assign to a missing property" for line in range(400)))
-    failed_window.resize(900, 600)
+    screen = failed_window.error_screen
+    screen.resize(900, 600)
     failed_window.show()
     QCoreApplication.processEvents()
     assert box.height() <= 200
@@ -196,7 +197,7 @@ def test_the_reason_is_read_only_selectable_and_cannot_push_the_buttons_off_scre
     for text in ("Export diagnostics", "Quit"):
         button = _button(failed_window, text)
         assert button.isVisible()
-        assert button.mapTo(failed_window, button.rect().bottomLeft()).y() < failed_window.height()
+        assert button.mapTo(screen, button.rect().bottomLeft()).y() < screen.height()
 
 
 @pytest.mark.parametrize("failure", [_bridge_raises, _scene_not_ready], ids=["bridge-raises", "scene-not-ready"])

@@ -39,12 +39,12 @@ Slider {
         width: fader.availableWidth
         height: 4
         radius: 2
-        color: Look.t.control_edge
+        color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_border : Look.t.control_edge
         Rectangle {
             width: fader.visualPosition * parent.width
             height: 4
             radius: 2
-            color: Look.t.accent
+            color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_text : Look.t.accent
         }
     }
     handle: Rectangle {
@@ -53,7 +53,7 @@ Slider {
         width: 16
         height: 16
         radius: 8
-        color: Look.t.text_primary
+        color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_text : Look.t.text_primary
         scale: fader.pressed ? 1.15 : 1
         Behavior on scale { NumberAnimation { duration: Look.movement(Look.t.motionColor / 2) } }
         FocusRing { control: fader }

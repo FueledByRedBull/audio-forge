@@ -21,16 +21,17 @@ os.environ["QT_FONT_DPI"] = "96"
 os.environ.setdefault("AUDIOFORGE_REDUCED_MOTION", "1")
 
 from PySide6.QtCore import QByteArray, QEventLoop, QPointF, QRectF, QTimer
-from PySide6.QtGui import QFont, QFontDatabase, QImageWriter
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QImageWriter
+from PySide6.QtQuick import QQuickWindow
+from PySide6.QtWidgets import QApplication
 
 from mic_eq.config import BUILTIN_PRESETS, TARGET_CURVES, AppConfig
 from mic_eq.ui import main_window as main_window_module
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.quick_shell import LEVEL_HISTORY
-from mic_eq.ui.theme import apply_application_theme
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.ui.voice_setup_view import DYNAMICS_KEYS
+from mic_eq.ui.widget_style import apply_application_theme, create_application
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -94,6 +95,7 @@ def _source_hashes() -> dict[str, str]:
     paths = (
         "python/tools/capture_repository_screenshots.py",
         "python/mic_eq/ui/theme.py",
+        "python/mic_eq/ui/widget_style.py",
         "python/mic_eq/ui/main_window.py",
         "python/mic_eq/ui/quick_shell.py",
         "python/mic_eq/ui/shell_specs.py",
@@ -107,6 +109,7 @@ def _source_hashes() -> dict[str, str]:
         "python/mic_eq/ui/voice_setup_dialog.py",
         "python/mic_eq/ui/voice_setup_flow.py",
         "python/mic_eq/ui/voice_setup_view.py",
+        "python/mic_eq/ui/qml/ActionMenuPopup.qml",
         "python/mic_eq/ui/qml/AutoEqCalibration.qml",
         "python/mic_eq/ui/qml/BodyText.qml",
         "python/mic_eq/ui/qml/Btn.qml",
@@ -208,7 +211,7 @@ def _install_sanitized_sources():
     )
 
 
-def _load_capture_font(app: QApplication) -> dict[str, str]:
+def _load_capture_font(app: QGuiApplication) -> dict[str, str]:
     """Load the system font explicitly because Qt offscreen has no font DB."""
 
     windows_root = Path(os.environ.get("WINDIR", "C:/Windows"))
@@ -433,9 +436,9 @@ def _wait_for_next_frame() -> None:
     loop.exec()
 
 
-def _write_optimized_png(widget: QWidget, path: Path) -> tuple[int, int]:
+def _write_optimized_png(window: QQuickWindow, path: Path) -> tuple[int, int]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    image = widget.grab().toImage()
+    image = window.grabWindow()
     writer = QImageWriter(str(path), QByteArray(b"png"))
     # QImageWriter uses a 0-100 compression scale, not zlib's 0-9 scale.
     writer.setCompression(100)
@@ -447,8 +450,8 @@ def _write_optimized_png(widget: QWidget, path: Path) -> tuple[int, int]:
 
 @_install_sanitized_sources()
 def capture_screenshots(output_dir: Path, report_path: Path) -> dict[str, Any]:
-    existing_app = QApplication.instance()
-    app = QApplication([]) if existing_app is None else cast(QApplication, existing_app)
+    existing_app = QGuiApplication.instance()
+    app = create_application([]) if existing_app is None else cast(QApplication, existing_app)
     apply_application_theme(app)
     font = _load_capture_font(app)
 
@@ -476,7 +479,7 @@ def capture_screenshots(output_dir: Path, report_path: Path) -> dict[str, Any]:
             if specification["view"] == "routing_eq":
                 analyser_shown = graph_model.input_spectrum_db is not None
             if specification["view"] == "overview":
-                scene = cast(Any, window.centralWidget()).rootObject()
+                scene = window.rootObject()
                 signal_chain_in_view = _limiter_row_in_view(scene)
                 overview_state = cast(Any, window).quick_bridge.model["overview"].state
             # The scene draws a change on its next frame; without waiting the grab shows the one before.

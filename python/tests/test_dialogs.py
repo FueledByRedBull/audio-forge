@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -10,12 +11,13 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QMetaObject, QObject, QPointF, Qt, QTimer
-from PySide6.QtGui import QAccessible, QWindow
+from PySide6.QtGui import QAccessible, QGuiApplication, QWindow
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from mic_eq.ui import dialogs
+from mic_eq.ui.quick_scene import SceneDialog
 
 _WAIT = dialogs._wait  # conftest refuses every wait; these tests answer theirs
 
@@ -407,6 +409,97 @@ def test_a_window_whose_quick_view_failed_gets_plain_dialogs(host, monkeypatch):
         del host.__dict__["quick_view_failure"]
         child.deleteLater()
     assert shown == ["QMessageBox", "QInputDialog", "QFileDialog"]
+
+
+_PLAIN_KINDS = {
+    "message": lambda parent: dialogs.question(parent, "Quit", "Quit now?"),
+    "prompt": lambda parent: dialogs.get_text(parent, "Name", "Name:"),
+    "picker": lambda parent: dialogs.save_file_name(parent, "Export", "support.json", ["All Files (*)"]),
+}
+
+
+@pytest.mark.parametrize("kind", list(_PLAIN_KINDS))
+def test_close_all_closes_an_open_plain_dialog_unanswered(host, monkeypatch, kind):
+    # Tray Quit over the error screen: a plain box left open would outlive the quit.
+    visible: list[bool] = []
+
+    def wait(box: QDialog | Any) -> int:
+        box.show()
+        dialogs.close_all()
+        visible.append(box.isVisible())
+        return box.result()
+
+    monkeypatch.setattr(dialogs, "_wait", wait)
+    host.__dict__["quick_view_failure"] = "no OpenGL"
+    try:
+        result = _PLAIN_KINDS[kind](host)
+    finally:
+        del host.__dict__["quick_view_failure"]
+    assert visible == [False]
+    assert result == ("No" if kind == "message" else None)
+    assert dialogs._open_dialogs == []
+
+
+def test_a_dialog_whose_qml_does_not_load_is_a_plain_box_and_the_log_says_why(
+    host, monkeypatch, caplog
+):
+    shown: list[str] = []
+
+    def wait(box: QDialog | Any) -> int:
+        shown.append(type(box).__name__)
+        return 0
+
+    monkeypatch.setattr(dialogs, "_wait", wait)
+    monkeypatch.setattr(dialogs.MessageDialog, "SOURCE", "MissingMessageWindow.qml")
+    caplog.set_level(logging.WARNING)
+
+    assert dialogs.question(host, "Question", "Go on?") == "No"
+
+    assert shown == ["QMessageBox"]
+    assert any(
+        record.levelno >= logging.ERROR and "MissingMessageWindow.qml" in record.getMessage()
+        for record in caplog.records
+    )
+    assert dialogs._open_dialogs == []
+
+
+def test_close_all_ends_a_picker_whose_own_window_never_showed(host, qapp, tmp_path):
+    # The system picker leaves the dialog's window hidden; closing a window that never
+    # showed sends it no close, so the picker itself has to be ended.
+    picker = dialogs.FilePicker(host, "Load", str(tmp_path), ["All Files (*)"], saving=False)
+    window = picker._ensure_window()
+    file_dialog = picker.picker()
+    file_dialog.setProperty("parentWindow", window)
+    QMetaObject.invokeMethod(file_dialog, "open")
+    try:
+        assert not window.isVisible() and file_dialog.property("visible")
+
+        dialogs.close_all()
+        qapp.processEvents()
+
+        assert not file_dialog.property("visible")
+        assert dialogs._open_dialogs == []
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+def test_a_picker_not_yet_shown_has_no_file_dialog_to_give(host, tmp_path):
+    picker = dialogs.FilePicker(host, "Load", str(tmp_path), ["All Files (*)"], saving=False)
+    with pytest.raises(RuntimeError):
+        picker.picker()
+
+
+def test_a_setup_dialog_opens_when_no_screen_is_known(qapp, monkeypatch):
+    dialog = SceneDialog(None, "Setup")
+    monkeypatch.setattr(dialog, "screen", lambda: None)
+    monkeypatch.setattr(QGuiApplication, "primaryScreen", staticmethod(lambda: None))
+    try:
+        dialog.show()
+        assert dialog.isVisible()
+    finally:
+        dialog.hide()
+        dialog.deleteLater()
 
 
 def test_only_the_dialog_service_uses_the_widget_dialogs():

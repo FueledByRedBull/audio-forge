@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from PySide6.QtCore import Q_ARG, Q_RETURN_ARG, QMetaObject, QObject, QTimer
@@ -31,6 +32,7 @@ Item {
             rows.push({ text: menu.itemAt(i).text, wide: menu.itemAt(i).implicitWidth })
         return rows
     }
+    function retitle(index, text) { menu.itemAt(index).text = text }
 }
 """
 
@@ -57,14 +59,19 @@ def menu_scene(qapp, tmp_path) -> Iterator[QQuickView]:
     qapp.processEvents()
 
 
+def _entries(view: QQuickView) -> list[dict]:
+    rows: Any = QMetaObject.invokeMethod(view.rootObject(), "entries", Q_RETURN_ARG("QVariant"))
+    return rows.toVariant()
+
+
 def _open(view: QQuickView, model: ActionMenu) -> tuple[QObject, list[dict]]:
     root = view.rootObject()
     menu = root.findChild(QObject, "menu")
     anchor = root.findChild(QQuickItem, "anchor")
+    assert menu is not None and anchor is not None
     QMetaObject.invokeMethod(menu, "openUnder", Q_ARG("QVariant", anchor), Q_ARG("QVariant", model))
     assert _wait_until(lambda: menu.property("opened"))
-    rows = QMetaObject.invokeMethod(root, "entries", Q_RETURN_ARG("QVariant"))
-    return menu, rows.toVariant()
+    return menu, _entries(view)
 
 
 def test_a_menu_is_as_wide_as_its_widest_entry_with_its_shortcut(menu_scene) -> None:
@@ -78,6 +85,24 @@ def test_a_menu_is_as_wide_as_its_widest_entry_with_its_shortcut(menu_scene) -> 
     # Before the fix the menu kept its 220 px background width and cut the long entry off.
     assert widest > 220 - padding
     assert menu.property("width") >= widest + padding
+
+
+def test_an_open_menu_widens_when_an_entry_grows(menu_scene) -> None:
+    model = ActionMenu("Presets")
+    model.addAction("Save")
+    menu, _rows = _open(menu_scene, model)
+    before, padding = menu.property("width"), menu.property("leftPadding") + menu.property("rightPadding")
+    QMetaObject.invokeMethod(
+        menu_scene.rootObject(), "retitle", Q_ARG("QVariant", 0),
+        Q_ARG("QVariant", "Save Input Settings for Current Microphone..."),
+    )
+
+    def widest() -> float:
+        return _entries(menu_scene)[0]["wide"]
+
+    # The entry lays its label out on the next polish, so its width grows a moment later.
+    assert _wait_until(lambda: widest() + padding > before)
+    assert _wait_until(lambda: menu.property("width") >= widest() + padding)
 
 
 def test_a_submenus_entry_shows_the_submenus_title(menu_scene) -> None:

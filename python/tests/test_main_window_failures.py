@@ -7,14 +7,16 @@ from typing import Any
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QSystemTrayIcon
 
 from mic_eq.ui import dialogs, main_window
+from mic_eq.ui.desktop_integration import activate_window
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.quick_scene import DialogCode, SceneDialog
 from test_eq_editing_state import eq_control
+from test_quick_shell import _load_config_without_devices
 
 
 class _BrokenProcessor:
@@ -174,6 +176,24 @@ def test_quitting_from_the_tray_rolls_back_a_setup_dialog_before_asking_to_save(
     if not under_a_message_box:
         assert prompts == []
     assert gain.value == saved_gain
+
+
+def test_a_second_launch_brings_a_maximized_error_screen_back_maximized(qapp, monkeypatch, tmp_path):
+    _load_config_without_devices(monkeypatch)
+    monkeypatch.setattr("mic_eq.ui.quick_shell.QML_DIR", tmp_path)  # the scene cannot load
+    window = MainWindow()
+    try:
+        surface = window.surface()
+        assert surface is not window
+        window.showMaximized()
+        # Minimized from the title bar: the system keeps the maximized state under it.
+        surface.setWindowStates(Qt.WindowState.WindowMaximized | Qt.WindowState.WindowMinimized)
+
+        activate_window(window)  # a second launch, or Show AudioForge in the tray menu
+
+        assert window.windowState() == Qt.WindowState.WindowMaximized
+    finally:
+        window.hide()
 
 
 class _FakeSetupDialog(SceneDialog):

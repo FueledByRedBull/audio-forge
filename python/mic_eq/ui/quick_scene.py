@@ -135,6 +135,22 @@ def window_handle(owner: object) -> QWindow | None:
     return result if isinstance(result, QWindow) else None
 
 
+def centre_over(window: QWindow, host: QWindow | None) -> None:
+    """Centre ``window`` over ``host`` while it shows, else on the screen; with no screen
+    known, leave it where it is."""
+
+    if host is not None and host.isVisible():
+        area = host.geometry()
+    else:
+        screen = window.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+    frame = window.geometry()
+    frame.moveCenter(area.center())
+    window.setPosition(frame.topLeft())
+
+
 class DialogCode(IntEnum):
     """How a setup dialog ended, as ``exec()`` returns it."""
 
@@ -204,14 +220,7 @@ class SceneDialog(QQuickView):
         if not self._dialog_placed:
             # Centred over the owner the first time, as a dialog opens.
             self._dialog_placed = True
-            host = self._dialog_host
-            area = (
-                host.geometry() if host is not None and host.isVisible()
-                else (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
-            )
-            frame = self.geometry()
-            frame.moveCenter(area.center())
-            self.setPosition(frame.topLeft())
+            centre_over(self, self._dialog_host)
         if self not in _open_dialogs:
             _open_dialogs.append(self)
         super().show()

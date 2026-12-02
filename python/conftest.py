@@ -277,7 +277,10 @@ def dispose_test_windows(monkeypatch):
     monkeypatch.setattr(MainWindow, "__init__", note_the_window)
     app = QApplication.instance()
     existing = _test_windows(app) if isinstance(app, QApplication) else set()
+    quit_on_last_window = QApplication.quitOnLastWindowClosed()
     yield
+    # The bootstrap turns this off for the tray; the next test's windows must not inherit it.
+    QApplication.setQuitOnLastWindowClosed(quit_on_last_window)
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         return

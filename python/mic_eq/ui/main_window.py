@@ -3285,85 +3285,60 @@ class MainWindow(QQuickView):
         screen = self.__dict__.get("error_screen")
         return self if screen is None else screen.windowHandle()
 
-    def show(self) -> None:
+    def _on_surface(self, name: str, *args: Any) -> Any:
+        """Call the QWindow method ``name`` on the surface: this window's own, or the screen's."""
         surface = self.surface()
-        state = surface.windowState()
+        return getattr(QQuickView, name)(self, *args) if surface is self else getattr(surface, name)(*args)
+
+    def show(self) -> None:
+        state = self.windowState()
         if state & Qt.WindowState.WindowMinimized:
-            super().showMinimized() if surface is self else surface.showMinimized()
+            self.showMinimized()
         elif state & Qt.WindowState.WindowMaximized:
-            super().showMaximized() if surface is self else surface.showMaximized()
+            self.showMaximized()
         elif state & Qt.WindowState.WindowFullScreen:
-            super().showFullScreen() if surface is self else surface.showFullScreen()
+            self.showFullScreen()
         else:
-            super().show() if surface is self else surface.show()
+            self._on_surface("show")
 
     def showNormal(self) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().showNormal()
-        else:
-            surface.showNormal()
+        self._on_surface("showNormal")
 
     def showMaximized(self) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().showMaximized()
-        else:
-            surface.showMaximized()
+        self._on_surface("showMaximized")
 
     def showMinimized(self) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().showMinimized()
-        else:
-            surface.showMinimized()
+        self._on_surface("showMinimized")
 
     def showFullScreen(self) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().showFullScreen()
-        else:
-            surface.showFullScreen()
+        self._on_surface("showFullScreen")
 
     def hide(self) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().hide()
-        else:
-            surface.hide()
+        self._on_surface("hide")
 
     def close(self) -> bool:
-        surface = self.surface()
-        return super().close() if surface is self else surface.close()
+        return self._on_surface("close")
 
     def isVisible(self) -> bool:
-        surface = self.surface()
-        return super().isVisible() if surface is self else surface.isVisible()
+        return self._on_surface("isVisible")
 
     def windowState(self) -> Qt.WindowState:
-        surface = self.surface()
-        return super().windowState() if surface is self else surface.windowState()
+        return self._on_surface("windowState")
 
     def setWindowState(self, state: Qt.WindowState) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().setWindowState(state)
-        else:
-            surface.setWindowState(state)
+        self._on_surface("setWindowState", state)
+
+    def windowStates(self) -> Qt.WindowState:
+        return self._on_surface("windowStates")
+
+    def setWindowStates(self, states: Qt.WindowState) -> None:
+        self._on_surface("setWindowStates", states)
 
     def raise_(self) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().raise_()
-        else:
-            surface.raise_()
+        self._on_surface("raise_")
 
     def requestActivate(self) -> None:
-        surface = self.surface()
-        if surface is self:
-            super().requestActivate()
-        else:
-            surface.requestActivate()
+        self._on_surface("requestActivate")
 
     def isMinimized(self) -> bool:
         return bool(self.windowState() & Qt.WindowState.WindowMinimized)

@@ -6,13 +6,15 @@ window closes. Tests patch the functions and classes here, never Qt's.
 
 A window whose Qt Quick view failed (``quick_view_failure``) cannot draw these windows, so
 its dialogs are QtWidgets boxes over the error screen that stands in for it; so are those
-asked for with ``plain=True``, before Qt Quick is known to work. That screen keeps the
-window's shortcuts, so every kind is reachable there: Export diagnostics picks a file to
-save, Ctrl+O one to open, and Ctrl+Shift+S asks for a preset's name.
+asked for with ``plain=True``, before Qt Quick is known to work, and a dialog whose QML did
+not load (the log says why). That screen keeps the window's shortcuts, so every kind is
+reachable there: Export diagnostics picks a file to save, Ctrl+O one to open, and
+Ctrl+Shift+S asks for a preset's name.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -29,7 +31,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QGuiApplication, QTextDocumentFragment, QWindow
+from PySide6.QtGui import QTextDocumentFragment, QWindow
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -42,7 +44,9 @@ from PySide6.QtWidgets import (
 )
 
 from .components import Glyph
-from .quick_scene import QML_DIR, add_import_paths, quick_theme
+from .quick_scene import QML_DIR, add_import_paths, centre_over, quick_theme
+
+logger = logging.getLogger(__name__)
 
 Icon = Literal["information", "warning", "critical", "question", "about"]
 Parent = QWindow | None
@@ -170,6 +174,7 @@ class _QuickDialog:
         self.reply.finished.connect(self._close_window, Qt.ConnectionType.QueuedConnection)
         self.reply.finished.connect(self._forget)
         self.window: QWindow | None = None
+        self._plain_box: QDialog | None = None  # the widget box while a plain dialog waits
 
     def _properties(self) -> dict:
         raise NotImplementedError
@@ -190,7 +195,7 @@ class _QuickDialog:
             )
             if self.parent is not None:
                 self.window.setTransientParent(self.parent)
-            self._place(self.window, self.parent)
+            centre_over(self.window, self.parent)
         return self.window
 
     def show(self) -> None:
@@ -207,19 +212,6 @@ class _QuickDialog:
         if self in _open_dialogs:
             _open_dialogs.remove(self)
 
-    @staticmethod
-    def _place(window: QWindow, host: QWindow | None) -> None:
-        if host is not None and host.isVisible():
-            area = host.geometry()
-        else:
-            screen = QGuiApplication.primaryScreen()
-            if screen is None:
-                return
-            area = screen.availableGeometry()
-        frame = window.geometry()
-        frame.moveCenter(area.center())
-        window.setPosition(frame.topLeft())
-
     def close(self) -> None:
         """Close as if by Esc: a dialog closed by the code is not answered."""
         self.reply.dismiss()
@@ -227,12 +219,29 @@ class _QuickDialog:
     def _close_window(self) -> None:
         if self.window is not None:
             self.window.close()
+        if self._plain_box is not None:
+            self._plain_box.reject()
+
+    def _wait_plain(self, box: QDialog) -> int:
+        """Wait for a plain ``box``, open to ``close_all`` meanwhile."""
+        self._plain_box = box
+        self._remember()
+        try:
+            return _wait(box)
+        finally:
+            self._plain_box = None
+            self._forget()
 
     def _run(self) -> None:
+        if not self.plain:
+            try:
+                self.show()
+            except DialogLoadError as error:
+                logger.error("%s; showing a plain box instead", error)
+                self.plain = True
         if self.plain:
             self._exec_plain()
             return
-        self.show()
         try:
             _wait(self)
         finally:
@@ -322,7 +331,7 @@ class MessageDialog(_QuickDialog):
         check = QCheckBox(self.check) if self.check else None
         if check is not None:
             box.setCheckBox(check)
-        _wait(box)
+        self._wait_plain(box)
         if check is not None:
             self.reply.setChecked(check.isChecked())
         clicked = box.clickedButton()
@@ -357,7 +366,7 @@ class TextPrompt(_QuickDialog):
         box.setLabelText(self.label)
         box.setTextEchoMode(QLineEdit.EchoMode.Normal)
         box.setTextValue(self.text)
-        if _wait(box) == int(QDialog.DialogCode.Accepted):
+        if self._wait_plain(box) == int(QDialog.DialogCode.Accepted):
             self.reply.submit(box.textValue())
         else:
             self.reply.dismiss()
@@ -385,10 +394,18 @@ class FilePicker(_QuickDialog):
 
     def picker(self) -> QObject:
         """The QML ``FileDialog``, once shown."""
-        assert self.window is not None
-        picker = self.window.findChild(QObject, "filePicker")
-        assert picker is not None
+        picker = self.window.findChild(QObject, "filePicker") if self.window is not None else None
+        if picker is None:
+            raise RuntimeError(f"{self.SOURCE} is not loaded or holds no filePicker")
         return picker
+
+    def _close_window(self) -> None:
+        # The system picker leaves this window hidden, and a window that never showed is sent
+        # no close (whose handler rejects the picker): end the picker itself.
+        picker = self.window.findChild(QObject, "filePicker") if self.window is not None else None
+        if picker is not None and picker.property("visible"):
+            QMetaObject.invokeMethod(picker, "reject")
+        super()._close_window()
 
     def _properties(self) -> dict:
         # A relative path starts where QFileDialog starts one: the working directory.
@@ -431,7 +448,7 @@ class FilePicker(_QuickDialog):
         box.setAcceptMode(
             QFileDialog.AcceptMode.AcceptSave if self.saving else QFileDialog.AcceptMode.AcceptOpen
         )
-        if _wait(box) == int(QDialog.DialogCode.Accepted) and box.selectedFiles():
+        if self._wait_plain(box) == int(QDialog.DialogCode.Accepted) and box.selectedFiles():
             self.reply.submit(QUrl.fromLocalFile(box.selectedFiles()[0]).toString())
         else:
             self.reply.dismiss()
@@ -441,10 +458,10 @@ _open_dialogs: list[_QuickDialog] = []
 
 
 def close_all() -> None:
-    """Close every open dialog window, the newest first, as Esc does."""
+    """Close every open dialog, Quick or plain, the newest first, as Esc does."""
     for dialog in reversed(_open_dialogs[:]):
         dialog.close()
-        # At once, not queued: a caller then looks for the modal widget under these windows.
+        # At once, not queued: the caller (a quit) goes on before the event loop runs again.
         dialog._close_window()
 
 

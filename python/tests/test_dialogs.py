@@ -85,7 +85,8 @@ def _key(key: Qt.Key) -> Callable[[Any], None]:
 
 
 @pytest.mark.parametrize("kind", ["information", "warning", "critical"])
-def test_a_notice_shows_its_title_text_and_one_ok_button(host, answer, kind):
+@pytest.mark.parametrize("parented", [True, False], ids=["with a parent", "without one"])
+def test_a_notice_shows_its_title_text_and_one_ok_button(host, answer, kind, parented):
     seen: dict[str, Any] = {}
 
     def look(dialog: Any) -> None:
@@ -96,11 +97,12 @@ def test_a_notice_shows_its_title_text_and_one_ok_button(host, answer, kind):
         QTest.keyClick(dialog.window, Qt.Key.Key_Return)
 
     answer(look)
-    assert getattr(dialogs, kind)(host, "Title", "Body text") is None
+    parent = host if parented else None
+    assert getattr(dialogs, kind)(parent, "Title", "Body text") is None
 
     assert seen == {
         "title": "Title", "text": "Body text", "buttons": ["OK"], "icon": kind,
-        "parent": host,
+        "parent": parent,
     }
     assert dialogs._open_dialogs == []
 
@@ -213,20 +215,6 @@ def test_the_default_and_escape_must_be_buttons_of_the_box(host):
         dialogs.MessageDialog(host, "Title", "Text", ("Yes", "No"), escape="Maybe")
     with pytest.raises(ValueError):
         dialogs.MessageDialog(host, "Title", "Text", ())
-
-
-def test_a_parent_window_or_none_sets_the_transient_parent(host, answer):
-    parents: list[Any] = []
-
-    def press(dialog: Any) -> None:
-        parents.append(dialog.window.transientParent())
-        QTest.keyClick(dialog.window, Qt.Key.Key_Return)
-
-    answer(press)
-    dialogs.information(host, "Title", "Text")
-    answer(press)
-    dialogs.information(None, "Title", "Text")
-    assert parents == [host, None]
 
 
 def test_close_all_dismisses_every_open_dialog_newest_first(host, qapp):

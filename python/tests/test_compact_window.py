@@ -166,47 +166,33 @@ def test_ctrl_shift_a_opens_it_from_the_main_window_and_closing_it_brings_the_ma
     assert window.isVisible() and not compact.isVisible()
 
 
-def test_the_tray_opens_it_and_closing_it_leaves_a_hidden_main_window_in_the_tray(
-    window, qapp, monkeypatch
-) -> None:
-    item = _tray_item(window, monkeypatch, "Compact window")
-    window.hide()
-    item.trigger()
-    qapp.processEvents()
-    compact = window.compact_window
-    assert compact is not None and compact.isVisible() and not window.isVisible()
-
-    # Opening it again while it shows keeps where it came from.
-    item.trigger()
-    compact.close()
-    qapp.processEvents()
-    assert not window.isVisible() and not compact.isVisible()
-
-
-def test_from_a_shown_main_window_it_hides_the_main_window_without_a_tray_notice(
-    window, qapp, monkeypatch, patch
+@pytest.mark.parametrize("start", ["hidden", "shown", "minimized"])
+def test_opening_it_from_the_tray_and_closing_it_puts_the_main_window_back_as_it_was(
+    window, qapp, monkeypatch, patch, start
 ) -> None:
     item = _tray_item(window, monkeypatch, "Compact window")
     notes: list[str] = []
     patch.setattr(window._tray_icon, "showMessage", lambda title, *_args: notes.append(title))
+    if start == "hidden":
+        window.hide()
+    elif start == "minimized":
+        window.showMinimized()
+        qapp.processEvents()
     item.trigger()
     qapp.processEvents()
-    assert not window.isVisible()
-    assert notes == [] and not window.__dict__.get("_hidden_to_tray")
-    assert "tray" not in window.status_message.text
-    window.compact_window.close()
-    qapp.processEvents()
-    assert window.isVisible() and not window.isMinimized()
-
-
-def test_a_minimized_main_window_goes_back_to_minimized(window, qapp) -> None:
-    window.showMinimized()
-    qapp.processEvents()
-    compact = _open(window, qapp)
-    assert compact.isVisible() and not window.isVisible()
+    compact = window.compact_window
+    assert compact is not None and compact.isVisible() and not window.isVisible()
+    if start == "shown":
+        assert notes == [] and not window.__dict__.get("_hidden_to_tray")
+        assert "tray" not in window.status_message.text
+    if start == "hidden":
+        # Opening it again while it shows keeps where it came from.
+        item.trigger()
     compact.close()
     qapp.processEvents()
-    assert window.isVisible() and window.isMinimized()
+    assert not compact.isVisible()
+    assert window.isVisible() is (start != "hidden")
+    assert window.isMinimized() is (start == "minimized")
 
 
 def test_without_a_tray_closing_it_brings_the_main_window_back(window, qapp, monkeypatch) -> None:
@@ -327,25 +313,20 @@ def test_the_meters_run_only_while_it_shows(window, qapp, patch) -> None:
     window.meter_timer.stop()
 
 
-def test_quitting_closes_it(window, qapp, monkeypatch) -> None:
-    monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
-    item = _tray_item(window, monkeypatch, "Compact window")
-    window.hide()
-    item.trigger()
-    qapp.processEvents()
-    compact = window.compact_window
-    assert compact is not None and compact.isVisible()
-
-    window._quit_from_tray()
-    qapp.processEvents()
-    # Closed for good: it is deleted with the scene it shows.
-    assert window.compact_window is None and not window.isVisible()
-    assert not Shiboken.isValid(compact) or not compact.isVisible()
-
-
-def test_the_app_quitting_without_a_close_closes_it(window, qapp) -> None:
-    compact = _open(window, qapp)
-    window._on_about_to_quit()
+@pytest.mark.parametrize("trigger", ["tray quit", "app about to quit"])
+def test_quitting_closes_it(window, qapp, monkeypatch, trigger) -> None:
+    if trigger == "tray quit":
+        monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
+        item = _tray_item(window, monkeypatch, "Compact window")
+        window.hide()
+        item.trigger()
+        qapp.processEvents()
+        compact = window.compact_window
+        assert compact is not None and compact.isVisible()
+        window._quit_from_tray()
+    else:
+        compact = _open(window, qapp)
+        window._on_about_to_quit()
     qapp.processEvents()
     # Closed for good: it is deleted with the scene it shows.
     assert window.compact_window is None and not window.isVisible()

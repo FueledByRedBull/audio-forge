@@ -20,6 +20,7 @@ from PySide6.QtTest import QTest
 from mic_eq.config import DeviceIdentity
 from mic_eq.ui.chain_presentation import PREFILTER_HIGHPASS_HZ
 from mic_eq.ui.eq_state import EQ_FILTER_OPTIONS
+from mic_eq.ui.level_meter import CLIP_FLAT_TOP_SAMPLES
 from test_quick_layout import segoe_font  # noqa: F401  (a fixture)
 from test_quick_shell import (
     _AccessibleScene,
@@ -311,6 +312,9 @@ def test_a_button_reports_button_role_its_visible_label_and_whether_it_is_enable
         window.configuration.commit_edit()
         qapp.processEvents()
         assert not _iface(undo).state().disabled
+        # Voice control finds a control by what it reads, so the name must contain it.
+        presets_menu = _with_proxy(window, "Btn", model["presets"]["menu"])
+        assert presets_menu.property("text") in _iface(presets_menu).text(Text.Name)
 
 
 def test_icon_buttons_are_named_by_what_they_do_not_by_their_tooltip_text(icon_window, qapp) -> None:
@@ -351,6 +355,7 @@ def test_the_equalizer_help_is_named_in_the_more_menu_and_opens_under_it(quick_w
     assert menu.submenu(menu.actions()[0]) is window.eq_presentation.tone_menu
     action = _eq_help_action(window)
     assert 0 < len(action.toolTip()) <= 90 and action.toolTip() != help_text
+    assert "Delete resets the selected band." in help_text
     action.trigger()
     qapp.processEvents()
     assert tip.property("visible") is True and tip.property("text") == help_text
@@ -1769,6 +1774,10 @@ def test_the_meters_tell_assistive_technology_their_reading(quick_window, qapp) 
         qapp.processEvents()
         assert scene.description(side).startswith("-20 dB")
         assert scene.description(card) == "3 dB"
+        window.input_meter.note_peak(None, None, full_scale_count=0)
+        window.input_meter.note_peak(1.0, 1.0, full_scale_count=CLIP_FLAT_TOP_SAMPLES)
+        qapp.processEvents()
+        assert "Clipping" in scene.description(side)
         window.input_meter.set_muted(True)
         qapp.processEvents()
         assert scene.description(side).startswith("-20 dB. Muted")

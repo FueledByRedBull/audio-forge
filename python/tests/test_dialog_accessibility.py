@@ -4,10 +4,7 @@
 
 from __future__ import annotations
 
-import pytest
-from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QAccessible
-from PySide6.QtTest import QTest
 
 from capture_helpers import _voice, finish_take
 from mic_eq.config import AppConfig
@@ -107,32 +104,6 @@ def test_the_setup_status_uses_the_failure_and_success_colours(monkeypatch, qapp
     dialog._finish_route_check()
     assert "Confirm" in scene_text(dialog, "statusText") or "confirm" in scene_text(dialog, "statusText")
     assert colour(dialog) == PALETTE.status_ok_text != PALETTE.status_idle_text
-
-
-@pytest.mark.parametrize("step", ["devices", "route", "voice"])
-def test_the_first_run_dialog_visits_top_to_bottom_then_its_buttons_left_to_right(
-    monkeypatch, qapp, step
-) -> None:
-    dialog, _owner = _first_run(monkeypatch, step)
-    dialog.view_model.set_page(backEnabled=True)
-    _open(dialog, qapp)
-    visited: list[str] = []
-    for _ in range(20):
-        QTest.keyClick(dialog, Qt.Key.Key_Tab)
-        name = dialog.activeFocusItem().objectName()
-        if name in visited:
-            break
-        visited.append(name)
-    buttons = ["pauseButton", "backButton", "skipButton", "actionButton"]
-    # The page is a tab stop of its own, so the keyboard can scroll it.
-    page = ["contentScroll", "muteSwitch", *(["inputPicker", "outputPicker"] if step == "devices" else []),
-            "latencyButton"]
-    assert visited == [*page, *buttons]
-    ys = [scene_item(dialog, name).mapToScene(QPointF(0, 0)).y() for name in page]
-    xs = [scene_item(dialog, name).mapToScene(QPointF(0, 0)).x() for name in buttons]
-    assert ys == sorted(ys) and xs == sorted(xs)
-    dialog.hide()
-    dialog.deleteLater()
 
 
 def test_the_recording_note_does_not_stand_over_a_running_analysis(voice, monkeypatch) -> None:  # noqa: F811

@@ -13,7 +13,6 @@ from PySide6.QtCore import QPointF, Qt, qInstallMessageHandler
 from PySide6.QtGui import QAccessible, QFont, QGuiApplication
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QWidget
 
 from mic_eq.config import AppConfig, DeviceIdentity
 from mic_eq.ui.first_run_setup_dialog import (
@@ -264,8 +263,9 @@ def test_tab_visits_the_page_then_pause_back_skip_and_the_main_button(qapp, open
     dialog = open_setup(_owner(step))
     dialog.view_model.set_page(backEnabled=True)
     assert _tab_walk(dialog) == [*page, *BUTTONS]
+    ys = [scene_item(dialog, name).mapToScene(QPointF(0, 0)).y() for name in page]
     xs = [scene_item(dialog, name).mapToScene(QPointF(0, 0)).x() for name in BUTTONS]
-    assert xs == sorted(xs)
+    assert ys == sorted(ys) and xs == sorted(xs)
 
 
 def test_tab_leaves_out_what_cannot_be_used(qapp, open_setup) -> None:
@@ -434,6 +434,8 @@ def test_no_text_is_cut_short_and_nothing_overflows_at_the_smallest_size(qapp, s
         dialog = open_setup(_owner(step, running=True))
         # Judged at the scene's own minimum, which a small or font-less screen cannot hold.
         at_scene_minimum(dialog, qapp)
+        # The page scrolls only vertically; the actions sit below it, so they cannot scroll away.
+        assert dialog.height() == dialog.minimumHeight() and dialog.width() >= dialog.minimumWidth()
         for key in BUTTONS:  # a text that is not there cannot be seen to be cut short
             assert [i for i in scene_items(scene_item(dialog, key)) if i.property("truncated") is not None], key
         assert cut_short_texts(dialog) == []
@@ -447,7 +449,9 @@ def test_no_text_is_cut_short_and_nothing_overflows_at_the_smallest_size(qapp, s
         ] == []
         for key in BUTTONS:
             button = scene_item(dialog, key)
-            assert button.mapToScene(QPointF(button.width(), 0)).x() <= dialog.width(), key
+            left = button.mapToScene(QPointF(0, 0))
+            edge = button.mapToScene(QPointF(button.width(), button.height()))
+            assert 0 <= left.x() and edge.x() <= dialog.width() and edge.y() <= dialog.height(), key
 
 
 @pytest.mark.parametrize(
@@ -776,7 +780,6 @@ def test_a_setup_that_cannot_load_tells_the_user_and_opens_nothing(monkeypatch, 
     assert len(shown) == 1 and "could not open" in shown[0][2]
     assert "no details" not in shown[0][2], "the details are for the log, not the message box"
     assert "no details" in caplog.text
-    assert isinstance(shown[0][0], SimpleNamespace) or isinstance(shown[0][0], QWidget)
 
 
 @pytest.mark.parametrize(

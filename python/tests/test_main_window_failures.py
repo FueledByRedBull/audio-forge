@@ -137,8 +137,9 @@ class _ProvisionalSettingsDialog(SceneDialog):
         super().reject()
 
 
-def test_quitting_from_the_tray_during_setup_rolls_back_before_asking_to_save(
-    isolated_main_window, monkeypatch
+@pytest.mark.parametrize("under_a_message_box", [False, True], ids=["bare", "under a message box"])
+def test_quitting_from_the_tray_rolls_back_a_setup_dialog_before_asking_to_save(
+    isolated_main_window, monkeypatch, under_a_message_box
 ):
     window: Any = isolated_main_window
     gain = eq_control(window, "gain", 4)
@@ -155,38 +156,23 @@ def test_quitting_from_the_tray_during_setup_rolls_back_before_asking_to_save(
     monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
     dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
     dialog.show()
+    box = dialogs.MessageDialog(dialog, "Setup", "Something went wrong", icon="warning") if under_a_message_box else None
     try:
+        if box is not None:
+            box.show()
+            assert box.window is not None and box.window.isVisible()
+            assert box.window.transientParent() is dialog
         window._quit_from_tray()
+        if box is not None:
+            QCoreApplication.processEvents()
+            assert box.window is not None and not box.window.isVisible()
     finally:
+        if box is not None:
+            box.close()
         dialog.hide()
 
-    assert prompts == []
-    assert gain.value == saved_gain
-
-
-def test_quitting_from_the_tray_rolls_back_a_setup_dialog_under_a_message_box(
-    isolated_main_window, monkeypatch
-):
-    window: Any = isolated_main_window
-    gain = eq_control(window, "gain", 4)
-    saved_gain = gain.value
-    gain.setValue(saved_gain + 6.0)
-    monkeypatch.setattr(dialogs, "question", lambda *_a, **_k: "Discard")
-    monkeypatch.setattr(QGuiApplication, "quit", staticmethod(lambda: None))
-    dialog = _ProvisionalSettingsDialog(window, lambda: gain.setValue(saved_gain))
-    dialog.show()
-    box = dialogs.MessageDialog(dialog, "Setup", "Something went wrong", icon="warning")
-    box.show()
-    try:
-        assert box.window is not None and box.window.isVisible()
-        assert box.window.transientParent() is dialog
-        window._quit_from_tray()
-        QCoreApplication.processEvents()
-        assert not box.window.isVisible()
-    finally:
-        box.close()
-        dialog.hide()
-
+    if not under_a_message_box:
+        assert prompts == []
     assert gain.value == saved_gain
 
 

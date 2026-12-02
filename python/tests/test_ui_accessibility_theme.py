@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QEvent, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
 
 from mic_eq.config import AppConfig
@@ -25,16 +25,9 @@ from mic_eq.ui.main_window import (
 )
 from mic_eq.ui.level_meter import SCALE_TEXT_GAP, _scale_mark_geometry
 from mic_eq.ui.shell_specs import TEXT_SPECS
-from mic_eq.ui import theme, widget_style
+from mic_eq.ui import theme
 from mic_eq.ui.widget_style import application_stylesheet
 from accessibility_audit import audit_scene_tree
-from test_first_run_setup import (
-    at_scene_minimum,
-    cut_short_texts,
-    scene_item,
-    scene_items,
-    wired_setup_dialog,
-)
 from mic_eq.ui.theme import (
     CONTROL_BOUNDARY_PAIRS,
     PALETTE,
@@ -291,19 +284,6 @@ def test_a_white_contrast_theme_keeps_the_peak_line_and_band_numbers_readable() 
     assert contrast_ratio(palette.text_on_mark, palette.meter_clip) >= 4.5
 
 
-def test_the_widget_palette_and_stylesheet_follow_the_contrast_theme(monkeypatch) -> None:
-    monkeypatch.setattr(theme, "PALETTE", build_palette(SYSTEM_COLORS))
-    monkeypatch.setattr(widget_style, "PALETTE", theme.PALETTE)
-    palette = application_palette()
-    assert palette.color(QPalette.ColorRole.Window).name() == SYSTEM_COLORS["window"]
-    assert palette.color(QPalette.ColorRole.WindowText).name() == SYSTEM_COLORS["window_text"]
-    assert palette.color(QPalette.ColorRole.Highlight).name() == SYSTEM_COLORS["highlight"]
-    stylesheet = application_stylesheet()
-    assert SYSTEM_COLORS["window_text"] in stylesheet
-    assert SemanticPalette().app_surface not in stylesheet and SemanticPalette().accent not in stylesheet
-    assert SemanticPalette().pane_surface not in stylesheet
-
-
 def _fake_windows(monkeypatch, *, contrast_on: bool) -> None:
     def parameters(_action, _size, reference, _flags) -> int:
         reference._obj.dwFlags = 1 if contrast_on else 0
@@ -368,47 +348,6 @@ def test_workflow_dialogs_have_named_controls(
     for dialog in dialogs:
         dialog.close()
         dialog.deleteLater()
-    qapp.processEvents()
-
-
-@pytest.mark.parametrize("step", ("devices", "route", "voice"))
-def test_first_run_setup_buttons_fit_the_minimum_dialog(
-    isolated_main_window,
-    qapp,
-    monkeypatch,
-    step,
-) -> None:
-    monkeypatch.setattr(
-        "mic_eq.ui.first_run_setup_dialog.save_config",
-        lambda _config: True,
-    )
-    isolated_main_window.config.first_run_setup_step = step
-    dialog = wired_setup_dialog(isolated_main_window)
-    minimum = dialog.minimumSize()
-    dialog.show()
-    qapp.processEvents()
-    # The scene's own minimum width, which a small or font-less screen cannot hold.
-    at_scene_minimum(dialog, qapp)
-
-    # The page scrolls only vertically; the actions sit below it, so they cannot scroll away.
-    assert dialog.height() == minimum.height() and dialog.width() >= minimum.width()
-    scroll = scene_item(dialog, "contentScroll")
-    right = scroll.mapToScene(QPointF(scroll.width(), 0)).x()
-    wide = [
-        item.objectName()
-        for item in scene_items(scene_item(dialog, "contentColumn"), only_visible=True)
-        if item.mapToScene(QPointF(item.width(), 0)).x() > right + 0.5
-    ]
-    assert wide == [], "items run past the right edge of the page"
-    for name in ("pauseButton", "backButton", "skipButton", "actionButton"):
-        button = scene_item(dialog, name)
-        left = button.mapToScene(QPointF(0, 0))
-        edge = button.mapToScene(QPointF(button.width(), button.height()))
-        assert 0 <= left.x() and edge.x() <= dialog.width() and edge.y() <= dialog.height(), name
-    assert cut_short_texts(dialog) == [], "no button text, or any other, is elided"
-
-    dialog.close()
-    dialog.deleteLater()
     qapp.processEvents()
 
 

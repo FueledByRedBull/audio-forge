@@ -41,7 +41,6 @@ from mic_eq.ui.action_menu import ActionMenu
 from mic_eq.ui.calibration_history import persist_calibration
 from mic_eq.ui.eq_quick_graph import EQGraphItem, EQGraphPreview
 from mic_eq.ui.eq_graph import EQGraphGeometry
-from mic_eq.ui.level_meter import CLIP_FLAT_TOP_SAMPLES
 from mic_eq.ui.quick_meter import QuickMeterItem
 from mic_eq.ui.overview_presentation import (
     CLIPPING_NOTE,
@@ -1461,17 +1460,12 @@ def test_health_rows_show_their_plain_text_without_opening_technical_details(qui
     assert "coded" not in qml and "technical" not in (qml_dir / "HealthRow.qml").read_text(encoding="utf-8")
 
 
-def test_choice_state_exposes_its_placeholder_to_the_scene(quick_window) -> None:
-    choice = quick_window.output_choice
-    assert choice.property("placeholder") == ""
-    choice.setPlaceholderText("Select a replacement destination")
-    assert choice.property("placeholder") == "Select a replacement destination"
-
-
 def test_quick_picker_shows_the_placeholder_while_nothing_is_selected(quick_window, qapp) -> None:
     choice = quick_window.output_choice
+    assert choice.property("placeholder") == ""
     choice.clear()
     choice.setPlaceholderText("Select a replacement destination")
+    assert choice.property("placeholder") == "Select a replacement destination"
     qapp.processEvents()
     picker = _find(quick_window.rootObject(), "Picker", choice)
     assert picker is not None
@@ -1516,40 +1510,6 @@ def test_a_device_name_cut_short_at_the_minimum_window_size_is_whole_in_the_tool
             assert hint.property("text") == name
     finally:
         qapp.setFont(previous)
-
-
-def test_quick_meters_describe_a_lit_clip_marker_to_assistive_technology(quick_window, qapp) -> None:
-    from PySide6.QtGui import QAccessible
-
-    meter = quick_window.input_meter
-    root = quick_window.rootObject()
-
-    def find_meter(item):
-        for child in item.childItems():
-            if isinstance(child, QuickMeterItem) and child.property("source") is meter:
-                return child
-            found = find_meter(child)
-            if found is not None:
-                return found
-        return None
-
-    item = find_meter(root)
-    assert item is not None
-    was_active = QAccessible.isActive()
-    QAccessible.setActive(True)
-
-    def description() -> str:
-        qapp.processEvents()
-        return QAccessible.queryAccessibleInterface(item).text(QAccessible.Text.Description)
-
-    try:
-        assert description() == "no signal"
-        meter.set_levels(-20.0, -10.0)
-        meter.note_peak(None, None, full_scale_count=0)
-        meter.note_peak(1.0, 1.0, full_scale_count=CLIP_FLAT_TOP_SAMPLES)
-        assert "Clipping" in description()
-    finally:
-        QAccessible.setActive(was_active)
 
 
 class _AccessibleScene:
@@ -1635,35 +1595,6 @@ def test_the_health_chip_is_a_toggle_the_keyboard_reaches_and_names(quick_window
         assert window.shell_page.currentIndex() == window.HEALTH_PAGE_INDEX
         QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=centre)
         assert window.shell_page.currentIndex() == 0
-
-
-def test_the_equalizer_help_says_what_delete_does_and_delete_does_it(quick_window, qapp) -> None:
-    from mic_eq.config import EQSettings
-
-    window = quick_window
-    assert "Delete resets the selected band." in window.quick_bridge.model["eq"]["help"]
-
-    window.resize(1400, 900)
-    qapp.processEvents()
-    state = window.eq_state
-    state.set_band_value(4, "gain_db", 3.0, edited=False)
-    state.flush()
-    window.eq_presentation.graph_model.select_band(4)
-    graph = _graph_item(window.rootObject())
-    assert graph is not None
-    graph.forceActiveFocus()
-    QTest.keyClick(window, Qt.Key.Key_Delete)
-    assert state.get_band(4) == EQSettings().bands[4]
-
-
-def test_the_preset_menu_button_name_contains_its_visible_label(quick_window, qapp) -> None:
-    # Voice control finds a control by what it reads, so the name must contain it.
-    menu = quick_window.quick_bridge.model["presets"]["menu"]
-    button = _find(quick_window.rootObject(), "Btn", menu)
-    assert button is not None
-    with _AccessibleScene() as scene:
-        qapp.processEvents()
-        assert button.property("text") in scene.name(button)
 
 
 def test_a_read_only_value_box_is_no_tab_stop_copies_and_shows_no_edit_ring(

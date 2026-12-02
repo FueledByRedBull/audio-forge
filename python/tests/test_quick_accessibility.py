@@ -1107,6 +1107,17 @@ def _scrolling_page(item):
     return item
 
 
+def test_the_settings_page_and_its_shortcut_row_fill_the_pane(quick_window, qapp) -> None:
+    # Importing a Controls module there once turned ``Page`` into the Controls one, which
+    # laid the whole page out at zero width.
+    window = quick_window
+    _show(window, qapp, SETTINGS)
+    [page] = [item for item in _of_kind(window, "SettingsPage") if item.isVisible()]
+    [row] = [item for item in _of_kind(window, "HotkeyRow") if item.isVisible()]
+    assert page.width() > 300
+    assert row.width() > page.width() / 2
+
+
 def test_a_health_row_is_one_tab_stop_that_reads_whole_and_shows_its_help_on_focus(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, HEALTH)

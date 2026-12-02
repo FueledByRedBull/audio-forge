@@ -10,7 +10,8 @@ Page {
     required property var m
 
     // The line that records the global mute shortcut: pressed, it takes the next key combination.
-    // Esc or moving focus away cancels; a refused combination keeps it recording and says why.
+    // Esc, moving focus away or the page closing cancels. A combination the shortcut cannot use
+    // keeps it recording and says why; one the desktop refuses ends it with the reason.
     component HotkeyRow: T.AbstractButton {
         id: field
         required property var p
@@ -23,6 +24,9 @@ Page {
             p.begin()
         }
         onActiveFocusChanged: if (!activeFocus) p.cancel()
+        // Recording let go of the global key; a hidden or removed row must not keep it away.
+        onVisibleChanged: if (!visible) p.cancel()
+        Component.onDestruction: if (p) p.cancel()
         Accessible.role: Accessible.Button
         Accessible.name: capturing ? "Mute shortcut: press the new key combination, or Escape to cancel" : p.text
         Accessible.description: p.error !== "" ? p.error : p.toolTip

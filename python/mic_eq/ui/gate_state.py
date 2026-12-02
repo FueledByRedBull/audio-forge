@@ -15,6 +15,8 @@ from .stage_state import RateLimitedStageState, validated_settings
 
 GATE_RANGES = CONTROL_RANGES["gate"]
 GATE_MODES = control_spec("gate", "gate_mode").choices
+# The engine's gate modes, in GATE_MODES order.
+GATE_MODE_THRESHOLD_ONLY, GATE_MODE_VAD_ASSISTED, GATE_MODE_VAD_ONLY = range(3)
 
 
 def _gate_mode(value: object) -> int:
@@ -116,14 +118,37 @@ class GateState(RateLimitedStageState[dict]):
         elif previous != (self.vad_available, self.confidence, self.noise_floor_db):
             self.telemetryChanged.emit()
 
+    def tracks_noise_floor(self) -> bool:
+        """Whether the level threshold follows the noise floor: voice-assisted with auto threshold on."""
+        settings = self._settings
+        return (
+            settings["gate_mode"] == GATE_MODE_VAD_ASSISTED
+            and self.vad_available
+            and bool(settings["auto_threshold_enabled"])
+        )
+
+    def tracked_threshold_db(self, margin_db: float | None = None) -> float | None:
+        """The noise floor plus the margin, clamped; None unless the threshold tracks a known floor."""
+        if not self.tracks_noise_floor() or self.noise_floor_db is None:
+            return None
+        margin = float(self._settings["gate_margin_db"] if margin_db is None else margin_db)
+        return max(-80.0, min(-10.0, self.noise_floor_db + margin))
+
+    def level_threshold_db(self) -> float | None:
+        """The level the gate opens at now; None while voice detection alone decides."""
+        if self._settings["gate_mode"] == GATE_MODE_VAD_ONLY and self.vad_available:
+            return None
+        tracked = self.tracked_threshold_db()
+        return float(self._settings["threshold_db"]) if tracked is None else tracked
+
     def control_enabled(self, name: str) -> bool:
         mode = self._settings["gate_mode"]
-        vad_enabled = mode > 0 and self.vad_available
-        automatic = mode == 1 and vad_enabled and self._settings["auto_threshold_enabled"]
+        vad_enabled = mode != GATE_MODE_THRESHOLD_ONLY and self.vad_available
+        automatic = self.tracks_noise_floor()
         if name in {"vad_threshold", "vad_hold_time_ms", "vad_pre_gain", "confidence"}:
             return vad_enabled
         if name == "threshold_db":
-            return mode != 2 and not automatic
+            return mode != GATE_MODE_VAD_ONLY and not automatic
         if name == "auto_threshold_enabled":
             return vad_enabled
         if name == "gate_margin_db":
@@ -139,28 +164,27 @@ class GateState(RateLimitedStageState[dict]):
         threshold = float(QLocale.c().toString(settings["threshold_db"], "f", 2))
         margin = float(QLocale.c().toString(settings["gate_margin_db"], "f", 2))
         vad_threshold = float(QLocale.c().toString(settings["vad_threshold"], "f", 2))
-        automatic = mode == 1 and self.vad_available and settings["auto_threshold_enabled"]
-        if mode == 2:
+        if mode == GATE_MODE_VAD_ONLY:
             summary = (
                 f"Voice detection threshold: {vad_threshold:.2f} | "
                 f"Level fallback when voice detection is unavailable: {threshold:.1f} dB"
             )
-        elif automatic:
-            if self.noise_floor_db is None:
+        elif self.tracks_noise_floor():
+            effective = self.tracked_threshold_db(margin)
+            if effective is None:
                 summary = "Effective Threshold: -- (noise floor unavailable)"
             else:
-                effective = max(-80.0, min(-10.0, self.noise_floor_db + margin))
                 summary = (
                     f"Effective Threshold: {effective:.1f} dB "
                     f"({self.noise_floor_db:.1f} dB floor + {margin:.1f} dB margin)"
                 )
         else:
             summary = f"Effective Threshold: {threshold:.1f} dB (manual)"
-        if mode == 0:
+        if mode == GATE_MODE_THRESHOLD_ONLY:
             vad_info = "Voice detection: off (level threshold only)"
         elif not self.vad_available:
             vad_info = "Voice detection: unavailable"
-        elif mode == 2:
+        elif mode == GATE_MODE_VAD_ONLY:
             vad_info = "Voice detection: on | Speech confidence only"
         elif settings["auto_threshold_enabled"]:
             vad_info = "Voice detection: on | Auto threshold on"
@@ -174,11 +198,12 @@ class GateState(RateLimitedStageState[dict]):
             ),
             "vad_info": vad_info,
             "auto_threshold_name": (
-                "Auto threshold (gate): track noise floor" if mode == 2 else auto_threshold_spec.accessible_name
+                "Auto threshold (gate): track noise floor" if mode == GATE_MODE_VAD_ONLY
+                else auto_threshold_spec.accessible_name
             ),
             "auto_threshold_tooltip": (
                 "Track the noise floor without changing the VAD speech threshold."
-                if mode == 2
+                if mode == GATE_MODE_VAD_ONLY
                 else auto_threshold_spec.tooltip
             ),
         }

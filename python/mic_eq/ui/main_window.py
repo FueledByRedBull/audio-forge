@@ -181,6 +181,7 @@ DEFAULT_MUTE_HOTKEY = "Ctrl+Alt+M"
 HOLD_MUTE_REASON = "mute_hotkey_hold"
 MUTE_HOTKEY_MODE_LABELS = {"toggle": "Toggle mute", "hold": "Hold to mute"}
 HOLD_NEEDS_PORTAL = "Hold to mute needs the desktop's shortcut portal; the --toggle-mute command only toggles."
+SAVED_ROUTE_NO_MICROPHONE = "no microphone is available"
 # The StatusNotifierItem tray host on Linux panels; Qt's tray icon needs one.
 TRAY_HOST_SERVICE = "org.kde.StatusNotifierWatcher"
 TRAY_HOST_RETRIES = 10
@@ -1460,57 +1461,32 @@ class MainWindow(QQuickView):
         if login_startup.registration_state(login_startup.launch_executable()) != "configured":
             self._cancel_login_startup("Login stopped: this copy's shortcut is no longer configured")
             return
-        if (
-            not self._startup_restore_ready or self.config.load_warning
-            or self.config.save_blocked_reason
-        ):
-            self._cancel_login_startup("Login stopped: saved settings could not be restored")
-            return
-        saved_input, saved_output = self._login_startup_route
-        if any(identity is None or not identity.endpoint_id for identity in self._login_startup_route):
-            self._cancel_login_startup("Login stopped: select and save both exact audio endpoints")
+        refusal = self._saved_route_refusal()
+        if refusal:
+            self._cancel_login_startup(f"Login stopped: {refusal}")
             return
         if now >= deadline:
             reason = (
-                "no microphone is available"
-                if records_own_microphone(saved_input) or self.no_microphone()
+                SAVED_ROUTE_NO_MICROPHONE
+                if records_own_microphone(self._login_startup_route[0]) or self.no_microphone()
                 else "saved endpoints did not become available"
             )
             self._cancel_login_startup(f"Login stopped: {reason}")
             return
         self._refresh_devices()
-        indices = (
-            find_identity_index(self._combo_identities(self.input_choice), saved_input),
-            find_identity_index(self._combo_identities(self.output_choice), saved_output),
-        )
-        if min(indices) < 0:
+        absent = self._saved_route_absence()
+        if absent:
+            # A USB or Bluetooth microphone may still come within the wait.
             self._login_startup_message = (
-                "Login waiting for a microphone" if self.no_microphone()
+                "Login waiting for a microphone" if absent == SAVED_ROUTE_NO_MICROPHONE
                 else "Login waiting for saved audio endpoints"
             )
             self.status_message.showMessage(self._login_startup_message)
             self.stop_btn_action.setEnabled(True)
             return
-        if records_own_microphone(saved_input):
-            # A saved Follow-system-default input has no microphone to follow yet; a USB or
-            # Bluetooth one may still come within the wait.
-            self._login_startup_message = "Login waiting for a microphone"
-            self.status_message.showMessage(self._login_startup_message)
-            self.stop_btn_action.setEnabled(True)
-            return
-        for combo, index in zip((self.input_choice, self.output_choice), indices):
-            blocked = combo.blockSignals(True)
-            combo.setCurrentIndex(index)
-            combo.blockSignals(blocked)
-        self._apply_input_preferences_for_current_route()
-        self._apply_latency_compensation_for_current_devices()
-        route_key = self._current_device_route_key()
-        if (
-            self.config.auto_apply_device_presets
-            and route_key in self.config.device_preset_bindings
-            and not self._apply_bound_preset_for_current_route()
-        ):
-            self._cancel_login_startup("Login stopped: saved route preset could not be restored")
+        refusal = self._select_saved_route()
+        if refusal:
+            self._cancel_login_startup(f"Login stopped: {refusal}")
             return
         self._cancel_login_startup()
         if not self.engine_session.start_now(interactive=False):
@@ -1764,29 +1740,40 @@ class MainWindow(QQuickView):
         error = self._try_mute_hotkey(shortcut)
         if error is not None:
             message = f"{shortcut} is not available: {error}"
-            if previous and self._try_mute_hotkey(previous) is not None:
-                self._disable_mute_hotkey(f"{previous} could not be registered again")
+            restore_error = self._try_mute_hotkey(previous) if previous else None
+            if restore_error is not None:
+                self._disable_mute_hotkey(f"{previous} could not be registered again: {restore_error}")
+                message += f"; {previous} could not be registered again, so the shortcut is off"
             self.status_message.showMessage(f"Global mute shortcut not changed: {message}", 8000)
             return message
         self.config.mute_hotkey = shortcut
-        self._mute_hotkey_key = shortcut
-        self.mute_hotkey_field.set_shortcut(shortcut)
+        self._show_mute_hotkey_key(shortcut)
         action = self._mute_hotkey_action
         if action is not None and not action.isChecked():
             action.blockSignals(True)
             action.setChecked(True)
             action.blockSignals(False)
             action.changed.emit()  # the Settings switch follows changed(), which the block suppressed
-        self._describe_mute_hotkey("")
-        saved = self._save_config_safely()
-        message = f"Global mute shortcut set to {shortcut}"
-        if not saved:
-            message += "; preference could not be saved"
-        self.status_message.showMessage(message, 5000 if not saved else 3000)
+        self._save_preference(f"Global mute shortcut set to {shortcut}")
         return ""
 
+    def _show_mute_hotkey_key(self, shortcut: str) -> None:
+        """Make ``shortcut`` the key the switch turns on, in the menu and on the Settings row."""
+        self._mute_hotkey_key = shortcut
+        self.mute_hotkey_field.set_shortcut(shortcut)
+        self._describe_mute_hotkey("")
+
     def _reset_mute_hotkey(self) -> None:
-        self.mute_hotkey_field.set_error(self._choose_mute_hotkey(DEFAULT_MUTE_HOTKEY))
+        """Go back to the default key; the switch stays on or off as it was."""
+        if self.config.mute_hotkey:
+            self.mute_hotkey_field.set_error(self._choose_mute_hotkey(DEFAULT_MUTE_HOTKEY))
+            return
+        # Off, the key lives only here until the switch saves it.
+        self._show_mute_hotkey_key(DEFAULT_MUTE_HOTKEY)
+        self.mute_hotkey_field.set_error("")
+        self.status_message.showMessage(
+            f"Global mute shortcut set to {DEFAULT_MUTE_HOTKEY}; it is still off", 3000
+        )
 
     def _set_mute_hotkey_mode(self, mode: str) -> None:
         if mode not in MUTE_HOTKEY_MODES or mode == self.config.mute_hotkey_mode:
@@ -1796,11 +1783,14 @@ class MainWindow(QQuickView):
         if self.config.mute_hotkey:
             # A hotkey made for the other mode reports the wrong events.
             self._register_mute_hotkey(self.config.mute_hotkey)
+        self._save_preference(f"Global mute shortcut: {MUTE_HOTKEY_MODE_LABELS[mode]}")
+
+    def _save_preference(self, message: str) -> None:
+        """Save the settings and put ``message`` on the status line, saying if the save failed."""
         saved = self._save_config_safely()
-        message = f"Global mute shortcut: {MUTE_HOTKEY_MODE_LABELS[mode]}"
         if not saved:
             message += "; preference could not be saved"
-        self.status_message.showMessage(message, 5000 if not saved else 3000)
+        self.status_message.showMessage(message, 3000 if saved else 5000)
 
     def _mute_hotkey_pressed(self) -> None:
         if self.config.mute_hotkey_mode == "hold":
@@ -1813,11 +1803,7 @@ class MainWindow(QQuickView):
 
     def _on_start_on_open_toggled(self, checked: bool) -> None:
         self.config.start_audio_on_open = bool(checked)
-        saved = self._save_config_safely()
-        message = "Audio will start when AudioForge opens" if checked else "Audio will wait for Start"
-        if not saved:
-            message += "; preference could not be saved"
-        self.status_message.showMessage(message, 5000 if not saved else 3000)
+        self._save_preference("Audio will start when AudioForge opens" if checked else "Audio will wait for Start")
 
     def _maybe_start_audio_on_open(self) -> None:
         """On a normal launch, start the saved route when the user asked for it; never guess another."""
@@ -1831,28 +1817,56 @@ class MainWindow(QQuickView):
             or self.engine_session.view.in_use
         ):
             return
-        reason = self._saved_route_missing()
+        reason = self._saved_route_refusal() or self._saved_route_absence() or self._select_saved_route()
         if reason:
             self.status_message.showMessage(f"Audio not started: {reason}")
             return
         # start_route and a failed start put their own notice on the status line.
         self.engine_session.start_now(interactive=False)
 
-    def _saved_route_missing(self) -> str:
-        """Why the saved route cannot start as it is selected now; "" when it can."""
+    # Login startup and start-on-open start the saved route through these, so they
+    # refuse, wait for and prepare the same route.
+
+    def _saved_route_refusal(self) -> str:
+        """Why the saved route may not start in this session at all; "" when it may."""
         if not self._startup_restore_ready or self.config.load_warning or self.config.save_blocked_reason:
             return "saved settings could not be restored"
+        if any(identity is None or not identity.endpoint_id for identity in self._login_startup_route):
+            return "select and save both exact audio endpoints"
+        return ""
+
+    def _saved_route_absence(self) -> str:
+        """Which saved device is not listed now; "" when both are."""
         saved_input, saved_output = self._login_startup_route
-        if records_own_microphone(saved_input) or self.no_microphone():
-            return "no microphone is available"
+        if self.no_microphone():
+            return SAVED_ROUTE_NO_MICROPHONE
         for combo, identity, name in (
             (self.input_choice, saved_input, "microphone"), (self.output_choice, saved_output, "output device"),
         ):
-            if identity is None:
-                return f"no {name} has been saved yet"
-            index = find_identity_index(self._combo_identities(combo), identity)
-            if index < 0 or index != combo.currentIndex():
-                return f"the saved {name} ({identity.name}) is not available"
+            if find_identity_index(self._combo_identities(combo), identity) < 0:
+                saved = f" ({identity.name})" if identity is not None else ""
+                return f"the saved {name}{saved} is not available"
+        if records_own_microphone(saved_input):
+            # A saved Follow-system-default input has no microphone to follow yet.
+            return SAVED_ROUTE_NO_MICROPHONE
+        return ""
+
+    def _select_saved_route(self) -> str:
+        """Select the listed saved route with its preferences and bound preset; why not, or ""."""
+        saved_input, saved_output = self._login_startup_route
+        for combo, identity in ((self.input_choice, saved_input), (self.output_choice, saved_output)):
+            blocked = combo.blockSignals(True)
+            combo.setCurrentIndex(find_identity_index(self._combo_identities(combo), identity))
+            combo.blockSignals(blocked)
+        self._apply_input_preferences_for_current_route()
+        self._apply_latency_compensation_for_current_devices()
+        route_key = self._current_device_route_key()
+        if (
+            self.config.auto_apply_device_presets
+            and route_key in self.config.device_preset_bindings
+            and not self._apply_bound_preset_for_current_route()
+        ):
+            return "saved route preset could not be restored"
         return ""
 
     def _mute_hotkey_lost(self, error: str) -> None:

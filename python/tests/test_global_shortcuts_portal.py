@@ -375,6 +375,24 @@ def test_a_held_mute_hotkey_is_released_by_the_portals_deactivated_signal(qapp, 
         fake.close()
 
 
+def test_a_press_while_held_releases_a_hold_the_portal_never_ended(qapp, session_bus):
+    from mic_eq.ui.desktop_integration import GlobalMuteHotkey
+
+    # A desktop that sends Activated for each press and never Deactivated.
+    fake = FakePortal(activations=2, releases=False)
+    events = []
+    hotkey = GlobalMuteHotkey(
+        "Ctrl+Alt+M", lambda: events.append("press"), on_release=lambda: events.append("release")
+    )
+    try:
+        assert hotkey.register() == (True, None)
+        assert _wait_for(qapp, lambda: len(events) == 2)
+        assert events == ["press", "release"] and not hotkey.held
+    finally:
+        hotkey.unregister()
+        fake.close()
+
+
 def test_a_refused_portal_bind_disables_the_hotkey(qapp, session_bus):
     from mic_eq.ui.desktop_integration import GlobalMuteHotkey
 

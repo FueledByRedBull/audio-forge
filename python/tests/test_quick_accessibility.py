@@ -1118,6 +1118,40 @@ def test_the_settings_page_and_its_shortcut_row_fill_the_pane(quick_window, qapp
     assert row.width() > page.width() / 2
 
 
+class _HeldKey:
+    """A global shortcut that registers at once, so the test can see when it is held."""
+
+    def __init__(self, shortcut, *_callbacks) -> None:
+        self.shortcut, self.live = shortcut, False
+
+    def register(self):
+        self.live = True
+        return True, None
+
+    def unregister(self) -> None:
+        self.live = False
+
+
+@pytest.mark.parametrize("focused", [True, False])
+def test_recording_a_shortcut_ends_when_the_settings_page_hides(quick_window, qapp, monkeypatch, focused) -> None:
+    # Recording lets go of the global key; leaving the page must take it back.
+    window = quick_window
+    monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", _HeldKey)
+    window._mute_hotkey_action.setChecked(True)
+    _show(window, qapp, SETTINGS)
+    [row] = [item for item in _of_kind(window, "HotkeyRow") if item.isVisible()]
+    field = window.mute_hotkey_field
+    if focused:
+        _focus(window, row, qapp)
+    field.begin()
+    assert field.capturing and window._mute_hotkey is None
+
+    _show(window, qapp, HEALTH)
+
+    assert not field.capturing
+    assert window._mute_hotkey is not None and window._mute_hotkey.live
+
+
 def test_a_health_row_is_one_tab_stop_that_reads_whole_and_shows_its_help_on_focus(quick_window, qapp) -> None:
     window = quick_window
     _show(window, qapp, HEALTH)

@@ -10,7 +10,7 @@ from PySide6.QtGui import QImage, QPainter
 from PySide6.QtTest import QTest
 
 from mic_eq.config import AppConfig
-from mic_eq.ui import quick_shell
+from mic_eq.ui.gate_state import GATE_MODE_VAD_ASSISTED, GATE_MODE_VAD_ONLY
 from mic_eq.ui.level_meter import GainReductionMeter, GateLevelMeter
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.quick_meter import QuickMeterItem
@@ -66,6 +66,26 @@ def test_the_gate_meter_paints_the_level_and_the_threshold_line(qapp):
     assert image.pixel(100, 9) != surface
     assert image.pixel(140, 9) == surface
     assert image.pixel(80, 9) == qcolor(PALETTE.meter_peak).rgb()
+
+
+def test_while_voice_detection_decides_the_meter_says_so_and_draws_no_threshold(qapp):
+    meter = GateLevelMeter()
+    meter.set_threshold(-40.0)
+    meter.set_threshold(None)
+    meter.set_reading(-10.5, -36.0)
+    assert meter.valueText == "Closed, 36 dB down; voice detection decides"
+    assert meter.accessibleText == "Closed, 36 dB down; voice detection decides. Level -10 dB."
+    meter.set_enabled(False)
+    assert meter.accessibleText == "Off. Voice detection decides."
+    meter.set_enabled(True)
+    meter.set_reading(-70.0, -36.0)
+    image = QImage(160, 18, QImage.Format.Format_ARGB32)
+    image.fill(0)
+    painter = QPainter(image)
+    meter.paint_meter(painter, 160, 18)
+    painter.end()
+    # Where the -40 dB line was drawn, past the quiet fill, is bare track.
+    assert image.pixel(80, 9) == qcolor(PALETTE.data_surface).rgb()
 
 
 def _load_config_without_devices(monkeypatch) -> None:
@@ -216,13 +236,35 @@ def test_the_bar_does_not_move_a_threshold_the_gate_does_not_use(quick_window, q
     assert gate.get_settings()["threshold_db"] == -40.0
 
 
-def test_gate_line_threshold_uses_the_tracked_floor_in_automatic_mode(quick_window, monkeypatch):
+def test_the_level_threshold_uses_the_tracked_floor_in_automatic_mode(quick_window, monkeypatch):
     gate = quick_window.gate_state
     monkeypatch.setattr(gate, "_read_vad_available", lambda: True)
     gate.set_settings({"threshold_db": -40.0, "gate_margin_db": 6.0, "auto_threshold_enabled": True})
-    gate.set_value("gate_mode", 1)
+    gate.set_value("gate_mode", GATE_MODE_VAD_ASSISTED)
     gate.flush()
     gate.noise_floor_db = -60.0
-    assert quick_shell.gate_line_threshold(gate) == -54.0
+    assert gate.level_threshold_db() == -54.0
+    assert "Effective Threshold: -54.0 dB" in gate.presentation()["threshold_status"]
     gate.noise_floor_db = None
-    assert quick_shell.gate_line_threshold(gate) == -40.0
+    assert gate.level_threshold_db() == -40.0
+
+
+def test_speech_only_mode_hides_the_threshold_line_and_says_voice_detection_decides(quick_window, monkeypatch):
+    bridge = quick_window.quick_bridge
+    meter = _lead(quick_window, "gate")["proxy"]
+    gate = quick_window.gate_state
+    monkeypatch.setattr(quick_window, "processor", _GateReadings(quick_window.processor, -10.5, -36.0))
+    quick_window.input_meter.set_levels(-12.0, -7.5)
+    monkeypatch.setattr(gate, "_read_vad_available", lambda: True)
+    gate.set_value("gate_mode", GATE_MODE_VAD_ONLY)
+    gate.flush()
+    bridge.model["inspector"].show("gate")
+    bridge._sample_gate()
+    assert meter.voice_decides
+    assert meter.valueText == "Closed, 36 dB down; voice detection decides"
+    assert "threshold" not in meter.accessibleText
+
+    # Without voice detection the mode falls back to the level threshold, so the line returns.
+    monkeypatch.setattr(gate, "_read_vad_available", lambda: False)
+    gate.refresh_vad_status()
+    assert not meter.voice_decides and meter.valueText == "Closed, 36 dB down"

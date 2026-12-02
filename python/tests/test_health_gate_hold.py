@@ -69,24 +69,24 @@ def test_a_speech_only_gate_holding_tone_bursts_down_shows_the_notice_after_thre
 
     held_from = round(GATE_HOLD_SECONDS / TICK_SECONDS)
     assert all(chip == Chip("Gate: OK", "ok") for chip in chips[:held_from])
-    assert chips[held_from] == Chip("Gate: HOLDING MIC DOWN (36 dB for 3 s)", "warn")
+    # Information, not a warning: a fan, TV or music held down is the gate doing its job.
+    assert chips[held_from] == Chip("Gate: NO SPEECH HEARD (36 dB down for 3 s)", "info")
     # The quiet half of each burst does not clear the notice.
-    assert all(chip.text.startswith("Gate: HOLDING MIC DOWN") for chip in chips[held_from:])
-    assert chips[-1] == Chip("Gate: HOLDING MIC DOWN (36 dB for 5 s)", "warn")
+    assert all(chip.text.startswith("Gate: NO SPEECH HEARD") for chip in chips[held_from:])
+    assert chips[-1] == Chip("Gate: NO SPEECH HEARD (36 dB down for 5 s)", "info")
 
 
 def test_the_notice_says_in_plain_words_what_happened_and_what_to_do():
     chip = _gate_chips(_tone_bursts(4.0))[-1]
     advice = advice_for(chip.text)
 
-    assert advice.startswith("The noise gate has held your microphone 36 dB down for 4 seconds")
-    assert "voice detection does not hear speech" in advice
+    assert advice.startswith("Voice detection hears no speech in the input")
+    assert "held your microphone 36 dB down for 4 seconds" in advice
+    assert "If you are talking" in advice
     assert "Threshold Only" in advice and "lower the Voice threshold" in advice
-    summary = health_summary([chip])
-    assert (summary.text, summary.state, summary.tip) == (chip.text, "warn", advice)
 
 
-def test_the_drops_row_names_the_held_gate_as_what_needs_attention():
+def test_the_notice_does_not_turn_health_into_a_warning():
     memory = HealthMemory()
     for index, diagnostics in enumerate(_tone_bursts(4.0)):
         report = runtime_health(
@@ -94,9 +94,11 @@ def test_the_drops_row_names_the_held_gate_as_what_needs_attention():
             memory=memory, now=index * TICK_SECONDS,
         )
         memory = report.memory
-    assert report.chips["dropped_label"].text == (
-        "Drops: nothing dropped, but the gate is holding the microphone down"
-    )
+    assert report.chips["gate_health_label"].state == "info"
+    assert report.chips["dropped_label"].state == "ok"
+    assert "gate" not in report.chips["dropped_label"].text
+    summary = health_summary(list(report.chips.values()))
+    assert summary.state != "warn" and "Gate" not in summary.text
 
 
 def test_speech_the_gate_lets_through_shows_no_notice():
@@ -143,5 +145,5 @@ def test_the_monitor_carries_the_hold_between_diagnostics_ticks():
         monitor.judge(diagnostics, _READINGS, now=index * TICK_SECONDS)
         for index, diagnostics in enumerate(_tone_bursts(3.5))
     ]
-    assert views[-1].chips["gate_health_label"].text.startswith("Gate: HOLDING MIC DOWN (36 dB")
+    assert views[-1].chips["gate_health_label"].text.startswith("Gate: NO SPEECH HEARD (36 dB")
     assert monitor.memory.gate_hold_since == 0.0

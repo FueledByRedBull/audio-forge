@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 from PySide6.QtCore import Qt
 
-from mic_eq.config import AppConfig, DeviceIdentity
+from mic_eq.config import AppConfig, DeviceIdentity, DevicePresetBinding
 from mic_eq.ui import desktop_integration, main_window
 from mic_eq.ui.desktop_integration import (
     HOLD_POLL_MS,
@@ -149,6 +149,17 @@ def test_unregistering_a_held_key_releases_it_and_stops_the_poll(qapp, monkeypat
     assert events == ["press", "release"] and not hotkey.polling
     hotkey.unregister()
     assert events == ["press", "release"]
+
+
+def test_a_portal_press_while_held_releases_the_hold(qapp, monkeypatch):
+    # The portal path never polls; a desktop that drops Deactivated must not leave the output muted.
+    hotkey, events = _held_hotkey(monkeypatch, [True])
+    hotkey._portal = Mock()
+    hotkey._pressed()
+    assert events == ["press"] and hotkey.held and not hotkey.polling
+    hotkey._pressed()
+    assert events == ["press", "release"] and not hotkey.held
+    hotkey._portal = None
 
 
 def test_a_toggle_key_never_polls(qapp, monkeypatch):
@@ -335,6 +346,39 @@ def test_a_combination_another_app_holds_shows_the_error_and_keeps_the_old_key(h
     assert [hotkey.shortcut for hotkey in _live()] == [DEFAULT_MUTE_HOTKEY]
 
 
+def test_when_the_old_key_cannot_come_back_either_the_row_says_both(hotkey_window):
+    window: Any
+    window, _ = hotkey_window
+    window._mute_hotkey_action.setChecked(True)
+    _Hotkey.refused = {"Ctrl+Alt+K", DEFAULT_MUTE_HOTKEY}
+    field = window.mute_hotkey_field
+
+    field.begin()
+    assert field.submit(Qt.Key.Key_K, CTRL | ALT)
+
+    assert "Ctrl+Alt+K is not available" in field.error
+    assert f"{DEFAULT_MUTE_HOTKEY} could not be registered again" in field.error
+    assert f"{DEFAULT_MUTE_HOTKEY} could not be registered again" in window.status_message.text
+    assert not window._mute_hotkey_action.isChecked() and window.config.mute_hotkey == "" and _live() == []
+
+
+def test_reset_changes_the_key_and_leaves_the_switch_as_it_was(hotkey_window):
+    window: Any
+    window, _ = hotkey_window
+    field = window.mute_hotkey_field
+    field.begin()
+    assert field.submit(Qt.Key.Key_K, CTRL | SHIFT)  # recording a combination switches it on
+    window._mute_hotkey_action.setChecked(False)
+
+    window._reset_mute_hotkey()
+    assert not window._mute_hotkey_action.isChecked() and window.config.mute_hotkey == "" and _live() == []
+    assert field.shortcut == DEFAULT_MUTE_HOTKEY and field.error == ""
+    assert DEFAULT_MUTE_HOTKEY in window._mute_hotkey_action.text()
+
+    window._mute_hotkey_action.setChecked(True)
+    assert [hotkey.shortcut for hotkey in _live()] == [DEFAULT_MUTE_HOTKEY]
+
+
 def test_a_refused_key_at_switch_on_shows_the_error_on_the_settings_row(hotkey_window):
     window: Any
     window, _ = hotkey_window
@@ -488,3 +532,25 @@ def test_a_missing_saved_device_stays_stopped_and_says_so(open_window, qapp, mis
     qapp.processEvents()
     window.processor.start.assert_not_called()
     assert window.status_message.text == f"Audio not started: the {notice}"
+
+
+def test_a_route_saved_without_its_exact_endpoint_is_not_started(open_window, qapp):
+    # Login startup refuses the same route: a name alone could start some other device.
+    build, config, _devices = open_window
+    config.last_input_device_identity = DeviceIdentity(name="Mic", endpoint_id="", direction="input")
+    window = build()
+    qapp.processEvents()
+    window.processor.start.assert_not_called()
+    assert window.status_message.text == "Audio not started: select and save both exact audio endpoints"
+
+
+def test_the_route_preset_is_applied_before_the_start_and_a_failed_one_stops_it(open_window, qapp):
+    build, config, _devices = open_window
+    window = build()
+    route_key = window._current_device_route_key()
+    assert route_key is not None
+    config.auto_apply_device_presets = True
+    config.device_preset_bindings[route_key] = DevicePresetBinding(preset_id="builtin:missing")
+    qapp.processEvents()
+    window.processor.start.assert_not_called()
+    assert window.status_message.text == "Audio not started: saved route preset could not be restored"

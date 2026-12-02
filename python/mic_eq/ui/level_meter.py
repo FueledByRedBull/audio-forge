@@ -628,6 +628,8 @@ class GateLevelMeter(MeterModel):
         self.level_db = self.DB_MIN
         self.attenuation_db = 0.0
         self.threshold_db = -40.0
+        # In speech-only mode voice detection opens the gate, not a level, so there is no line.
+        self.voice_decides = False
 
     # The scale's ends, so a view can turn a point on the bar into a threshold.
     minimumDb = Property(float, lambda self: self.DB_MIN, constant=True)
@@ -649,10 +651,14 @@ class GateLevelMeter(MeterModel):
             self.level_db, self.attenuation_db, self.measurement_available = level, attenuation, available
             self.changed.emit()
 
-    def set_threshold(self, threshold_db: float) -> None:
-        threshold = max(self.DB_MIN, min(self.DB_MAX, threshold_db)) if math.isfinite(threshold_db) else -40.0
-        if threshold != self.threshold_db:
-            self.threshold_db = threshold
+    def set_threshold(self, threshold_db: float | None) -> None:
+        """The level the gate opens at; None while voice detection alone decides."""
+        voice_decides = threshold_db is None
+        threshold = self.threshold_db
+        if threshold_db is not None:
+            threshold = max(self.DB_MIN, min(self.DB_MAX, threshold_db)) if math.isfinite(threshold_db) else -40.0
+        if (threshold, voice_decides) != (self.threshold_db, self.voice_decides):
+            self.threshold_db, self.voice_decides = threshold, voice_decides
             self.changed.emit()
 
     def x_of(self, db: float, width: float) -> float:
@@ -664,10 +670,15 @@ class GateLevelMeter(MeterModel):
             return "Off"
         if not self.measurement_available:
             return "no reading"
-        return "Open" if self.is_open else f"Closed, {self.attenuation_db:.0f} dB down"
+        state = "Open" if self.is_open else f"Closed, {self.attenuation_db:.0f} dB down"
+        return f"{state}; voice detection decides" if self.voice_decides else state
 
     def _describe(self) -> str:
-        if not (self._enabled and self.measurement_available):
+        live = self._enabled and self.measurement_available
+        if self.voice_decides:
+            # A live reading already says it.
+            return f"Level {self.level_db:.0f} dB." if live else "Voice detection decides."
+        if not live:
             return f"Threshold {self.threshold_db:.0f} dB."
         return f"Level {self.level_db:.0f} dB, threshold {self.threshold_db:.0f} dB."
 
@@ -690,6 +701,8 @@ class GateLevelMeter(MeterModel):
             painter.setFont(painter_font(12))
             painter.drawText(QRectF(0, 0, width, height), Qt.AlignmentFlag.AlignCenter, "--")
 
+        if self.voice_decides:
+            return
         x = max(1.0, min(width - 1.0, self.x_of(self.threshold_db, width)))
         painter.fillRect(QRectF(x - 1.0, 0, 2.0, height), qcolor(PALETTE.meter_peak))
 

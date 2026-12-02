@@ -356,11 +356,11 @@ _ADVICE: tuple[tuple[str, Callable[[list[float]], str]], ...] = (
     ("Output: VERY LOUD", lambda n: (
         f"The average output level is {n[0]:.0f} dB, which is extremely loud for speech and can overload "
         f"whatever receives it. Lower the makeup gain.{_WHERE_MAKEUP}")),
-    ("Gate: HOLDING MIC DOWN", lambda n: (
-        f"The noise gate has held your microphone {n[0]:.0f} dB down for {plural(n[1], 'second')} although "
-        "the input is loud, because voice detection does not hear speech in it. If you are talking, set "
-        "Gate mode to Threshold Only or lower the Voice threshold. Both are under Advanced in the Noise "
-        "Gate panel.")),
+    ("Gate: NO SPEECH HEARD", lambda n: (
+        f"Voice detection hears no speech in the input, so the noise gate has held your microphone "
+        f"{n[0]:.0f} dB down for {plural(n[1], 'second')} although it is loud. For a fan, TV or music "
+        "that is the gate working. If you are talking, set Gate mode to Threshold Only or lower the "
+        "Voice threshold. Both are under Advanced in the Noise Gate panel.")),
     ("Gate: CHATTERING", lambda n: (
         f"The gate opened and closed rapidly {plural(n[0], 'time')}, which makes your voice stutter. "
         "Raise the hold time or lower the threshold. Hold time is under Advanced in the Noise Gate panel.")),
@@ -664,14 +664,15 @@ def runtime_health(
     ))
 
     gate_hold_since, gate_hold_loud_at, gate_hold_db = _gate_hold(s, memory, now)
-    if gate_hold_db is not None and gate_hold_since is not None:
-        chips["gate_health_label"] = Chip(
-            f"Gate: HOLDING MIC DOWN ({gate_hold_db:.0f} dB for {now - gate_hold_since:.0f} s)", "warn"
-        )
-    elif s.gate_auto_relax_active:
+    if s.gate_auto_relax_active:
         chips["gate_health_label"] = Chip(f"Gate: EASED ({plural(gate_chatter_count, 'time')})", "warn")
     elif new_gate_chatter_observed:
         chips["gate_health_label"] = Chip(f"Gate: CHATTERING ({plural(gate_chatter_count, 'time')})", "warn")
+    elif gate_hold_db is not None and gate_hold_since is not None:
+        # Information only: a fan, TV or music held down is the gate doing its job.
+        chips["gate_health_label"] = Chip(
+            f"Gate: NO SPEECH HEARD ({gate_hold_db:.0f} dB down for {now - gate_hold_since:.0f} s)", "info"
+        )
     else:
         chips["gate_health_label"] = Chip("Gate: OK", "ok")
 
@@ -711,7 +712,6 @@ def runtime_health(
         (underrun_streak > 0 or new_underruns_observed, "the output ran out of audio"),
         (rt_error_active, "the audio engine reported an error"),
         (new_output_true_peak_observed, "the output went above its ceiling"),
-        (gate_hold_db is not None, "the gate is holding the microphone down"),
         (new_gate_chatter_observed or s.gate_auto_relax_active, "the gate is chattering"),
         (
             phase_rescue_active or current_phase_warning or new_phase_warning_observed,

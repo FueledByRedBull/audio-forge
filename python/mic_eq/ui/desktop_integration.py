@@ -233,14 +233,19 @@ def shortcut_from_key(key: int, modifiers: int) -> str | None:
     return shortcut
 
 
-def _key_down(virtual_key: int) -> bool:
-    """Whether a key is down now, whichever window has focus."""
-
+@functools.cache
+def _get_async_key_state():
     get_async_key_state = _user32().GetAsyncKeyState
     get_async_key_state.argtypes = [wintypes.INT]
     get_async_key_state.restype = wintypes.SHORT
+    return get_async_key_state
+
+
+def _key_down(virtual_key: int) -> bool:
+    """Whether a key is down now, whichever window has focus."""
+
     # The high bit; it reads up while another desktop, such as the lock screen, has the input.
-    return bool(get_async_key_state(virtual_key) & 0x8000)
+    return bool(_get_async_key_state()(virtual_key) & 0x8000)
 
 
 def toggle_mute_command() -> str:
@@ -304,7 +309,7 @@ class GlobalMuteHotkey:
     ``on_release`` once the key comes up, or when the key stops being held for any
     other reason (unregistered, the portal lost), so a hold never outlives the key.
     Win32 reports only the press, so a timer reads the key's state until it is up;
-    the portal sends its own ``Deactivated``.
+    the portal sends its own ``Deactivated``, and a press while held ends the hold.
     """
 
     _next_id = 0xAF01
@@ -374,6 +379,10 @@ class GlobalMuteHotkey:
 
     def _pressed(self) -> None:
         if self._held:
+            # The Win32 poll ends a hold itself. A desktop that never sends Deactivated
+            # would leave the output muted, so the next portal press lets go instead.
+            if self._portal is not None:
+                self._released()
             return
         self.callback()
         if self.on_release is None:

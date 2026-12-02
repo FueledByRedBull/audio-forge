@@ -102,9 +102,9 @@ If both match, choose **More info > Run anyway**.
 
 Opening AudioForge normally leaves processing stopped. Turn on **Start audio
 when AudioForge opens** under **Settings > Tray and background** to start your
-saved input and output devices as the window opens; it waits until Guided
-Setup is done, and a missing device leaves processing stopped with the reason
-in the status bar. **Stop** keeps the window open. While audio runs, closing the window, **Ctrl+Q** and **Quit
+saved input and output devices as the window opens. It doesn't start audio
+while Guided Setup is unfinished, and a missing device leaves processing
+stopped with the reason in the status bar. **Stop** keeps the window open. While audio runs, closing the window, **Ctrl+Q** and **Quit
 AudioForge** in the tray ask **Stop Audio and Quit?** You can quit, keep running
 in the tray (offered only while the tray icon shows) or cancel. **Don't ask
 again** skips the question, and **Ask before quitting while audio is running** under
@@ -249,8 +249,8 @@ there.
   **Ctrl+K** opens the command palette and **Ctrl+Shift+A** the compact call
   window. **Ctrl+M** mutes while the window has focus;
   **Ctrl+Alt+M** mutes from anywhere once you enable it under **Settings >
-  Tray and background**. There you can record a different key combination,
-  reset it, and choose **Toggle mute** (each press) or **Hold to mute** (muted
+  Tray and background**. There you can record a different key combination
+  (which turns the shortcut on), reset it (which leaves it on or off), and choose **Toggle mute** (each press) or **Hold to mute** (muted
   while the keys are held). If another app already holds the combination, the
   setting says so and keeps the previous key.
 - **Unsaved changes:** quitting or switching presets offers Save, Discard, or
@@ -356,6 +356,8 @@ Reliability and diagnostics:
 - Health indicators that give the number and the action, for example how many
   decibels to lower the microphone level, plus technical counters behind
   **Technical details**.
+- A Gate note, not a warning, when voice detection hears no speech in a loud
+  input and the gate holds it down; if you are talking, it says what to change.
 - Automatic recovery. Only the audio engine watches the streams and restarts
   them: after a device error, a stalled callback, or about 1.5 seconds of exact
   digital silence at the output while the input is above -35 dB. Restarts wait

@@ -88,17 +88,6 @@ GATE_LEVEL_TIP = (
 _LOG = logging.getLogger(__name__)
 
 
-def gate_line_threshold(gate_state) -> float:
-    """The level threshold the gate works to: the noise floor plus the margin when it tracks the floor."""
-    settings = gate_state.get_settings()
-    automatic = (
-        settings["gate_mode"] == 1 and gate_state.vad_available and settings["auto_threshold_enabled"]
-    )
-    floor = gate_state.noise_floor_db
-    if automatic and floor is not None:
-        return max(-80.0, min(-10.0, floor + float(settings["gate_margin_db"])))
-    return float(settings["threshold_db"])
-
 class LevelTrace(QQuickPaintedItem):
     """Input (muted) and output (accent) level over the last few seconds."""
 
@@ -538,7 +527,7 @@ class QuickBridge(QObject):
     @Slot()
     def _render_gate_line(self) -> None:
         gate_state = self._window.gate_state
-        self._gate_meter.set_threshold(gate_line_threshold(gate_state))
+        self._gate_meter.set_threshold(gate_state.level_threshold_db())
         self._gate_meter.set_enabled(bool(gate_state.get_settings()["enabled"]))
 
     @Slot()
@@ -553,7 +542,7 @@ class QuickBridge(QObject):
             try:
                 level = float(processor.get_gate_detector_db())
                 gain = float(processor.get_gate_gain_db())
-            except (AttributeError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
+            except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
                 level = gain = None
         self._gate_meter.set_reading(level, gain)
 

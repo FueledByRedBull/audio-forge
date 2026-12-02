@@ -30,6 +30,7 @@ from verify_release_assets import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "release-assets.json"
 DIRECT_DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024
+SILERO_MODEL_PATH = "models/silero_vad.onnx"
 
 
 class AssetPlan(TypedDict):
@@ -54,7 +55,7 @@ def _default_asset_source_tag() -> str:
 
 
 def _manifest_assets(
-    manifest: AssetManifest, *, only_cpu_runtime: bool
+    manifest: AssetManifest, *, only_cpu_runtime: bool, only_silero_model: bool = False
 ) -> list[AssetPlan]:
     assets: list[AssetPlan] = []
     for entry in manifest.assets:
@@ -64,6 +65,8 @@ def _manifest_assets(
         status = origin.get("status") if isinstance(origin, dict) else None
         is_cpu_runtime = raw_path.startswith("target/onnxruntime-cpu/lib/")
         if only_cpu_runtime and not is_cpu_runtime:
+            continue
+        if only_silero_model and raw_path != SILERO_MODEL_PATH:
             continue
         destination = Path(raw_path)
         assets.append(
@@ -83,6 +86,8 @@ def _manifest_assets(
         raise RuntimeError(
             "release-assets.json contains no pinned CPU ONNX Runtime assets"
         )
+    if only_silero_model and not assets:
+        raise RuntimeError(f"release-assets.json contains no {SILERO_MODEL_PATH} entry")
     return assets
 
 
@@ -431,12 +436,18 @@ def main() -> int:
         action="store_true",
         help="Overwrite local assets even if destination files already exist.",
     )
-    parser.add_argument(
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument(
         "--only-cpu-runtime",
         "--only-onnxruntime",
         dest="only_cpu_runtime",
         action="store_true",
         help="Hydrate and verify only the pinned CPU ONNX Runtime files.",
+    )
+    only.add_argument(
+        "--only-silero-model",
+        action="store_true",
+        help=f"Hydrate and verify only the pinned Silero VAD model ({SILERO_MODEL_PATH}).",
     )
     args = parser.parse_args()
 
@@ -444,7 +455,11 @@ def main() -> int:
         manifest = load_asset_manifest(MANIFEST_PATH)
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
-    assets = _manifest_assets(manifest, only_cpu_runtime=args.only_cpu_runtime)
+    assets = _manifest_assets(
+        manifest,
+        only_cpu_runtime=args.only_cpu_runtime,
+        only_silero_model=args.only_silero_model,
+    )
     manifest_entries = manifest.entries
     kept = {
         str(asset["destination"])
@@ -543,7 +558,7 @@ def main() -> int:
 
     selected_paths = (
         {str(asset["destination"]).replace("\\", "/") for asset in assets}
-        if args.only_cpu_runtime
+        if args.only_cpu_runtime or args.only_silero_model
         else None
     )
     verification_errors = verify_assets(MANIFEST_PATH, selected_paths=selected_paths)

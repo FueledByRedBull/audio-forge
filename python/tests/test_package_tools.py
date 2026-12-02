@@ -2921,6 +2921,77 @@ def test_fetch_installs_a_nupkg_member_under_its_pinned_asset_name(tmp_path, mon
     assert not (tmp_path / "target/onnxruntime-cpu/lib/libruntime.so").exists()
 
 
+def _silero_only_workspace(tmp_path, monkeypatch, served):
+    model = b"silero"
+    manifest = tmp_path / "release-assets.json"
+    manifest.write_text(json.dumps({"fallback_release_tag": "v1.0.0", "assets": [
+        {"path": "target/onnxruntime-cpu/lib/onnxruntime.dll", "size": 3,
+         "sha256": hashlib.sha256(b"ort").hexdigest(),
+         "source": "https://api.nuget.org/v3-flatcontainer/example.runtime/1.0.0/example.runtime.1.0.0.nupkg",
+         "origin": {"status": "verified-upstream-archive", "runtime": "CPU-only Windows x64",
+                    "archive_sha256": "a" * 64, "archive_size": 123,
+                    "archive_member": "runtimes/win-x64/native/onnxruntime.dll"}},
+        {"path": "models/other.onnx", "size": 5, "sha256": hashlib.sha256(b"other").hexdigest(),
+         "source": "https://raw.githubusercontent.com/example/project/rev/other.onnx",
+         "origin": {"status": "pinned-upstream-model"}},
+        {"path": "models/silero_vad.onnx", "size": len(model),
+         "sha256": hashlib.sha256(model).hexdigest(),
+         "source": "https://raw.githubusercontent.com/example/project/rev/silero_vad.onnx",
+         "origin": {"status": "pinned-upstream-model"}},
+    ]}))
+    downloads: list[str] = []
+
+    def download(url, destination):
+        downloads.append(url)
+        destination.write_bytes(served)
+
+    def refuse(*_args):
+        raise AssertionError("only the Silero model may be fetched")
+
+    monkeypatch.setattr(fetch_release_assets, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(verify_release_assets, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(fetch_release_assets, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(fetch_release_assets.sys, "argv", ["fetch", "--only-silero-model", "--force"])
+    monkeypatch.setattr(fetch_release_assets, "_download_direct_url", download)
+    monkeypatch.setattr(fetch_release_assets, "_download_pinned_archive", refuse)
+    monkeypatch.setattr(fetch_release_assets, "_release_asset_names", refuse)
+    return tmp_path / "models/silero_vad.onnx", downloads
+
+
+def test_fetch_only_silero_model_installs_just_the_pinned_model(tmp_path, monkeypatch):
+    model, downloads = _silero_only_workspace(tmp_path, monkeypatch, b"silero")
+
+    assert fetch_release_assets.main() == 0
+
+    assert downloads == ["https://raw.githubusercontent.com/example/project/rev/silero_vad.onnx"]
+    assert model.read_bytes() == b"silero"
+    assert not (tmp_path / "models/other.onnx").exists()
+    assert not (tmp_path / "target").exists()
+
+
+@pytest.mark.parametrize("served", [b"", b"evil!!", b"silero-and-more"])
+def test_fetch_only_silero_model_fails_on_a_mismatch_and_leaves_no_file(
+    tmp_path, monkeypatch, served
+):
+    model, _downloads = _silero_only_workspace(tmp_path, monkeypatch, served)
+
+    with pytest.raises(RuntimeError, match="verification"):
+        fetch_release_assets.main()
+
+    assert not model.exists()
+
+
+def test_fetch_only_options_are_mutually_exclusive(monkeypatch):
+    monkeypatch.setattr(
+        fetch_release_assets.sys, "argv", ["fetch", "--only-cpu-runtime", "--only-silero-model"]
+    )
+
+    with pytest.raises(SystemExit) as exited:
+        fetch_release_assets.main()
+
+    assert exited.value.code == 2
+
+
 def test_fetch_release_assets_default_tag_comes_from_manifest(tmp_path, monkeypatch):
     manifest = tmp_path / "release-assets.json"
     manifest.write_text(

@@ -194,6 +194,11 @@ jobs:
         run: |
           python python/tools/fetch_release_assets.py --only-cpu-runtime --force
           if ($LASTEXITCODE -ne 0) { throw "CPU ONNX Runtime hydration failed with exit code $LASTEXITCODE." }
+      # Silero tests skip without the model, so every shard gets it.
+      - name: Hydrate pinned Silero model
+        run: |
+          python python/tools/fetch_release_assets.py --only-silero-model --force
+          if ($LASTEXITCODE -ne 0) { throw "Silero model hydration failed with exit code $LASTEXITCODE." }
       # The key covers every input of the native build, including the workflow
       # (RUSTFLAGS); there is deliberately no restore-keys fallback.
       - name: Restore native module
@@ -332,19 +337,10 @@ jobs:
             --ignore RUSTSEC-2024-0370 `
             --ignore RUSTSEC-2026-0319
           if ($LASTEXITCODE -ne 0) { throw "DeepFilter RustSec audit failed with exit code $LASTEXITCODE." }
-      - name: Download pinned Silero contract model
+      - name: Hydrate pinned Silero contract model
         run: |
-          $asset = (Get-Content release-assets.json | ConvertFrom-Json).assets |
-            Where-Object { $_.path -eq "models/silero_vad.onnx" }
-          if (-not $asset -or $asset.source -notmatch "^https://") {
-            throw "release-assets.json does not define a direct Silero model source."
-          }
-          New-Item -ItemType Directory -Force -Path models | Out-Null
-          Invoke-WebRequest -Uri $asset.source -OutFile $asset.path
-          $actualHash = (Get-FileHash -LiteralPath $asset.path -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualHash -ne $asset.sha256) {
-            throw "Silero model hash mismatch: $actualHash"
-          }
+          python python/tools/fetch_release_assets.py --only-silero-model --force
+          if ($LASTEXITCODE -ne 0) { throw "Silero model hydration failed with exit code $LASTEXITCODE." }
       # Only this job restores df.dll and its build attestation; Package check and
       # Release package build the DLL from source on every run. The key covers
       # every input of the recipe, with no restore-keys fallback. On a hit the
@@ -550,6 +546,9 @@ jobs:
         run: python -m pip install --require-hashes -r requirements/dev.txt --no-compile
       - name: Hydrate pinned CPU ONNX Runtime
         run: python python/tools/fetch_release_assets.py --only-cpu-runtime --force
+      # As in pytest: Silero tests skip without the model, so every shard gets it.
+      - name: Hydrate pinned Silero model
+        run: python python/tools/fetch_release_assets.py --only-silero-model --force
       # As in pytest: the key covers every input of the native build.
       - name: Restore native module
         id: native

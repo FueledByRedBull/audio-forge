@@ -87,10 +87,12 @@ and before streams start, propagates registration failure through startup
 cleanup, and checks same-thread reversion on normal shutdown.
 
 The follow-up measured DeepFilter with a `df.dll` whose SHA-256 (`9c9c57dc…60fe`)
-differs from the reference digest pinned in `release-assets.json`
-(`38605121…b027`). The report does not say why and no parity check between the
-two DLLs was run, so its DeepFilter results cannot be tied by hash to the DLL a
-release ships.
+differs from the reference digest then pinned in `release-assets.json`
+(`38605121…b027`; current `release-assets.json` reference digest: `849310c4…ab93`).
+The report does not say why and no parity check between the DLLs was run, so
+its DeepFilter results cannot be tied by hash to the DLL a release ships.
+(Historical committed reports retain the digests recorded at the time of their
+release.)
 
 Adoption uses an explicit user-approved timing exception. One mandatory
 component-event p99 was **1.2151 ms**, exceeding the unchanged **0.5 ms** limit;

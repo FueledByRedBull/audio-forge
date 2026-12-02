@@ -1,3 +1,6 @@
+use super::downstream_stages::{
+    process_downstream_stages, DownstreamStageConfig, DownstreamStages,
+};
 use super::routing::{sanitize_and_clamp_output_inplace, sanitize_non_finite_inplace};
 use crate::audio::rt::FixedAudioBuffer;
 use crate::dsp::eq::{EqBandConfig, NUM_BANDS};
@@ -202,37 +205,52 @@ impl OfflineDspBlockProcessor {
         output.as_mut_slice().copy_from_slice(&input[..count]);
         let block = output.as_mut_slice();
 
-        if self.deesser.is_active() {
-            self.deesser.process_block_inplace(block);
+        let deesser_active = self.deesser.is_active();
+        let compressor_active = self.compressor.is_active();
+        let limiter_feedback_db = if compressor_active && activity.is_some() {
+            let limiter_feedback = if self.normal_limiter_enabled {
+                self.limiter.current_gain_reduction().abs()
+            } else {
+                0.0
+            };
+            let true_peak_feedback = if self.output_protection_enabled {
+                self.previous_true_peak_limiter_gain_reduction_db
+            } else {
+                0.0
+            };
+            Some(limiter_feedback.max(true_peak_feedback))
+        } else {
+            None
+        };
+        let pre_limiter_detector = &mut self.pre_limiter_true_peak_detector;
+        let pre_limiter_true_peak = &mut stats.pre_limiter_true_peak;
+        process_downstream_stages(
+            DownstreamStages {
+                deesser: &mut self.deesser,
+                correction_eq: &mut self.correction_eq,
+                tone_eq: &mut self.tone_eq,
+                compressor: &mut self.compressor,
+                limiter: &mut self.limiter,
+            },
+            DownstreamStageConfig {
+                deesser_active,
+                compressor_active,
+                limiter_enabled: self.normal_limiter_enabled,
+                limiter_feedback_db,
+                compressor_activity: activity,
+            },
+            block,
+            |buf| {
+                *pre_limiter_true_peak = pre_limiter_detector.process_block(buf);
+            },
+        );
+        if deesser_active {
             stats.deesser_gain_reduction_db = self.deesser.current_gain_reduction_db();
         }
-        self.correction_eq.process_block_inplace(block);
-        self.tone_eq.process_block_inplace(block);
-        if self.compressor.is_active() {
-            if let Some(activity) = activity {
-                let limiter_feedback = if self.normal_limiter_enabled {
-                    self.limiter.current_gain_reduction().abs()
-                } else {
-                    0.0
-                };
-                let true_peak_feedback = if self.output_protection_enabled {
-                    self.previous_true_peak_limiter_gain_reduction_db
-                } else {
-                    0.0
-                };
-                self.compressor.set_limiter_feedback_gain_reduction_db(
-                    limiter_feedback.max(true_peak_feedback),
-                );
-                self.compressor
-                    .process_block_inplace_with_activity_control(block, Some(activity));
-            } else {
-                self.compressor.process_block_inplace(block);
-            }
+        if compressor_active {
             stats.compressor_gain_reduction_db = self.compressor.block_peak_gain_reduction() as f32;
         }
-        stats.pre_limiter_true_peak = self.pre_limiter_true_peak_detector.process_block(block);
         if self.normal_limiter_enabled {
-            self.limiter.process_block_inplace(block);
             stats.limiter_peak_gain_reduction_db =
                 self.limiter.peak_gain_reduction_and_reset() as f32;
         }

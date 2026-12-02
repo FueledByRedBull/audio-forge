@@ -102,9 +102,9 @@ def test_health_advice_names_settings_by_the_labels_the_window_uses():
     assert control_label("gate", "vad_hold_time_ms") == "Hold time"
 
     ceiling = advice_for("Output: PEAK ABOVE CEILING (peak 0.4 dB)")
-    assert "Careful output mode is under Advanced on the Limiter card" in ceiling
-    assert "Makeup gain is under Advanced on the Compressor card" in ceiling
-    assert "Hold time is under Advanced on the Noise Gate card" in advice_for("Gate: CHATTERING (3 times)")
+    assert "Careful output mode is under Advanced in the Limiter panel" in ceiling
+    assert "Makeup gain is under Advanced in the Compressor panel" in ceiling
+    assert "Hold time is under Advanced in the Noise Gate panel" in advice_for("Gate: CHATTERING (3 times)")
     assert "Backend setting" in advice_for("Backend: rnnoise failed")
 
 

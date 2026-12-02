@@ -22,9 +22,8 @@ use super::{
 use crate::audio::buffer::AudioProducer;
 use crate::audio::input::InputChannelMode;
 use crate::audio::rt::{RtCommandQueue, RtErrorCode};
-use crate::dsp::noise_suppressor::{
-    ControlledNoiseSuppressionEngine as NoiseSuppressionEngine, NoiseModel,
-};
+use crate::config_ranges as ranges;
+use crate::dsp::noise_suppressor::ControlledNoiseSuppressionEngine as NoiseSuppressionEngine;
 use crate::dsp::{Compressor, DeEsser, Limiter, ParametricEQ};
 use ringbuf::{HeapCons, HeapProd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -538,11 +537,13 @@ impl Shared {
         let suppressor_control_state = SuppressorControlState::new();
         let compressor_control_state = CompressorControlState::new();
         // The strength handle is shared with every suppressor engine.
-        let suppressor_strength = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let suppressor_strength = Arc::new(AtomicU32::new(
+            (ranges::RNNOISE_STRENGTH_DEFAULT as f32).to_bits(),
+        ));
 
         Self {
             gate: GateShared {
-                enabled: AtomicBool::new(true),
+                enabled: AtomicBool::new(ranges::GATE_ENABLED_DEFAULT),
                 control: Mutex::new(GateControlState::new()),
                 rt_control: AtomicGateControlState::new(),
                 dirty: AtomicBool::new(false),
@@ -553,7 +554,7 @@ impl Shared {
                 chatter_event_count: AtomicU64::new(0),
             },
             suppressor: SuppressorShared {
-                enabled: AtomicBool::new(true),
+                enabled: AtomicBool::new(ranges::RNNOISE_ENABLED_DEFAULT),
                 control: Mutex::new(suppressor_control_state),
                 rt_control: AtomicSuppressorControlState::new(),
                 dirty: AtomicBool::new(false),
@@ -561,8 +562,8 @@ impl Shared {
                 pending_tx: Mutex::new(None),
                 retired_rx: Mutex::new(None),
                 strength: suppressor_strength,
-                current_model: AtomicU8::new(NoiseModel::RNNoise as u8),
-                engine_model: AtomicU8::new(NoiseModel::RNNoise as u8),
+                current_model: AtomicU8::new(ranges::NOISE_MODEL_DEFAULT as u8),
+                engine_model: AtomicU8::new(ranges::NOISE_MODEL_DEFAULT as u8),
                 buffer_len: AtomicU32::new(0),
                 latency_samples: AtomicU32::new(0),
                 successful_inference_frames: AtomicU64::new(0),
@@ -576,7 +577,7 @@ impl Shared {
             eq: EqShared {
                 correction_shadow: Mutex::new(ParametricEQ::new(sample_rate as f64)),
                 tone_shadow: Mutex::new(ParametricEQ::new(sample_rate as f64)),
-                enabled: AtomicBool::new(true),
+                enabled: AtomicBool::new(ranges::EQ_ENABLED_DEFAULT),
                 control: EqControlState::new(),
                 dirty: AtomicBool::new(false),
             },
@@ -586,7 +587,7 @@ impl Shared {
                     apply_compressor_control(&mut compressor, &compressor_control_state);
                     Mutex::new(compressor)
                 },
-                enabled: AtomicBool::new(true),
+                enabled: AtomicBool::new(ranges::COMPRESSOR_ENABLED_DEFAULT),
                 control: Mutex::new(compressor_control_state),
                 rt_control: AtomicCompressorControlState::new(),
                 dirty: AtomicBool::new(false),
@@ -607,10 +608,10 @@ impl Shared {
             limiter: LimiterShared {
                 shadow: Mutex::new(Limiter::new(
                     CAREFUL_OUTPUT_CEILING_DB,
-                    50.0,
+                    ranges::LIMITER_RELEASE_DEFAULT_MS,
                     sample_rate as f64,
                 )),
-                enabled: AtomicBool::new(true),
+                enabled: AtomicBool::new(ranges::LIMITER_ENABLED_DEFAULT),
                 control: Mutex::new(LimiterControlState::new()),
                 rt_control: AtomicLimiterControlState::new(),
                 dirty: AtomicBool::new(false),

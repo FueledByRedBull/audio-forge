@@ -3508,7 +3508,6 @@ Rectangle {
     // Ctrl+K opens it (its window action is in command_palette.py); it lies over every pane.
     CommandPalette {
         objectName: "commandPalette"
-        anchors.fill: parent
         commands: root.m.palette
         backdrop: mainPane
         fallbackFocus: overviewRow.button

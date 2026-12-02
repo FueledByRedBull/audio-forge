@@ -258,7 +258,7 @@ def test_every_warning_chip_has_plain_language_advice() -> None:
         ("Output: VERY LOUD (0 dB)", "is 0 dB", "Lower the makeup gain"),
         ("Gate: CHATTERING (3 times)", "rapidly 3 times", "Raise the hold time or lower the threshold"),
         ("Gate: EASED (3 times)", "3 times so far", "lowering the threshold yourself"),
-        ("Backend: rnnoise failed", "passing through unprocessed", "Check the Backend setting on the Noise Suppression card"),
+        ("Backend: rnnoise failed", "passing through unprocessed", "Check the Backend setting in the Noise Suppression panel"),
         ("Device activity: input 12 ms ago, output 1400 ms ago", "for 1400 ms", "Check that the device is connected"),
         ("Dropouts: 3 (2 in a row)", "dropped out 3 times", "Close heavy applications"),
         ("Buffer: FILLING UP (1200 samples)", "1200 samples waiting", "Close heavy applications"),
@@ -394,7 +394,7 @@ def test_a_dropped_selection_and_a_failed_backend_are_announced_once():
         (NOISE_SELECTION_DROPPED_WARNING, 8000),
         (
             "Noise suppression stopped working, so your voice is passing through unprocessed. "
-            "Choose another model on the Noise Suppression card. Details: model missing",
+            "Choose another model in the Noise Suppression panel. Details: model missing",
             6000,
         ),
     )

@@ -511,6 +511,11 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
             &[("AudioRingBuffer::split", SETUP)][..],
         ),
         (
+            "audio/processor/downstream_stages.rs",
+            include_str!("audio/processor/downstream_stages.rs"),
+            &[][..],
+        ),
+        (
             "audio/processor/dsp_loop.rs",
             include_str!("audio/processor/dsp_loop.rs"),
             &[

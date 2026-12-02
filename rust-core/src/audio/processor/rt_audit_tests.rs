@@ -4,6 +4,9 @@
     allow(unused_imports)
 )]
 
+use super::downstream_stages::{
+    process_downstream_stages, DownstreamStageConfig, DownstreamStages,
+};
 use super::*;
 use super::{
     control::*, diagnostics::*, dsp_loop::*, output_writer::*, python_api::*, resampling::*,
@@ -1045,6 +1048,58 @@ fn dsp_loop_meters_cleanup_and_sanitizers_do_not_allocate() {
             "#[cfg(test)]\nmod compressor_control_tests",
         ),
     );
+    crate::rt_scan::assert_marked_regions_clean(
+        "downstream_stages.rs",
+        include_str!("downstream_stages.rs"),
+    );
+}
+
+#[test]
+fn downstream_stages_do_not_allocate() {
+    let sample_rate = TARGET_SAMPLE_RATE as f64;
+    let mut deesser = DeEsser::new(sample_rate);
+    deesser.set_enabled(true);
+    deesser.finish_enable_transition();
+    let mut correction_eq = ParametricEQ::new(sample_rate);
+    let mut tone_eq = ParametricEQ::new(sample_rate);
+    let mut compressor = Compressor::default_voice(sample_rate);
+    compressor.set_enabled(true);
+    compressor.finish_enable_transition();
+    let mut limiter = Limiter::default_settings(sample_rate);
+    limiter.set_enabled(true);
+
+    let mut block = [0.0_f32; 480];
+    for (index, sample) in block.iter_mut().enumerate() {
+        *sample = (index as f32 * 0.037).sin() * 0.35;
+    }
+
+    let mut run = |block: &mut [f32; 480]| {
+        process_downstream_stages(
+            DownstreamStages {
+                deesser: &mut deesser,
+                correction_eq: &mut correction_eq,
+                tone_eq: &mut tone_eq,
+                compressor: &mut compressor,
+                limiter: &mut limiter,
+            },
+            DownstreamStageConfig {
+                deesser_active: true,
+                compressor_active: true,
+                limiter_enabled: true,
+                limiter_feedback_db: Some(0.5),
+                compressor_activity: Some(crate::dsp::AutoMakeupActivityInput {
+                    vad_probability: 0.9,
+                    vad_reliability: 1.0,
+                    noise_floor_db: -60.0,
+                    live_noise_reliability: 1.0,
+                }),
+            },
+            block,
+            |_| {},
+        );
+    };
+    run(&mut block);
+    crate::test_alloc::assert_no_allocations("process_downstream_stages", || run(&mut block));
 }
 
 // --- RT-027 ---------------------------------------------------------------------------

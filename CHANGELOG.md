@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.25.0
+
+### Mute shortcut and startup
+
+- The global mute shortcut can be changed. Settings > Tray and background has a row that records the next key combination (Esc cancels), and a choice between **Toggle mute** (each press) and **Hold to mute** (muted while the keys are down). The default stays Ctrl+Alt+M, toggle. Hold uses its own temporary mute, so it never changes or saves your own mute. A combination another app already owns keeps the old shortcut and says why. Reset goes back to Ctrl+Alt+M and leaves the shortcut on or off as it was.
+- On Linux, Hold to mute follows the GlobalShortcuts portal's key release, and pressing the shortcut again ends a hold the desktop never released. The `--toggle-mute` command can't hold, and the Settings row says so.
+- New setting, off by default: **Start audio when AudioForge opens**. A normal launch starts the saved route once the window is up, with the same checks as login startup: both devices saved and present, and the route's preset applied first. It does not start during unfinished Guided Setup or on a login launch, which starts audio itself. A missing device leaves audio stopped and says which one.
+- When your saved input follows the Windows default microphone, there is no other microphone and the saved output is missing, login startup now says "Login waiting for a microphone" instead of "Login waiting for saved audio endpoints".
+
+### Noise gate and compressor
+
+- The Noise gate inspector shows a live level bar with the threshold as a line you can drag, and the gate's state in words, such as "Open" or "Closed, 36 dB down". In speech-only mode there is no level threshold, so the line goes and the state adds "voice detection decides".
+- The Compressor inspector's gain-reduction meter now leads the card and is taller.
+- Health notes when a voice-detection gate holds a loud input (-40 dBFS or more) at least 30 dB down for 3 seconds: "Gate: NO SPEECH HEARD". It is information, not a warning, and suggests Threshold Only or a lower voice threshold if you are talking. This is what a speech-only gate does with a loud sound that isn't speech; presets and gate behaviour are unchanged.
+
+### Windows and dialogs
+
+- Every window and dialog is now drawn by Qt Quick. Menus, message boxes, the preset-name prompt and the file pickers use the app's own look; menus size to their widest entry. File pickers still open the Windows picker.
+- Quitting from the tray closes any dialog that is open, file pickers included.
+- The Help menu's "About Qt" entry is gone. About and Help > Licenses already name Qt, PySide6 and their licences.
+- The command palette is a modal dialog: clicking outside closes it, focus returns to where it was, and a screen reader announces it as "Command palette". It stays centred on the page after the window is resized.
+- Health advice no longer points to cards that 1.24.0 removed.
+
 ## v1.24.1
 
 ### Noise suppression

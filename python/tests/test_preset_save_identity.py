@@ -345,13 +345,23 @@ def _submenu(window: QQuickView, title: str) -> ActionMenu:
     raise AssertionError(f"missing submenu {title!r}")
 
 
+def _menu_window(config: AppConfig) -> Any:
+    """A window with only what building the Options menu reads, as ``__init__`` sets it."""
+    window: Any = MainWindow.__new__(MainWindow)
+    QQuickView.__init__(window)
+    window.config = config
+    window._mute_hotkey_key = config.mute_hotkey or main_window.DEFAULT_MUTE_HOTKEY
+    window.mute_hotkey_field = main_window.MuteHotkeyField(
+        window, window._mute_hotkey_key, on_capture=lambda _on: None, on_chosen=lambda _key: "",
+    )
+    return window
+
+
 def test_preset_menus_refresh_new_files_and_keep_selection(qapp, monkeypatch, tmp_path):
     presets: list[tuple[str, Path]] = []
     monkeypatch.setattr(main_window, "list_presets", lambda: list(presets))
-    window = MainWindow.__new__(MainWindow)
-    QQuickView.__init__(window)
     selected_path = tmp_path / "selected.json"
-    window.config = AppConfig(startup_preset=f"custom-file:{selected_path.name}")
+    window = _menu_window(AppConfig(startup_preset=f"custom-file:{selected_path.name}"))
     window._current_device_route_key = lambda: "route"
     window.config.device_preset_bindings["route"] = DevicePresetBinding(
         preset_id="custom-file:fresh.json",
@@ -399,9 +409,7 @@ def test_route_preset_menu_normalizes_only_unambiguous_legacy_bindings(
 ):
     custom_presets = [("Fresh", tmp_path / filename) for filename in presets]
     monkeypatch.setattr(main_window, "list_presets", lambda: custom_presets)
-    window = MainWindow.__new__(MainWindow)
-    QQuickView.__init__(window)
-    window.config = AppConfig()
+    window = _menu_window(AppConfig())
     window.config.device_preset_bindings["route"] = DevicePresetBinding(
         preset_id=binding_id,
         provenance="explicit_user",

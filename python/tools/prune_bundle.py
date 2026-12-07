@@ -30,6 +30,17 @@ def is_unused_ffmpeg_payload(path: Path) -> bool:
     return _UNUSED_FFMPEG_PAYLOAD.fullmatch(path.name.casefold()) is not None
 
 
+_UNUSED_WINDOWS_OPENSSL_PAYLOAD = re.compile(
+    r"(?:lib(?:ssl|crypto)-[^/\\]+\.dll|_(?:ssl|hashlib)(?:\.[^/\\]+)?\.pyd)"
+)
+
+
+def is_unused_windows_openssl_payload(path: Path) -> bool:
+    """Return whether *path* is bundled OpenSSL/Python SSL unused on Windows (WinHTTP is used)."""
+
+    return _UNUSED_WINDOWS_OPENSSL_PAYLOAD.fullmatch(path.name.casefold()) is not None
+
+
 def _expected_extension_name() -> str:
     return "mic_eq_core" + str(sysconfig.get_config_var("EXT_SUFFIX") or ".pyd")
 
@@ -109,8 +120,16 @@ def prune_bundle(bundle_root: Path) -> list[Path]:
             candidate.unlink()
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed unused FFmpeg payload: {candidate}")
+        elif is_unused_windows_openssl_payload(candidate):
+            # Windows update checks use built-in WinHTTP instead of bundled OpenSSL.
+            candidate.unlink()
+            removed.append(candidate.relative_to(bundle_root))
+            print(f"Removed unused Windows OpenSSL payload: {candidate}")
 
     for relative_path in (
+        # AudioForge requires Windows 10 1809+ where Qt Quick 6 uses Direct3D 11
+        # (with Windows' built-in D3D11 WARP software fallback), not Mesa OpenGL.
+        Path("_internal/PySide6/opengl32sw.dll"),
         Path("_internal/PySide6/Qt6Pdf.dll"),
         Path("_internal/PySide6/Qt6Svg.dll"),
         Path("_internal/PySide6/QtPdf.pyd"),

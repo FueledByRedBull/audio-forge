@@ -14,6 +14,7 @@ from prune_bundle import (
     UNUSED_QT_PLUGIN_PATHS,
     is_app_local_system_ucrt,
     is_unused_ffmpeg_payload,
+    is_unused_windows_openssl_payload,
 )
 from verify_release_assets import load_asset_manifest
 
@@ -489,6 +490,7 @@ def check_dist_bundle(
     removed_payloads = sorted(
         relative_path
         for relative_path in (
+            "_internal/PySide6/opengl32sw.dll",
             *(path.as_posix() for path in UNUSED_QT_PLUGIN_PATHS),
             *SCIPY_BUNDLE_DIRS,
         )
@@ -498,6 +500,17 @@ def check_dist_bundle(
         errors.append(
             f"{dist} contains payload removed from the bundle: "
             + ", ".join(removed_payloads)
+        )
+
+    openssl_payloads = sorted(
+        path.relative_to(dist).as_posix()
+        for path in dist.rglob("*")
+        if path.is_file() and is_unused_windows_openssl_payload(path)
+    )
+    if openssl_payloads:
+        errors.append(
+            f"{dist} contains unused Windows OpenSSL payload(s): "
+            + ", ".join(openssl_payloads)
         )
 
     errors.extend(_check_bundle_identity(dist))

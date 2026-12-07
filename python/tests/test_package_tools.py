@@ -337,7 +337,10 @@ with tempfile.TemporaryDirectory(prefix="audioforge-ssl-regression-") as root:
     import hashlib
     import hmac
     import mic_eq.ui.app_bootstrap
+    import mic_eq.update_check
     from mic_eq.app_logging import configure_app_logging
+
+    assert mic_eq.update_check.parse_version("v1.26.0") == (1, 26, 0)
 
     assert hashlib.sha256(b"audioforge").hexdigest() == (
         "45c955234cd1a7df4065ce3e6c962fb24ae7bd0131330dd85ba8ee9d634418be"
@@ -718,6 +721,29 @@ def test_prune_bundle_removes_unused_qt_plugins_and_keeps_the_used_ones(tmp_path
     assert not any((bundle / relative_path).exists() for relative_path in UNUSED_QT_PLUGIN_FILES)
     assert not (bundle / QT_PLUGINS / "tls").exists()
     assert all((bundle / relative_path).is_file() for relative_path in KEPT_PAYLOAD_FILES)
+    assert package_smoke.check_dist_bundle(bundle) == []
+
+
+def test_prune_bundle_removes_opengl32sw_and_windows_openssl_and_smoke_rejects_them(tmp_path):
+    bundle = tmp_path / "AudioForge"
+    _write_valid_bundle(bundle)
+    extras = (
+        "_internal/PySide6/opengl32sw.dll",
+        "_internal/libcrypto-3.dll",
+        "_internal/libssl-3.dll",
+        "_internal/_ssl.pyd",
+        "_internal/_hashlib.pyd",
+    )
+    for rel in extras:
+        _write_bundle_file(bundle, rel)
+
+    errors = package_smoke.check_dist_bundle(bundle)
+    assert any("opengl32sw.dll" in error for error in errors)
+    assert any("Windows OpenSSL" in error for error in errors)
+
+    prune_bundle.prune_bundle(bundle)
+
+    assert not any((bundle / rel).exists() for rel in extras)
     assert package_smoke.check_dist_bundle(bundle) == []
 
 

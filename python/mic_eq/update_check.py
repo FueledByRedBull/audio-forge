@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import ctypes
 import http.client
 import json
 import logging
+import math
 import os
 import re
-import ssl
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import ssl
 
 logger = logging.getLogger(__name__)
 
@@ -104,8 +110,26 @@ def is_newer_version(latest: str, current: str) -> bool:
     return latest_v > current_v
 
 
+_WINHTTP_ACCESS_TYPE_DEFAULT_PROXY = 0
+_WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4
+_WINHTTP_FLAG_SECURE = 0x00800000
+_WINHTTP_OPTION_REDIRECT_POLICY = 88
+_WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP = 0x1
+_WINHTTP_ADDREQ_FLAG_ADD = 0x20000000
+_WINHTTP_ADDREQ_FLAG_REPLACE = 0x80000000
+_WINHTTP_QUERY_STATUS_CODE = 19
+_WINHTTP_QUERY_FLAG_NUMBER = 0x20000000
+_ERROR_INVALID_PARAMETER = 87
+_WINHTTP_READ_CHUNK_BYTES = 65_536
+
+_winhttp_dll: object | None = None
+_winhttp_lock = threading.Lock()
+
+
 def _ssl_context() -> ssl.SSLContext:
     """Build a verified HTTPS context, falling back to system CA bundles on frozen Linux."""
+    import ssl
+
     context = ssl.create_default_context()
     if sys.platform.startswith("linux") and not os.environ.get("SSL_CERT_FILE"):
         default_paths = ssl.get_default_verify_paths()
@@ -115,6 +139,280 @@ def _ssl_context() -> ssl.SSLContext:
                     context.load_verify_locations(cafile=candidate)
                     break
     return context
+
+
+def _configure_winhttp(dll: object) -> object:
+    """Attach explicit ctypes signatures so 64-bit HINTERNET handles are never truncated."""
+    c_void_p = ctypes.c_void_p
+    c_wchar_p = ctypes.c_wchar_p
+    c_uint32 = ctypes.c_uint32
+    c_uint16 = ctypes.c_uint16
+    c_int = ctypes.c_int
+    c_size_t = ctypes.c_size_t
+
+    dll.WinHttpOpen.argtypes = [c_wchar_p, c_uint32, c_wchar_p, c_wchar_p, c_uint32]  # type: ignore[attr-defined]
+    dll.WinHttpOpen.restype = c_void_p  # type: ignore[attr-defined]
+
+    dll.WinHttpSetTimeouts.argtypes = [c_void_p, c_int, c_int, c_int, c_int]  # type: ignore[attr-defined]
+    dll.WinHttpSetTimeouts.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpConnect.argtypes = [c_void_p, c_wchar_p, c_uint16, c_uint32]  # type: ignore[attr-defined]
+    dll.WinHttpConnect.restype = c_void_p  # type: ignore[attr-defined]
+
+    dll.WinHttpOpenRequest.argtypes = [  # type: ignore[attr-defined]
+        c_void_p,
+        c_wchar_p,
+        c_wchar_p,
+        c_wchar_p,
+        c_wchar_p,
+        c_void_p,
+        c_uint32,
+    ]
+    dll.WinHttpOpenRequest.restype = c_void_p  # type: ignore[attr-defined]
+
+    dll.WinHttpSetOption.argtypes = [c_void_p, c_uint32, c_void_p, c_uint32]  # type: ignore[attr-defined]
+    dll.WinHttpSetOption.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpAddRequestHeaders.argtypes = [c_void_p, c_wchar_p, c_uint32, c_uint32]  # type: ignore[attr-defined]
+    dll.WinHttpAddRequestHeaders.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpSendRequest.argtypes = [  # type: ignore[attr-defined]
+        c_void_p,
+        c_wchar_p,
+        c_uint32,
+        c_void_p,
+        c_uint32,
+        c_uint32,
+        c_size_t,
+    ]
+    dll.WinHttpSendRequest.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpReceiveResponse.argtypes = [c_void_p, c_void_p]  # type: ignore[attr-defined]
+    dll.WinHttpReceiveResponse.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpQueryHeaders.argtypes = [  # type: ignore[attr-defined]
+        c_void_p,
+        c_uint32,
+        c_wchar_p,
+        c_void_p,
+        c_void_p,
+        c_void_p,
+    ]
+    dll.WinHttpQueryHeaders.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpQueryDataAvailable.argtypes = [c_void_p, c_void_p]  # type: ignore[attr-defined]
+    dll.WinHttpQueryDataAvailable.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpReadData.argtypes = [c_void_p, c_void_p, c_uint32, c_void_p]  # type: ignore[attr-defined]
+    dll.WinHttpReadData.restype = c_int  # type: ignore[attr-defined]
+
+    dll.WinHttpCloseHandle.argtypes = [c_void_p]  # type: ignore[attr-defined]
+    dll.WinHttpCloseHandle.restype = c_int  # type: ignore[attr-defined]
+
+    return dll
+
+
+def _load_winhttp() -> object:
+    global _winhttp_dll
+    if _winhttp_dll is not None:
+        return _winhttp_dll
+    with _winhttp_lock:
+        if _winhttp_dll is None:
+            win_dll = getattr(ctypes, "WinDLL", None)
+            if win_dll is None:
+                raise OSError("WinHTTP is only available on Windows")
+            _winhttp_dll = _configure_winhttp(win_dll("winhttp", use_last_error=True))
+    return _winhttp_dll
+
+
+def _winhttp_error(step: str) -> OSError:
+    code = ctypes.get_last_error()
+    win_error = getattr(ctypes, "WinError", None)
+    if win_error is not None and code:
+        return win_error(code)
+    return OSError(f"{step} failed (WinHTTP error {code})")
+
+
+def _winhttp_get_bytes(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+    dll: object | None = None,
+) -> bytes:
+    """Perform a verified GET request via Windows' built-in WinHTTP stack (no OpenSSL)."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"URL is missing a hostname: {url!r}")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port: {port}")
+    object_name = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"Invalid timeout: {timeout!r}")
+    if max_bytes <= 0:
+        return b""
+
+    user_agent = "AudioForge"
+    extra_header_lines: list[str] = []
+    for key, value in headers.items():
+        if any(ch in key or ch in value for ch in ("\r", "\n")) or not (
+            key.isascii() and value.isascii()
+        ):
+            raise ValueError(f"Invalid HTTP header: {key!r}")
+        if key.lower() == "user-agent":
+            user_agent = value
+            continue
+        extra_header_lines.append(f"{key}: {value}")
+    header_block = "\r\n".join(extra_header_lines)
+
+    winhttp: object = dll if dll is not None else _load_winhttp()
+    timeout_ms = max(1, min(int(timeout * 1000), 2_147_483_647))
+
+    h_session = None
+    h_connect = None
+    h_request = None
+    try:
+        h_session = winhttp.WinHttpOpen(  # type: ignore[attr-defined]
+            user_agent,
+            _WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            None,
+            None,
+            0,
+        )
+        if not h_session and ctypes.get_last_error() == _ERROR_INVALID_PARAMETER:
+            h_session = winhttp.WinHttpOpen(  # type: ignore[attr-defined]
+                user_agent,
+                _WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                None,
+                None,
+                0,
+            )
+        if not h_session:
+            raise _winhttp_error("WinHttpOpen")
+
+        if not winhttp.WinHttpSetTimeouts(  # type: ignore[attr-defined]
+            h_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms
+        ):
+            raise _winhttp_error("WinHttpSetTimeouts")
+
+        h_connect = winhttp.WinHttpConnect(h_session, hostname, port, 0)  # type: ignore[attr-defined]
+        if not h_connect:
+            raise _winhttp_error("WinHttpConnect")
+
+        request_flags = _WINHTTP_FLAG_SECURE if scheme == "https" else 0
+        h_request = winhttp.WinHttpOpenRequest(  # type: ignore[attr-defined]
+            h_connect,
+            "GET",
+            object_name,
+            None,
+            None,
+            None,
+            request_flags,
+        )
+        if not h_request:
+            raise _winhttp_error("WinHttpOpenRequest")
+
+        redirect_policy = ctypes.c_uint32(
+            _WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        )
+        if not winhttp.WinHttpSetOption(  # type: ignore[attr-defined]
+            h_request,
+            _WINHTTP_OPTION_REDIRECT_POLICY,
+            ctypes.byref(redirect_policy),
+            ctypes.sizeof(redirect_policy),
+        ):
+            raise _winhttp_error("WinHttpSetOption")
+
+        if header_block and not winhttp.WinHttpAddRequestHeaders(  # type: ignore[attr-defined]
+            h_request,
+            header_block,
+            len(header_block),
+            _WINHTTP_ADDREQ_FLAG_ADD | _WINHTTP_ADDREQ_FLAG_REPLACE,
+        ):
+            raise _winhttp_error("WinHttpAddRequestHeaders")
+
+        if not winhttp.WinHttpSendRequest(h_request, None, 0, None, 0, 0, 0):  # type: ignore[attr-defined]
+            raise _winhttp_error("WinHttpSendRequest")
+
+        if not winhttp.WinHttpReceiveResponse(h_request, None):  # type: ignore[attr-defined]
+            raise _winhttp_error("WinHttpReceiveResponse")
+
+        status_code = ctypes.c_uint32(0)
+        status_size = ctypes.c_uint32(ctypes.sizeof(status_code))
+        if not winhttp.WinHttpQueryHeaders(  # type: ignore[attr-defined]
+            h_request,
+            _WINHTTP_QUERY_STATUS_CODE | _WINHTTP_QUERY_FLAG_NUMBER,
+            None,
+            ctypes.byref(status_code),
+            ctypes.byref(status_size),
+            None,
+        ):
+            raise _winhttp_error("WinHttpQueryHeaders")
+
+        if not (200 <= status_code.value < 300):
+            raise OSError(f"HTTP {status_code.value}")
+
+        out = bytearray()
+        while len(out) < max_bytes:
+            available = ctypes.c_uint32(0)
+            if not winhttp.WinHttpQueryDataAvailable(  # type: ignore[attr-defined]
+                h_request, ctypes.byref(available)
+            ):
+                raise _winhttp_error("WinHttpQueryDataAvailable")
+            if available.value == 0:
+                break
+            to_read = min(
+                available.value, max_bytes - len(out), _WINHTTP_READ_CHUNK_BYTES
+            )
+            buf = ctypes.create_string_buffer(to_read)
+            bytes_read = ctypes.c_uint32(0)
+            if not winhttp.WinHttpReadData(  # type: ignore[attr-defined]
+                h_request, buf, to_read, ctypes.byref(bytes_read)
+            ):
+                raise _winhttp_error("WinHttpReadData")
+            if bytes_read.value == 0:
+                break
+            out.extend(buf.raw[: bytes_read.value])
+        return bytes(out)
+    finally:
+        if h_request:
+            winhttp.WinHttpCloseHandle(h_request)  # type: ignore[attr-defined]
+        if h_connect:
+            winhttp.WinHttpCloseHandle(h_connect)  # type: ignore[attr-defined]
+        if h_session:
+            winhttp.WinHttpCloseHandle(h_session)  # type: ignore[attr-defined]
+
+
+def _urllib_get_bytes(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+) -> bytes:
+    request = urllib.request.Request(url, headers=headers)
+    context = _ssl_context() if url.lower().startswith("https://") else None
+    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+        return bytes(response.read(max_bytes))
+
+
+def _http_get_bytes(
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+) -> bytes:
+    if sys.platform == "win32":
+        return _winhttp_get_bytes(url, headers=headers, timeout=timeout, max_bytes=max_bytes)
+    return _urllib_get_bytes(url, headers=headers, timeout=timeout, max_bytes=max_bytes)
 
 
 def utc_now_iso() -> str:
@@ -169,19 +467,18 @@ def check_for_update(
             status="error",
             error=f"Unrecognized local version: {current_version!r}",
         )
-    request = urllib.request.Request(
-        api_url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"AudioForge/{current_version}",
-        },
-    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"AudioForge/{current_version}",
+    }
     try:
-        context = _ssl_context() if api_url.lower().startswith("https://") else None
-        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
-            payload = json.loads(
-                response.read(MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
-            )
+        raw = _http_get_bytes(
+            api_url,
+            headers=headers,
+            timeout=timeout,
+            max_bytes=MAX_RESPONSE_BYTES,
+        )
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
     except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
         logger.debug("Update check skipped/failed: %s", exc)
         return UpdateCheckResult(status="error", error=str(exc))

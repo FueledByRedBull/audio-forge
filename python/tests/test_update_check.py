@@ -50,7 +50,7 @@ def test_fetch_latest_release_parses_valid_github_payload():
         "prerelease": False,
     }
     raw = json.dumps(payload).encode("utf-8")
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(raw)):
+    with patch("mic_eq.update_check._http_get_bytes", return_value=raw):
         info = update_check.fetch_latest_release(current_version="1.25.0")
     assert info == update_check.ReleaseInfo(
         tag="v1.26.0",
@@ -61,11 +61,11 @@ def test_fetch_latest_release_parses_valid_github_payload():
 
 def test_fetch_latest_release_ignores_prerelease_and_sanitizes_url():
     prerelease = json.dumps({"tag_name": "v1.26.0", "prerelease": True}).encode("utf-8")
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(prerelease)):
+    with patch("mic_eq.update_check._http_get_bytes", return_value=prerelease):
         assert update_check.fetch_latest_release(current_version="1.25.0") is None
 
     odd_url = json.dumps({"tag_name": "v1.26.0", "html_url": "http://example.com/evil"}).encode("utf-8")
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(odd_url)):
+    with patch("mic_eq.update_check._http_get_bytes", return_value=odd_url):
         info = update_check.fetch_latest_release(current_version="1.25.0")
     assert info is not None
     assert info.url == update_check.RELEASES_PAGE_URL
@@ -73,23 +73,23 @@ def test_fetch_latest_release_ignores_prerelease_and_sanitizes_url():
 
 def test_check_for_update_distinguishes_up_to_date_and_network_errors():
     current_payload = json.dumps({"tag_name": "v1.25.0"}).encode("utf-8")
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(current_payload)):
+    with patch("mic_eq.update_check._http_get_bytes", return_value=current_payload):
         result = update_check.check_for_update(current_version="1.25.0")
     assert result.status == "up_to_date"
 
-    with patch("urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"")):
+    with patch("mic_eq.update_check._http_get_bytes", side_effect=http.client.IncompleteRead(b"")):
         error_result = update_check.check_for_update(current_version="1.25.0")
     assert error_result.status == "error"
     assert error_result.release is None
 
-    with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+    with patch("mic_eq.update_check._http_get_bytes", side_effect=OSError("offline")):
         assert update_check.fetch_latest_release(current_version="1.25.0") is None
 
     bad_local = update_check.check_for_update(current_version="not-a-version")
     assert bad_local.status == "error"
     assert bad_local.release is None
 
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(current_payload)):
+    with patch("mic_eq.update_check._http_get_bytes", return_value=current_payload):
         rc_upgrade = update_check.check_for_update(current_version="1.25.0rc1")
     assert rc_upgrade.status == "update"
     assert rc_upgrade.release is not None
@@ -102,13 +102,13 @@ def test_auto_check_is_disabled_under_pytest():
 
 def test_fetch_latest_release_returns_none_when_up_to_date_and_pins_repo_url():
     current_payload = json.dumps({"tag_name": "v1.25.0"}).encode("utf-8")
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(current_payload)):
+    with patch("mic_eq.update_check._http_get_bytes", return_value=current_payload):
         assert update_check.fetch_latest_release(current_version="1.25.0") is None
 
     other_repo = json.dumps(
         {"tag_name": "v1.26.0", "html_url": "https://github.com/other-org/fake/releases/tag/v1.26.0"}
     ).encode("utf-8")
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(other_repo)):
+    with patch("mic_eq.update_check._http_get_bytes", return_value=other_repo):
         info = update_check.fetch_latest_release(current_version="1.25.0")
     assert info is not None
     assert info.url == update_check.RELEASES_PAGE_URL
@@ -284,3 +284,168 @@ def test_suppressed_background_check_does_not_wedge_manual_update_check(monkeypa
     w._check_for_updates_interactive()
     assert not any("Already checking" in msg for msg, _ in w.status_message.messages)
     assert any("Checking GitHub" in msg for msg, _ in w.status_message.messages)
+
+
+def test_urllib_get_bytes_reads_bounded_response():
+    raw = b'{"tag_name":"v1.26.0"}'
+    with patch("urllib.request.urlopen", return_value=_FakeResponse(raw)):
+        got = update_check._urllib_get_bytes(
+            "https://api.github.com/repos/FueledByRedBull/audio-forge/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "AudioForge/1.25.0"},
+            timeout=2.0,
+            max_bytes=12,
+        )
+    assert got == raw[:12]
+
+
+def test_winhttp_get_bytes_streams_chunks_enforces_status_limits_and_closes_handles():
+    import ctypes
+    import pytest
+
+    class _FakeWinHttp:
+        def __init__(self, *, status: int = 200, chunks: list[bytes] | None = None, fail_send: bool = False):
+            self.status = status
+            self.chunks = list(chunks if chunks is not None else [b'{"tag_name":', b'"v1.26.0"}'])
+            self.fail_send = fail_send
+            self.closed: list[int] = []
+            self.seen_agent: str | None = None
+            self.seen_connect: tuple[str, int] | None = None
+            self.seen_request: tuple[str, str, int] | None = None
+            self.seen_headers: str | None = None
+            self.seen_options: list[tuple[int, int]] = []
+
+        def WinHttpOpen(self, agent, access_type, _proxy, _bypass, _flags):
+            self.seen_agent = agent
+            assert access_type == update_check._WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            return 101
+
+        def WinHttpSetTimeouts(self, h_session, r, c, s, recv):
+            assert h_session == 101
+            assert r == c == s == recv == 3500
+            return 1
+
+        def WinHttpConnect(self, h_session, host, port, _reserved):
+            assert h_session == 101
+            self.seen_connect = (host, port)
+            return 202
+
+        def WinHttpOpenRequest(self, h_connect, verb, obj, _ver, _ref, _accept, flags):
+            assert h_connect == 202
+            self.seen_request = (verb, obj, flags)
+            return 303
+
+        def WinHttpSetOption(self, h_request, option, buf_ptr, size):
+            assert h_request == 303
+            val = ctypes.c_uint32.from_address(ctypes.addressof(buf_ptr._obj)).value
+            self.seen_options.append((option, val))
+            assert size == ctypes.sizeof(ctypes.c_uint32)
+            return 1
+
+        def WinHttpAddRequestHeaders(self, h_request, hdrs, length, _modifiers):
+            assert h_request == 303
+            assert length == len(hdrs)
+            self.seen_headers = hdrs
+            return 1
+
+        def WinHttpSendRequest(self, h_request, *_args):
+            assert h_request == 303
+            return 0 if self.fail_send else 1
+
+        def WinHttpReceiveResponse(self, h_request, _reserved):
+            assert h_request == 303
+            return 1
+
+        def WinHttpQueryHeaders(self, h_request, _level, _name, buf_ptr, _len_ptr, _idx):
+            assert h_request == 303
+            buf_ptr._obj.value = self.status
+            return 1
+
+        def WinHttpQueryDataAvailable(self, h_request, avail_ptr):
+            assert h_request == 303
+            avail_ptr._obj.value = len(self.chunks[0]) if self.chunks else 0
+            return 1
+
+        def WinHttpReadData(self, h_request, buf, to_read, read_ptr):
+            assert h_request == 303
+            chunk = self.chunks[0]
+            take = chunk[:to_read]
+            if len(take) < len(chunk):
+                self.chunks[0] = chunk[to_read:]
+            else:
+                self.chunks.pop(0)
+            ctypes.memmove(buf, take, len(take))
+            read_ptr._obj.value = len(take)
+            return 1
+
+        def WinHttpCloseHandle(self, handle):
+            self.closed.append(handle)
+            return 1
+
+    fake = _FakeWinHttp()
+    data = update_check._winhttp_get_bytes(
+        "https://api.github.com/repos/FueledByRedBull/audio-forge/releases/latest?per_page=1",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "AudioForge/1.25.0"},
+        timeout=3.5,
+        max_bytes=1024,
+        dll=fake,
+    )
+    assert data == b'{"tag_name":"v1.26.0"}'
+    assert fake.seen_agent == "AudioForge/1.25.0"
+    assert fake.seen_connect == ("api.github.com", 443)
+    assert fake.seen_request == (
+        "GET",
+        "/repos/FueledByRedBull/audio-forge/releases/latest?per_page=1",
+        update_check._WINHTTP_FLAG_SECURE,
+    )
+    assert fake.seen_headers == "Accept: application/vnd.github+json"
+    assert (
+        update_check._WINHTTP_OPTION_REDIRECT_POLICY,
+        update_check._WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+    ) in fake.seen_options
+    assert fake.closed == [303, 202, 101]
+
+    # Respects max_bytes cap across chunks.
+    capped = _FakeWinHttp(chunks=[b"abcdef", b"ghijkl"])
+    assert (
+        update_check._winhttp_get_bytes(
+            "https://api.github.com/test",
+            headers={},
+            timeout=3.5,
+            max_bytes=8,
+            dll=capped,
+        )
+        == b"abcdefgh"
+    )
+    assert capped.closed == [303, 202, 101]
+
+    # Non-2xx status raises OSError and still closes all handles.
+    not_found = _FakeWinHttp(status=404)
+    with pytest.raises(OSError, match="HTTP 404"):
+        update_check._winhttp_get_bytes(
+            "https://api.github.com/missing",
+            headers={},
+            timeout=3.5,
+            max_bytes=1024,
+            dll=not_found,
+        )
+    assert not_found.closed == [303, 202, 101]
+
+    # Send failure still closes all handles cleanly.
+    failed = _FakeWinHttp(fail_send=True)
+    with pytest.raises(OSError):
+        update_check._winhttp_get_bytes(
+            "https://api.github.com/fail",
+            headers={},
+            timeout=3.5,
+            max_bytes=1024,
+            dll=failed,
+        )
+    assert failed.closed == [303, 202, 101]
+
+    # Rejects non-HTTP(S) schemes, bad headers, and invalid timeouts before touching DLL.
+    with pytest.raises(ValueError, match="Unsupported URL scheme"):
+        update_check._winhttp_get_bytes("file:///C:/Windows/win.ini", headers={}, timeout=1.0, max_bytes=64, dll=fake)
+    with pytest.raises(ValueError, match="Invalid HTTP header"):
+        update_check._winhttp_get_bytes("https://api.github.com/x", headers={"X-Bad": "a\r\nb"}, timeout=1.0, max_bytes=64, dll=fake)
+    with pytest.raises(ValueError, match="Invalid timeout"):
+        update_check._winhttp_get_bytes("https://api.github.com/x", headers={}, timeout=0.0, max_bytes=64, dll=fake)

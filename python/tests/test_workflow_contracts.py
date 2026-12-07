@@ -24,6 +24,7 @@ def test_ci_workflow_enforces_master_isolation_audits_and_windows_fail_fast() ->
 
     lint_steps = ci["jobs"]["lint"]["steps"]
     lint_runs = "\n".join(step.get("run", "") for step in lint_steps)
+    assert "--pythonplatform Windows" in lint_runs
     assert "pip_audit --require-hashes -r requirements/runtime.txt --disable-pip" in lint_runs
     assert "pip_audit --require-hashes -r requirements/dev.txt --disable-pip" in lint_runs
     assert "cargo audit --deny warnings" in lint_runs
@@ -37,6 +38,10 @@ def test_ci_workflow_enforces_master_isolation_audits_and_windows_fail_fast() ->
     for job_name, job in ci["jobs"].items():
         assert isinstance(job.get("timeout-minutes"), int), f"{job_name} must define timeout-minutes"
         for step in job["steps"]:
+            if str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@"):
+                assert step.get("with", {}).get("components") == "rustfmt, clippy", (
+                    f"{job_name} rust-toolchain must match rust-toolchain.toml components"
+                )
             if step.get("shell") == "pwsh" and "run" in step:
                 assert "$PSNativeCommandUseErrorActionPreference = $true" in step["run"], (
                     f"{job_name}/{step.get('name')} must fail fast on native Windows exits"
@@ -50,6 +55,10 @@ def test_release_workflow_smokes_extracted_archives_upgrades_and_exact_checksums
     for job_name, job in rel["jobs"].items():
         assert isinstance(job.get("timeout-minutes"), int), f"{job_name} must define timeout-minutes"
         for step in job["steps"]:
+            if str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@"):
+                assert step.get("with", {}).get("components") == "rustfmt, clippy", (
+                    f"{job_name} rust-toolchain must match rust-toolchain.toml components"
+                )
             if step.get("shell") == "pwsh" and "run" in step:
                 assert "$PSNativeCommandUseErrorActionPreference = $true" in step["run"], (
                     f"{job_name}/{step.get('name')} must fail fast on native Windows exits"
@@ -69,6 +78,7 @@ def test_release_workflow_smokes_extracted_archives_upgrades_and_exact_checksums
     assert "sha256sum -c SHA256SUMS.txt" in verify_runs
 
     publish_runs = "\n".join(step.get("run", "") for step in rel["jobs"]["publish"]["steps"])
+    assert "--event push --branch master" in publish_runs
     assert "sha256sum -c SHA256SUMS.txt" in publish_runs
     assert "--verify-tag" in publish_runs
     assert "release-artifacts/*" not in publish_runs, "publish must pass explicit verified release files"

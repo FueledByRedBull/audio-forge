@@ -818,7 +818,7 @@ def prefers_reduced_transparency() -> bool:
         ) as key:
             value, _kind = winreg.QueryValueEx(key, "EnableTransparency")
         return value == 0
-    except OSError:
+    except (ImportError, OSError):
         return False
 
 

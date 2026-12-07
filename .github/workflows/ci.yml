@@ -43,7 +43,7 @@ jobs:
       - name: Ruff, Pyright, Pip-Audit & Version check
         run: |
           .venv/bin/python -m ruff check --isolated --select E,F --ignore E501 python/mic_eq python/tests python/tools
-          .venv/bin/python -m pyright --pythonpath .venv/bin/python
+          .venv/bin/python -m pyright --pythonpath .venv/bin/python --pythonplatform Windows
           .venv/bin/python -m pip_audit --require-hashes -r requirements/runtime.txt --disable-pip
           .venv/bin/python -m pip_audit --require-hashes -r requirements/dev.txt --disable-pip
           .venv/bin/python python/tools/check_versions.py
@@ -104,7 +104,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: 1.94.0
-          components: clippy
+          components: rustfmt, clippy
       - name: Install Linux audio dev headers
         if: runner.os == 'Linux'
         run: |
@@ -166,6 +166,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: 1.94.0
+          components: rustfmt, clippy
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |

@@ -850,10 +850,14 @@ class FirstRunSetupDialog(SceneDialog):
         self._set_route_feedback_active(self.current_step == "route")
 
     def hideEvent(self, event) -> None:
-        self._route_check_timer.stop()
+        timer = getattr(self, "_route_check_timer", None)
+        if timer is not None:
+            timer.stop()
         self._route_check_pending = False
-        self.view_model.set_page(actionEnabled=True)
-        self._set_route_feedback_active(False)
+        if hasattr(self, "view_model"):
+            self.view_model.set_page(actionEnabled=True)
+        if hasattr(self, "_route_feedback_timer"):
+            self._set_route_feedback_active(False)
         super().hideEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:

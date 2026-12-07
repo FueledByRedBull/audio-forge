@@ -158,7 +158,7 @@ def test_the_toggle_mute_command_line_names_this_copy(monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_integration.sys, "frozen", True, raising=False)
     monkeypatch.setattr(desktop_integration.sys, "platform", "linux")
     monkeypatch.setenv("APPIMAGE", str(image))
-    monkeypatch.setenv("APPDIR", str(Path(sys.executable).parent))  # the mount this copy runs from
+    monkeypatch.setenv("APPDIR", str(Path(sys.executable).resolve().parent))  # the mount this copy runs from
     assert desktop_integration.toggle_mute_command() == f"'{image}' --toggle-mute"
 
     monkeypatch.setattr(desktop_integration.sys, "frozen", False)

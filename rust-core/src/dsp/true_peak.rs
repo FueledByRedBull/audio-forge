@@ -1061,4 +1061,162 @@ mod tests {
                 .all(|sample| sample.abs() <= limiter.ceiling_linear));
         }
     }
+
+    #[test]
+    fn limiter_catches_intersample_overs_across_supported_sample_rates() {
+        let ceiling_db = -6.0_f32;
+        let ceiling = util::db_to_linear(f64::from(ceiling_db)) as f32;
+        for (rate, expected_lookahead) in [
+            (44_100.0_f32, 96usize),
+            (48_000.0, 96),
+            (88_200.0, 176),
+            (96_000.0, 192),
+            (192_000.0, 192),
+        ] {
+            let mut limiter = TruePeakLimiter::new(rate, ceiling_db, 40.0);
+            assert_eq!(
+                limiter.lookahead_samples(),
+                expected_lookahead,
+                "rate={rate}"
+            );
+            let mut output = intersample_over(0..4_800);
+            let mut flushed = vec![0.0_f32; 256];
+            limiter.process_block_inplace(&mut output);
+            limiter.process_block_inplace(&mut flushed);
+            output.extend_from_slice(&flushed);
+
+            let peak_16x = reference_true_peak(&output, 16, 4095);
+            assert!(
+                peak_16x <= ceiling * 1.006,
+                "rate={rate} true peak {:.3} dB exceeded ceiling {ceiling_db} dB by >0.05 dB",
+                util::linear_to_db(peak_16x as f64, 1e-10)
+            );
+        }
+    }
+
+    #[test]
+    fn limiter_handles_pathological_transients_and_fine_phases() {
+        let ceiling_db = -1.5_f32;
+        let ceiling = util::db_to_linear(f64::from(ceiling_db)) as f32;
+
+        // 1. Single-sample Dirac impulse, half-cycle square burst, and bandlimited
+        //    0.45 fs burst: all stay within 0.05 dB of the 16x/4095 reference.
+        let mut dirac = vec![0.0_f32; 1024];
+        dirac[256] = 1.0;
+
+        let mut half_square = vec![0.0_f32; 1024];
+        half_square[256..260].fill(1.0);
+        half_square[260..264].fill(-1.0);
+
+        let mut high_burst = vec![0.0_f32; 1024];
+        for (offset, sample) in high_burst[256..320].iter_mut().enumerate() {
+            *sample = 1.25 * (std::f32::consts::TAU * 0.45 * offset as f32 + 0.9).sin();
+        }
+
+        for (label, mut signal) in [
+            ("dirac_impulse", dirac),
+            ("half_cycle_square", half_square),
+            ("bandlimited_0_45_fs_burst", high_burst),
+        ] {
+            let mut limiter = TruePeakLimiter::new(48_000.0, ceiling_db, 40.0);
+            let mut flushed = vec![0.0_f32; 256];
+            limiter.process_block_inplace(&mut signal);
+            limiter.process_block_inplace(&mut flushed);
+            signal.extend_from_slice(&flushed);
+
+            let peak_16x = reference_true_peak(&signal, 16, 4095);
+            assert!(
+                peak_16x <= ceiling * 1.006,
+                "{label} 16x peak {:.3} dB exceeded ceiling {ceiling_db} dB by >0.05 dB",
+                util::linear_to_db(peak_16x as f64, 1e-10)
+            );
+        }
+
+        // 2. Unbandlimited alternating-polarity Nyquist step ([-1, +1, -1, +1]):
+        //    its sinc Gibbs overshoot diverges logarithmically with filter length
+        //    (+5.63 dBTP at 4095 taps vs +5.10 dBTP at 767 taps), so verify the
+        //    limiter cuts >6 dB off the burst and holds its own 8x detector under ceiling.
+        let mut alternating = vec![0.0_f32; 1024];
+        for (idx, sample) in alternating[256..320].iter_mut().enumerate() {
+            *sample = if idx % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        let unlimited_16x = reference_true_peak(&alternating, 16, 4095);
+        let mut alt_limiter = TruePeakLimiter::new(48_000.0, ceiling_db, 40.0);
+        let mut alt_flushed = vec![0.0_f32; 256];
+        alt_limiter.process_block_inplace(&mut alternating);
+        alt_limiter.process_block_inplace(&mut alt_flushed);
+        alternating.extend_from_slice(&alt_flushed);
+        let limited_8x = TruePeakDetector::new().process_block(&alternating);
+        let limited_16x = reference_true_peak(&alternating, 16, 4095);
+        assert!(
+            limited_8x <= ceiling * 1.006,
+            "alternating_nyquist 8x peak {:.3} dB exceeded ceiling",
+            util::linear_to_db(limited_8x as f64, 1e-10)
+        );
+        assert!(
+            util::linear_to_db(f64::from(unlimited_16x / limited_16x), 1e-10) > 6.0,
+            "expected >6 dB attenuation on alternating_nyquist burst"
+        );
+
+        // 3. Fine fractional phases (16 steps across 2*pi) at fs/4.
+        for phase_idx in 0..16 {
+            let phi = phase_idx as f32 * std::f32::consts::TAU / 16.0;
+            let mut signal: Vec<f32> = (0..1024)
+                .map(|n| 1.2 * (std::f32::consts::FRAC_PI_2 * n as f32 + phi).sin())
+                .collect();
+            let mut flushed = vec![0.0_f32; 256];
+            let mut limiter = TruePeakLimiter::new(48_000.0, ceiling_db, 40.0);
+            limiter.process_block_inplace(&mut signal);
+            limiter.process_block_inplace(&mut flushed);
+            signal.extend_from_slice(&flushed);
+
+            let peak_16x = reference_true_peak(&signal, 16, 4095);
+            assert!(
+                peak_16x <= ceiling * 1.006,
+                "phase_idx={phase_idx} 16x peak {:.3} dB exceeded ceiling {ceiling_db} dB by >0.05 dB",
+                util::linear_to_db(peak_16x as f64, 1e-10)
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_sub_lookahead_enable_disable_toggles_keep_loud_signal_bounded() {
+        let ceiling_db = -6.0_f32;
+        let ceiling = util::db_to_linear(f64::from(ceiling_db)) as f32;
+        let mut limiter = TruePeakLimiter::new(48_000.0, ceiling_db, 40.0);
+        let signal = intersample_over(0..6_000);
+        let mut cursor = 0usize;
+        let mut enabled = true;
+
+        // Repeatedly toggle faster than the 96-sample lookahead during loud audio.
+        for &chunk_len in &[17usize, 23, 13, 29, 19, 31, 11, 27, 15, 21] {
+            enabled = !enabled;
+            limiter.set_enabled(enabled);
+            let mut chunk = signal[cursor..cursor + chunk_len].to_vec();
+            limiter.process_block_inplace(&mut chunk);
+            assert!(chunk.iter().all(|s| s.is_finite()));
+            cursor += chunk_len;
+        }
+
+        // End enabled and verify every queued and subsequent sample holds under ceiling.
+        limiter.set_enabled(true);
+        let mut tail = signal[cursor..cursor + 2_400].to_vec();
+        limiter.process_block_inplace(&mut tail);
+        let skip = 16 + TRUE_PEAK_TAPS_PER_PHASE / 2;
+        let peak_16x = reference_true_peak(&tail[skip..], 16, 4095);
+        assert!(
+            peak_16x <= ceiling * 1.01,
+            "post-toggle 16x peak {:.3} dB exceeded ceiling {ceiling_db} dB",
+            util::linear_to_db(peak_16x as f64, 1e-10)
+        );
+
+        // Verify gain_history_sum did not drift after releasing back to unity on silence.
+        let mut silence = vec![0.0_f32; 24_000];
+        limiter.process_block_inplace(&mut silence);
+        assert!(
+            limiter.current_gain_reduction_db() < 0.01,
+            "residual gain reduction after release: {} dB",
+            limiter.current_gain_reduction_db()
+        );
+    }
 }

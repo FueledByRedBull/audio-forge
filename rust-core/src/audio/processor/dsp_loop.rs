@@ -477,6 +477,7 @@ struct SuppressorStage {
 struct OutputStage {
     producer: AudioProducer,
     monitor: AudioProducer,
+    monitor_was_suppressed: bool,
     queue_control_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
     discontinuity_fade_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
     safety_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
@@ -720,6 +721,7 @@ impl DspLoop {
         let output_stage = OutputStage {
             producer: output,
             monitor,
+            monitor_was_suppressed: false,
             queue_control_scratch: FixedAudioBuffer::new(),
             discontinuity_fade_scratch: FixedAudioBuffer::new(),
             safety_scratch: FixedAudioBuffer::new(),
@@ -2487,19 +2489,47 @@ impl OutputStage {
                 if !writer.write_chunk(self.resampled_scratch.as_slice(), clean_path) {
                     break;
                 }
-                if shared.monitor.enabled.load(Ordering::Acquire) {
-                    let _ = self.monitor.write(writer.output_safety_scratch.as_slice());
-                }
+                write_monitor_tap(
+                    &mut self.monitor,
+                    &mut self.monitor_was_suppressed,
+                    shared,
+                    writer.output_safety_scratch.as_slice(),
+                );
                 if self.resample_queue.len() < input_frames_needed {
                     break;
                 }
             }
-        } else if writer.write_chunk(samples, clean_path)
-            && shared.monitor.enabled.load(Ordering::Acquire)
-        {
-            let _ = self.monitor.write(writer.output_safety_scratch.as_slice());
+        } else if writer.write_chunk(samples, clean_path) {
+            write_monitor_tap(
+                &mut self.monitor,
+                &mut self.monitor_was_suppressed,
+                shared,
+                writer.output_safety_scratch.as_slice(),
+            );
         }
         self.output_fade_remaining = writer.output_fade_remaining;
+    }
+}
+
+#[inline]
+fn write_monitor_tap(
+    monitor: &mut AudioProducer,
+    was_suppressed: &mut bool,
+    shared: &Shared,
+    chunk: &[f32],
+) {
+    let monitor_active = shared.monitor.enabled.load(Ordering::Acquire)
+        && !shared.output.muted.load(Ordering::Relaxed)
+        && !shared.recording.active.load(Ordering::Relaxed);
+    if monitor_active {
+        if *was_suppressed {
+            shared.monitor.flush_epoch.fetch_add(1, Ordering::Release);
+            *was_suppressed = false;
+        }
+        let _ = monitor.write(chunk);
+    } else if !*was_suppressed {
+        shared.monitor.flush_epoch.fetch_add(1, Ordering::Release);
+        *was_suppressed = true;
     }
 }
 // RT_REGION_END: dsp_output_writer

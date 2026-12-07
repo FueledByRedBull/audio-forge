@@ -1924,6 +1924,20 @@ class MainWindow(QQuickView):
             or self.engine_session.view.in_use
         ):
             return
+        # When the window is already visible on screen, wait until Qt Quick confirms
+        # it can render so a silent GPU failure can still relaunch in software mode
+        # before live audio starts.
+        if (
+            self.isVisible()
+            and not self.isMinimized()
+            and "quick_bridge" in self.__dict__
+        ):
+            from .quick_shell import _renderer_ready
+
+            if not _renderer_ready(self):
+                self._pending_open_audio_start = True
+                return
+        self._pending_open_audio_start = False
         reason = self._saved_route_refusal() or self._saved_route_absence() or self._select_saved_route()
         if reason:
             self.status_message.showMessage(f"Audio not started: {reason}")
@@ -1931,6 +1945,11 @@ class MainWindow(QQuickView):
         # On the worker, so the window paints while the devices open; start_route and a failed
         # start put their own notice on the status line.
         self.engine_session.request_start("open")
+
+    def _on_renderer_ready(self) -> None:
+        """Resume deferred start-audio-on-open once Qt Quick presents its first frame."""
+        if self.__dict__.pop("_pending_open_audio_start", False):
+            self._maybe_start_audio_on_open()
 
     # Login startup and start-on-open start the saved route through these, so they
     # refuse, wait for and prepare the same route.
@@ -3258,6 +3277,7 @@ class MainWindow(QQuickView):
                     4000,
                 )
                 self._sync_processing_controls()
+                self._reconcile_live_monitoring()
             case RestartFailed(error=error):
                 message = "The selected devices are not available, so AudioForge keeps retrying"
                 self.status_message.showMessage(f"{message}: {error}" if error else message, 6000)
@@ -4060,10 +4080,10 @@ class MainWindow(QQuickView):
                 device_endpoint_id=identity.endpoint_id,
             )
         except Exception as exc:
-            _set_checked_quietly(monitor_action, False)
-            monitor_action.setText("Listen to myself")
             message = str(exc).strip() or "Could not start headphone monitoring."
-            monitor_status.update(text=message, status="warn")
+            # Ensure any previously active monitor stream is also stopped when a
+            # device switch is rejected so the UI and native stream never diverge.
+            self._stop_live_monitoring(status_message=message)
             self.status_message.showMessage(message, 6000)
             return
         monitor_action.setText("Listening")
@@ -4093,18 +4113,33 @@ class MainWindow(QQuickView):
         if monitor_status is not None:
             monitor_status.update(text=status_message, status="warn" if status_message else "")
 
+    def _reconcile_live_monitoring(self) -> None:
+        """Re-arm headphone monitoring if the toggle is on after an automatic restart."""
+        monitor_action = self.__dict__.get("monitor_toggle_action")
+        if monitor_action is None or not monitor_action.isChecked():
+            return
+        engine_session = self.__dict__.get("engine_session")
+        if engine_session is not None and engine_session.view.busy is not None:
+            return
+        if not self.processor.is_running():
+            return
+        is_monitoring = getattr(self.processor, "is_monitoring", None)
+        if callable(is_monitoring) and not is_monitoring():
+            self._start_live_monitoring()
+
     def _poll_monitor_health(self) -> None:
         monitor_action = self.__dict__.get("monitor_toggle_action")
         if monitor_action is None or not monitor_action.isChecked():
             return
         error_getter = getattr(self.processor, "monitor_error", None)
-        if not callable(error_getter):
-            return
-        err = error_getter()
-        if err:
-            message = f"Headphone monitoring stopped: {err}"
-            self._stop_live_monitoring(status_message=message)
-            self.status_message.showMessage(message, 6000)
+        if callable(error_getter):
+            err = error_getter()
+            if err:
+                message = f"Headphone monitoring stopped: {err}"
+                self._stop_live_monitoring(status_message=message)
+                self.status_message.showMessage(message, 6000)
+                return
+        self._reconcile_live_monitoring()
 
     def _show_health(self, view: HealthView) -> None:
         """Render one tick's Health view; ``health.HealthMonitor`` decides it."""

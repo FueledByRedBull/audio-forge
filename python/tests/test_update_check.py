@@ -449,3 +449,34 @@ def test_winhttp_get_bytes_streams_chunks_enforces_status_limits_and_closes_hand
         update_check._winhttp_get_bytes("https://api.github.com/x", headers={"X-Bad": "a\r\nb"}, timeout=1.0, max_bytes=64, dll=fake)
     with pytest.raises(ValueError, match="Invalid timeout"):
         update_check._winhttp_get_bytes("https://api.github.com/x", headers={}, timeout=0.0, max_bytes=64, dll=fake)
+
+
+def test_winhttp_honors_process_proxy_env_and_formats_step_errors(monkeypatch):
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:8888")
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert update_check._resolve_winhttp_proxy("https", "api.github.com") == "127.0.0.1:8888"
+
+    monkeypatch.setenv("no_proxy", "api.github.com")
+    assert update_check._resolve_winhttp_proxy("https", "api.github.com") is None
+
+    monkeypatch.delenv("no_proxy", raising=False)
+    seen: list[tuple[int, str | None]] = []
+
+    class _ProxyWinHttp:
+        def WinHttpOpen(self, _agent, access_type, proxy, _bypass, _flags):
+            seen.append((access_type, proxy))
+            return 0
+
+    try:
+        update_check._winhttp_get_bytes(
+            "https://api.github.com/repos/FueledByRedBull/audio-forge/releases/latest",
+            headers={},
+            timeout=2.0,
+            max_bytes=64,
+            dll=_ProxyWinHttp(),
+        )
+    except OSError as exc:
+        assert "WinHttpOpen failed (WinHTTP error" in str(exc)
+    else:
+        raise AssertionError("Expected WinHttpOpen failure")
+    assert seen == [(update_check._WINHTTP_ACCESS_TYPE_NAMED_PROXY, "127.0.0.1:8888")]

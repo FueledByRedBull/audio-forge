@@ -626,3 +626,58 @@ def test_listen_to_myself_picks_headphones_toggles_live_and_isolates_errors(open
     window.processor.stop()
     window._sync_processing_controls()
     assert window.monitor_toggle_action.isEnabled() is False
+
+
+def test_listen_to_myself_reconciles_rejected_switch_and_automatic_recovery(open_window, qapp):
+    build, config, devices = open_window
+    devices["output"] = [
+        _endpoint("CABLE Input (VB-Audio Virtual Cable)", "render-A"),
+        _endpoint("Headphones (USB Audio)", "render-hp"),
+    ]
+    config.last_output_device_identity = DeviceIdentity(
+        name="CABLE Input (VB-Audio Virtual Cable)", endpoint_id="render-A", direction="output"
+    )
+    window = build()
+    qapp.processEvents()
+
+    monitoring = [False]
+
+    def _start_mon(**kwargs):
+        if kwargs.get("device_endpoint_id") == "render-A":
+            raise RuntimeError("Choose headphones different from your primary Output device")
+        monitoring[0] = True
+        return kwargs["device_name"]
+
+    def _stop_mon():
+        monitoring[0] = False
+
+    window.processor.start_monitoring = Mock(side_effect=_start_mon)
+    window.processor.stop_monitoring = Mock(side_effect=_stop_mon)
+    window.processor.is_monitoring = Mock(side_effect=lambda: monitoring[0])
+    window.processor.set_monitor_gain = Mock()
+    window.processor.monitor_error = Mock(return_value=None)
+    window._sync_processing_controls()
+
+    # Start monitoring on headphones.
+    window.monitor_toggle_action.setChecked(True)
+    assert monitoring[0] is True
+
+    # Simulate an automatic recovery tearing down the native monitor stream while
+    # primary audio stays running: reconciliation re-arms live monitoring.
+    monitoring[0] = False
+    window._reconcile_live_monitoring()
+    assert monitoring[0] is True
+    assert window.monitor_toggle_action.isChecked() is True
+    assert window.processor.start_monitoring.call_count == 2
+
+    # Switching to the primary virtual cable is rejected and MUST stop the prior
+    # native monitor stream so UI and audio never diverge.
+    cable_index = next(
+        i
+        for i in range(window.monitor_choice.count())
+        if "CABLE Input" in window.monitor_choice.itemText(i)
+    )
+    window.monitor_choice.setCurrentIndex(cable_index)
+    assert monitoring[0] is False
+    window.processor.stop_monitoring.assert_called_once()
+    assert window.monitor_toggle_action.isChecked() is False

@@ -1080,6 +1080,54 @@ def _renderer_ready(window: QQuickWindow) -> bool:
     return target is not None and target.pixelSize().isValid()
 
 
+class _RendererWatch(QObject):
+    """Watches a QQuickWindow for first-frame readiness or silent renderer failure."""
+
+    def __init__(self, parent: QObject, window) -> None:
+        super().__init__(parent)
+        self._window = window
+        self._shown = 0
+        self._done = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(RENDERER_CHECK_MS)
+        self._timer.timeout.connect(self._on_tick)
+        window.frameSwapped.connect(self._on_frame_swapped, Qt.ConnectionType.QueuedConnection)
+        self._timer.start()
+
+    def _mark_ready(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._timer.stop()
+        try:
+            self._window.frameSwapped.disconnect(self._on_frame_swapped)
+        except (RuntimeError, TypeError):
+            pass
+        on_ready = getattr(self._window, "_on_renderer_ready", None)
+        if callable(on_ready):
+            on_ready()
+
+    @Slot()
+    def _on_frame_swapped(self) -> None:
+        if not self._done and _renderer_ready(self._window):
+            self._mark_ready()
+
+    @Slot()
+    def _on_tick(self) -> None:
+        if self._done:
+            return
+        if _renderer_ready(self._window):
+            self._mark_ready()
+        elif not self._window.isVisible() or self._window.isMinimized():
+            self._shown = 0
+        else:
+            self._shown += 1
+            if self._shown >= RENDERER_CHECKS:
+                self._done = True
+                self._timer.stop()
+                _renderer_missing(self._window)
+
+
 def _watch_for_renderer(window, bridge: QuickBridge) -> None:
     """Catch a graphics start that failed silently.
 
@@ -1090,24 +1138,7 @@ def _watch_for_renderer(window, bridge: QuickBridge) -> None:
 
     if os.environ.get("AUDIOFORGE_SMOKE_TEST"):
         return
-    timer = QTimer(bridge)
-    timer.setInterval(RENDERER_CHECK_MS)
-    shown = 0
-
-    def check() -> None:
-        nonlocal shown
-        if _renderer_ready(window):
-            timer.stop()
-        elif not window.isVisible() or window.isMinimized():
-            shown = 0
-        else:
-            shown += 1
-            if shown >= RENDERER_CHECKS:
-                timer.stop()
-                _renderer_missing(window)
-
-    timer.timeout.connect(check)
-    timer.start()
+    _RendererWatch(bridge, window)
 
 
 def _renderer_missing(window) -> None:

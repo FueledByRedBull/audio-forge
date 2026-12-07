@@ -111,6 +111,7 @@ def is_newer_version(latest: str, current: str) -> bool:
 
 
 _WINHTTP_ACCESS_TYPE_DEFAULT_PROXY = 0
+_WINHTTP_ACCESS_TYPE_NAMED_PROXY = 3
 _WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4
 _WINHTTP_FLAG_SECURE = 0x00800000
 _WINHTTP_OPTION_REDIRECT_POLICY = 88
@@ -227,10 +228,40 @@ def _load_winhttp() -> object:
 
 def _winhttp_error(step: str) -> OSError:
     code = ctypes.get_last_error()
-    win_error = getattr(ctypes, "WinError", None)
-    if win_error is not None and code:
-        return win_error(code)
-    return OSError(f"{step} failed (WinHTTP error {code})")
+    return OSError(code, f"{step} failed (WinHTTP error {code})")
+
+
+def _host_bypasses_proxy(hostname: str, no_proxy: str) -> bool:
+    """Return True when ``hostname`` matches a comma-separated ``no_proxy`` entry."""
+    host = hostname.strip().lower().rstrip(".")
+    for raw_entry in no_proxy.split(","):
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        if ":" in entry and not entry.startswith("["):
+            entry = entry.rsplit(":", 1)[0]
+        entry = entry.lstrip(".").rstrip(".")
+        if host == entry or host.endswith(f".{entry}"):
+            return True
+    return False
+
+
+def _resolve_winhttp_proxy(scheme: str, hostname: str) -> str | None:
+    """Honor explicit process-level proxy env vars (e.g. https_proxy/no_proxy) for WinHTTP."""
+    proxies = urllib.request.getproxies_environment()
+    raw = proxies.get(scheme) or proxies.get("all")
+    if not raw or _host_bypasses_proxy(hostname, proxies.get("no", "")):
+        return None
+    raw = raw.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n")) or not raw.isascii():
+        raise ValueError(f"Invalid proxy URL: {raw!r}")
+    parsed = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Unsupported proxy URL: {raw!r}")
+    proxy_host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    return f"{proxy_host}:{parsed.port}" if parsed.port is not None else proxy_host
 
 
 def _winhttp_get_bytes(
@@ -274,26 +305,36 @@ def _winhttp_get_bytes(
 
     winhttp: object = dll if dll is not None else _load_winhttp()
     timeout_ms = max(1, min(int(timeout * 1000), 2_147_483_647))
+    named_proxy = _resolve_winhttp_proxy(scheme, hostname)
 
     h_session = None
     h_connect = None
     h_request = None
     try:
-        h_session = winhttp.WinHttpOpen(  # type: ignore[attr-defined]
-            user_agent,
-            _WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            None,
-            None,
-            0,
-        )
-        if not h_session and ctypes.get_last_error() == _ERROR_INVALID_PARAMETER:
+        if named_proxy is not None:
             h_session = winhttp.WinHttpOpen(  # type: ignore[attr-defined]
                 user_agent,
-                _WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                _WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                named_proxy,
+                "<local>",
+                0,
+            )
+        else:
+            h_session = winhttp.WinHttpOpen(  # type: ignore[attr-defined]
+                user_agent,
+                _WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 None,
                 None,
                 0,
             )
+            if not h_session and ctypes.get_last_error() == _ERROR_INVALID_PARAMETER:
+                h_session = winhttp.WinHttpOpen(  # type: ignore[attr-defined]
+                    user_agent,
+                    _WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    None,
+                    None,
+                    0,
+                )
         if not h_session:
             raise _winhttp_error("WinHttpOpen")
 

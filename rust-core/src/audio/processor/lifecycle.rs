@@ -403,9 +403,11 @@ impl AudioProcessor {
     fn reset_monitor_tap(&self, output_sample_rate: u32) -> AudioProducer {
         self.shared.monitor.enabled.store(false, Ordering::Release);
         self.shared.monitor.failed.store(false, Ordering::Release);
-        if let Ok(mut err) = self.shared.monitor.last_error.lock() {
-            *err = None;
-        }
+        self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared
+            .monitor
+            .flush_epoch
+            .fetch_add(1, Ordering::Release);
         let capacity = (output_sample_rate as usize / 2).max(4096);
         let (producer, consumer) = AudioRingBuffer::new(capacity).split();
         let mut slot = self
@@ -416,6 +418,30 @@ impl AudioProcessor {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = Some(consumer);
         producer
+    }
+
+    fn matches_primary_output(
+        primary_endpoint_id: Option<&str>,
+        primary_name: Option<&str>,
+        primary_ordinal: u32,
+        candidate_endpoint_id: Option<&str>,
+        candidate_name: Option<&str>,
+        candidate_ordinal: u32,
+    ) -> bool {
+        if let (Some(primary_id), Some(cand_id)) = (primary_endpoint_id, candidate_endpoint_id) {
+            #[cfg(windows)]
+            if primary_id.eq_ignore_ascii_case(cand_id) {
+                return true;
+            }
+            #[cfg(not(windows))]
+            if primary_id == cand_id {
+                return true;
+            }
+        }
+        candidate_name.is_some()
+            && primary_name == candidate_name
+            && primary_ordinal == candidate_ordinal
+            && (primary_endpoint_id.is_none() || candidate_endpoint_id.is_none())
     }
 
     /// Start live headphone monitoring ("Listen to myself") on a secondary output
@@ -431,26 +457,55 @@ impl AudioProcessor {
             return Err("Start audio processing before enabling headphone monitoring".to_string());
         }
 
-        // Refuse monitoring onto the exact same endpoint as the primary output
-        // so we never double-feed Discord / VB-CABLE.
-        {
+        // Snapshot primary output identity to refuse routing monitoring onto the
+        // same endpoint (prevents double-feeding Discord / VB-CABLE).
+        let (primary_endpoint_id, primary_name, primary_ordinal) = {
             let devices = self.lock_devices();
-            let same_endpoint = endpoint_id.is_some()
-                && devices
+            (
+                devices
                     .output_stream
                     .as_ref()
-                    .and_then(|s| s.endpoint_id.as_deref())
-                    == endpoint_id;
-            let same_name = endpoint_id.is_none()
-                && device_name.is_some()
-                && devices.output_name.as_deref() == device_name
-                && devices.output_name_ordinal == name_ordinal;
-            if same_endpoint || same_name {
-                return Err(
-                    "Choose headphones or speakers different from your primary Output device"
-                        .to_string(),
-                );
-            }
+                    .and_then(|s| s.endpoint_id.clone()),
+                devices.output_name.clone(),
+                devices.output_name_ordinal,
+            )
+        };
+        if Self::matches_primary_output(
+            primary_endpoint_id.as_deref(),
+            primary_name.as_deref(),
+            primary_ordinal,
+            endpoint_id,
+            device_name,
+            name_ordinal,
+        ) {
+            return Err(
+                "Choose headphones or speakers different from your primary Output device"
+                    .to_string(),
+            );
+        }
+
+        // Resolve the actual CPAL endpoint before tearing down or opening so
+        // system-default (`None`) or alternate endpoint ID spellings cannot
+        // silently resolve onto the active primary output.
+        let setup = MonitorStream::resolve_setup(device_name, name_ordinal, endpoint_id)
+            .map_err(|err| format!("Failed to start headphone monitoring: {err}"))?;
+        let resolved_ordinal = if device_name.is_some() {
+            name_ordinal
+        } else {
+            0
+        };
+        if Self::matches_primary_output(
+            primary_endpoint_id.as_deref(),
+            primary_name.as_deref(),
+            primary_ordinal,
+            setup.device_info.endpoint_id.as_deref(),
+            Some(setup.device_info.name.as_str()),
+            resolved_ordinal,
+        ) {
+            return Err(
+                "Choose headphones or speakers different from your primary Output device"
+                    .to_string(),
+            );
         }
 
         // Stop any prior monitor stream first so its Drop returns the ring consumer.
@@ -481,25 +536,26 @@ impl AudioProcessor {
             .load(Ordering::Relaxed)
             .max(1);
         self.shared.monitor.failed.store(false, Ordering::Release);
-        if let Ok(mut err) = self.shared.monitor.last_error.lock() {
-            *err = None;
-        }
+        self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared
+            .monitor
+            .flush_epoch
+            .fetch_add(1, Ordering::Release);
         self.shared.monitor.enabled.store(true, Ordering::Release);
 
         let reclaimable =
             ReclaimableConsumer::new(consumer, Arc::clone(&self.shared.monitor.consumer));
-        match MonitorStream::open(
-            device_name,
-            name_ordinal,
-            endpoint_id,
+        match MonitorStream::open_resolved(
+            setup,
             source_rate,
             reclaimable,
             Arc::clone(&self.shared.monitor.gain),
             Arc::clone(&self.shared.recording.active),
             Arc::clone(&self.shared.output.muted),
             Arc::clone(&self.shared.monitor.enabled),
+            Arc::clone(&self.shared.monitor.flush_epoch),
             Arc::clone(&self.shared.monitor.failed),
-            Arc::clone(&self.shared.monitor.last_error),
+            Arc::clone(&self.shared.monitor.error_code),
         ) {
             Ok(stream) => {
                 let opened_name = stream.device_info().name.clone();
@@ -522,9 +578,11 @@ impl AudioProcessor {
             drop(monitor);
         }
         self.shared.monitor.failed.store(false, Ordering::Release);
-        if let Ok(mut err) = self.shared.monitor.last_error.lock() {
-            *err = None;
-        }
+        self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared
+            .monitor
+            .flush_epoch
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Whether live headphone monitoring is currently active.
@@ -555,12 +613,12 @@ impl AudioProcessor {
         if !self.shared.monitor.failed.load(Ordering::Acquire) {
             return None;
         }
-        self.shared
-            .monitor
-            .last_error
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+        let code = self.shared.monitor.error_code.load(Ordering::Acquire);
+        Some(
+            crate::audio::monitor::monitor_error_message(code)
+                .unwrap_or("Headphone audio stream failed")
+                .to_string(),
+        )
     }
 
     /// Open the capture stream (not yet started) and the ring it feeds.
@@ -1183,17 +1241,39 @@ mod startup_tests",
             .unwrap_err();
         assert!(same_ep_err.contains("different from your primary Output"));
 
-        // Failure state surfaces cleanly and clears on stop_monitoring without
-        // requesting a primary-stream restart.
+        // Resolved identity matching also catches case-variant WASAPI IDs and
+        // name-only matches when endpoint IDs are absent.
+        assert!(AudioProcessor::matches_primary_output(
+            Some("ep-cable"),
+            Some("CABLE Input"),
+            0,
+            Some("ep-cable"),
+            Some("Other Alias"),
+            0,
+        ));
+        assert!(!AudioProcessor::matches_primary_output(
+            Some("ep-cable"),
+            Some("CABLE Input"),
+            0,
+            Some("ep-headphones"),
+            Some("Headphones"),
+            0,
+        ));
+
+        // Failure state surfaces cleanly via atomic error code and clears on
+        // stop_monitoring without requesting a primary-stream restart.
+        processor.shared.monitor.error_code.store(
+            crate::audio::monitor::MONITOR_ERR_DEVICE_UNAVAILABLE,
+            Ordering::Release,
+        );
         processor
             .shared
             .monitor
             .failed
             .store(true, Ordering::Release);
-        *processor.shared.monitor.last_error.lock().unwrap() = Some("headset unplugged".into());
         assert_eq!(
             processor.monitor_error().as_deref(),
-            Some("headset unplugged")
+            Some("Headphone device disconnected or became unavailable")
         );
         assert!(!processor
             .shared

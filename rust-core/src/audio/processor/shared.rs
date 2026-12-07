@@ -541,7 +541,8 @@ pub(super) struct MonitorShared {
     pub(super) enabled: Arc<AtomicBool>,
     pub(super) gain: Arc<AtomicU32>,
     pub(super) failed: Arc<AtomicBool>,
-    pub(super) last_error: Arc<Mutex<Option<String>>>,
+    pub(super) error_code: Arc<AtomicU32>,
+    pub(super) flush_epoch: Arc<AtomicU64>,
     pub(super) consumer: Arc<Mutex<Option<AudioConsumer>>>,
 }
 
@@ -738,7 +739,8 @@ impl Shared {
                 enabled: Arc::new(AtomicBool::new(false)),
                 gain: Arc::new(AtomicU32::new(0.8_f32.to_bits())),
                 failed: Arc::new(AtomicBool::new(false)),
-                last_error: Arc::new(Mutex::new(None)),
+                error_code: Arc::new(AtomicU32::new(0)),
+                flush_epoch: Arc::new(AtomicU64::new(0)),
                 consumer: Arc::new(Mutex::new(None)),
             },
             recording: RecordingShared {
@@ -1063,8 +1065,7 @@ impl Shared {
             .store(0, Ordering::Relaxed);
         self.monitor.enabled.store(false, Ordering::Release);
         self.monitor.failed.store(false, Ordering::Release);
-        if let Ok(mut err) = self.monitor.last_error.lock() {
-            *err = None;
-        }
+        self.monitor.error_code.store(0, Ordering::Release);
+        self.monitor.flush_epoch.fetch_add(1, Ordering::Release);
     }
 }

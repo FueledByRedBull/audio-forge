@@ -6,25 +6,63 @@
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SizedSample, Stream, StreamConfig};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::buffer::AudioConsumer;
 use super::input::{AudioDeviceInfo, AudioError};
 use super::output::{AudioOutput, OutputStreamSetup};
-use super::stream_config_arg;
+use super::{stream_config_arg, StreamError};
 
 /// Maximum queued audio kept in the monitor ring before excess oldest frames
 /// are trimmed back to `MONITOR_TARGET_BACKLOG_MS` to hold sidetone latency low
 /// across mismatched hardware clocks.
 const MONITOR_MAX_BACKLOG_MS: usize = 55;
 const MONITOR_TARGET_BACKLOG_MS: usize = 18;
+/// Gentle fractional rate trim ceiling (+/-0.25%, <4 cents) to absorb USB
+/// crystal clock skew continuously without clicks or hard drops.
+const MONITOR_MAX_DRIFT_RATIO: f64 = 0.0025;
 /// Per-frame gain smoothing factor (~4 ms at 48 kHz) to keep toggle and volume
 /// changes click-free.
 const MONITOR_GAIN_SMOOTH_ALPHA: f32 = 0.005;
 /// Per-frame decay factor when the monitor ring underruns.
 const MONITOR_UNDERRUN_DECAY: f32 = 0.985;
 const MONITOR_SCRATCH_CAPACITY: usize = 4096;
+
+pub(crate) const MONITOR_ERR_NONE: u32 = 0;
+pub(crate) const MONITOR_ERR_DEVICE_UNAVAILABLE: u32 = 1;
+pub(crate) const MONITOR_ERR_STREAM_INVALIDATED: u32 = 2;
+
+/// Decode an atomic monitor error code into a human-readable message off the
+/// audio thread.
+pub(crate) fn monitor_error_message(code: u32) -> Option<&'static str> {
+    match code {
+        MONITOR_ERR_NONE => None,
+        MONITOR_ERR_DEVICE_UNAVAILABLE => {
+            Some("Headphone device disconnected or became unavailable")
+        }
+        MONITOR_ERR_STREAM_INVALIDATED => Some("Headphone audio stream was invalidated"),
+        _ => Some("Headphone audio stream failed"),
+    }
+}
+
+#[cfg(windows)]
+fn classify_stream_error(error: &StreamError) -> Option<u32> {
+    match error {
+        cpal::StreamError::DeviceNotAvailable => Some(MONITOR_ERR_DEVICE_UNAVAILABLE),
+        cpal::StreamError::StreamInvalidated => Some(MONITOR_ERR_STREAM_INVALIDATED),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn classify_stream_error(error: &StreamError) -> Option<u32> {
+    match error.kind() {
+        cpal::ErrorKind::DeviceNotAvailable => Some(MONITOR_ERR_DEVICE_UNAVAILABLE),
+        cpal::ErrorKind::StreamInvalidated => Some(MONITOR_ERR_STREAM_INVALIDATED),
+        _ => None,
+    }
+}
 
 /// Wraps the monitor ring's consumer so dropping the CPAL stream hands the
 /// consumer back to `MonitorShared::consumer`, allowing repeated ON/OFF toggles
@@ -70,7 +108,6 @@ pub(crate) struct MonitorRenderer {
     consumer: ReclaimableConsumer,
     num_channels: usize,
     source_sample_rate: u32,
-    target_sample_rate: u32,
     rate_step: f64,
     phase: f64,
     prev_sample: f32,
@@ -83,6 +120,8 @@ pub(crate) struct MonitorRenderer {
     recording_active: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
+    flush_epoch: Arc<AtomicU64>,
+    seen_flush_epoch: u64,
 }
 
 impl MonitorRenderer {
@@ -96,14 +135,15 @@ impl MonitorRenderer {
         recording_active: Arc<AtomicBool>,
         output_muted: Arc<AtomicBool>,
         enabled: Arc<AtomicBool>,
+        flush_epoch: Arc<AtomicU64>,
     ) -> Self {
         let src = source_sample_rate.max(1);
         let dst = target_sample_rate.max(1);
+        let seen_flush_epoch = flush_epoch.load(Ordering::Acquire);
         Self {
             consumer,
             num_channels: num_channels.max(1),
             source_sample_rate: src,
-            target_sample_rate: dst,
             rate_step: f64::from(src) / f64::from(dst),
             phase: 0.0,
             prev_sample: 0.0,
@@ -116,6 +156,8 @@ impl MonitorRenderer {
             recording_active,
             output_muted,
             enabled,
+            flush_epoch,
+            seen_flush_epoch,
         }
     }
 
@@ -168,6 +210,24 @@ impl MonitorRenderer {
             return;
         }
 
+        let epoch = self.flush_epoch.load(Ordering::Acquire);
+        if epoch != self.seen_flush_epoch {
+            self.seen_flush_epoch = epoch;
+            let stale = self
+                .consumer
+                .consumer_mut()
+                .map_or(0, |consumer| consumer.len());
+            if stale > 0 {
+                self.drain_consumer(stale);
+            }
+            self.has_curr = false;
+            self.phase = 0.0;
+            self.prev_sample = 0.0;
+            self.curr_sample = 0.0;
+            self.current_gain = 0.0;
+            self.last_output = 0.0;
+        }
+
         let muted = !self.enabled.load(Ordering::Acquire)
             || self.recording_active.load(Ordering::Relaxed)
             || self.output_muted.load(Ordering::Relaxed);
@@ -183,32 +243,37 @@ impl MonitorRenderer {
             self.phase = 0.0;
             self.prev_sample = 0.0;
             self.curr_sample = 0.0;
-            for frame in 0..frames {
-                self.current_gain *= 0.95;
-                self.last_output *= MONITOR_UNDERRUN_DECAY;
-                let sample = Self::convert_sample::<T>(self.last_output);
-                let base = frame * num_channels;
-                for ch in 0..num_channels {
-                    data[base + ch] = sample;
-                }
-            }
-            if self.last_output.abs() < 1e-6 {
-                self.last_output = 0.0;
+            self.current_gain = 0.0;
+            self.last_output = 0.0;
+            let silence = Self::convert_sample::<T>(0.0);
+            for slot in data.iter_mut() {
+                *slot = silence;
             }
             return;
         }
 
         let max_backlog = (self.source_sample_rate as usize * MONITOR_MAX_BACKLOG_MS) / 1000;
         let target_backlog = (self.source_sample_rate as usize * MONITOR_TARGET_BACKLOG_MS) / 1000;
-        let avail = self
+        let mut avail = self
             .consumer
             .consumer_mut()
             .map_or(0, |consumer| consumer.len());
         if avail > max_backlog.max(target_backlog + 1) {
             self.drain_consumer(avail - target_backlog);
+            avail = target_backlog;
             self.has_curr = false;
             self.phase = 0.0;
+            // Smoothly ramp back in over ~4 ms so an emergency trim never clicks.
+            self.current_gain = 0.0;
         }
+
+        // Gently adjust the playback rate from queue fill (+/-0.25% max) so
+        // sustained crystal clock drift between capture and headphone clocks
+        // converges smoothly instead of periodically clicking or dropping.
+        let drift_error = avail as f64 - target_backlog as f64;
+        let drift_ratio = (drift_error / (f64::from(self.source_sample_rate) * 0.5))
+            .clamp(-MONITOR_MAX_DRIFT_RATIO, MONITOR_MAX_DRIFT_RATIO);
+        let effective_step = self.rate_step * (1.0 + drift_ratio);
 
         let raw_gain = f32::from_bits(self.gain_bits.load(Ordering::Relaxed));
         let target_gain = if raw_gain.is_finite() {
@@ -216,60 +281,44 @@ impl MonitorRenderer {
         } else {
             0.0
         };
-        let same_rate = self.source_sample_rate == self.target_sample_rate;
 
         for frame in 0..frames {
             self.current_gain += MONITOR_GAIN_SMOOTH_ALPHA * (target_gain - self.current_gain);
-            let mono = if same_rate {
-                if let Some(sample) = self.consumer.consumer_mut().and_then(Self::pop_one) {
-                    let out = if sample.is_finite() {
-                        sample * self.current_gain
-                    } else {
-                        0.0
-                    };
-                    self.last_output = out;
-                    out
-                } else {
+            let mut produced = None;
+            if let Some(consumer) = self.consumer.consumer_mut() {
+                if !self.has_curr {
+                    if let Some(first) = Self::pop_one(consumer) {
+                        self.prev_sample = self.curr_sample;
+                        self.curr_sample = if first.is_finite() { first } else { 0.0 };
+                        self.has_curr = true;
+                    }
+                }
+                if self.has_curr {
+                    while self.phase >= 1.0 {
+                        if let Some(next) = Self::pop_one(consumer) {
+                            self.prev_sample = self.curr_sample;
+                            self.curr_sample = if next.is_finite() { next } else { 0.0 };
+                            self.phase -= 1.0;
+                        } else {
+                            break;
+                        }
+                    }
+                    if self.phase < 1.0 {
+                        let frac = self.phase as f32;
+                        let interp =
+                            self.prev_sample + frac * (self.curr_sample - self.prev_sample);
+                        self.phase += effective_step;
+                        let out = interp * self.current_gain;
+                        self.last_output = out;
+                        produced = Some(out);
+                    }
+                }
+            }
+            let mono = match produced {
+                Some(out) => out,
+                None => {
                     self.last_output *= MONITOR_UNDERRUN_DECAY;
                     self.last_output
-                }
-            } else {
-                let mut produced = None;
-                if let Some(consumer) = self.consumer.consumer_mut() {
-                    if !self.has_curr {
-                        if let Some(first) = Self::pop_one(consumer) {
-                            self.prev_sample = self.curr_sample;
-                            self.curr_sample = if first.is_finite() { first } else { 0.0 };
-                            self.has_curr = true;
-                        }
-                    }
-                    if self.has_curr {
-                        while self.phase >= 1.0 {
-                            if let Some(next) = Self::pop_one(consumer) {
-                                self.prev_sample = self.curr_sample;
-                                self.curr_sample = if next.is_finite() { next } else { 0.0 };
-                                self.phase -= 1.0;
-                            } else {
-                                break;
-                            }
-                        }
-                        if self.phase < 1.0 {
-                            let frac = self.phase as f32;
-                            let interp =
-                                self.prev_sample + frac * (self.curr_sample - self.prev_sample);
-                            self.phase += self.rate_step;
-                            let out = interp * self.current_gain;
-                            self.last_output = out;
-                            produced = Some(out);
-                        }
-                    }
-                }
-                match produced {
-                    Some(out) => out,
-                    None => {
-                        self.last_output *= MONITOR_UNDERRUN_DECAY;
-                        self.last_output
-                    }
                 }
             };
 
@@ -290,26 +339,32 @@ pub(crate) struct MonitorStream {
 }
 
 impl MonitorStream {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open(
+    pub(crate) fn resolve_setup(
         device_name: Option<&str>,
         name_ordinal: u32,
         endpoint_id: Option<&str>,
+    ) -> Result<OutputStreamSetup, AudioError> {
+        match device_name {
+            Some(name) => {
+                AudioOutput::from_named_device_identity_setup(name, name_ordinal, endpoint_id)
+            }
+            None => AudioOutput::from_default_device_setup(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_resolved(
+        setup: OutputStreamSetup,
         source_sample_rate: u32,
         consumer: ReclaimableConsumer,
         gain_bits: Arc<AtomicU32>,
         recording_active: Arc<AtomicBool>,
         output_muted: Arc<AtomicBool>,
         enabled: Arc<AtomicBool>,
+        flush_epoch: Arc<AtomicU64>,
         failed: Arc<AtomicBool>,
-        last_error: Arc<Mutex<Option<String>>>,
+        error_code: Arc<AtomicU32>,
     ) -> Result<Self, AudioError> {
-        let setup: OutputStreamSetup = match device_name {
-            Some(name) => {
-                AudioOutput::from_named_device_identity_setup(name, name_ordinal, endpoint_id)?
-            }
-            None => AudioOutput::from_default_device_setup()?,
-        };
         let sample_format = setup.supported_config.sample_format();
         let stream_config: StreamConfig = setup.supported_config.config();
         let renderer = MonitorRenderer::new(
@@ -321,10 +376,11 @@ impl MonitorStream {
             recording_active,
             output_muted,
             Arc::clone(&enabled),
+            flush_epoch,
         );
         let stream = dispatch_sample_format!(
             sample_format,
-            S => Self::build_stream::<S>(setup.device, stream_config, renderer, enabled, failed, last_error),
+            S => Self::build_stream::<S>(setup.device, stream_config, renderer, enabled, failed, error_code),
             _ => Err(AudioError::UnsupportedSampleFormat(sample_format.to_string()))
         )?;
         stream
@@ -342,7 +398,7 @@ impl MonitorStream {
         mut renderer: MonitorRenderer,
         enabled: Arc<AtomicBool>,
         failed: Arc<AtomicBool>,
-        last_error: Arc<Mutex<Option<String>>>,
+        error_code: Arc<AtomicU32>,
     ) -> Result<Stream, AudioError>
     where
         T: SizedSample + FromSample<f32>,
@@ -352,11 +408,13 @@ impl MonitorStream {
                 stream_config_arg(&stream_config),
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.render(data),
                 move |err| {
-                    enabled.store(false, Ordering::Release);
-                    failed.store(true, Ordering::Release);
-                    if let Ok(mut slot) = last_error.lock() {
-                        *slot = Some(err.to_string());
+                    // RT_REGION_START: monitor_error_callback
+                    if let Some(code) = classify_stream_error(&err) {
+                        error_code.store(code, Ordering::Release);
+                        enabled.store(false, Ordering::Release);
+                        failed.store(true, Ordering::Release);
                     }
+                    // RT_REGION_END: monitor_error_callback
                 },
                 None,
             )
@@ -383,6 +441,7 @@ mod tests {
         slot: Arc<Mutex<Option<AudioConsumer>>>,
         recording: Arc<AtomicBool>,
         muted: Arc<AtomicBool>,
+        flush_epoch: Arc<AtomicU64>,
     }
 
     fn make_renderer(
@@ -397,6 +456,7 @@ mod tests {
         let recording = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(false));
         let enabled = Arc::new(AtomicBool::new(true));
+        let flush_epoch = Arc::new(AtomicU64::new(0));
         let renderer = MonitorRenderer::new(
             ReclaimableConsumer::new(consumer, Arc::clone(&slot)),
             channels,
@@ -406,6 +466,7 @@ mod tests {
             Arc::clone(&recording),
             Arc::clone(&muted),
             enabled,
+            Arc::clone(&flush_epoch),
         );
         MonitorHarness {
             producer,
@@ -413,13 +474,16 @@ mod tests {
             slot,
             recording,
             muted,
+            flush_epoch,
         }
     }
 
     #[test]
     fn monitor_renderer_plays_stereo_with_gain_and_reclaims_consumer_on_drop() {
         let mut h = make_renderer(48_000, 48_000, 2, 0.5);
-        let input = vec![0.8_f32; 2048];
+        // Provide slight headroom above 2048 frames since drift trim (+0.25% max)
+        // advances slightly faster than 1:1 when the queue is above target backlog.
+        let input = vec![0.8_f32; 2100];
         h.producer.write(&input);
 
         let mut out = vec![0.0_f32; 2048 * 2];
@@ -469,18 +533,48 @@ mod tests {
 
         h.muted.store(true, Ordering::Relaxed);
         h.producer.write(&vec![0.9_f32; 1024]);
-        let mut muted_out = vec![0.0_f32; 512];
+        let mut muted_out = vec![1.0_f32; 512];
         h.renderer.render(&mut muted_out);
-        assert!(muted_out[511].abs() < 0.01);
+        assert!(muted_out.iter().all(|&s| s == 0.0));
         assert_eq!(h.renderer.consumer.consumer_mut().unwrap().len(), 0);
 
         h.muted.store(false, Ordering::Relaxed);
         h.recording.store(true, Ordering::Relaxed);
         h.producer.write(&vec![0.9_f32; 1024]);
-        let mut rec_out = vec![0.0_f32; 512];
+        let mut rec_out = vec![1.0_f32; 512];
         h.renderer.render(&mut rec_out);
-        assert!(rec_out[511].abs() < 0.01);
+        assert!(rec_out.iter().all(|&s| s == 0.0));
         assert_eq!(h.renderer.consumer.consumer_mut().unwrap().len(), 0);
+
+        // A flush epoch bump across a quick mute->unmute invalidates stale queued samples.
+        h.recording.store(false, Ordering::Relaxed);
+        h.producer.write(&vec![0.9_f32; 512]);
+        h.flush_epoch.fetch_add(1, Ordering::Release);
+        let mut flushed_out = vec![1.0_f32; 256];
+        h.renderer.render(&mut flushed_out);
+        assert!(flushed_out.iter().all(|&s| s == 0.0));
+        assert_eq!(h.renderer.consumer.consumer_mut().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn monitor_renderer_absorbs_sustained_clock_drift_without_dropping() {
+        let mut h = make_renderer(48_000, 48_000, 1, 1.0);
+        // Pre-fill target backlog (~18 ms = 864 samples).
+        h.producer.write(&vec![0.5_f32; 864]);
+        // Simulate a 200 ppm slower headphone clock: producer delivers 480 samples
+        // every 10 ms while headphone consumes 479 samples every ~10 ms for 3 seconds.
+        let mut out = vec![0.0_f32; 479];
+        let mut max_seen_backlog = 0usize;
+        for _ in 0..300 {
+            h.producer.write(&vec![0.5_f32; 480]);
+            let avail_before = h.renderer.consumer.consumer_mut().unwrap().len();
+            max_seen_backlog = max_seen_backlog.max(avail_before);
+            h.renderer.render(&mut out);
+        }
+        assert!(
+            max_seen_backlog < (48_000 * MONITOR_MAX_BACKLOG_MS) / 1000,
+            "proportional drift control should stay well below hard trim: max={max_seen_backlog}"
+        );
     }
 
     #[test]
@@ -488,5 +582,7 @@ mod tests {
         let source = include_str!("monitor.rs");
         let region = crate::rt_scan::marked_region(source, "monitor_output_callback");
         crate::rt_scan::assert_rt_clean("monitor.rs:monitor_output_callback", region);
+        let err_region = crate::rt_scan::marked_region(source, "monitor_error_callback");
+        crate::rt_scan::assert_rt_clean("monitor.rs:monitor_error_callback", err_region);
     }
 }

@@ -33,13 +33,13 @@ def _write_json(path: Path, payload: dict) -> Path:
 
 def test_the_preset_version_bounds():
     assert OLDEST == "1.12.0"
-    assert config.PRESET_FORMAT_VERSION == "1.25.0"
+    assert config.PRESET_FORMAT_VERSION == "1.26.0"
     assert config.LAST_CONVERTING_VERSION == "1.23.0"
 
 
 def test_the_stamped_format_has_exactly_these_fields():
     """A different field set is a different format: raise PRESET_FORMAT_VERSION with it."""
-    assert config.PRESET_FORMAT_VERSION == "1.25.0"
+    assert config.PRESET_FORMAT_VERSION == "1.26.0"
     payload = Preset().to_dict()
     assert set(payload) == {
         "name", "description", "version", "gate", "eq", "rnnoise", "deesser",
@@ -158,7 +158,7 @@ def test_a_preset_newer_than_this_build_is_still_refused():
 
 
 @pytest.mark.parametrize(
-    "stamp", [OLDEST, "1.12.1", "1.13.0", "1.15.3", "1.22.0", "1.23.0", "1.24.0", "1.25.0"]
+    "stamp", [OLDEST, "1.12.1", "1.13.0", "1.15.3", "1.22.0", "1.23.0", "1.24.0", "1.25.0", "1.26.0"]
 )
 def test_a_preset_in_the_current_eq_format_opens_unchanged_whatever_release_saved_it(stamp):
     saved = Preset(name="Warm voice", description="kept")

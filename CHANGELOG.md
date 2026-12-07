@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.26.0
 
 ### Latency, CPU, and real-time audio
 
@@ -20,6 +20,7 @@
 
 - Simplified CI and releases into a hash-locked 3-job `.github/workflows/ci.yml` (with Silero VAD hydration, `pip-audit` on runtime and dev locks, and `cargo audit` on both the app and DeepFilterNet Cargo locks) and a single tag-triggered `.github/workflows/release.yml` (with extracted portable archive smoke tests, Windows MSI install/uninstall and in-place `--upgrade-from` smoke checks, Linux extracted tarball smoke tests, dry-run `verify-release`, and URL- and SHA-256-pinned `CORRESPONDING-SOURCE.json`).
 - Dropped the Linux AppImage release artifact from GitHub Releases in favor of the standalone `.tar.gz` bundle (developers can still build local AppImages with `python/tools/linux_package.py --appimagetool`).
+- Trimmed the Windows portable and MSI payloads by pruning the unused Mesa `opengl32sw.dll` fallback (Windows 10+ uses Direct3D 11 and WARP) and switching Windows update checks to Windows' built-in WinHTTP stack so OpenSSL is no longer bundled on Windows.
 
 ## v1.25.0
 

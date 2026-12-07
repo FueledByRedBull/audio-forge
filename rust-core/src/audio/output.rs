@@ -211,7 +211,7 @@ pub(crate) struct OutputRenderer {
 }
 
 impl OutputRenderer {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn for_test(consumer: AudioConsumer) -> Self {
         Self {
             consumer,

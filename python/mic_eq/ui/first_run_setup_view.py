@@ -28,6 +28,8 @@ EMPTY_PAGE = {
     "actionText": "",
     "actionEnabled": True,
     "backEnabled": False,
+    "vbCableMissing": False,
+    "speakerWarning": "",
 }
 
 
@@ -38,6 +40,8 @@ class FirstRunSetupView(QObject):
     statusChanged = Signal()
     healthChanged = Signal()
     mutedChanged = Signal()
+    inputsChanged = Signal()
+    outputsChanged = Signal()
     inputIndexChanged = Signal()
     outputIndexChanged = Signal()
 
@@ -50,6 +54,9 @@ class FirstRunSetupView(QObject):
         act: Callable[[], None],
         open_latency: Callable[[], None],
         request_mute: Callable[[bool], None],
+        refresh_devices: Callable[[], None] | None = None,
+        open_vb_cable: Callable[[], None] | None = None,
+        on_output_picked: Callable[[int], None] | None = None,
         action_labels: list[str],
         inputs: list[str],
         outputs: list[str],
@@ -65,7 +72,10 @@ class FirstRunSetupView(QObject):
             "skip": skip,
             "act": act,
             "latency": open_latency,
+            "refresh": refresh_devices or (lambda: None),
+            "vb_cable": open_vb_cable or (lambda: None),
         }
+        self._on_output_picked = on_output_picked
         self._request_mute = request_mute
         self._action_labels = list(action_labels)
         self._inputs, self._outputs = list(inputs), list(outputs)
@@ -84,8 +94,8 @@ class FirstRunSetupView(QObject):
     status = Property(dict, lambda self: {"text": self.status_text, "state": self.status_state}, notify=statusChanged)
     health = Property(dict, lambda self: self._health, notify=healthChanged)
     muted = Property(bool, lambda self: self._muted, notify=mutedChanged)
-    inputs = Property(list, lambda self: self._inputs, constant=True)
-    outputs = Property(list, lambda self: self._outputs, constant=True)
+    inputs = Property(list, lambda self: self._inputs, notify=inputsChanged)
+    outputs = Property(list, lambda self: self._outputs, notify=outputsChanged)
     inputIndex = Property(int, lambda self: self._input_index, notify=inputIndexChanged)
     outputIndex = Property(int, lambda self: self._output_index, notify=outputIndexChanged)
     actionLabels = Property(list, lambda self: self._action_labels, constant=True)
@@ -102,6 +112,10 @@ class FirstRunSetupView(QObject):
     @property
     def output_index(self) -> int:
         return self._output_index
+
+    @property
+    def output_names(self) -> list[str]:
+        return self._outputs
 
     def set_page(self, **fields: object) -> None:
         """Change the parts of the page that follow the step; unchanged fields are left alone."""
@@ -131,6 +145,23 @@ class FirstRunSetupView(QObject):
             self._muted = muted
             self.mutedChanged.emit()
 
+    def set_devices(
+        self,
+        *,
+        inputs: list[str],
+        outputs: list[str],
+        input_index: int,
+        output_index: int,
+    ) -> None:
+        self._inputs = list(inputs)
+        self._outputs = list(outputs)
+        self.inputsChanged.emit()
+        self.outputsChanged.emit()
+        self._input_index = input_index
+        self._output_index = output_index
+        self.inputIndexChanged.emit()
+        self.outputIndexChanged.emit()
+
     @Slot(int)
     def pickInput(self, index: int) -> None:
         if index != self._input_index:
@@ -142,6 +173,16 @@ class FirstRunSetupView(QObject):
         if index != self._output_index:
             self._output_index = index
             self.outputIndexChanged.emit()
+            if self._on_output_picked is not None:
+                self._on_output_picked(index)
+
+    @Slot()
+    def refreshDevices(self) -> None:
+        self._commands["refresh"]()
+
+    @Slot()
+    def openVbCable(self) -> None:
+        self._commands["vb_cable"]()
 
     @Slot(bool)
     def requestMute(self, muted: bool) -> None:

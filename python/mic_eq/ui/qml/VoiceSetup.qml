@@ -271,7 +271,9 @@ Rectangle {
             }
 
             Surface {
+                id: dynamicsCard
                 objectName: "dynamicsCard"
+                property bool showAdvanced: false
                 visible: root.page.targetShown
                 enabled: root.page.dynamicsEnabled
                 Layout.fillWidth: true
@@ -286,12 +288,21 @@ Rectangle {
                     currentIndex: root.vm.dynamicsIndex
                     onPicked: index => root.vm.pickDynamics(index)
                 }
+                PushButton {
+                    objectName: "advancedDynamicsToggle"
+                    text: dynamicsCard.showAdvanced
+                          ? "Hide advanced dynamics" : "Advanced dynamics..."
+                    visible: !root.vm.dynamicsCustom
+                    Layout.alignment: Qt.AlignLeft
+                    onClicked: dynamicsCard.showAdvanced = !dynamicsCard.showAdvanced
+                }
                 Repeater {
                     model: root.vm.numberFields
                     delegate: NumberField {
                         id: numberItem
                         required property var modelData
                         spec: modelData
+                        visible: dynamicsCard.showAdvanced || root.vm.dynamicsCustom
                         // The two limits belong to the Custom setting; the loudness target does not.
                         enabled: modelData.setting ? root.vm.dynamicsCustom : root.page.targetEnabled
                     }

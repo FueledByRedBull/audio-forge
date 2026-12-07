@@ -92,6 +92,25 @@ class _Configuration:
         self.fail_apply = False
         self.fail_restore = False
 
+    @property
+    def states(self) -> SimpleNamespace:
+        data = self.current.to_dict()
+        eq = dict(data["eq"])
+        eq.setdefault("enabled", True)
+        bands = self.current.eq.bands
+        eq["band_freqs"] = [band.frequency_hz for band in bands]
+        eq["band_gains"] = [band.gain_db for band in bands]
+        eq["band_qs"] = [band.q for band in bands]
+        return SimpleNamespace(
+            noise_suppression=SimpleNamespace(get_settings=lambda: deepcopy(data["noise_suppression"])),
+            compressor=SimpleNamespace(
+                get_settings=lambda include_calibration=False: deepcopy(data["compressor"])
+            ),
+            deesser=SimpleNamespace(get_settings=lambda: deepcopy(data["deesser"])),
+            limiter=SimpleNamespace(get_settings=lambda: deepcopy(data["limiter"])),
+            eq=SimpleNamespace(get_settings=lambda: deepcopy(eq)),
+        )
+
     def checkpoint(self) -> Checkpoint:
         return Checkpoint(Preset.from_dict(self.current.to_dict()), self.processing_mode, None, None)
 
@@ -238,3 +257,105 @@ def test_applying_suggestions_asks_with_no_as_the_default(qapp) -> None:
     assert configuration.current.to_dict() == before
     assert flow._pre_setup_snapshot is None
     assert flow.setup_state == "completed"
+
+
+def test_keep_and_finish_commits_persists_empty_verified_stages_and_closes(qapp, monkeypatch) -> None:
+    flow, configuration, prompts, records = _windowless_flow()
+    persisted: list[tuple[str, str, tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        prompts,
+        "persist_calibration",
+        lambda _owner, scope, curve, stages: persisted.append((scope, curve, stages)),
+    )
+    _analysed(flow, _result(configuration, recommended=True))
+    closed: list[bool] = []
+    flow.closed.connect(closed.append)
+
+    flow.apply()
+    assert flow.setup_state == "verification_ready"
+    assert flow.view_model.shown["overrideShown"] is True
+    assert flow.view_model.shown["overrideText"] == "Keep & Finish"
+
+    flow._continue_past_level()
+
+    assert closed == [True]
+    assert flow._pre_setup_snapshot is None
+    assert len(configuration.applied) == 1
+    assert persisted == [("full_voice_setup", "broadcast", ())]
+    assert any(record["outcome"] == "applied" for record in records)
+
+
+def test_keep_and_finish_rolls_back_when_device_identity_changed(qapp, monkeypatch) -> None:
+    flow, configuration, prompts, records = _windowless_flow()
+    before = configuration.current.to_dict()
+    persisted: list[tuple[str, str, tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        prompts,
+        "persist_calibration",
+        lambda _owner, scope, curve, stages: persisted.append((scope, curve, stages)),
+    )
+    _analysed(flow, _result(configuration, recommended=True))
+    closed: list[bool] = []
+    flow.closed.connect(closed.append)
+
+    flow.apply()
+    assert configuration.current.to_dict() != before
+    monkeypatch.setattr(
+        flow,
+        "_candidate_identity_error",
+        lambda _parent: "The active microphone changed since recording.",
+    )
+
+    flow._continue_past_level()
+
+    assert closed == []
+    assert configuration.current.to_dict() == before
+    assert flow.setup_state == "completed"
+    assert flow.view_model.shown["overrideShown"] is False
+    assert flow.view_model.shown["startEnabled"] is False
+    assert flow.view_model.shown["retakeShown"] is True
+    assert any(record["outcome"] == "stale_device" for record in records)
+    assert persisted == []
+
+    # Rollback failure during stale Keep & Finish reports clearly and keeps snapshot for retry.
+    flow2, cfg2, prompts2, _records2 = _windowless_flow()
+    _analysed(flow2, _result(cfg2, recommended=True))
+    flow2.apply()
+    cfg2.fail_restore = True
+    monkeypatch.setattr(
+        flow2,
+        "_candidate_identity_error",
+        lambda _parent: "The active microphone changed since recording.",
+    )
+    flow2._continue_past_level()
+    assert flow2._pre_setup_snapshot is not None
+    assert "could not be fully put back" in flow2.view_model.shown["phaseText"]
+    assert flow2.view_model.shown["startEnabled"] is False
+    assert flow2.view_model.shown["retakeShown"] is True
+
+
+def test_voice_setup_uses_vad_backend_health_even_when_live_vad_is_paused(qapp, monkeypatch) -> None:
+    flow, _configuration, _prompts, _records = _windowless_flow()
+    flow._host.processor.is_vad_available.return_value = False
+    flow._host.processor.is_vad_backend_available.return_value = True
+    flow.noise_audio = np.zeros(48_000, dtype=np.float32)
+    flow.voice_audio = np.zeros(48_000, dtype=np.float32)
+
+    captured_vad: list[bool] = []
+
+    class _FakeWorker:
+        def __init__(self, request, *_args, **_kwargs):
+            captured_vad.append(bool(request.vad_available))
+            self.step_progress = SimpleNamespace(connect=lambda *_a: None)
+            self.result_ready = SimpleNamespace(connect=lambda *_a: None)
+            self.progress = SimpleNamespace(connect=lambda *_a: None)
+            self.finished = SimpleNamespace(connect=lambda *_a: None)
+            self.failed = SimpleNamespace(connect=lambda *_a: None)
+            self.cancelled = SimpleNamespace(connect=lambda *_a: None)
+        def start(self):
+            pass
+
+    monkeypatch.setattr("mic_eq.ui.voice_setup_flow.VoiceSetupWorker", _FakeWorker)
+
+    flow._start_analysis()
+    assert captured_vad == [True]

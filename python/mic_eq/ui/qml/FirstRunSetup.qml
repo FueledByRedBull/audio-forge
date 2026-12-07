@@ -284,7 +284,43 @@ Rectangle {
                         onPicked: index => root.vm.pickOutput(index)
                         Layout.fillWidth: true
                     }
+                    RowLayout {
+                        spacing: 8
+                        Layout.fillWidth: true
+                        PushButton {
+                            objectName: "refreshDevicesButton"
+                            text: "Refresh devices"
+                            onClicked: root.vm.refreshDevices()
+                        }
+                        PushButton {
+                            objectName: "vbCableButton"
+                            visible: root.page.vbCableMissing
+                            text: "Get VB-CABLE (free)"
+                            look: "soft"
+                            onClicked: root.vm.openVbCable()
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    BodyText {
+                        objectName: "vbCableBanner"
+                        visible: root.page.vbCableMissing
+                        text: "No virtual cable found. For Discord, OBS, Zoom or Teams on Windows, install VB-CABLE, click Refresh devices, pick CABLE Input here, and choose CABLE Output in your app."
+                        color: Look.t.status_warn_text
+                        font.pixelSize: Look.fsCaption
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
                 }
+            }
+
+            BodyText {
+                objectName: "speakerWarningText"
+                visible: root.page.speakerWarning !== ""
+                text: root.page.speakerWarning
+                color: Look.t.status_warn_text
+                font.pixelSize: Look.fsCaption
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
             }
 
             PushButton {

@@ -213,6 +213,8 @@ class AppConfig:
     mute_hotkey: str = ""
     mute_hotkey_mode: str = "toggle"
     start_audio_on_open: bool = False
+    check_for_updates_enabled: bool = True
+    last_update_check_utc: str = ""
     calibration_results: list[CalibrationResult] = field(default_factory=list)
     first_run_setup_state: str = "not_started"
     first_run_setup_step: str = "devices"
@@ -275,6 +277,8 @@ class AppConfig:
             "mute_hotkey": self.mute_hotkey,
             "mute_hotkey_mode": self.mute_hotkey_mode,
             "start_audio_on_open": self.start_audio_on_open,
+            "check_for_updates_enabled": self.check_for_updates_enabled,
+            "last_update_check_utc": self.last_update_check_utc,
             "calibration_results": [result.to_dict() for result in self.calibration_results[-16:]],
             "first_run_setup_state": self.first_run_setup_state,
             "first_run_setup_step": self.first_run_setup_step,
@@ -437,6 +441,10 @@ class AppConfig:
                 data["mute_hotkey_mode"] if data.get("mute_hotkey_mode") in MUTE_HOTKEY_MODES else "toggle"
             ),
             start_audio_on_open=_coerce_config_bool(data.get("start_audio_on_open", False), False),
+            check_for_updates_enabled=_coerce_config_bool(
+                data.get("check_for_updates_enabled", True), True
+            ),
+            last_update_check_utc=str(data.get("last_update_check_utc", "") or "")[:40],
             calibration_results=parse_calibration_results(data.get("calibration_results")),
             first_run_setup_state=(
                 str(data.get("first_run_setup_state"))

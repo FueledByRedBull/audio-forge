@@ -688,12 +688,70 @@ class VoiceSetupFlow(QObject):
             self._prompts.inform("Recording", "Please let the recording finish.")
 
     def _continue_past_level(self) -> None:
-        """Go on to the room noise although the level check did not say it was good."""
+        """Handle the secondary action button: either continue past a non-good level
+        check, or keep applied settings without recording a second verification take."""
+        if self.setup_state == "verification_ready":
+            self._keep_applied_without_second_take()
+            return
         verdict = self._level_verdict
         if self.setup_state != "level_result" or verdict is None or not verdict.can_override:
             return
         self._level_override = verdict.code
         self._start_recording_phase("noise_recording")
+
+    def _commit_candidate(self, parent: Any, verified_stages: tuple[str, ...]) -> None:
+        """Shared finalization for both Keep & Finish and verified-second-take commits."""
+        candidate = self.setup_result.get("_candidate") if self.setup_result is not None else None
+        if isinstance(candidate, dict):
+            candidate["verified_stages"] = list(verified_stages)
+        self._pre_setup_snapshot = None
+        self._final_comparison_pending = False
+        target_curve = (
+            candidate.get("target", {}).get("curve")
+            if isinstance(candidate, Mapping)
+            else None
+        ) or self.get_selected_curve()
+        self.setup_applied.emit(str(target_curve))
+        self._prompts.persist_calibration(
+            parent,
+            "full_voice_setup",
+            str(target_curve),
+            verified_stages,
+        )
+        self.request_close(True)
+
+    def _keep_applied_without_second_take(self) -> None:
+        """Commit the already-applied candidate right away without a mandatory 2nd take."""
+        if self.setup_result is None or self.setup_state != "verification_ready":
+            return
+        parent = _find_processor_owner(self._host)
+        if parent is None:
+            self._prompts.fail("Voice Setup", plain_error("Could not find audio processor"))
+            return
+        identity_error = self._candidate_identity_error(parent)
+        if identity_error is not None:
+            stale_text = plain_stale(identity_error)
+            self._prompts.warn("Recording out of date", stale_text)
+            restored = self.restore_previous()
+            self.setup_state = "completed"
+            self.view_model.set_page(
+                overrideShown=False,
+                compareEnabled=False,
+                startEnabled=False,
+                retakeShown=True,
+                phaseText=(
+                    "Previous settings put back; press Retake to record for this device"
+                    if restored
+                    else "Previous settings could not be fully put back; press Retake"
+                ),
+            )
+            self.view_model.set_warning(stale_text, state="warn", strong=True)
+            self._report("stale_device", ["stale_device_identity"], [stale_text])
+            return
+        if hasattr(parent, "status_message"):
+            parent.status_message.showMessage("Voice setup kept (Ctrl+Z to undo)", 6000)
+        self._report("applied", ["accepted_without_second_take"], ["Applied without second verification recording."])
+        self._commit_candidate(parent, ())
 
     def _start_recording_phase(self, phase: str) -> None:
         self.view_model.set_page(compareEnabled=False)
@@ -1130,10 +1188,16 @@ class VoiceSetupFlow(QObject):
             return
 
         vad_available = False
-        try:
-            vad_available = bool(parent.processor.is_vad_available())
-        except Exception:
-            vad_available = False
+        for attr in ("is_vad_backend_available", "is_vad_available"):
+            reader = getattr(parent.processor, attr, None)
+            if not callable(reader):
+                continue
+            try:
+                if bool(reader()):
+                    vad_available = True
+                    break
+            except Exception:
+                continue
 
         limiter_settings: Mapping[str, Any] | None = None
         target_lufs = self.view_model.number("lufs")
@@ -1916,12 +1980,15 @@ class VoiceSetupFlow(QObject):
         self.setup_state = "verification_ready"
         self.view_model.set_page(
             compareEnabled=False,
+            overrideShown=True,
+            overrideText="Keep & Finish",
             startText="Record Verification Passage",
-            phaseText="New settings are on for now",
+            phaseText="New settings are active",
         )
         self.view_model.set_warning(
-            "The new settings are on for now. Read the passage once more so "
-            "AudioForge can check them on a second recording."
+            "New settings are active. Click Keep & Finish to keep them and close "
+            "(you can save a reusable preset next; Ctrl+Z always undoes them), "
+            "or record an optional second passage to verify them."
             + (f" {mode_note}" if mode_note else ""),
             state="info",
             strong=True,
@@ -1996,7 +2063,8 @@ class VoiceSetupFlow(QObject):
         )
         if hasattr(parent, "status_message"):
             parent.status_message.showMessage(
-                "New voice settings are on for now; a second recording will check them", 5000
+                "New voice settings are active — click Keep & Finish to keep them, or record a quick check",
+                5000,
             )
 
     def _sync_setup_result_with_applied_states(self, parent: Any) -> None:
@@ -2254,9 +2322,10 @@ class VoiceSetupFlow(QObject):
             self._refresh_review()
             self.setup_state = "completed"
             self.view_model.set_page(
-                compareEnabled=True,
-                startEnabled=True,
-                startText=_APPLY_VERIFY_AGAIN_LABEL,
+                overrideShown=False,
+                compareEnabled=False,
+                startEnabled=False,
+                retakeShown=True,
             )
             self.view_model.set_warning(
                 f"{plain_stale(identity_error)} "
@@ -2302,21 +2371,7 @@ class VoiceSetupFlow(QObject):
                 ),
             ),
         )
-        self._pre_setup_snapshot = None
-        self._final_comparison_pending = False
-        target_curve = (
-            candidate.get("target", {}).get("curve")
-            if isinstance(candidate, Mapping)
-            else None
-        ) or self.get_selected_curve()
-        self.setup_applied.emit(str(target_curve))
-        self._prompts.persist_calibration(
-            parent,
-            "full_voice_setup",
-            str(target_curve),
-            _VERIFIED_STAGES,
-        )
-        self.request_close(True)
+        self._commit_candidate(parent, _VERIFIED_STAGES)
 
     def verification_finished(
         self, result: dict[str, Any], generation: int | None = None
@@ -2463,7 +2518,11 @@ class VoiceSetupFlow(QObject):
             self._refresh_review()
             self.setup_state = "verification_ready"
             self._final_comparison_pending = False
-            self.view_model.set_page(startText="Verify Reduced Processing")
+            self.view_model.set_page(
+                startText="Verify Reduced Processing",
+                startEnabled=False,
+                overrideShown=False,
+            )
             if adjustment_note:
                 previous_note = str(
                     self.setup_result.get("verification_adjustment_note") or ""
@@ -2499,6 +2558,8 @@ class VoiceSetupFlow(QObject):
             self.view_model.set_page(
                 startText="Retry Verification "
                 f"({self._verification_bad_capture_count}/{MAX_VERIFICATION_BAD_CAPTURES})",
+                overrideShown=True,
+                overrideText="Keep & Finish",
             )
         self.view_model.set_page(startEnabled=True, curveEnabled=decision == "rollback")
         if decision == "rollback":

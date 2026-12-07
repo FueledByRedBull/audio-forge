@@ -6,7 +6,7 @@ Adapted from Spectral Workbench project.
 DEBUG: Added terminal logging for processor state tracking
 """
 
-from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QGuiApplication, QIcon, QWindow
 from PySide6.QtQuick import QQuickView
 import os
@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import time
+import weakref
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
@@ -22,6 +23,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .. import update_check
 from . import dialogs
 from .action_menu import ActionMenu
 from .components import plain_label
@@ -368,6 +370,8 @@ class MainWindow(QQuickView):
     it; the window calls below then act on that screen.
     """
 
+    _update_check_ready = Signal(object, bool)
+
     # TextState fields are Qt properties, which type checkers cannot read.
     shell_texts: dict[str, Any]
     input_choice: ChoiceState
@@ -404,7 +408,7 @@ class MainWindow(QQuickView):
         self._normal_geometry = QRect()
         for changed in (self.xChanged, self.yChanged, self.widthChanged, self.heightChanged):
             changed.connect(self._note_normal_geometry)
-        self.windowStateChanged.connect(lambda _state: self._sync_meter_timer())
+        self.windowStateChanged.connect(self._on_window_state_changed)
 
         # Create audio processor
         self.processor = AudioProcessor()
@@ -548,10 +552,24 @@ class MainWindow(QQuickView):
                 0,
                 lambda: self.status_message.showMessage(warning),
             )
+        self._pending_update_release: update_check.ReleaseInfo | None = None
+        self._update_check_in_flight = False
+        self._update_check_retry_after = 0.0
+        self._update_check_ready.connect(self._on_update_check_result)
         if not self._login_startup:
             QTimer.singleShot(0, self._maybe_show_first_run_setup)
             # A login launch starts audio itself, so only a normal launch asks.
             QTimer.singleShot(0, self._maybe_start_audio_on_open)
+        QTimer.singleShot(
+            5000 if self._login_startup else 1500,
+            self._start_background_update_check,
+        )
+        # Re-check periodically for long-running tray sessions (24h throttle lives
+        # inside _start_background_update_check via update_check.should_check_now).
+        self._update_check_timer = QTimer(self)
+        self._update_check_timer.setInterval(6 * 60 * 60 * 1000)
+        self._update_check_timer.timeout.connect(self._start_background_update_check)
+        self._update_check_timer.start()
 
         # Meter update timer (60 FPS)
         self.meter_timer = QTimer(self)
@@ -986,9 +1004,16 @@ class MainWindow(QQuickView):
 
     @staticmethod
     def _find_combo_index_by_identity(
-        combo: ChoiceState, identity: DeviceIdentity | None
+        combo: ChoiceState,
+        identity: DeviceIdentity | None,
+        *,
+        allow_name_fallback: bool = False,
     ) -> int:
-        return find_identity_index(MainWindow._combo_identities(combo), identity)
+        return find_identity_index(
+            MainWindow._combo_identities(combo),
+            identity,
+            allow_name_fallback=allow_name_fallback,
+        )
 
     def _select_combo_identity(
         self,
@@ -1180,6 +1205,20 @@ class MainWindow(QQuickView):
         help_menu.addAction(diagnostics_action)
 
         help_menu.addSeparator()
+
+        updates_action = QAction("Check for &Updates...", self)
+        updates_action.triggered.connect(self._check_for_updates_interactive)
+        help_menu.addAction(updates_action)
+
+        auto_updates_action = QAction("Automatic Update Chec&ks", self)
+        auto_updates_action.setCheckable(True)
+        auto_updates_action.setChecked(bool(self.config.check_for_updates_enabled))
+        auto_updates_action.setToolTip(
+            "Check GitHub Releases at most once per day for a newer AudioForge version."
+        )
+        auto_updates_action.toggled.connect(self._on_auto_update_checks_toggled)
+        self._auto_updates_action = auto_updates_action
+        help_menu.addAction(auto_updates_action)
 
         licenses_action = QAction("&Licenses...", self)
         licenses_action.triggered.connect(self._show_licenses)
@@ -1417,9 +1456,11 @@ class MainWindow(QQuickView):
         self._refresh_login_startup_action()
 
     def begin_login_startup(self) -> None:
-        """Wait up to a minute for the tray and the exact saved route, without focus."""
+        """Wait up to a minute for the tray and the saved route, without focus."""
         self._hidden_to_tray = True
-        self._login_startup_deadline = time.monotonic() + 60.0
+        now = time.monotonic()
+        self._login_startup_deadline = now + 60.0
+        self._login_startup_fallback_at = now + 10.0
         self._login_startup_next_retry = 0.0
         self._service_login_startup()
 
@@ -1432,6 +1473,30 @@ class MainWindow(QQuickView):
             if message:
                 logger.warning(message)
                 self.status_message.showMessage(message)
+                tray = self.__dict__.get("_tray_icon")
+                if (
+                    self.__dict__.get("_hidden_to_tray", False)
+                    and tray is not None
+                    and tray.isVisible()
+                    and self.quick_view_failure is None
+                ):
+                    title = (
+                        "AudioForge needs attention"
+                        if message.startswith("Login needs attention:")
+                        else "AudioForge did not start audio"
+                    )
+                    lowered = message.lower()
+                    body = (
+                        message
+                        if "open audioforge" in lowered or "use stop" in lowered
+                        else f"{message}. Open AudioForge from the tray to pick your devices."
+                    )
+                    tray.showMessage(
+                        title,
+                        body,
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        10000,
+                    )
             self._update_session_summary()
 
     def _service_login_startup(self) -> None:
@@ -1469,17 +1534,25 @@ class MainWindow(QQuickView):
         if refusal:
             self._cancel_login_startup(f"Login stopped: {refusal}")
             return
-        if now >= deadline:
-            reason = (
-                SAVED_ROUTE_NO_MICROPHONE
-                if records_own_microphone(self._login_startup_route[0]) or self.no_microphone()
-                else "saved endpoints did not become available"
-            )
-            self._cancel_login_startup(f"Login stopped: {reason}")
-            return
+        fallback_at = self.__dict__.get("_login_startup_fallback_at", deadline)
         self._refresh_devices()
         absent = self._saved_route_absence()
+        use_name_fallback = False
+        if absent and now >= fallback_at:
+            # After an initial exact-endpoint wait, try a unique friendly-name
+            # fallback so a USB mic moved to another port starts promptly.
+            if not self._saved_route_absence(allow_name_fallback=True):
+                absent = ""
+                use_name_fallback = True
         if absent:
+            if now >= deadline:
+                reason = (
+                    SAVED_ROUTE_NO_MICROPHONE
+                    if records_own_microphone(self._login_startup_route[0]) or self.no_microphone()
+                    else "saved endpoints did not become available"
+                )
+                self._cancel_login_startup(f"Login stopped: {reason}")
+                return
             # A USB or Bluetooth microphone may still come within the wait.
             self._login_startup_message = (
                 "Login waiting for a microphone" if absent == SAVED_ROUTE_NO_MICROPHONE
@@ -1488,7 +1561,7 @@ class MainWindow(QQuickView):
             self.status_message.showMessage(self._login_startup_message)
             self.stop_btn_action.setEnabled(True)
             return
-        refusal = self._select_saved_route()
+        refusal = self._select_saved_route(allow_name_fallback=use_name_fallback)
         if refusal:
             self._cancel_login_startup(f"Login stopped: {refusal}")
             return
@@ -1500,6 +1573,22 @@ class MainWindow(QQuickView):
                 else "Login stopped: audio could not start safely; open AudioForge"
             )
             self._cancel_login_startup(message)
+        elif use_name_fallback:
+            matched_in = self.input_choice.currentText() or "microphone"
+            matched_out = self.output_choice.currentText() or "output"
+            notice = (
+                f"Login matched moved device by name ({matched_in} -> {matched_out}); "
+                "open AudioForge to confirm your route if needed."
+            )
+            self.status_message.showMessage(notice, 10000)
+            tray_icon = self.__dict__.get("_tray_icon")
+            if tray_icon is not None and tray_icon.isVisible():
+                tray_icon.showMessage(
+                    "AudioForge — Device Reconnected",
+                    notice,
+                    QSystemTrayIcon.MessageIcon.Information,
+                    8000,
+                )
 
     def _setup_desktop_integration(self, *, tray_only: bool = False) -> None:
         """Create the optional tray icon and register the configured hotkey."""
@@ -1825,7 +1914,7 @@ class MainWindow(QQuickView):
             return "select and save both exact audio endpoints"
         return ""
 
-    def _saved_route_absence(self) -> str:
+    def _saved_route_absence(self, *, allow_name_fallback: bool = False) -> str:
         """Which saved device is not listed now; "" when both are."""
         saved_input, saved_output = self._login_startup_route
         if self.no_microphone():
@@ -1833,7 +1922,9 @@ class MainWindow(QQuickView):
         for combo, identity, name in (
             (self.input_choice, saved_input, "microphone"), (self.output_choice, saved_output, "output device"),
         ):
-            if self._find_combo_index_by_identity(combo, identity) < 0:
+            if self._find_combo_index_by_identity(
+                combo, identity, allow_name_fallback=allow_name_fallback
+            ) < 0:
                 saved = f" ({identity.name})" if identity is not None else ""
                 return f"the saved {name}{saved} is not available"
         if records_own_microphone(saved_input):
@@ -1841,12 +1932,16 @@ class MainWindow(QQuickView):
             return SAVED_ROUTE_NO_MICROPHONE
         return ""
 
-    def _select_saved_route(self) -> str:
+    def _select_saved_route(self, *, allow_name_fallback: bool = False) -> str:
         """Select the listed saved route with its preferences and bound preset; why not, or ""."""
         saved_input, saved_output = self._login_startup_route
         for combo, identity in ((self.input_choice, saved_input), (self.output_choice, saved_output)):
             blocked = combo.blockSignals(True)
-            combo.setCurrentIndex(self._find_combo_index_by_identity(combo, identity))
+            combo.setCurrentIndex(
+                self._find_combo_index_by_identity(
+                    combo, identity, allow_name_fallback=allow_name_fallback
+                )
+            )
             combo.blockSignals(blocked)
         self._apply_input_preferences_for_current_route()
         self._apply_latency_compensation_for_current_devices()
@@ -2623,6 +2718,7 @@ class MainWindow(QQuickView):
 
             self.input_choice.setPlaceholderText(NO_INPUT_PLACEHOLDER if self._input_listing_empty else "")
             # Update warning banner visibility and text
+            self._last_device_refresh_errors = list(listing_errors)
             if listing_errors:
                 self.shell_texts["device_warning_banner"].update(
                     text="Warning: Could not list " + " or ".join(listing_errors) + ".", shown=True
@@ -3526,6 +3622,25 @@ class MainWindow(QQuickView):
         super().showEvent(event)
         self.on_shown()
 
+    def _on_window_state_changed(self, _state: object = None) -> None:
+        self._sync_meter_timer()
+        if self.isVisible() and not self.isMinimized():
+            self._replay_pending_update_notice()
+
+    def _replay_pending_update_notice(self) -> None:
+        pending_update = self.__dict__.get("_pending_update_release")
+        if (
+            pending_update is not None
+            and getattr(self.__dict__.get("config"), "check_for_updates_enabled", True)
+            and "status_message" in self.__dict__
+        ):
+            self._pending_update_release = None
+            self.status_message.showMessage(
+                f"Update available: AudioForge {pending_update.tag} (you have v{__version__}). "
+                "Open Settings > Help > Check for Updates to download.",
+                12000,
+            )
+
     def on_shown(self) -> None:
         """The window, or the screen standing in for it, came on screen."""
         self.engine_session.reopen()
@@ -3533,6 +3648,7 @@ class MainWindow(QQuickView):
         if watch is not None:
             watch.resume()  # _shutdown stopped it; a window shown again still needs it
         self._sync_meter_timer()
+        self._replay_pending_update_notice()
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
@@ -3733,12 +3849,35 @@ class MainWindow(QQuickView):
             )
             if stopped_changed:
                 self._reset_health_labels()
-            # A failed native restart intentionally leaves recovery pending
-            # while the stream is stopped. Keep servicing that request here.
-            self.engine_session.tick()
+            # Only service native recovery while stopped if a restart or login
+            # wait is actually pending (avoid dispatching worker tasks 4x/sec
+            # indefinitely while idle in the tray). If a processor stand-in
+            # does not expose is_recovery_requested(), keep polling safely.
+            has_recovery_probe = callable(getattr(self.processor, "is_recovery_requested", None))
+            pending_work = (
+                stopped_changed
+                or self._restart_pending()
+                or not has_recovery_probe
+                or self.__dict__.get("_login_startup_deadline") is not None
+            )
+            if pending_work:
+                self.engine_session.tick()
+            is_visible_fn = getattr(self, "isVisible", None)
+            is_minimized_fn = getattr(self, "isMinimized", None)
+            window_visible = bool(is_visible_fn()) if callable(is_visible_fn) else True
+            window_minimized = bool(is_minimized_fn()) if callable(is_minimized_fn) else False
+            diag_timer = self.__dict__.get("diagnostics_timer")
+            if diag_timer is not None:
+                idle_hidden = (
+                    not pending_work
+                    and (not window_visible or window_minimized)
+                )
+                target_interval = 1000 if idle_hidden else 250
+                if diag_timer.interval() != target_interval:
+                    diag_timer.setInterval(target_interval)
             if stopped_changed:
                 self._sync_processing_controls()
-            else:
+            elif window_visible and not window_minimized:
                 # Route, preset, mode and mute edits made while stopped show here.
                 update_summary = getattr(self, "_update_session_summary", None)
                 if callable(update_summary):
@@ -3753,6 +3892,9 @@ class MainWindow(QQuickView):
             output_muted=self.engine_session.view.output_muted,
             processing=self._processing,
         )
+        diag_timer = self.__dict__.get("diagnostics_timer")
+        if diag_timer is not None and diag_timer.interval() != 250:
+            diag_timer.setInterval(250)
         if reading is None:
             self.processing_meters.limiter_gr.set_gain_reduction(None)
             self._show_health(READINGS_UNAVAILABLE)
@@ -3873,6 +4015,150 @@ class MainWindow(QQuickView):
                 "License Notices",
                 f"Unable to open the bundled license notices. Check: {notices}",
             )
+
+    def _on_auto_update_checks_toggled(self, enabled: bool) -> None:
+        enabled_flag = bool(enabled)
+        self.config.check_for_updates_enabled = enabled_flag
+        if not enabled_flag:
+            self._pending_update_release = None
+        self._save_preference(
+            "Automatic update checks enabled"
+            if enabled_flag
+            else "Automatic update checks disabled"
+        )
+
+    @staticmethod
+    def _emit_update_check_result(
+        window_ref: weakref.ReferenceType[Any],
+        info: object,
+        interactive: bool,
+    ) -> None:
+        window = window_ref()
+        if window is None or getattr(window, "_quitting", True):
+            return
+        try:
+            window._update_check_ready.emit(info, interactive)
+        except RuntimeError:
+            pass
+
+    def _start_background_update_check(self) -> None:
+        if self._quitting or self.__dict__.get("_update_check_in_flight", False):
+            return
+        if not getattr(self.config, "check_for_updates_enabled", True):
+            return
+        if not update_check.should_auto_check():
+            return
+        if time.monotonic() < float(self.__dict__.get("_update_check_retry_after", 0.0)):
+            return
+        if not update_check.should_check_now(
+            getattr(self.config, "last_update_check_utc", "")
+        ):
+            return
+        win_ref = weakref.ref(self)
+        self._update_check_in_flight = True
+        started = update_check.check_for_update_async(
+            __version__,
+            lambda info: self._emit_update_check_result(win_ref, info, False),
+        )
+        if not started:
+            self._update_check_in_flight = False
+
+    def _check_for_updates_interactive(self) -> None:
+        if self.__dict__.get("_update_check_in_flight", False):
+            self.status_message.showMessage("Already checking GitHub for updates...", 3000)
+            return
+        self._update_check_in_flight = True
+        self.status_message.showMessage("Checking GitHub for a newer AudioForge release...", 4000)
+        win_ref = weakref.ref(self)
+        started = update_check.check_for_update_async(
+            __version__,
+            lambda info: self._emit_update_check_result(win_ref, info, True),
+            force=True,
+        )
+        if not started:
+            self._update_check_in_flight = False
+
+    def _on_update_check_result(self, result: object, interactive: bool) -> None:
+        self._update_check_in_flight = False
+        if self._quitting:
+            return
+        if not interactive and not getattr(self.__dict__.get("config"), "check_for_updates_enabled", True):
+            self._pending_update_release = None
+            return
+        if isinstance(result, update_check.UpdateCheckResult):
+            if result.status in {"update", "up_to_date"}:
+                self._update_check_retry_after = 0.0
+                config = self.__dict__.get("config")
+                if config is not None and hasattr(config, "last_update_check_utc"):
+                    config.last_update_check_utc = update_check.utc_now_iso()
+                    try:
+                        save_config(config)
+                    except OSError:
+                        logger.warning(
+                            "Could not persist last_update_check_utc timestamp",
+                            exc_info=True,
+                        )
+            elif result.status == "error" and not interactive:
+                # Back off background retries for 1 hour after a network/API error.
+                self._update_check_retry_after = time.monotonic() + 3600.0
+        info = (
+            result.release
+            if isinstance(result, update_check.UpdateCheckResult) and result.status == "update"
+            else result if isinstance(result, update_check.ReleaseInfo)
+            else None
+        )
+        if info is not None:
+            banner = (
+                f"Update available: AudioForge {info.tag} (you have v{__version__}). "
+                "Open Settings > Help > Check for Updates to download."
+            )
+            hidden_or_min = not self.isVisible() or self.isMinimized()
+            if hidden_or_min and not interactive:
+                # Re-show once when the user opens or un-minimizes the window.
+                self._pending_update_release = info
+            else:
+                self._pending_update_release = None
+            self.status_message.showMessage(banner, 12000)
+            tray_icon = self.__dict__.get("_tray_icon")
+            if (
+                not interactive
+                and hidden_or_min
+                and tray_icon is not None
+                and tray_icon.isVisible()
+            ):
+                tray_icon.showMessage(
+                    "AudioForge Update Available",
+                    f"AudioForge {info.tag} is available (you have v{__version__}). "
+                    "Open Settings > Help > Check for Updates to download.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    8000,
+                )
+            if interactive:
+                reply = dialogs.question(
+                    self,
+                    "Update Available",
+                    f"AudioForge {info.tag} is available (you are running v{__version__}).\n\n"
+                    "Open the download page in your browser?",
+                    ("Download", "Later"),
+                    default="Download",
+                )
+                if reply == "Download":
+                    QDesktopServices.openUrl(QUrl(info.url))
+            return
+        if interactive:
+            if isinstance(result, update_check.UpdateCheckResult) and result.status == "error":
+                dialogs.warning(
+                    self,
+                    "Could Not Check for Updates",
+                    "AudioForge could not reach GitHub right now. "
+                    "Check your internet connection or try again later.",
+                )
+            else:
+                dialogs.information(
+                    self,
+                    "Up to Date",
+                    f"AudioForge v{__version__} is already the latest release.",
+                )
 
     def _show_about(self):
         """Show about dialog."""

@@ -86,6 +86,22 @@ class GateState(RateLimitedStageState[dict]):
         self.refresh_vad_status()
 
     def _read_vad_available(self) -> bool:
+        # Prefer backend health (whether Silero VAD is loaded) so toggling from
+        # Threshold Only into a VAD mode never drops back while warming up, and
+        # also accept a fresh live reading (which implies a loaded backend and
+        # preserves compatibility with test doubles overriding is_vad_available).
+        for attr in ("is_vad_backend_available", "is_vad_available"):
+            reader = getattr(self.processor, attr, None)
+            if not callable(reader):
+                continue
+            try:
+                if bool(reader()):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _read_vad_result_fresh(self) -> bool:
         try:
             return bool(self.processor.is_vad_available())
         except Exception:
@@ -105,7 +121,12 @@ class GateState(RateLimitedStageState[dict]):
         self.vad_available = self._read_vad_available()
         self.confidence = None
         self.noise_floor_db = None
-        if confidence is not None and math.isfinite(confidence) and self.vad_available:
+        if (
+            confidence is not None
+            and math.isfinite(confidence)
+            and self.vad_available
+            and self._read_vad_result_fresh()
+        ):
             self.confidence = min(1.0, max(0.0, confidence))
             try:
                 floor = float(self.processor.get_noise_floor())

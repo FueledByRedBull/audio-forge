@@ -2176,3 +2176,25 @@ def test_real_render_the_advice_gives_no_figure_when_a_compressor_is_working():
     advice = headroom_advice(validation, chain, bool(result["apply_recommended"]))
     assert "Lower the microphone gain" in advice and not re.search(r"\d+ dB", advice)
     assert "no worse than your current one" in advice and "to leave enough room" in advice
+
+
+def test_failure_detection_emits_specific_retake_hints_and_preserves_headroom():
+    from mic_eq.analysis.failure_detection import validate_analysis
+
+    freqs = np.linspace(80.0, 8_000.0, 256)
+    flat_spectrum = np.full_like(freqs, -50.0)
+
+    # Flat noise-like spectrum with headroom risk preserves both spectral and headroom hints.
+    eq_with_headroom = {
+        "band_gains": [12.0] * 6 + [0.0] * 4,
+        "snr_reference_available": True,
+        "band_snr_db": [2.0] * 10,
+        "noise_referenced_snr_db": 2.0,
+        "headroom_validation": {"safe": False, "status": "unsafe"},
+    }
+    res = validate_analysis(eq_with_headroom, flat_spectrum, freqs)
+    assert res.passed is False
+    assert "background noise was too close" in res.reason or "quiet or noise-like" in res.reason
+    assert "uneven to correct safely" in res.reason
+    assert "headroom" in res.reason.lower() or "gain" in res.reason.lower()
+    assert "brief pauses" not in res.reason

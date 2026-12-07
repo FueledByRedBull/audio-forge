@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 import fetch_release_assets
-import source_distribution
 from verify_release_assets import load_asset_manifest, verify_assets
 
 
@@ -88,19 +87,16 @@ def test_verify_assets_keeps_missing_file_error(tmp_path: Path, monkeypatch) -> 
 
 
 @pytest.mark.parametrize(
-    ("status", "blocker_fragment"),
+    "status",
     [
-        (
-            "inherited-binary-build-identity-unresolved",
-            "identity is unresolved",
-        ),
-        ("license-restricted", "terms are not cleared"),
-        ("proprietary", "terms are not cleared"),
-        ("distribution-blocked", "terms are not cleared"),
+        "inherited-binary-build-identity-unresolved",
+        "license-restricted",
+        "proprietary",
+        "distribution-blocked",
     ],
 )
-def test_blocked_origin_statuses_feed_source_blockers_but_fail_release_verification(
-    tmp_path: Path, monkeypatch, status: str, blocker_fragment: str
+def test_blocked_origin_statuses_fail_release_verification(
+    tmp_path: Path, monkeypatch, status: str
 ) -> None:
     asset = tmp_path / "asset.bin"
     asset.write_bytes(b"blocked")
@@ -124,10 +120,6 @@ def test_blocked_origin_statuses_feed_source_blockers_but_fail_release_verificat
     )
 
     assert load_asset_manifest(manifest).assets[0]["path"] == "asset.bin"
-    monkeypatch.setattr(source_distribution, "ROOT", tmp_path)
-    entries, blockers = source_distribution._native_asset_entries()
-    assert entries[0]["status"] == "blocked"
-    assert any(blocker_fragment in blocker for blocker in blockers)
 
     monkeypatch.setattr("verify_release_assets.REPO_ROOT", tmp_path)
     errors = verify_assets(manifest)

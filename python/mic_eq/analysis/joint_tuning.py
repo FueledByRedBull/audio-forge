@@ -169,6 +169,8 @@ def _candidate_settings(
     )
     # The native offline gate accepts the manual threshold. For auto-threshold
     # candidates, use the capture's measured floor plus the selected margin.
+    from .voice_setup import _gate_range_db_bounds
+    range_lo, range_hi = _gate_range_db_bounds()
     simulator_gate = {
         "gate_enabled": bool(gate.get("enabled", True)),
         "gate_vad_threshold": _clamp(
@@ -181,6 +183,7 @@ def _candidate_settings(
         "gate_threshold_db": threshold,
         "gate_attack_ms": _clamp(float(gate.get("attack_ms", 5.0)), 1.0, 100.0),
         "gate_release_ms": gate["release_ms"],
+        "gate_range_db": _clamp(float(gate.get("range_db", range_hi)), range_lo, range_hi),
         "gate_mode": int(_clamp(float(gate.get("gate_mode", 0)), 0.0, 2.0)),
     }
     return gate, simulator_gate

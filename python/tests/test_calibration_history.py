@@ -208,3 +208,35 @@ def test_explicit_calibration_sync_clears_noise_reference_after_route_change():
     assert owner.compressor_state.set_calls == [
         {"noise_reference_reliability": 0.0}
     ]
+
+
+def test_unverified_full_voice_setup_record_round_trips_without_claiming_verification():
+    settings = json.loads(preset_payload(Preset()))
+    correction, verification = calibration_settings_parts(settings)
+    result = CalibrationResult.capture(
+        "full_voice_setup",
+        "route-a",
+        settings,
+        "broadcast",
+        (),
+        0.75,
+        correction_settings=correction,
+        verification_settings=verification,
+    )
+    reloaded = CalibrationResult.from_value(result.to_dict())
+    assert reloaded is not None
+    assert reloaded.verified_stages == ()
+    assert reloaded.matches_capture_and_correction("route-a", correction) is True
+    assert reloaded.matches_verification(verification) is False
+
+    # eq_only calibration records still require at least one verified stage.
+    with pytest.raises(ValueError, match="Invalid calibration evidence"):
+        CalibrationResult.capture(
+            "eq_only",
+            "route-a",
+            settings,
+            "broadcast",
+            (),
+            correction_settings=correction,
+            verification_settings=verification,
+        )

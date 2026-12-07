@@ -557,6 +557,10 @@ Page {
             }
             Btn { proxy: overviewPage.m.presets.testSound }
             Btn { proxy: overviewPage.m.presets.autoEq }
+            Btn {
+                objectName: "compactWindowButton"
+                proxy: overviewPage.m.presets.compactWindow
+            }
         }
         StatusText {
             objectName: "setupLine"

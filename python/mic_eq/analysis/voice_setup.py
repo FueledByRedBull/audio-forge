@@ -526,6 +526,14 @@ def _vad_masked_speech_features(
     }
 
 
+def _gate_range_db_bounds() -> tuple[float, float]:
+    try:
+        from ..config_parts.validation import validation_ranges
+        return validation_ranges()["gate"]["range_db"]
+    except (ImportError, KeyError):
+        return (6.0, 36.0)
+
+
 def _recommend_gate_settings(
     *,
     vad_available: bool,
@@ -534,6 +542,7 @@ def _recommend_gate_settings(
     speech_body_db: float,
     speech_snr_db: float,
     speech_dynamic_range_db: float,
+    range_db: float = 36.0,
 ) -> dict[str, Any]:
     margin_db = _clamp(speech_floor_db - noise_rms_db - 3.0, 4.0, 12.0)
     threshold_db = _clamp(noise_rms_db + margin_db, -80.0, -10.0)
@@ -549,11 +558,13 @@ def _recommend_gate_settings(
     # or the backend becomes temporarily unavailable.
     gate_mode = 1 if vad_available else 0
 
+    range_lo, range_hi = _gate_range_db_bounds()
     return {
         "enabled": True,
         "threshold_db": threshold_db,
         "attack_ms": 5.0,
         "release_ms": 120.0,
+        "range_db": _clamp(float(range_db), range_lo, range_hi),
         "gate_mode": gate_mode,
         "vad_threshold": vad_threshold,
         "vad_hold_time_ms": vad_hold_time_ms,
@@ -1118,6 +1129,16 @@ def analyze_voice_setup(
         and noise_reference.in_capture_spectrum_db is None
     )
 
+    range_lo, range_hi = _gate_range_db_bounds()
+    incumbent_range_db = range_hi
+    if isinstance(incumbent_settings, Mapping):
+        raw_incumbent_gate = incumbent_settings.get("gate")
+        if isinstance(raw_incumbent_gate, Mapping):
+            raw_range = raw_incumbent_gate.get("range_db")
+            if isinstance(raw_range, (int, float)) and not isinstance(raw_range, bool):
+                if np.isfinite(float(raw_range)):
+                    incumbent_range_db = _clamp(float(raw_range), range_lo, range_hi)
+
     gate_settings = _recommend_gate_settings(
         vad_available=vad_available,
         noise_rms_db=conservative_noise_rms_db,
@@ -1125,6 +1146,7 @@ def analyze_voice_setup(
         speech_body_db=speech_body_db,
         speech_snr_db=speech_snr_db,
         speech_dynamic_range_db=speech_dynamic_range_db,
+        range_db=incumbent_range_db,
     )
     # Reuse proposed-gate evidence across suppression candidates. Compressor
     # calibration later uses the final selected frontend's activity evidence.

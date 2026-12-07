@@ -246,3 +246,18 @@ def test_a_check_splits_after_its_label_even_when_the_device_name_holds_the_sepa
     assert split_check(output) == ("Output set to Out · Rear", "")
     no_mic = describe_overview(replace(LIVE, running=False, no_mic=True, input_name="", output_name="A · B"))
     assert split_check(no_mic.checks[1][0]) == ("Output found", "A · B")
+
+
+def test_windows_non_virtual_output_warns_about_speakers_while_linux_stays_ok() -> None:
+    win_speakers = describe_overview(
+        replace(LIVE, running=False, output_name="Speakers (Realtek)", output_virtual=False, is_windows=True)
+    )
+    assert win_speakers.checks_title == "Route check"
+    assert win_speakers.checks[1] == ("Output set to Speakers (Realtek)", "warn")
+    assert "VB-CABLE" in win_speakers.checks[2][0]
+
+    linux_out = describe_overview(
+        replace(LIVE, running=False, output_name="Built-in Audio", output_virtual=False, is_windows=False)
+    )
+    assert linux_out.checks_title == "Route check · All set"
+    assert linux_out.checks[1] == ("Output set to Built-in Audio", "ok")

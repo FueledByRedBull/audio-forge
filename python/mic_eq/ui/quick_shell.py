@@ -507,13 +507,23 @@ class QuickBridge(QObject):
 
     @Slot()
     def _sample_levels(self) -> None:
-        """Record input and output level from what the meters already show."""
+        """Record input and output level while the Overview page is visible."""
 
         window = self._window
         meters = (window.input_meter, window.output_meter)
+        page = getattr(window, "shell_page", None)
+        overview_index = getattr(window, "OVERVIEW_PAGE_INDEX", 0)
+        if page is None:
+            on_overview = True
+        else:
+            current_index = getattr(page, "currentIndex", overview_index)
+            if callable(current_index):
+                current_index = current_index()
+            on_overview = current_index == overview_index
         live = (
             window.isVisible()
             and not window.isMinimized()
+            and on_overview
             and all(meter.measurement_available for meter in meters)
         )
         if live:
@@ -641,12 +651,14 @@ class QuickBridge(QObject):
                 "trace": False, "alert": None, "key": "gate", "title": "NOISE GATE", "name": "Noise gate", "menu": None,
                 "help": (
                     "Reduces gain when the signal falls below the threshold, so "
-                    "background noise drops out during silence. The gate uses 3 dB "
-                    "of hysteresis and a smoothed envelope to avoid chattering."
+                    "background noise drops out during silence. Range sets how much "
+                    "it attenuates (12–18 dB for gentle downward expansion, 36 dB for "
+                    "a tight gate), with hysteresis and a smoothed envelope to avoid chatter."
                 ),
                 "toggle": control("gate", "enabled"),
                 "rows": [
                     state_field("gate", "threshold_db", slider=True),
+                    state_field("gate", "range_db", slider=True),
                     state_row("gate", "toggle", "auto_threshold_enabled"),
                     gate_text("threshold_status"),
                     {
@@ -830,6 +842,7 @@ class QuickBridge(QObject):
             "testSound": action("test_sound_button"),
             "autoEq": action("auto_eq_button"),
             "voiceSetup": action("auto_voice_setup_button"),
+            "compactWindow": ActionControl(w.compact_window_action, self),
         }
         preset_actions = [ActionControl(item, self) for item in w.builtin_presets_menu.actions()]
         commands = window_commands(

@@ -41,7 +41,10 @@ def test_presentation_timer_pauses_without_stopping_diagnostics(qapp):
     meter_timer.setInterval(16)
     diagnostics_timer.start(250)
     window: Any = SimpleNamespace(
-        processor=SimpleNamespace(is_running=lambda: state["running"]),
+        processor=SimpleNamespace(
+            is_running=lambda: state["running"],
+            is_recovery_requested=lambda: state["restart_pending"],
+        ),
         engine_session=fake_session(),
         isVisible=lambda: state["visible"],
         isMinimized=lambda: state["minimized"],
@@ -759,7 +762,10 @@ def test_failed_diagnostics_still_service_recovery_when_presentation_is_hidden(q
 def test_a_stopped_tick_redoes_the_stopped_work_only_when_the_stopped_state_changes(qapp):
     state: dict[str, Any] = {"running": False, "restart_pending": False, "start_enabled": True}
     window: Any = SimpleNamespace(
-        processor=SimpleNamespace(is_running=lambda: state["running"]),
+        processor=SimpleNamespace(
+            is_running=lambda: state["running"],
+            is_recovery_requested=lambda: state["restart_pending"],
+        ),
         start_btn_action=SimpleNamespace(isEnabled=lambda: state["start_enabled"]),
         _restart_pending=lambda: state["restart_pending"],
         _stop_for_own_microphone=Mock(return_value=False),
@@ -790,9 +796,10 @@ def test_a_stopped_tick_redoes_the_stopped_work_only_when_the_stopped_state_chan
     assert ticks() == [1, 1, 1]
     assert window.health_monitor.memory == HealthMemory()  # a stop ends any device wait and backend warning
     assert ticks(3) == [1, 1, 1]  # still stopped, nothing changed
-    # A pending restart is serviced on every tick all the same, and edits made
+    # Idle stopped ticks with no pending restart skip engine_session.tick() to
+    # avoid waking the worker threadpool 4x/sec while idle, while edits made
     # while stopped (route, preset, mode, mute) still reach the summary.
-    assert window.engine_session.tick.call_count == 4
+    assert window.engine_session.tick.call_count == 1
     assert window._update_session_summary.call_count == 3
 
     state["restart_pending"] = True  # the Stop control now has a retry to cancel
@@ -811,7 +818,64 @@ def test_a_stopped_tick_redoes_the_stopped_work_only_when_the_stopped_state_chan
     assert ticks() == [6, 6, 5]
     state["running"] = False
     assert ticks(2) == [7, 7, 6]
-    assert window.engine_session.tick.call_count == 14  # every tick, the running one included
+    assert window.engine_session.tick.call_count == 11  # initial stop + all ticks while restart_pending or running
+
+
+def test_diagnostics_timer_slows_to_1hz_when_stopped_and_hidden_then_restores_250ms(qapp):
+    state: dict[str, Any] = {"running": False, "visible": False, "minimized": False}
+
+    class _FakeTimer:
+        def __init__(self, ms: int) -> None:
+            self._ms = ms
+
+        def interval(self) -> int:
+            return self._ms
+
+        def setInterval(self, ms: int) -> None:
+            self._ms = ms
+
+    timer = _FakeTimer(250)
+    window: Any = SimpleNamespace(
+        processor=SimpleNamespace(
+            is_running=lambda: state["running"],
+            is_recovery_requested=lambda: False,
+        ),
+        start_btn_action=SimpleNamespace(isEnabled=lambda: True),
+        _restart_pending=lambda: False,
+        _stop_for_own_microphone=Mock(return_value=False),
+        _sync_meter_timer=Mock(),
+        _reset_health_labels=Mock(),
+        _sync_processing_controls=Mock(),
+        _update_session_summary=Mock(),
+        engine_session=Mock(view=SimpleNamespace(in_use=False, output_muted=False)),
+        _set_health_chip=Mock(),
+        shell_texts={"health_advice_label": Mock()},
+        _processing=False,
+        health_monitor=HealthMonitor(),
+        input_meter=Mock(),
+        output_meter=Mock(),
+        processing_meters=Mock(),
+        limiter_state=SimpleNamespace(get_settings=lambda: {"enabled": True}),
+        diagnostics_timer=timer,
+        isVisible=lambda: state["visible"],
+        isMinimized=lambda: state["minimized"],
+    )
+    window._show_health = lambda view: MainWindow._show_health(window, view)
+
+    # First stopped tick transitions stopped state (pending_work=True -> 250 ms).
+    MainWindow._update_diagnostics(window)
+    assert timer.interval() == 250
+    # Second idle stopped tick while hidden slows to 1000 ms (1 Hz).
+    MainWindow._update_diagnostics(window)
+    assert timer.interval() == 1000
+    # Showing the window restores 250 ms responsiveness.
+    state["visible"] = True
+    MainWindow._update_diagnostics(window)
+    assert timer.interval() == 250
+    # Minimizing slows back to 1000 ms.
+    state["minimized"] = True
+    MainWindow._update_diagnostics(window)
+    assert timer.interval() == 1000
 
 
 def test_measurements_begin_unavailable_and_failed_noise_floor_does_not_invent_default(

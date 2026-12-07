@@ -254,7 +254,7 @@ def test_a_health_reading_is_set_off_in_the_colours_of_its_state(qapp, open_setu
 @pytest.mark.parametrize(
     ("step", "page"),
     [
-        ("devices", ["contentScroll", "muteSwitch", "inputPicker", "outputPicker", "latencyButton"]),
+        ("devices", ["contentScroll", "muteSwitch", "inputPicker", "outputPicker", "refreshDevicesButton", "latencyButton"]),
         ("route", ["contentScroll", "muteSwitch", "latencyButton"]),
         ("voice", ["contentScroll", "muteSwitch", "latencyButton"]),
     ],

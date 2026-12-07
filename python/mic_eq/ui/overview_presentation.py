@@ -6,6 +6,7 @@ Pure: the window gathers :class:`OverviewInputs` and the scene shows the
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 import math
@@ -79,6 +80,7 @@ class OverviewInputs:
     output_found: bool = True
     # Whether the output looks like a virtual cable another app records from.
     output_virtual: bool = False
+    is_windows: bool = sys.platform == "win32"
     preset_name: str = "Default"
     # When the newest Auto Voice Setup was saved, whether or not it still matches.
     last_setup: datetime | None = None
@@ -206,12 +208,21 @@ def _checks(state: str, inputs: OverviewInputs) -> tuple[str, tuple[tuple[str, s
         return "", ()
     lines = [(f"{MICROPHONE_FOUND} {DOT} {inputs.input_name or 'Default input'}", "ok")]
     if inputs.output_name:
-        lines.append((f"Output set to {inputs.output_name}", "ok"))
         if inputs.output_virtual:
+            lines.append((f"Output set to {inputs.output_name}", "ok"))
             lines.append((
                 f"In Discord, OBS, Zoom or Teams, choose the other end of {inputs.output_name} "
                 "as your microphone", "note",
             ))
+        elif inputs.is_windows:
+            lines.append((f"Output set to {inputs.output_name}", "warn"))
+            lines.append((
+                "Speakers/headphones selected — apps like Discord won't hear AudioForge. "
+                "Install VB-CABLE (vb-audio.com/Cable), pick CABLE Input here, and CABLE Output in your app",
+                "note",
+            ))
+        else:
+            lines.append((f"Output set to {inputs.output_name}", "ok"))
     else:
         lines.append(("No output chosen yet", "warn"))
     title = "Route check" if any(kind == "warn" for _text, kind in lines) else f"Route check {DOT} All set"

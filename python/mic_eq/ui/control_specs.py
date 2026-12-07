@@ -139,6 +139,12 @@ CONTROL_SPECS = {
             "Gate manual threshold", "Signal level below which gate closes", 1.0, " dB",
             label="Threshold",
         ),
+        "range_db": ControlSpec(
+            "Gate range (max reduction)",
+            "Maximum attenuation when closed.\n"
+            "Lower values (12-18 dB) soften room noise like a gentle downward expander; 36 dB acts like a tight gate.",
+            1.0, " dB", decimals=0, label="Range",
+        ),
         "attack_ms": ControlSpec(
             "Gate attack time", "Time for gate to open when signal exceeds threshold", 1.0, " ms",
             label="Attack",

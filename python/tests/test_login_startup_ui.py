@@ -453,3 +453,38 @@ def test_failed_login_shortcut_change_is_reported_and_leaves_the_menu_unchanged(
     assert not window._login_startup_action.isChecked()
     assert window._login_startup_status_action.text() == "No login shortcut configured"
 
+
+def test_find_identity_index_name_fallback_requires_unique_match():
+    from mic_eq.config import DeviceIdentity
+
+    target = DeviceIdentity(name="USB Mic", endpoint_id="old-id", direction="input")
+    unique_list: list[DeviceIdentity | None] = [
+        DeviceIdentity(name="USB Mic", endpoint_id="new-id", direction="input"),
+        DeviceIdentity(name="Other Mic", endpoint_id="other-id", direction="input"),
+    ]
+    assert device_selection.find_identity_index(unique_list, target, allow_name_fallback=False) == -1
+    assert device_selection.find_identity_index(unique_list, target, allow_name_fallback=True) == 0
+
+    duplicate_list: list[DeviceIdentity | None] = [
+        DeviceIdentity(name="USB Mic", endpoint_id="new-id-1", direction="input"),
+        DeviceIdentity(name="USB Mic", endpoint_id="new-id-2", direction="input"),
+    ]
+    assert device_selection.find_identity_index(duplicate_list, target, allow_name_fallback=True) == -1
+
+
+def test_login_startup_uses_unique_name_fallback_after_ten_seconds_and_notifies(startup_window):
+    window, clock, devices = startup_window
+    # Move the saved microphone to a new USB port (same friendly name, new endpoint ID).
+    devices["input"] = [_endpoint("Mic", "capture-MOVED")]
+    window.begin_login_startup()
+    # Before the 10-second fallback threshold, wait for the exact endpoint ID.
+    clock[0] += 5
+    window._service_login_startup()
+    window.processor.start.assert_not_called()
+
+    # After 10 seconds, unique friendly-name fallback matches and announces it.
+    clock[0] += 6
+    window._service_login_startup()
+    window.processor.start.assert_called_once()
+    assert "matched moved device by name" in window.status_message.text
+

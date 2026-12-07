@@ -305,7 +305,14 @@ def test_tab_visits_the_page_and_its_fields_then_the_buttons_left_to_right(open_
 def test_the_custom_limits_are_left_out_of_the_tab_order_until_custom_is_chosen(open_dialog) -> None:
     dialog = open_dialog(everything=True)
     walk = [name.removesuffix("Input") for name in _tab_walk(dialog)]
-    assert walk == ["contentScroll", "curvePicker", "dynamicsPicker", "lufsNumber", *BUTTONS]
+    # Raw LUFS/dB inputs stay tucked behind the Advanced dynamics toggle by default.
+    assert walk == ["contentScroll", "curvePicker", "dynamicsPicker", "advancedDynamicsToggle", *BUTTONS]
+    dialog2 = open_dialog(everything=True)
+    scene_item(dialog2, "dynamicsCard").setProperty("showAdvanced", True)
+    expanded = [name.removesuffix("Input") for name in _tab_walk(dialog2)]
+    assert expanded == [
+        "contentScroll", "curvePicker", "dynamicsPicker", "advancedDynamicsToggle", "lufsNumber", *BUTTONS,
+    ]
 
 
 def test_enter_presses_the_focused_button_and_escape_closes_the_dialog(open_dialog, qapp) -> None:

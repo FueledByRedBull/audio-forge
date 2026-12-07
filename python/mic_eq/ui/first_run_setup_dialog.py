@@ -7,14 +7,15 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtQuick import QQuickItem
 
-from ..config import coerce_device_identity, save_config
+from ..config import DeviceIdentity, coerce_device_identity, save_config
 from ..config_parts.app_config import FIRST_RUN_SETUP_STEPS
 from ..runtime_snapshot import RuntimeSnapshot
 from . import dialogs
+from .device_selection import find_identity_index, is_virtual_cable_name
 from .first_run_setup_view import FirstRunSetupView
 from .health import RecentStreamHealth
 from .quick_scene import QML_DIR, SceneDialog, load_scene, quick_theme
@@ -265,6 +266,9 @@ class FirstRunSetupDialog(SceneDialog):
             act=self._run_current_step,
             open_latency=self._run_latency_calibration,
             request_mute=self._on_mute_toggled,
+            refresh_devices=self._refresh_device_choices,
+            open_vb_cable=self._open_vb_cable_download,
+            on_output_picked=lambda _index: self._sync_route_warnings(),
             action_labels=ACTION_LABELS,
             inputs=[input_choice.itemText(index) for index in range(input_choice.count())],
             outputs=[output_choice.itemText(index) for index in range(output_choice.count())],
@@ -393,6 +397,7 @@ class FirstRunSetupDialog(SceneDialog):
             backEnabled=self._advanced_latency_mode or self._step_index > 0,
             **({} if step == "route" else {"actionEnabled": True}),
         )
+        self._sync_route_warnings()
         self._sync_mute_control()
         if self._progress_unsaved:
             self.view_model.set_status(
@@ -407,6 +412,150 @@ class FirstRunSetupDialog(SceneDialog):
                 else "Ready. Progress is saved if you close this window.",
                 "info",
             )
+
+    def _selected_output_is_virtual(self) -> bool:
+        if self.current_step == "devices":
+            idx = self.view_model.output_index
+            outputs = self.view_model.output_names
+            name = str(outputs[idx]) if 0 <= idx < len(outputs) else ""
+        else:
+            name = str(self.owner.output_choice.currentText() or "")
+        return is_virtual_cable_name(name)
+
+    def _has_any_virtual_output(self) -> bool:
+        return any(is_virtual_cable_name(str(name)) for name in self.view_model.output_names)
+
+    def _sync_route_warnings(self) -> None:
+        if sys.platform != "win32":
+            self.view_model.set_page(vbCableMissing=False, speakerWarning="")
+            return
+        vb_missing = not self._has_any_virtual_output()
+        if (
+            self.current_step in ("devices", "route")
+            and self.view_model.output_names
+            and not self._selected_output_is_virtual()
+        ):
+            if self.current_step == "devices":
+                speaker_warning = (
+                    "Warning: your destination is speakers/headphones, not a virtual cable. "
+                    "Discord won't hear AudioForge, and Step 2 may cause mic-to-speaker feedback "
+                    "(use headphones or install VB-CABLE first)."
+                )
+            else:
+                speaker_warning = (
+                    "Warning: your destination is speakers/headphones, not a virtual cable. "
+                    "Testing now may cause mic-to-speaker feedback — mute speakers or use headphones, "
+                    "or go back to Step 1 and pick a virtual cable."
+                )
+        else:
+            speaker_warning = ""
+        self.view_model.set_page(
+            vbCableMissing=vb_missing,
+            speakerWarning=speaker_warning,
+        )
+
+    @staticmethod
+    def _normalize_identity(item: Any) -> DeviceIdentity | None:
+        if item is None:
+            return None
+        if isinstance(item, DeviceIdentity):
+            return item
+        return DeviceIdentity(
+            name=str(getattr(item, "name", "") or ""),
+            endpoint_id=str(getattr(item, "endpoint_id", "") or ""),
+            name_ordinal=getattr(item, "name_ordinal", None),
+            is_default=bool(getattr(item, "is_default", False)),
+            direction=str(getattr(item, "direction", "") or ""),
+        )
+
+    @classmethod
+    def _match_identity_index(cls, identities: list[Any], target: Any) -> tuple[int, bool]:
+        """Return ``(index, used_name_fallback)`` preserving exact endpoint IDs first."""
+        normalized_target = cls._normalize_identity(target)
+        if normalized_target is None:
+            return -1, False
+        normalized_candidates = [cls._normalize_identity(candidate) for candidate in identities]
+        exact = find_identity_index(
+            normalized_candidates,
+            normalized_target,
+            allow_name_fallback=False,
+        )
+        if exact >= 0:
+            return exact, False
+        fallback = find_identity_index(
+            normalized_candidates,
+            normalized_target,
+            allow_name_fallback=True,
+        )
+        if fallback >= 0:
+            return fallback, bool(normalized_target.endpoint_id)
+        return -1, False
+
+    def _refresh_device_choices(self) -> None:
+        processor = getattr(self.owner, "processor", None)
+        is_running = getattr(processor, "is_running", None)
+        if callable(is_running) and bool(is_running()):
+            self._set_status("Stop audio before refreshing the device list.", "warn")
+            return
+        prev_input = self._picked_identity(self._input_identities, self.view_model.input_index)
+        prev_output = self._picked_identity(self._output_identities, self.view_model.output_index)
+        refresh = getattr(self.owner, "_refresh_devices", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                logger.warning("Device refresh inside setup dialog failed", exc_info=True)
+                self._set_status("Could not refresh audio devices.", "warn")
+                return
+        input_choice, output_choice = self.owner.input_choice, self.owner.output_choice
+        self._input_identities = [
+            input_choice.itemData(index) for index in range(input_choice.count())
+        ]
+        self._output_identities = [
+            output_choice.itemData(index) for index in range(output_choice.count())
+        ]
+        matched_input, input_by_name = self._match_identity_index(self._input_identities, prev_input)
+        matched_output, output_by_name = self._match_identity_index(self._output_identities, prev_output)
+        missing: list[str] = []
+        if prev_input is not None and matched_input < 0:
+            missing.append(f"microphone '{getattr(prev_input, 'name', '') or 'previous'}'")
+        if prev_output is not None and matched_output < 0:
+            missing.append(f"output '{getattr(prev_output, 'name', '') or 'previous'}'")
+        self.view_model.set_devices(
+            inputs=[input_choice.itemText(index) for index in range(input_choice.count())],
+            outputs=[output_choice.itemText(index) for index in range(output_choice.count())],
+            input_index=(
+                matched_input if matched_input >= 0 else input_choice.currentIndex()
+            ),
+            output_index=(
+                matched_output if matched_output >= 0 else output_choice.currentIndex()
+            ),
+        )
+        self._sync_route_warnings()
+        refresh_errors = list(getattr(self.owner, "_last_device_refresh_errors", ()) or ())
+        if refresh_errors:
+            self._set_status(
+                "Could not list " + " or ".join(str(e) for e in refresh_errors) + ".",
+                "warn",
+            )
+        elif missing:
+            self._set_status(
+                "Device list refreshed, but your previously selected "
+                + " and ".join(missing)
+                + " is no longer uniquely available — please confirm your route.",
+                "warn",
+            )
+        elif input_by_name or output_by_name:
+            self._set_status(
+                "Device list refreshed (reconnected by device name — please confirm your selection).",
+                "warn",
+            )
+        else:
+            self._set_status("Device list refreshed.", "info")
+
+    @staticmethod
+    def _open_vb_cable_download() -> None:
+        QDesktopServices.openUrl(QUrl("https://vb-audio.com/Cable/"))
 
     def _rail_entry(self, step: str) -> dict[str, str]:
         state = "current" if step == self.current_step else self.config.first_run_setup_steps.get(step, "pending")

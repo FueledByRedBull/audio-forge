@@ -66,6 +66,7 @@ _PROCESSING_FIELDS = {
         {
             "enabled",
             "threshold_db",
+            "range_db",
             "attack_ms",
             "release_ms",
             "gate_mode",

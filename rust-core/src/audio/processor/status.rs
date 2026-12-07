@@ -84,6 +84,10 @@ impl AudioProcessor {
     /// Set master bypass
     pub fn set_bypass(&self, bypass: bool) {
         self.shared.mode.bypass.store(bypass, Ordering::SeqCst);
+        #[cfg(feature = "vad")]
+        if !bypass {
+            self.wake_vad_worker();
+        }
     }
 
     /// Get bypass state
@@ -97,6 +101,10 @@ impl AudioProcessor {
             .mode
             .raw_monitor
             .store(enabled, Ordering::Release);
+        #[cfg(feature = "vad")]
+        if !enabled {
+            self.wake_vad_worker();
+        }
     }
 
     /// Get true raw monitor path state.

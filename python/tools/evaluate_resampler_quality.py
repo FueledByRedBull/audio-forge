@@ -24,7 +24,7 @@ from mic_eq.mic_eq_core import product_resampler_configuration, simulate_product
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPORT_SCHEMA_VERSION = 2
-CHUNK_SIZE = 1024
+CHUNK_SIZE = 256
 PASSBAND_FREQUENCIES_HZ = (
     50.0,
     100.0,
@@ -64,6 +64,7 @@ class ResamplerConfiguration:
     sinc_len: int
     window: str
     native_default: bool = False
+    chunk_size: int = CHUNK_SIZE
 
 
 def _db_ratio(numerator: float, denominator: float) -> float:
@@ -89,14 +90,17 @@ def _run(
 ) -> tuple[np.ndarray, int, list[int]]:
     sinc_len = None
     window = None
-    if configuration is not None and not configuration.native_default:
-        sinc_len = configuration.sinc_len
-        window = configuration.window
+    chunk_size = CHUNK_SIZE
+    if configuration is not None:
+        chunk_size = configuration.chunk_size
+        if not configuration.native_default:
+            sinc_len = configuration.sinc_len
+            window = configuration.window
     raw, delay, expected, timings = simulator(
         cast(Sequence[float], samples.astype(np.float64, copy=False)),
         input_rate,
         output_rate,
-        CHUNK_SIZE,
+        chunk_size,
         sinc_len,
         window,
     )
@@ -378,7 +382,7 @@ def _long_stream_and_timing_case(
     if not timings:
         raise ValueError("resampler returned no block timings")
     expected = int(round(frames * output_rate / input_rate))
-    block_deadline_ns = CHUNK_SIZE / input_rate * 1_000_000_000.0
+    block_deadline_ns = configuration.chunk_size / input_rate * 1_000_000_000.0
     p95 = _percentile(timings, 95)
     p99 = _percentile(timings, 99)
     maximum = float(max(timings))
@@ -544,22 +548,24 @@ def evaluate(
     )
     if interpolation != "cubic" or oversampling_factor != 256:
         raise ValueError("native product resampler metadata does not match the evaluator")
-    if chunk_size != CHUNK_SIZE:
-        raise ValueError(
-            f"native chunk size {chunk_size} does not match evaluator {CHUNK_SIZE}"
-        )
+    if chunk_size <= 0:
+        raise ValueError(f"native chunk size must be positive, got {chunk_size}")
 
     configurations = (
-        ResamplerConfiguration("product", sinc_len, window, native_default=True),
+        ResamplerConfiguration(
+            "product", sinc_len, window, native_default=True, chunk_size=chunk_size
+        ),
         ResamplerConfiguration(
             "legacy-blackman-harris-squared-128",
             128,
             "blackman_harris_squared",
+            chunk_size=chunk_size,
         ),
         ResamplerConfiguration(
             "high-rejection-blackman-harris-squared-256",
             256,
             "blackman_harris_squared",
+            chunk_size=chunk_size,
         ),
     )
     results = [
@@ -629,7 +635,7 @@ def evaluate(
             "selected": False,
         },
         "configuration": {
-            "chunk_size": CHUNK_SIZE,
+            "chunk_size": chunk_size,
             "rates": [[44_100, 48_000], [48_000, 44_100]],
             "long_stream_duration_seconds": duration_seconds,
             "offline_reference": {

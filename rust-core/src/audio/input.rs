@@ -1259,7 +1259,7 @@ mod tests {
         assert_eq!(parse_fixed_buffer_frames(Some("128")), Some(128));
         assert_eq!(parse_fixed_buffer_frames(Some("9000")), None);
 
-        let expected = cfg!(target_os = "linux").then_some(512);
+        let expected = cfg!(target_os = "linux").then_some(480);
         assert_eq!(DEFAULT_FIXED_BUFFER_FRAMES, expected);
         assert_eq!(requested_fixed_buffer_frames(None), expected);
         assert_eq!(requested_fixed_buffer_frames(Some("256")), Some(256));

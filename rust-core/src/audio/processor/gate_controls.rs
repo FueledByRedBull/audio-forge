@@ -1,7 +1,7 @@
 use super::control::{AtomicGateControlState, GateControlState};
 use super::{
-    AudioProcessor, GATE_ATTACK_MAX_MS, GATE_ATTACK_MIN_MS, GATE_RELEASE_MAX_MS,
-    GATE_RELEASE_MIN_MS, GATE_THRESHOLD_MAX_DB, GATE_THRESHOLD_MIN_DB,
+    AudioProcessor, GATE_ATTACK_MAX_MS, GATE_ATTACK_MIN_MS, GATE_RANGE_MAX_DB, GATE_RANGE_MIN_DB,
+    GATE_RELEASE_MAX_MS, GATE_RELEASE_MIN_MS, GATE_THRESHOLD_MAX_DB, GATE_THRESHOLD_MIN_DB,
 };
 #[cfg(feature = "vad")]
 use super::{
@@ -63,9 +63,16 @@ impl AudioProcessor {
     }
 
     #[cfg(feature = "vad")]
-    /// Check whether VAD backend is available (model/runtime loaded)
+    /// Check whether a fresh VAD probability result is available to the realtime gate
     pub fn is_vad_available(&self) -> bool {
         self.shared.vad.available.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "vad")]
+    /// Check whether the VAD backend (model/runtime) is loaded and healthy,
+    /// independent of whether inference is currently paused or warming up
+    pub fn is_vad_backend_available(&self) -> bool {
+        self.shared.vad.backend_available.load(Ordering::Acquire)
     }
 
     #[cfg(feature = "vad")]
@@ -132,6 +139,9 @@ impl AtomicGateControlState {
                 .threshold_db_bits
                 .store(state.threshold_db.to_bits(), Ordering::Relaxed);
             atomic
+                .range_db_bits
+                .store(state.range_db.to_bits(), Ordering::Relaxed);
+            atomic
                 .attack_ms_bits
                 .store(state.attack_ms.to_bits(), Ordering::Relaxed);
             atomic
@@ -183,6 +193,12 @@ impl AudioProcessor {
             GATE_THRESHOLD_MAX_DB,
         );
         self.clamp_into(
+            &mut state.range_db,
+            requested.range_db,
+            GATE_RANGE_MIN_DB,
+            GATE_RANGE_MAX_DB,
+        );
+        self.clamp_into(
             &mut state.attack_ms,
             requested.attack_ms,
             GATE_ATTACK_MIN_MS,
@@ -224,6 +240,8 @@ impl AudioProcessor {
             );
         }
 
+        #[cfg(feature = "vad")]
+        let wake_vad = state.enabled && state.gate_mode != crate::dsp::GateMode::ThresholdOnly;
         self.shared
             .gate
             .enabled
@@ -233,5 +251,9 @@ impl AudioProcessor {
             *control = state;
         }
         self.shared.gate.dirty.store(true, Ordering::Release);
+        #[cfg(feature = "vad")]
+        if wake_vad {
+            self.wake_vad_worker();
+        }
     }
 }

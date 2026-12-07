@@ -57,6 +57,9 @@ const VAD_ONLY_CONTINUOUS_SCALE: f64 = 0.45;
 pub struct NoiseGate {
     /// Threshold in dB (e.g., -40.0)
     threshold_db: f64,
+    /// Maximum attenuation depth in dB when closed (e.g., 12–18 dB for a gentle
+    /// downward expander, 36 dB for a tight gate).
+    range_db: f64,
     /// Attack time constant (exponential smoothing coefficient)
     attack_coeff: f64,
     /// Release time constant (exponential smoothing coefficient)
@@ -139,6 +142,7 @@ impl NoiseGate {
 
         Self {
             threshold_db,
+            range_db: EXPANDER_RANGE_DB,
             attack_coeff,
             release_coeff,
             rms_envelope_sq: 0.0,
@@ -203,6 +207,22 @@ impl NoiseGate {
         self.threshold_db
     }
 
+    /// Set maximum attenuation range in dB (clamped to the supported expander range).
+    pub fn set_range_db(&mut self, range_db: f64) {
+        if !range_db.is_finite() {
+            return;
+        }
+        self.range_db = range_db.clamp(
+            crate::config_ranges::GATE_RANGE_MIN_DB,
+            crate::config_ranges::GATE_RANGE_MAX_DB,
+        );
+    }
+
+    /// Get configured maximum attenuation range in dB.
+    pub fn range_db(&self) -> f64 {
+        self.range_db
+    }
+
     /// Set attack time
     pub fn set_attack_time(&mut self, attack_ms: f64) {
         self.attack_coeff = util::time_constant_to_coeff(attack_ms, self.sample_rate);
@@ -249,10 +269,10 @@ impl NoiseGate {
     fn expander_range_db(&self) -> f64 {
         #[cfg(feature = "vad")]
         if self.auto_relax_active() {
-            return AUTO_RELAX_RANGE_DB;
+            return AUTO_RELAX_RANGE_DB.min(self.range_db);
         }
 
-        EXPANDER_RANGE_DB
+        self.range_db
     }
 
     #[inline]
@@ -1671,5 +1691,26 @@ mod tests {
                 assert_eq!((control.gain, control.open), (marker.gain, marker.open));
             }
         }
+    }
+
+    #[test]
+    fn configurable_range_db_caps_closed_attenuation_and_sanitizes_input() {
+        let mut gate = NoiseGate::new(-30.0, 2.0, 20.0, 48_000.0);
+        gate.set_range_db(f64::NAN);
+        assert_eq!(gate.range_db(), EXPANDER_RANGE_DB);
+        gate.set_range_db(1.0);
+        assert_eq!(gate.range_db(), crate::config_ranges::GATE_RANGE_MIN_DB);
+        gate.set_range_db(90.0);
+        assert_eq!(gate.range_db(), crate::config_ranges::GATE_RANGE_MAX_DB);
+
+        gate.set_range_db(12.0);
+        assert_eq!(gate.range_db(), 12.0);
+        let mut quiet = vec![0.0001_f32; 4_800];
+        gate.process_block_inplace(&mut quiet);
+        let gain_db = util::linear_to_db(f64::from(gate.current_gain()), 1e-10);
+        assert!(
+            (gain_db + 12.0).abs() < 0.5,
+            "expected ~-12 dB attenuation, got {gain_db:.2} dB"
+        );
     }
 }

@@ -69,11 +69,20 @@ pub(super) fn signal_input_resampler_failure(
     restart_requested.store(true, Ordering::Release);
 }
 
+#[cfg(test)]
 pub(super) fn next_process_idle_sleep_us(
     consecutive_idle_wakeups: u32,
     input_callback_age_us: u64,
 ) -> u64 {
-    if input_callback_age_us <= PROCESS_IDLE_RECENT_INPUT_WINDOW_US {
+    next_process_idle_sleep_us_with_pending(consecutive_idle_wakeups, input_callback_age_us, false)
+}
+
+pub(super) fn next_process_idle_sleep_us_with_pending(
+    consecutive_idle_wakeups: u32,
+    input_callback_age_us: u64,
+    has_pending_work: bool,
+) -> u64 {
+    if has_pending_work || input_callback_age_us <= PROCESS_IDLE_RECENT_INPUT_WINDOW_US {
         return PROCESS_IDLE_SLEEP_US;
     }
 
@@ -96,9 +105,10 @@ pub(super) struct LatencyComponents {
     pub(super) processing_sample_rate: u32,
 }
 
-/// The delay of the audio streams themselves, for the output's callback size.
-pub(super) fn stream_delay_samples(callback_frames: u32) -> u64 {
-    if cfg!(target_os = "linux") {
+/// The delay of the audio streams themselves, for the output's callback size
+/// when running on PipeWire (which buffers two graph cycles).
+pub(super) fn stream_delay_samples(callback_frames: u32, is_pipewire: bool) -> u64 {
+    if is_pipewire {
         PIPEWIRE_STREAM_DELAY_CYCLES * callback_frames as u64
     } else {
         0
@@ -174,6 +184,7 @@ pub(super) fn displayed_latency_us(engine_us: u64, compensation_us: u64, device_
 pub(super) struct DriftRetimer {
     next_source_position: f64,
     previous_sample: Option<f32>,
+    pub(super) raw_trim_active: bool,
 }
 
 impl DriftRetimer {
@@ -278,6 +289,8 @@ fn resampler_window_from_name(name: &str) -> Option<WindowFunction> {
     }
 }
 
+pub(super) const MAX_SIMULATED_RESAMPLER_CHUNK_SIZE: usize = 1024;
+
 pub fn simulate_product_resampler(
     samples: Vec<f64>,
     input_rate: u32,
@@ -289,9 +302,9 @@ pub fn simulate_product_resampler(
     // Bounds the rate ratio (at most 96x), which sizes the output buffers.
     crate::validate_sample_rate(f64::from(input_rate))?;
     crate::validate_sample_rate(f64::from(output_rate))?;
-    if !(1..=RESAMPLER_CHUNK_SIZE).contains(&chunk_size) {
+    if !(1..=MAX_SIMULATED_RESAMPLER_CHUNK_SIZE).contains(&chunk_size) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "chunk_size must be between 1 and {RESAMPLER_CHUNK_SIZE}"
+            "chunk_size must be between 1 and {MAX_SIMULATED_RESAMPLER_CHUNK_SIZE}"
         )));
     }
     let sinc_len = sinc_len.unwrap_or(PRODUCT_RESAMPLER_SINC_LEN);
@@ -365,7 +378,7 @@ pub fn simulate_product_resampler(
     samples,
     input_rate,
     output_rate,
-    chunk_size=1024,
+    chunk_size=RESAMPLER_CHUNK_SIZE,
     sinc_len=None,
     window=None
 ))]

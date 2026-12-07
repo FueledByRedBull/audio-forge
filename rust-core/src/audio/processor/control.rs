@@ -7,10 +7,10 @@ use crate::config_ranges::{
     DEESSER_AUTO_AMOUNT_DEFAULT, DEESSER_AUTO_ENABLED_DEFAULT, DEESSER_ENABLED_DEFAULT,
     DEESSER_HIGH_CUT_DEFAULT_HZ, DEESSER_LOW_CUT_DEFAULT_HZ, DEESSER_MAX_REDUCTION_DEFAULT_DB,
     DEESSER_RATIO_DEFAULT, DEESSER_RELEASE_DEFAULT_MS, DEESSER_THRESHOLD_DEFAULT_DB,
-    EQ_ENABLED_DEFAULT, GATE_ATTACK_DEFAULT_MS, GATE_ENABLED_DEFAULT, GATE_RELEASE_DEFAULT_MS,
-    GATE_THRESHOLD_DEFAULT_DB, LIMITER_CAREFUL_OUTPUT_DEFAULT, LIMITER_CEILING_DEFAULT_DB,
-    LIMITER_ENABLED_DEFAULT, LIMITER_RELEASE_DEFAULT_MS, NOISE_MODEL_DEFAULT,
-    RNNOISE_ENABLED_DEFAULT,
+    EQ_ENABLED_DEFAULT, GATE_ATTACK_DEFAULT_MS, GATE_ENABLED_DEFAULT, GATE_RANGE_DEFAULT_DB,
+    GATE_RELEASE_DEFAULT_MS, GATE_THRESHOLD_DEFAULT_DB, LIMITER_CAREFUL_OUTPUT_DEFAULT,
+    LIMITER_CEILING_DEFAULT_DB, LIMITER_ENABLED_DEFAULT, LIMITER_RELEASE_DEFAULT_MS,
+    NOISE_MODEL_DEFAULT, RNNOISE_ENABLED_DEFAULT,
 };
 #[cfg(feature = "vad")]
 use crate::config_ranges::{
@@ -91,6 +91,7 @@ pub(super) fn clamp_control_value_f32(value: f32, min_value: f32, max_value: f32
 pub(super) struct GateControlState {
     pub(super) enabled: bool,
     pub(super) threshold_db: f64,
+    pub(super) range_db: f64,
     pub(super) attack_ms: f64,
     pub(super) release_ms: f64,
     #[cfg(feature = "vad")]
@@ -112,6 +113,7 @@ impl GateControlState {
         Self {
             enabled: GATE_ENABLED_DEFAULT,
             threshold_db: GATE_THRESHOLD_DEFAULT_DB,
+            range_db: GATE_RANGE_DEFAULT_DB,
             attack_ms: GATE_ATTACK_DEFAULT_MS,
             release_ms: GATE_RELEASE_DEFAULT_MS,
             #[cfg(feature = "vad")]
@@ -136,6 +138,7 @@ pub(super) struct AtomicGateControlState {
     seq: AtomicU64,
     pub(super) enabled: AtomicBool,
     pub(super) threshold_db_bits: AtomicU64,
+    pub(super) range_db_bits: AtomicU64,
     pub(super) attack_ms_bits: AtomicU64,
     pub(super) release_ms_bits: AtomicU64,
     #[cfg(feature = "vad")]
@@ -160,6 +163,7 @@ impl AtomicGateControlState {
             seq: AtomicU64::new(0),
             enabled: AtomicBool::new(state.enabled),
             threshold_db_bits: AtomicU64::new(state.threshold_db.to_bits()),
+            range_db_bits: AtomicU64::new(state.range_db.to_bits()),
             attack_ms_bits: AtomicU64::new(state.attack_ms.to_bits()),
             release_ms_bits: AtomicU64::new(state.release_ms.to_bits()),
             #[cfg(feature = "vad")]
@@ -188,6 +192,7 @@ impl AtomicGateControlState {
         stable_control_snapshot(&self.seq, || GateControlState {
             enabled: self.enabled.load(Ordering::Relaxed),
             threshold_db: f64::from_bits(self.threshold_db_bits.load(Ordering::Relaxed)),
+            range_db: f64::from_bits(self.range_db_bits.load(Ordering::Relaxed)),
             attack_ms: f64::from_bits(self.attack_ms_bits.load(Ordering::Relaxed)),
             release_ms: f64::from_bits(self.release_ms_bits.load(Ordering::Relaxed)),
             #[cfg(feature = "vad")]
@@ -768,6 +773,7 @@ pub(super) fn apply_eq_control(
 pub(super) fn apply_gate_control(gate: &mut NoiseGate, control: &GateControlState) {
     gate.set_enabled(control.enabled);
     gate.set_threshold(control.threshold_db);
+    gate.set_range_db(control.range_db);
     gate.set_attack_time(control.attack_ms);
     gate.set_release_time(control.release_ms);
     #[cfg(feature = "vad")]

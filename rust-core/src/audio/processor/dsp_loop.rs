@@ -20,8 +20,8 @@ use super::output_writer::{
 use super::raw_recording::record_raw_recording_block;
 use super::resampling::{
     clear_resampler_output_samples, duration_samples, has_resampler_output_capacity,
-    next_process_idle_sleep_us, signal_input_resampler_failure, smoothing_coeff_for_block,
-    smoothing_coeff_for_time_constant, stream_delay_samples, DriftRetimer, LatencyComponents,
+    next_process_idle_sleep_us_with_pending, signal_input_resampler_failure,
+    smoothing_coeff_for_block, smoothing_coeff_for_time_constant, DriftRetimer, LatencyComponents,
 };
 use super::routing::{
     apply_input_pre_filter, new_input_pre_filter, publish_input_cleanup_bypassed,
@@ -69,7 +69,7 @@ use std::time::{Duration, Instant};
 #[cfg(not(any(windows, target_os = "linux")))]
 use thread_priority::{set_current_thread_priority, ThreadPriority};
 
-#[cfg(feature = "vad")]
+#[cfg(all(test, feature = "vad"))]
 #[inline]
 pub(super) fn publish_vad_processing_path_discontinuity(
     previous_path: ProcessingPath,
@@ -398,7 +398,7 @@ const LATENCY_QUEUE_TAU_MS: f32 = 1000.0;
 const REALTIME_PROMOTION_TIMEOUT: Duration = Duration::from_secs(2);
 const NON_FINITE_REBUILD_THRESHOLD: u32 = 3;
 const NON_FINITE_REBUILD_WINDOW_MS: u64 = 2000;
-const OUTPUT_MAX_CATCHUP_RATIO: f32 = 1.03;
+const OUTPUT_MAX_CATCHUP_RATIO: f32 = 1.012;
 const OUTPUT_MAX_EMERGENCY_CATCHUP_RATIO: f32 = 1.06;
 
 /// Capture side: ring consumer, gap detection and the optional resampler.
@@ -525,6 +525,8 @@ struct Pipeline {
     vad_queue: AudioProducer,
     #[cfg(feature = "vad")]
     vad_source_sample_clock: u64,
+    #[cfg(feature = "vad")]
+    vad_was_skipped: bool,
 }
 
 impl DspLoop {
@@ -553,11 +555,21 @@ impl DspLoop {
         let sample_rate_hz = f64::from(sample_rate);
         let input_resampler_delay_samples = input_resampler
             .as_ref()
-            .map(|resampler| resampler.output_delay() as u64)
+            .map(|resampler| {
+                let half_chunk_engine = (RESAMPLER_CHUNK_SIZE as u64 / 2)
+                    .saturating_mul(u64::from(sample_rate))
+                    / u64::from(input_sample_rate.max(1));
+                resampler.output_delay() as u64 + half_chunk_engine
+            })
             .unwrap_or(0);
         let output_resampler_delay_samples = output_resampler
             .as_ref()
-            .map(|resampler| resampler.output_delay() as u64)
+            .map(|resampler| {
+                let half_chunk_output = (RESAMPLER_CHUNK_SIZE as u64 / 2)
+                    .saturating_mul(u64::from(output_sample_rate))
+                    / u64::from(sample_rate.max(1));
+                resampler.output_delay() as u64 + half_chunk_output
+            })
             .unwrap_or(0);
 
         let mut gate = NoiseGate::new(
@@ -690,7 +702,7 @@ impl DspLoop {
             observed_capture_drops: 0,
             backlog_limits: (
                 duration_samples(input_sample_rate, 250),
-                duration_samples(input_sample_rate, 100),
+                duration_samples(input_sample_rate, 20),
             ),
             raw: FixedAudioBuffer::new(),
             block: FixedAudioBuffer::new(),
@@ -783,6 +795,8 @@ impl DspLoop {
             vad_queue,
             #[cfg(feature = "vad")]
             vad_source_sample_clock: 0,
+            #[cfg(feature = "vad")]
+            vad_was_skipped: false,
         };
         Self {
             shared,
@@ -990,13 +1004,20 @@ impl DspLoop {
         let n_raw = input_read.samples;
         if n_raw == 0 {
             if suppressor_in_use {
-                self.pipeline.harvest_suppressor_output(shared);
+                let harvested = self.pipeline.harvest_suppressor_output(shared);
+                if harvested {
+                    self.pacing.consecutive_idle_wakeups = 0;
+                }
             }
-            return self.pacing.idle(shared);
+            let has_pending_work =
+                suppressor_in_use && self.pipeline.suppressor.engine.has_pending_work();
+            return self.pacing.idle(shared, has_pending_work);
         }
 
         if self.input.stage_block(shared, n_raw) == 0 {
-            return self.pacing.idle(shared);
+            let has_pending_work =
+                suppressor_in_use && self.pipeline.suppressor.engine.has_pending_work();
+            return self.pacing.idle(shared, has_pending_work);
         }
         self.pacing.consecutive_idle_wakeups = 0;
 
@@ -1039,12 +1060,10 @@ impl Pacing {
             LatencyComponents {
                 input_resampler_delay_samples: self.input_resampler_delay_samples,
                 output_buffer_samples,
-                stream_delay_samples: stream_delay_samples(
-                    shared
-                        .output
-                        .sustained_callback_frames
-                        .load(Ordering::Relaxed),
-                ),
+                // PipeWire's 2 stream cycles are accounted for on the device
+                // side in `runtime_metrics.rs` so calibrated routes don't
+                // double-count them.
+                stream_delay_samples: 0,
                 output_sample_rate: self.output_sample_rate,
                 output_resampler_delay_samples: self.output_resampler_delay_samples,
                 suppressor_latency_samples,
@@ -1079,7 +1098,7 @@ impl Pacing {
     }
 
     /// No usable input: note the wakeup and choose how long to sleep.
-    fn idle(&mut self, shared: &Shared) -> Pass {
+    fn idle(&mut self, shared: &Shared, has_pending_work: bool) -> Pass {
         self.consecutive_idle_wakeups = self.consecutive_idle_wakeups.saturating_add(1);
         let last_input_callback = shared.input.callback_time_us.load(Ordering::Relaxed);
         let input_callback_age_us = if last_input_callback == 0 {
@@ -1087,8 +1106,11 @@ impl Pacing {
         } else {
             now_micros().saturating_sub(last_input_callback)
         };
-        let idle_sleep_us =
-            next_process_idle_sleep_us(self.consecutive_idle_wakeups, input_callback_age_us);
+        let idle_sleep_us = next_process_idle_sleep_us_with_pending(
+            self.consecutive_idle_wakeups,
+            input_callback_age_us,
+            has_pending_work,
+        );
         shared.dsp.idle_wakeup_count.fetch_add(1, Ordering::Relaxed);
         shared
             .dsp
@@ -1345,11 +1367,12 @@ impl Pipeline {
     /// and meter restarts so nothing from the old path leaks into the new one.
     fn switch_path(&mut self, shared: &Shared, processing_path: ProcessingPath) {
         #[cfg(feature = "vad")]
-        publish_vad_processing_path_discontinuity(
-            self.previous_path,
-            processing_path,
-            &shared.vad.source_discontinuity,
-        );
+        if self.previous_path == ProcessingPath::Full || processing_path == ProcessingPath::Full {
+            // Mode switches never drop ring samples; mark VAD skipped so the
+            // next Full block publishes an exact `resume_source_pos` + `resume_reset`
+            // boundary instead of an overflow discontinuity that could flush fresh audio.
+            self.vad_was_skipped = true;
+        }
         #[cfg(feature = "vad")]
         shared.vad.available.store(false, Ordering::Release);
         self.pre_filter_state = InputPreFilterState::default();
@@ -1411,6 +1434,11 @@ impl Pipeline {
 
     /// Raw monitor: the sanitized input goes straight to the output writer.
     fn process_raw_monitor(&mut self, shared: &Shared, buffer: &mut [f32], dsp_start: Instant) {
+        #[cfg(feature = "vad")]
+        {
+            shared.vad.inference_needed.store(false, Ordering::Release);
+            self.vad_was_skipped = true;
+        }
         sanitize_non_finite_inplace(buffer);
         self.adaptive_cleanup.reset_dynamic_state();
         publish_input_cleanup_bypassed(
@@ -1449,6 +1477,11 @@ impl Pipeline {
 
     /// Bypass: measure output = input and send it directly.
     fn process_bypass(&mut self, shared: &Shared, buffer: &mut [f32], dsp_start: Instant) {
+        #[cfg(feature = "vad")]
+        {
+            shared.vad.inference_needed.store(false, Ordering::Release);
+            self.vad_was_skipped = true;
+        }
         self.meters.measure_output(shared, buffer);
         shared.clear_stage_meters();
         update_decaying_peak_db(0.0, &shared.limiter.gain_reduction_history_db, 0.15);
@@ -1470,8 +1503,47 @@ impl Pipeline {
     /// Full chain: gate, suppressor, then the downstream chain. Returns false
     /// when the suppressor's input buffer overflowed.
     fn process_full(&mut self, shared: &Shared, buffer: &mut [f32], dsp_start: Instant) -> bool {
+        // Apply pending gate and compressor control updates before deciding
+        // whether the Silero VAD worker is needed on this block.
+        if shared.gate.enabled.load(Ordering::Acquire) {
+            if let Some(control) = take_dirty(
+                &shared.gate.dirty,
+                || shared.gate.rt_control.snapshot(),
+                &shared.dsp.lock_contention_count,
+            ) {
+                apply_gate_control(&mut self.gate, &control);
+            }
+        }
+        if let Some(control) = take_dirty(
+            &shared.compressor.dirty,
+            || shared.compressor.rt_control.snapshot(),
+            &shared.dsp.lock_contention_count,
+        ) {
+            apply_compressor_control(&mut self.chain.compressor, &control);
+        }
         #[cfg(feature = "vad")]
-        {
+        let vad_needed = (shared.gate.enabled.load(Ordering::Acquire)
+            && self.gate.gate_mode() != crate::dsp::GateMode::ThresholdOnly)
+            || (shared.compressor.enabled.load(Ordering::Acquire)
+                && self.chain.compressor.auto_makeup_enabled());
+        #[cfg(feature = "vad")]
+        shared
+            .vad
+            .inference_needed
+            .store(vad_needed, Ordering::Release);
+        #[cfg(feature = "vad")]
+        if vad_needed {
+            if self.vad_was_skipped {
+                // Record the exact sample boundary of the first post-resume
+                // sample before publishing `resume_reset` so the worker drains
+                // only pre-pause audio and retains every post-resume block.
+                shared
+                    .vad
+                    .resume_source_pos
+                    .store(self.vad_source_sample_clock, Ordering::Release);
+                shared.vad.resume_reset.fetch_add(1, Ordering::Release);
+                self.vad_was_skipped = false;
+            }
             let written = enqueue_vad_block(
                 &mut self.vad_queue,
                 buffer,
@@ -1492,10 +1564,16 @@ impl Pipeline {
                     RtErrorCode::FixedBufferOverflow,
                 );
             }
+        } else {
+            self.vad_was_skipped = true;
         }
 
         #[cfg(feature = "vad")]
-        let vad_snapshot = shared.vad.result().snapshot();
+        let vad_snapshot = if vad_needed {
+            shared.vad.result().snapshot()
+        } else {
+            None
+        };
         #[cfg(feature = "vad")]
         let vad_worker_available = vad_snapshot
             .and_then(|snapshot| {
@@ -1512,14 +1590,6 @@ impl Pipeline {
         let gate_controls = &mut self.gate_controls.as_mut_capacity_slice()[..buffer.len()];
         gate_controls.fill(GateControl::BYPASS);
         if shared.gate.enabled.load(Ordering::Acquire) {
-            if let Some(control) = take_dirty(
-                &shared.gate.dirty,
-                || shared.gate.rt_control.snapshot(),
-                &shared.dsp.lock_contention_count,
-            ) {
-                apply_gate_control(&mut self.gate, &control);
-            }
-
             #[cfg(feature = "vad")]
             {
                 let latest_prob = vad_snapshot
@@ -1813,10 +1883,10 @@ impl Pipeline {
 
     /// An idle pass: collect what a suppressor worker has finished since the
     /// last block, so its frames do not wait for the next one. The work it does
-    /// is part of that block's processing time.
-    fn harvest_suppressor_output(&mut self, shared: &Shared) {
+    /// is part of that block's processing time. Returns true if samples were harvested.
+    fn harvest_suppressor_output(&mut self, shared: &Shared) -> bool {
         if !self.suppressor.engine.has_pending_work() {
-            return;
+            return false;
         }
         let start = Instant::now();
         if self.drain_suppressor(shared, 0) {
@@ -1831,6 +1901,9 @@ impl Pipeline {
                 smoothed.saturating_add((self.metric_alpha * extra_us as f32) as u64),
                 Ordering::Relaxed,
             );
+            true
+        } else {
+            false
         }
     }
 

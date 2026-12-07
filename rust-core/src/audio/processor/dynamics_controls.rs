@@ -590,10 +590,16 @@ impl AudioProcessor {
             .compressor
             .current_makeup_gain
             .store(state.makeup_gain_db.to_bits(), Ordering::Relaxed);
+        #[cfg(feature = "vad")]
+        let wake_vad = state.enabled && state.auto_makeup_enabled;
         self.shared.compressor.rt_control.publish(&state);
         if let Ok(mut control) = self.shared.compressor.control.lock() {
             *control = state;
         }
         self.shared.compressor.dirty.store(true, Ordering::Release);
+        #[cfg(feature = "vad")]
+        if wake_vad {
+            self.wake_vad_worker();
+        }
     }
 }

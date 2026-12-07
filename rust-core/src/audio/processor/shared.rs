@@ -281,6 +281,8 @@ pub(super) struct OutputShared {
     pub(super) device_period_frames: AtomicU32,
     /// HRESULT of the failed device buffer read; 0 when it was read or not attempted
     pub(super) device_buffer_failure_code: AtomicU32,
+    /// Whether the active output stream uses CPAL's PipeWire host on Linux
+    pub(super) pipewire_backend: AtomicBool,
     /// Largest output callback request since the stream was primed (diagnostic)
     pub(super) largest_callback_frames: Arc<AtomicU32>,
     /// Largest request that the last few output callbacks all reached; gates the short queue
@@ -427,6 +429,25 @@ pub(super) struct VadShared {
     /// Incremented when the bounded VAD queue drops a block. The stateful
     /// model must restart at the next contiguous source sample.
     pub(super) source_discontinuity: AtomicU64,
+    #[cfg(feature = "vad")]
+    /// Incremented when VAD inference resumes after an intentional pause
+    /// (e.g. ThresholdOnly -> VadAssisted). Resets model recurrent state
+    /// at `resume_source_pos` without discarding post-resume samples.
+    pub(super) resume_reset: AtomicU64,
+    #[cfg(feature = "vad")]
+    /// Exact source sample position of the first post-resume sample.
+    pub(super) resume_source_pos: AtomicU64,
+    #[cfg(feature = "vad")]
+    /// Whether the realtime DSP loop is currently feeding VAD blocks.
+    /// Allows the worker to park with zero wakeups while paused.
+    pub(super) inference_needed: AtomicBool,
+    #[cfg(feature = "vad")]
+    /// Whether the VAD worker thread is parked waiting for `inference_needed`.
+    pub(super) worker_parked: AtomicBool,
+    #[cfg(feature = "vad")]
+    /// Control-thread handle for unparking the parked VAD worker without
+    /// performing OS syscalls on the real-time DSP thread.
+    pub(super) worker_thread: Mutex<Option<std::thread::Thread>>,
     #[cfg(feature = "vad")]
     /// Seqlock for the worker-owned VAD result fields.
     pub(super) result_sequence: AtomicU64,
@@ -675,6 +696,7 @@ impl Shared {
                 device_buffer_frames: AtomicU32::new(0),
                 device_period_frames: AtomicU32::new(0),
                 device_buffer_failure_code: AtomicU32::new(0),
+                pipewire_backend: AtomicBool::new(false),
                 largest_callback_frames: Arc::new(AtomicU32::new(0)),
                 sustained_callback_frames: Arc::new(AtomicU32::new(0)),
                 priming_started_at_us: Arc::new(AtomicU64::new(0)),
@@ -737,6 +759,16 @@ impl Shared {
                 source_sample_end: AtomicU64::new(0),
                 #[cfg(feature = "vad")]
                 source_discontinuity: AtomicU64::new(0),
+                #[cfg(feature = "vad")]
+                resume_reset: AtomicU64::new(0),
+                #[cfg(feature = "vad")]
+                resume_source_pos: AtomicU64::new(0),
+                #[cfg(feature = "vad")]
+                inference_needed: AtomicBool::new(true),
+                #[cfg(feature = "vad")]
+                worker_parked: AtomicBool::new(false),
+                #[cfg(feature = "vad")]
+                worker_thread: Mutex::new(None),
                 #[cfg(feature = "vad")]
                 result_sequence: AtomicU64::new(0),
                 #[cfg(feature = "vad")]

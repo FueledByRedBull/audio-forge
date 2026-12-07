@@ -13,6 +13,8 @@ use crate::dsp::noise_suppressor::{NoiseModel, NOISE_MODEL_IDS};
 
 pub(crate) const GATE_THRESHOLD_MIN_DB: f64 = -80.0;
 pub(crate) const GATE_THRESHOLD_MAX_DB: f64 = -10.0;
+pub(crate) const GATE_RANGE_MIN_DB: f64 = 6.0;
+pub(crate) const GATE_RANGE_MAX_DB: f64 = 36.0;
 pub(crate) const GATE_ATTACK_MIN_MS: f64 = 0.1;
 pub(crate) const GATE_ATTACK_MAX_MS: f64 = 100.0;
 pub(crate) const GATE_RELEASE_MIN_MS: f64 = 10.0;
@@ -67,6 +69,7 @@ pub(crate) const LIMITER_RELEASE_MAX_MS: f64 = 500.0;
 
 pub(crate) const GATE_ENABLED_DEFAULT: bool = true;
 pub(crate) const GATE_THRESHOLD_DEFAULT_DB: f64 = -40.0;
+pub(crate) const GATE_RANGE_DEFAULT_DB: f64 = 36.0;
 pub(crate) const GATE_ATTACK_DEFAULT_MS: f64 = 10.0;
 pub(crate) const GATE_RELEASE_DEFAULT_MS: f64 = 100.0;
 /// The wire value of `GateMode::ThresholdOnly`.
@@ -119,6 +122,7 @@ const PROCESSING_RANGES: &[(&str, SectionRanges)] = &[
         "gate",
         &[
             ("threshold_db", GATE_THRESHOLD_MIN_DB, GATE_THRESHOLD_MAX_DB),
+            ("range_db", GATE_RANGE_MIN_DB, GATE_RANGE_MAX_DB),
             ("attack_ms", GATE_ATTACK_MIN_MS, GATE_ATTACK_MAX_MS),
             ("release_ms", GATE_RELEASE_MIN_MS, GATE_RELEASE_MAX_MS),
             ("gate_mode", GATE_MODE_MIN, GATE_MODE_MAX),
@@ -227,6 +231,7 @@ const PROCESSING_DEFAULTS: &[(&str, SectionDefaults)] = &[
                 "threshold_db",
                 DefaultValue::Number(GATE_THRESHOLD_DEFAULT_DB),
             ),
+            ("range_db", DefaultValue::Number(GATE_RANGE_DEFAULT_DB)),
             ("attack_ms", DefaultValue::Number(GATE_ATTACK_DEFAULT_MS)),
             ("release_ms", DefaultValue::Number(GATE_RELEASE_DEFAULT_MS)),
             ("gate_mode", DefaultValue::GateMode(GATE_MODE_DEFAULT)),

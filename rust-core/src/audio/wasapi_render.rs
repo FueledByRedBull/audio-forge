@@ -892,6 +892,13 @@ fn declined(renderer: OutputRenderer, failure_code: u32) -> Opened {
     }
 }
 
+/// Whether a low-period WASAPI open thread is still blocked in the driver.
+static LOW_PERIOD_OPEN_OUTSTANDING: AtomicBool = AtomicBool::new(false);
+/// How long Start waits for a low-period WASAPI open before falling back to cpal.
+const LOW_PERIOD_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// HRESULT_FROM_WIN32(ERROR_TIMEOUT): the low-period open did not answer in time.
+const LOW_PERIOD_OPEN_TIMED_OUT: Hresult = PROBE_TIMED_OUT;
+
 impl LowPeriodStream {
     pub(crate) fn open(
         endpoint_id: String,
@@ -918,6 +925,31 @@ impl LowPeriodStream {
         renderer: OutputRenderer,
         failure: OutputFailure,
     ) -> Opened {
+        Self::open_with_guard(
+            &LOW_PERIOD_OPEN_OUTSTANDING,
+            LOW_PERIOD_OPEN_TIMEOUT,
+            endpoint_id,
+            open_client,
+            renderer,
+            failure,
+        )
+    }
+
+    fn open_with_guard(
+        outstanding: &'static AtomicBool,
+        timeout: Duration,
+        endpoint_id: String,
+        open_client: OpenClient,
+        renderer: OutputRenderer,
+        failure: OutputFailure,
+    ) -> Opened {
+        if outstanding
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return declined(renderer, LOW_PERIOD_OPEN_TIMED_OUT as u32);
+        }
+        let open_slot = ProbeSlot(outstanding);
         let (started, stop) = match (Event::new(), Event::new()) {
             (Ok(started), Ok(stop)) => (Arc::new(started), Arc::new(stop)),
             (Err(hresult), _) | (_, Err(hresult)) => return declined(renderer, hresult as u32),
@@ -931,6 +963,7 @@ impl LowPeriodStream {
                 .name("audioforge-output".into())
                 .spawn(move || {
                     render_thread(
+                        open_slot,
                         &endpoint_id,
                         open_client,
                         &slot,
@@ -945,7 +978,7 @@ impl LowPeriodStream {
             Ok(thread) => thread,
             Err(error) => return declined(take_renderer(&slot), win32_hresult(&error) as u32),
         };
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(timeout) {
             Ok(Ok(device_buffer)) => Opened::Running(Self {
                 started,
                 stop,
@@ -956,7 +989,40 @@ impl LowPeriodStream {
                 let _ = thread.join();
                 declined(take_renderer(&slot), failure_code)
             }
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Take the renderer before signaling stop: if the slot still
+                // holds it, `render_thread` has not started running and will
+                // exit as soon as it checks the slot or dropped channel. If the
+                // slot is already empty, `render_thread` just reported ready
+                // right on the deadline and owns the renderer.
+                if let Some(renderer) = try_take_renderer(&slot) {
+                    stop.set();
+                    // Do not block forever joining a wedged COM/WASAPI driver call;
+                    // `open_slot` remains held until the wedged open exits so
+                    // repeated Starts cannot pile up blocked driver threads.
+                    declined(renderer, LOW_PERIOD_OPEN_TIMED_OUT as u32)
+                } else {
+                    match ready_rx.recv() {
+                        Ok(Ok(device_buffer)) => Opened::Running(Self {
+                            started,
+                            stop,
+                            thread: Some(thread),
+                            device_buffer,
+                        }),
+                        Ok(Err(failure_code)) => {
+                            stop.set();
+                            let _ = thread.join();
+                            declined(take_renderer(&slot), failure_code)
+                        }
+                        Err(_) => {
+                            stop.set();
+                            let _ = thread.join();
+                            declined(take_renderer(&slot), LOW_PERIOD_OPEN_TIMED_OUT as u32)
+                        }
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
                 declined(take_renderer(&slot), E_FAIL as u32)
             }
@@ -981,11 +1047,14 @@ impl LowPeriodStream {
     }
 }
 
+/// Take the renderer from the slot if the render thread has not claimed it yet.
+fn try_take_renderer(slot: &RendererSlot) -> Option<OutputRenderer> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 /// The renderer a thread that never reported ready left in the slot.
 fn take_renderer(slot: &RendererSlot) -> OutputRenderer {
-    slot.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
+    try_take_renderer(slot)
         .expect("the render thread takes the renderer only after it reports ready")
 }
 
@@ -998,7 +1067,9 @@ impl Drop for LowPeriodStream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thread(
+    open_slot: ProbeSlot,
     endpoint_id: &str,
     open_client: OpenClient,
     renderer: &RendererSlot,
@@ -1014,10 +1085,13 @@ fn render_thread(
         Ok(apartment) => apartment,
         Err(hresult) => return decline(hresult),
     };
-    let client = match open_client() {
-        Ok(Some(client)) => client,
-        Ok(None) => return decline(0),
-        Err(hresult) => return decline(hresult),
+    let client = {
+        let _open_slot = open_slot;
+        match open_client() {
+            Ok(Some(client)) => client,
+            Ok(None) => return decline(0),
+            Err(hresult) => return decline(hresult),
+        }
     };
     // A period this short does not hold without the priority.
     let pro_audio = match ProAudioThread::enter() {
@@ -1409,5 +1483,93 @@ mod tests {
         assert!(!is_float32_mix(&[0; 4], 48_000, 2));
         let good = extensible_format(48_000, 2, 32, FLOAT_SUBFORMAT);
         assert!(!is_float32_mix(&good[..WAVEFORMATEX_LEN], 48_000, 2));
+    }
+
+    #[test]
+    fn low_period_timeout_guards_against_concurrent_opens_until_worker_exits() {
+        use std::sync::atomic::AtomicUsize;
+
+        static TEST_OUTSTANDING: AtomicBool = AtomicBool::new(false);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let open_calls = Arc::new(AtomicUsize::new(0));
+
+        let make_renderer = || {
+            let rb = crate::audio::AudioRingBuffer::new(480);
+            let (_producer, consumer) = rb.split();
+            OutputRenderer::for_test(consumer)
+        };
+        let make_failure = || OutputFailure {
+            error_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            rt_error_code: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            restart_requested: Arc::new(AtomicBool::new(false)),
+            low_period_failure_code: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        };
+
+        let calls_first = Arc::clone(&open_calls);
+        let first = LowPeriodStream::open_with_guard(
+            &TEST_OUTSTANDING,
+            Duration::from_millis(40),
+            "test-endpoint".to_string(),
+            Box::new(move || {
+                calls_first.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.recv();
+                Ok(None)
+            }),
+            make_renderer(),
+            make_failure(),
+        );
+        match first {
+            Opened::Declined { failure_code, .. } => {
+                assert_eq!(failure_code, LOW_PERIOD_OPEN_TIMED_OUT as u32);
+            }
+            Opened::Running(_) => panic!("blocked open unexpectedly succeeded"),
+        }
+        assert!(TEST_OUTSTANDING.load(Ordering::Acquire));
+
+        let calls_second = Arc::clone(&open_calls);
+        let second = LowPeriodStream::open_with_guard(
+            &TEST_OUTSTANDING,
+            Duration::from_millis(40),
+            "test-endpoint".to_string(),
+            Box::new(move || {
+                calls_second.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }),
+            make_renderer(),
+            make_failure(),
+        );
+        match second {
+            Opened::Declined { failure_code, .. } => {
+                assert_eq!(failure_code, LOW_PERIOD_OPEN_TIMED_OUT as u32);
+            }
+            Opened::Running(_) => panic!("guarded second open unexpectedly succeeded"),
+        }
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+
+        // Unblock the first open and wait for its slot to clear.
+        let _ = release_tx.send(());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while TEST_OUTSTANDING.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let calls_third = Arc::clone(&open_calls);
+        let third = LowPeriodStream::open_with_guard(
+            &TEST_OUTSTANDING,
+            Duration::from_millis(200),
+            "test-endpoint".to_string(),
+            Box::new(move || {
+                calls_third.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }),
+            make_renderer(),
+            make_failure(),
+        );
+        match third {
+            Opened::Declined { failure_code, .. } => assert_eq!(failure_code, 0),
+            Opened::Running(_) => panic!("expected Ok(None) decline"),
+        }
+        assert_eq!(open_calls.load(Ordering::SeqCst), 2);
     }
 }

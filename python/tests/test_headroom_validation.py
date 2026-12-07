@@ -90,6 +90,7 @@ def test_chain_defaults_sent_to_the_native_simulator():
         "limiter_careful_output_enabled": True,
         "gate_enabled": True,
         "gate_threshold_db": -40.0,
+        "gate_range_db": 36.0,
         "gate_attack_ms": 10.0,
         "gate_release_ms": 100.0,
         "gate_mode": 0,

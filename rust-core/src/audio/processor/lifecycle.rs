@@ -13,14 +13,15 @@ use super::resampling::{build_sinc_resampler, duration_samples};
 use super::VAD_WORKER_MAX_BUFFER_SAMPLES;
 use super::{
     AudioProcessor, DSP_THREAD_READY_TIMEOUT_MS, MAX_OUTPUT_PROBE_SECONDS, MAX_RECORDING_SECONDS,
-    OUTPUT_PRIME_MS, RESAMPLER_CHUNK_SIZE, RT_OUTPUT_SCRATCH_CAPACITY, RT_PROCESS_BUFFER_CAPACITY,
+    OUTPUT_STARTUP_PRIME_MS, RESAMPLER_CHUNK_SIZE, RT_OUTPUT_SCRATCH_CAPACITY,
+    RT_PROCESS_BUFFER_CAPACITY,
 };
 use crate::audio::buffer::{AudioConsumer, AudioProducer, AudioRingBuffer};
 use crate::audio::clock::now_micros;
 use crate::audio::input::{AudioInput, InputStreamOptions};
 use crate::audio::output::{AudioOutput, OutputFailure, OutputProbeControl, OutputUnderruns};
 #[cfg(windows)]
-use crate::audio::scheduling::ProAudioThread;
+use crate::audio::scheduling::{HighResTimer, ProAudioThread};
 use crate::dsp::noise_suppressor::{
     new_realtime_noise_suppression_engine as new_noise_suppression_engine,
     ControlledNoiseSuppressionEngine as NoiseSuppressionEngine,
@@ -522,6 +523,19 @@ impl AudioProcessor {
         output
             .device_buffer_failure_code
             .store(device_buffer.failure_code, Ordering::Relaxed);
+        output
+            .pipewire_backend
+            .store(stream.is_pipewire(), Ordering::Relaxed);
+        // Seed `sustained_callback_frames` only when WASAPI `IAudioClient3`
+        // explicitly negotiated a low-period stream; standard `cpal` streams
+        // measure actual callback sizes so 20 ms Bluetooth/USB drivers don't
+        // start in an undersized short queue.
+        let low_period = stream.low_period_frames();
+        if low_period > 0 {
+            output
+                .sustained_callback_frames
+                .store(low_period, Ordering::Relaxed);
+        }
         Ok(OpenedOutput {
             stream,
             producer: output_producer,
@@ -553,7 +567,7 @@ impl AudioProcessor {
             .store(sample_rate, Ordering::Relaxed);
         let output_rb = AudioRingBuffer::new(sample_rate as usize * 2);
         let (mut output_producer, output_consumer) = output_rb.split();
-        let output_prime_samples = duration_samples(sample_rate, OUTPUT_PRIME_MS);
+        let output_prime_samples = duration_samples(sample_rate, OUTPUT_STARTUP_PRIME_MS);
         let silence = vec![0.0f32; output_prime_samples];
         output_producer.write(&silence);
         self.shared
@@ -642,12 +656,20 @@ impl AudioProcessor {
             let dsp_loop = DspLoop::new(setup);
             // Register only after every worker buffer and DSP state is initialized.
             // A missing or disabled MMCSS "Pro Audio" task only costs scheduling
-            // priority, so it degrades to normal priority and is reported.
+            // priority, so it degrades to normal priority and is reported; keep a
+            // standalone HighResTimer fallback only when MMCSS registration failed
+            // (since `ProAudioThread` already owns one).
             #[cfg(windows)]
             let scheduling = tolerate_scheduling_failure(
                 ProAudioThread::enter(),
                 &shared.dsp.scheduling_degraded,
             );
+            #[cfg(windows)]
+            let _fallback_high_res_timer = if scheduling.is_none() {
+                Some(HighResTimer::enter())
+            } else {
+                None
+            };
             // RTKit has the same degrade-and-report rule, and its answer is
             // awaited here, before the streams start, for a bounded time.
             #[cfg(target_os = "linux")]
@@ -692,6 +714,7 @@ impl AudioProcessor {
         output
             .device_buffer_failure_code
             .store(0, Ordering::Relaxed);
+        output.pipewire_backend.store(false, Ordering::Relaxed);
         if let Ok(mut producer) = self.shared.output.probe_producer.lock() {
             *producer = None;
         }

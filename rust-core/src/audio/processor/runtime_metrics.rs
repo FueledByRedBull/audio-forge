@@ -1,4 +1,6 @@
-use super::resampling::{displayed_latency_us, output_device_latency_us};
+use super::resampling::{
+    displayed_latency_us, output_device_latency_us, samples_to_micros, stream_delay_samples,
+};
 use super::AudioProcessor;
 use crate::audio::clock::now_micros;
 use crate::audio::rt::RtErrorCode;
@@ -129,6 +131,23 @@ impl AudioProcessor {
         self.latency_ms_with(&self.read_output_device_buffer())
     }
 
+    /// Device-side output latency in microseconds, including PipeWire's two
+    /// graph cycles only when the active output stream uses PipeWire.
+    fn output_device_latency_us_with(&self, device: &OutputDeviceBufferReading) -> u64 {
+        let is_pipewire = self.shared.output.pipewire_backend.load(Ordering::Relaxed);
+        let pipewire_stream_us = samples_to_micros(
+            stream_delay_samples(
+                self.shared
+                    .output
+                    .sustained_callback_frames
+                    .load(Ordering::Relaxed),
+                is_pipewire,
+            ),
+            device.sample_rate,
+        );
+        device.latency_us().saturating_add(pipewire_stream_us)
+    }
+
     /// `get_latency_ms` with the device buffer given.
     pub(super) fn latency_ms_with(&self, device: &OutputDeviceBufferReading) -> f32 {
         let engine_us = self.shared.dsp.latency_us.load(Ordering::Relaxed);
@@ -137,13 +156,15 @@ impl AudioProcessor {
             .dsp
             .latency_compensation_us
             .load(Ordering::Relaxed);
-        displayed_latency_us(engine_us, compensation_us, device.latency_us()) as f32 / 1000.0
+        let device_us = self.output_device_latency_us_with(device);
+        displayed_latency_us(engine_us, compensation_us, device_us) as f32 / 1000.0
     }
 
-    /// The output device's buffer and half a callback period in milliseconds,
-    /// read when the stream opened; zero when unknown.
+    /// The output device's buffer and half a callback period (plus PipeWire's
+    /// two graph cycles when running on PipeWire) in milliseconds; zero when unknown.
     pub fn get_output_device_latency_ms(&self) -> f32 {
-        self.read_output_device_buffer().latency_us() as f32 / 1000.0
+        let device = self.read_output_device_buffer();
+        self.output_device_latency_us_with(&device) as f32 / 1000.0
     }
 
     pub(super) fn read_output_device_buffer(&self) -> OutputDeviceBufferReading {

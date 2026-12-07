@@ -46,9 +46,11 @@ pub(crate) struct OutputProbeControl {
 pub(crate) const OUTPUT_PRIMING_MAX_US: u64 = 1_000_000;
 
 /// What the queue must hold beyond one request before a start's first real audio
-/// plays. Blocks arrive every 10 ms, so a stream that starts on less runs dry
-/// before the next one on a short callback, and the first blocks come unevenly.
-const OUTPUT_START_RESERVE_MS: u32 = 15;
+/// plays. Sized to one 10 ms callback on standard streams; short-period streams
+/// override with `OUTPUT_LOW_PERIOD_START_RESERVE_MS`.
+const OUTPUT_START_RESERVE_MS: u32 = 10;
+#[cfg(windows)]
+const OUTPUT_LOW_PERIOD_START_RESERVE_MS: u32 = 6;
 
 /// Frames over which an underrun fades out to silence and the next audio fades back in.
 const UNDERRUN_FADE_FRAMES: usize = 64;
@@ -78,6 +80,10 @@ pub(crate) struct OutputUnderruns {
 }
 
 const REQUEST_HISTORY_LEN: usize = 4;
+/// Consecutive smaller callbacks (~2 s at 10 ms) required before stepping
+/// `sustained_request_frames` back down after a transient driver/CPU spike,
+/// preventing tier flapping on jittery devices.
+const REQUEST_DECAY_CALLBACKS: u32 = 200;
 
 /// The last few output request sizes of one stream.
 #[derive(Default)]
@@ -85,6 +91,7 @@ struct RequestHistory {
     recent: [u32; REQUEST_HISTORY_LEN],
     filled: usize,
     next: usize,
+    smaller_streak: u32,
 }
 
 impl RequestHistory {
@@ -100,6 +107,15 @@ impl RequestHistory {
             None
         }
     }
+
+    /// The largest of the last `REQUEST_HISTORY_LEN` requests once full.
+    fn recent_max(&self) -> Option<u32> {
+        if self.filled == REQUEST_HISTORY_LEN {
+            self.recent.iter().copied().max()
+        } else {
+            None
+        }
+    }
 }
 
 impl OutputUnderruns {
@@ -107,9 +123,25 @@ impl OutputUnderruns {
         let frames = frames as u32;
         self.largest_request_frames
             .fetch_max(frames, Ordering::Relaxed);
-        if let Some(sustained) = history.record(frames) {
+        let Some(sustained) = history.record(frames) else {
+            return;
+        };
+        let current = self.sustained_request_frames.load(Ordering::Relaxed);
+        if sustained > current {
             self.sustained_request_frames
-                .fetch_max(sustained, Ordering::Relaxed);
+                .store(sustained, Ordering::Relaxed);
+            history.smaller_streak = 0;
+        } else if let Some(recent_max) = history.recent_max() {
+            if recent_max < current {
+                history.smaller_streak = history.smaller_streak.saturating_add(1);
+                if history.smaller_streak >= REQUEST_DECAY_CALLBACKS {
+                    self.sustained_request_frames
+                        .store(recent_max, Ordering::Relaxed);
+                    history.smaller_streak = 0;
+                }
+            } else {
+                history.smaller_streak = 0;
+            }
         }
     }
 }
@@ -138,6 +170,7 @@ pub struct AudioOutput {
     device_info: AudioDeviceInfo,
     fixed_buffer_frames: Option<u32>,
     device_buffer: OutputDeviceBuffer,
+    is_pipewire: bool,
 }
 
 /// Where a running output stream reports that it has died.
@@ -178,6 +211,31 @@ pub(crate) struct OutputRenderer {
 }
 
 impl OutputRenderer {
+    #[cfg(test)]
+    pub(crate) fn for_test(consumer: AudioConsumer) -> Self {
+        Self {
+            consumer,
+            num_channels: 1,
+            mono_scratch: vec![0.0; 1024],
+            output_probe: None,
+            request_history: RequestHistory::default(),
+            recording_active: Arc::new(AtomicBool::new(false)),
+            output_muted: Arc::new(AtomicBool::new(false)),
+            last_callback_time_us: Arc::new(AtomicU64::new(0)),
+            underruns: OutputUnderruns {
+                streak: Arc::new(AtomicU32::new(0)),
+                total: Arc::new(AtomicU64::new(0)),
+                priming_total: Arc::new(AtomicU64::new(0)),
+                audio_queued_at_us: Arc::new(AtomicU64::new(0)),
+                priming_started_at_us: Arc::new(AtomicU64::new(0)),
+                primed: Arc::new(AtomicBool::new(false)),
+                largest_request_frames: Arc::new(AtomicU32::new(0)),
+                sustained_request_frames: Arc::new(AtomicU32::new(0)),
+            },
+            start_reserve_frames: 0,
+        }
+    }
+
     pub(crate) fn render<T>(&mut self, data: &mut [T])
     where
         T: SizedSample + FromSample<f32>,
@@ -254,6 +312,7 @@ pub(crate) struct OutputStreamSetup {
     pub(crate) device: Device,
     pub(crate) supported_config: SupportedStreamConfig,
     pub(crate) device_info: AudioDeviceInfo,
+    pub(crate) is_pipewire: bool,
 }
 
 impl AudioOutput {
@@ -293,7 +352,7 @@ impl AudioOutput {
         )
     }
 
-    fn select_device(device: Device) -> Result<OutputStreamSetup, AudioError> {
+    fn select_device(device: Device, is_pipewire: bool) -> Result<OutputStreamSetup, AudioError> {
         let name = device_name(&device).map_err(AudioError::DeviceName)?;
 
         let supported_configs: Vec<_> = device
@@ -337,13 +396,27 @@ impl AudioOutput {
             device,
             supported_config,
             device_info,
+            is_pipewire,
         })
+    }
+
+    fn host_is_pipewire(host: &cpal::Host) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            host.id() == cpal::HostId::PipeWire
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = host;
+            false
+        }
     }
 
     pub(crate) fn from_default_device_setup() -> Result<OutputStreamSetup, AudioError> {
         let host = cpal::default_host();
+        let is_pipewire = Self::host_is_pipewire(&host);
         let device = host.default_output_device().ok_or(AudioError::NoDevice)?;
-        Self::select_device(device)
+        Self::select_device(device, is_pipewire)
     }
 
     pub(crate) fn from_named_device_identity_setup(
@@ -352,6 +425,7 @@ impl AudioOutput {
         endpoint_id: Option<&str>,
     ) -> Result<OutputStreamSetup, AudioError> {
         let host = cpal::default_host();
+        let is_pipewire = Self::host_is_pipewire(&host);
         let device = if let Some(endpoint_id) = endpoint_id {
             device_for_endpoint_id(endpoint_id, false).map_err(AudioError::DeviceNotFound)?
         } else {
@@ -363,7 +437,7 @@ impl AudioOutput {
                     AudioError::DeviceNotFound(format!("{name} (occurrence {name_ordinal})"))
                 })?
         };
-        Self::select_device(device)
+        Self::select_device(device, is_pipewire)
     }
 
     fn convert_output_sample<T>(sample: f32) -> T
@@ -715,6 +789,10 @@ impl AudioOutput {
                 .clone()
                 .filter(|_| !opted_out && short_period_is_verified(&setup.device_info.name));
             if let Some(endpoint_id) = endpoint_id {
+                let standard_reserve = renderer.start_reserve_frames;
+                renderer.start_reserve_frames = (setup.device_info.sample_rate
+                    * OUTPUT_LOW_PERIOD_START_RESERVE_MS
+                    / 1000) as usize;
                 match LowPeriodStream::open(
                     endpoint_id,
                     setup.device_info.sample_rate,
@@ -728,6 +806,7 @@ impl AudioOutput {
                             stream: OutputBackend::LowPeriod(stream),
                             device_info: setup.device_info,
                             fixed_buffer_frames: None,
+                            is_pipewire: false,
                         });
                     }
                     Opened::Declined {
@@ -735,6 +814,7 @@ impl AudioOutput {
                         failure_code: code,
                     } => {
                         renderer = *returned;
+                        renderer.start_reserve_frames = standard_reserve;
                         failure
                             .low_period_failure_code
                             .store(code, Ordering::Relaxed);
@@ -781,6 +861,7 @@ impl AudioOutput {
             device_info: setup.device_info,
             fixed_buffer_frames,
             device_buffer,
+            is_pipewire: setup.is_pipewire,
         })
     }
 
@@ -824,6 +905,11 @@ impl AudioOutput {
     /// The device buffering read when the stream opened.
     pub fn device_buffer(&self) -> OutputDeviceBuffer {
         self.device_buffer
+    }
+
+    /// Whether the output stream runs on Linux's PipeWire CPAL host.
+    pub fn is_pipewire(&self) -> bool {
+        self.is_pipewire
     }
 
     /// The short engine period this stream runs on; 0 on the cpal path.
@@ -905,6 +991,64 @@ mod tests {
         assert_eq!(
             underruns.sustained_request_frames.load(Ordering::Relaxed),
             480
+        );
+    }
+
+    #[test]
+    fn test_record_request_decays_sustained_after_threshold_and_resets_on_larger_callback() {
+        let underruns = queued_underruns(0, 0);
+        let mut history = RequestHistory::default();
+        // Establish a 960-frame sustained high-water mark.
+        for _ in 0..REQUEST_HISTORY_LEN {
+            underruns.record_request(&mut history, 960);
+        }
+        assert_eq!(
+            underruns.sustained_request_frames.load(Ordering::Relaxed),
+            960
+        );
+
+        // Flush the 4-entry window with smaller 480-frame requests; the 4th entry
+        // makes recent_max() == 480 < 960 and starts smaller_streak at 1.
+        for _ in 0..REQUEST_HISTORY_LEN {
+            underruns.record_request(&mut history, 480);
+        }
+        // 198 more qualifying callbacks reach smaller_streak == 199 (not decayed yet).
+        for _ in 0..(REQUEST_DECAY_CALLBACKS - 2) {
+            underruns.record_request(&mut history, 480);
+        }
+        assert_eq!(
+            underruns.sustained_request_frames.load(Ordering::Relaxed),
+            960
+        );
+
+        // A single larger request interrupts the streak and resets it.
+        underruns.record_request(&mut history, 960);
+        assert_eq!(
+            underruns.sustained_request_frames.load(Ordering::Relaxed),
+            960
+        );
+
+        // Flushing the window again plus REQUEST_DECAY_CALLBACKS - 1 smaller callbacks
+        // reaches 199 (still 960), then the 200th decays sustained_request_frames to 480.
+        for _ in 0..REQUEST_HISTORY_LEN {
+            underruns.record_request(&mut history, 480);
+        }
+        for _ in 0..(REQUEST_DECAY_CALLBACKS - 2) {
+            underruns.record_request(&mut history, 480);
+        }
+        assert_eq!(
+            underruns.sustained_request_frames.load(Ordering::Relaxed),
+            960
+        );
+        underruns.record_request(&mut history, 480);
+        assert_eq!(
+            underruns.sustained_request_frames.load(Ordering::Relaxed),
+            480
+        );
+        // Peak record remains preserved independently.
+        assert_eq!(
+            underruns.largest_request_frames.load(Ordering::Relaxed),
+            960
         );
     }
 

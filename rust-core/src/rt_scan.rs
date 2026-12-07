@@ -437,6 +437,18 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
                 ("app_owned_paths", SETUP),
                 ("canonical_app_owned_path", SETUP),
                 ("configure_app_owned_paths", SETUP),
+                (
+                    "DeepFilterProcessor::is_model_available",
+                    "UI model-list availability check; runs only on control threads, never in RT",
+                ),
+                (
+                    "verify_model_identity_cached",
+                    "caches DeepFilter model SHA-256 verification for UI model listing; never in RT",
+                ),
+                (
+                    "verify_library_loadable_cached",
+                    "caches DeepFilter dynamic library symbol probe for UI model listing; never in RT",
+                ),
                 ("configured_app_owned_paths", SETUP),
                 ("find_model_path", SETUP),
                 ("DeepFilterLib::trusted_library_candidates", SETUP),

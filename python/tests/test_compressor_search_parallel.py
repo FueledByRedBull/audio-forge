@@ -154,6 +154,8 @@ def assert_close(actual, expected, path="result"):
         assert actual.keys() == expected.keys(), path
         for key, value in expected.items():
             assert_close(actual[key], value, f"{path}/{key}")
+    elif isinstance(expected, (bool, str)) or expected is None:
+        assert actual == expected, path
     else:
         assert actual == pytest.approx(expected, rel=1e-6, abs=1e-9), path
 

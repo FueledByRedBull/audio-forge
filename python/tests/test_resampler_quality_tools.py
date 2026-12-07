@@ -77,5 +77,5 @@ def test_native_product_configuration_is_explicit():
         "blackman",
         "cubic",
         256,
-        1024,
+        256,
     )

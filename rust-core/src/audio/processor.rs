@@ -29,8 +29,9 @@ use crate::config_ranges::{
     DEESSER_LOW_CUT_MIN_HZ, DEESSER_MAX_REDUCTION_MAX_DB, DEESSER_MAX_REDUCTION_MIN_DB,
     DEESSER_RATIO_MAX, DEESSER_RATIO_MIN, DEESSER_RELEASE_MAX_MS, DEESSER_RELEASE_MIN_MS,
     DEESSER_THRESHOLD_MAX_DB, DEESSER_THRESHOLD_MIN_DB, GATE_ATTACK_MAX_MS, GATE_ATTACK_MIN_MS,
-    GATE_RELEASE_MAX_MS, GATE_RELEASE_MIN_MS, GATE_THRESHOLD_MAX_DB, GATE_THRESHOLD_MIN_DB,
-    LIMITER_CEILING_MAX_DB, LIMITER_CEILING_MIN_DB, LIMITER_RELEASE_MAX_MS, LIMITER_RELEASE_MIN_MS,
+    GATE_RANGE_MAX_DB, GATE_RANGE_MIN_DB, GATE_RELEASE_MAX_MS, GATE_RELEASE_MIN_MS,
+    GATE_THRESHOLD_MAX_DB, GATE_THRESHOLD_MIN_DB, LIMITER_CEILING_MAX_DB, LIMITER_CEILING_MIN_DB,
+    LIMITER_RELEASE_MAX_MS, LIMITER_RELEASE_MIN_MS,
 };
 use crate::dsp::eq::{EqBandConfig, NUM_BANDS};
 use crate::dsp::rnnoise::RNNOISE_FRAME_SIZE;
@@ -66,7 +67,7 @@ const _: () = assert!(
 );
 const RT_SUPPRESSOR_COMMAND_CAPACITY: usize = 2;
 const RT_SUPPRESSOR_RETIRE_CAPACITY: usize = 8;
-const RESAMPLER_CHUNK_SIZE: usize = 1024;
+const RESAMPLER_CHUNK_SIZE: usize = 256;
 const PRODUCT_RESAMPLER_SINC_LEN: usize = 128;
 const PRODUCT_RESAMPLER_WINDOW_NAME: &str = "blackman";
 const PROCESS_IDLE_SLEEP_US: u64 = 100;
@@ -75,13 +76,13 @@ const PROCESS_IDLE_RECENT_INPUT_WINDOW_US: u64 = 2_000;
 const COMPRESSOR_DEFAULT_RELEASE_TENTH_MS: u64 =
     (ranges::COMPRESSOR_RELEASE_DEFAULT_MS * 10.0) as u64;
 
-// The Windows default-buffer path produced 10/20 ms callbacks during sustained
-// qualification. Keep at least 10 ms beyond a 20 ms callback at startup and a
-// 15 ms reserve at the steady-state center so ordinary scheduler jitter cannot
-// drain the queue between DSP writes. This intentionally trades 10 ms of
-// engine latency for deterministic callback headroom.
+// Qualified fallback tier for Windows drivers that sustain 20 ms callbacks.
+// Normal 10 ms / low-period streams use `short_queue_for` and prime with
+// `OUTPUT_STARTUP_PRIME_MS` instead of 30 ms of startup silence.
 #[cfg(not(target_os = "linux"))]
 const OUTPUT_PRIME_MS: u32 = 30;
+#[cfg(not(target_os = "linux"))]
+const OUTPUT_STARTUP_PRIME_MS: u32 = 14;
 #[cfg(not(target_os = "linux"))]
 const OUTPUT_TARGET_HIGH_MS: u32 = 40;
 #[cfg(not(target_os = "linux"))]
@@ -103,6 +104,8 @@ const OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS: u32 = 30;
 // underruns at quanta of both 256 and 1024; 10 ms already dropped audio at 256.
 #[cfg(target_os = "linux")]
 const OUTPUT_PRIME_MS: u32 = 14;
+#[cfg(target_os = "linux")]
+const OUTPUT_STARTUP_PRIME_MS: u32 = 14;
 #[cfg(target_os = "linux")]
 const OUTPUT_TARGET_HIGH_MS: u32 = 16;
 #[cfg(target_os = "linux")]

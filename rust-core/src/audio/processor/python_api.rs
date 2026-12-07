@@ -189,6 +189,13 @@ pub(super) fn py_gate(
         )?,
         sample_rate,
     );
+    gate.set_range_db(py_dict_f64_in(
+        settings,
+        "gate_range_db",
+        defaults::GATE_RANGE_DEFAULT_DB,
+        crate::config_ranges::GATE_RANGE_MIN_DB,
+        crate::config_ranges::GATE_RANGE_MAX_DB,
+    )?);
     gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(
         sample_rate as u32,
         vad_threshold,
@@ -2297,10 +2304,16 @@ impl PyAudioProcessor {
         self.processor.get_vad_probability()
     }
 
-    /// Check whether VAD backend is available (model/runtime loaded)
+    /// Check whether a fresh VAD probability result is available to the realtime gate
     #[cfg(feature = "vad")]
     fn is_vad_available(&self) -> bool {
         self.processor.is_vad_available()
+    }
+
+    /// Check whether the VAD backend is loaded and healthy
+    #[cfg(feature = "vad")]
+    fn is_vad_backend_available(&self) -> bool {
+        self.processor.is_vad_backend_available()
     }
 
     /// Enable/disable auto-threshold mode (automatically adjusts gate threshold based on noise floor)
@@ -2500,9 +2513,14 @@ impl PyAudioProcessor {
                     "unknown gate mode {gate_mode}; use 0, 1, or 2"
                 ))
             })?;
+            let range_db = match settings.get_item("range_db")? {
+                Some(value) => value.extract()?,
+                None => defaults::GATE_RANGE_DEFAULT_DB,
+            };
             let requested = GateControlState {
                 enabled: py_required(settings, "enabled")?.extract()?,
                 threshold_db: py_required(settings, "threshold_db")?.extract()?,
+                range_db,
                 attack_ms: py_required(settings, "attack_ms")?.extract()?,
                 release_ms: py_required(settings, "release_ms")?.extract()?,
                 #[cfg(feature = "vad")]

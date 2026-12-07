@@ -426,6 +426,10 @@ pub(crate) fn flatten_chain_settings<'py>(
                 section_float(&gate, "threshold_db", defaults::GATE_THRESHOLD_DEFAULT_DB)?,
             )?;
             flattened.set_item(
+                "gate_range_db",
+                section_float(&gate, "range_db", defaults::GATE_RANGE_DEFAULT_DB)?,
+            )?;
+            flattened.set_item(
                 "gate_attack_ms",
                 section_float(&gate, "attack_ms", defaults::GATE_ATTACK_DEFAULT_MS)?,
             )?;

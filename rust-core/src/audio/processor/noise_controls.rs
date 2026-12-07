@@ -311,21 +311,18 @@ impl AudioProcessor {
         #[cfg(feature = "deepfilter")]
         {
             if crate::dsp::noise_suppressor::deepfilter_experimental_enabled() {
-                let strength = Arc::clone(&self.shared.suppressor.strength);
-
-                let ll = new_noise_suppression_engine(
-                    NoiseModel::DeepFilterNetLL,
-                    Arc::clone(&strength),
-                );
-                if ll.backend_available() {
+                if crate::dsp::deepfilter_ffi::DeepFilterProcessor::is_model_available(
+                    crate::dsp::deepfilter_ffi::DeepFilterModel::LowLatency,
+                ) {
                     models.push((
                         NoiseModel::DeepFilterNetLL.id().to_string(),
                         NoiseModel::DeepFilterNetLL.display_name().to_string(),
                     ));
                 }
 
-                let std = new_noise_suppression_engine(NoiseModel::DeepFilterNet, strength);
-                if std.backend_available() {
+                if crate::dsp::deepfilter_ffi::DeepFilterProcessor::is_model_available(
+                    crate::dsp::deepfilter_ffi::DeepFilterModel::Standard,
+                ) {
                     models.push((
                         NoiseModel::DeepFilterNet.id().to_string(),
                         NoiseModel::DeepFilterNet.display_name().to_string(),

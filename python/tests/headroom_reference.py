@@ -125,6 +125,7 @@ def _flatten_chain_settings(chain_settings: dict[str, Any] | None) -> dict[str, 
                 "gate_threshold_db": _as_float(
                     gate.get("threshold_db"), -40.0
                 ),
+                "gate_range_db": _as_float(gate.get("range_db"), 36.0),
                 "gate_attack_ms": _as_float(gate.get("attack_ms"), 10.0),
                 "gate_release_ms": _as_float(
                     gate.get("release_ms"), 100.0

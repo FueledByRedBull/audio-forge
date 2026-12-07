@@ -529,13 +529,13 @@ Page {
         }
         Surface {
             objectName: "eqPreviewCard"
-            pad: 14
+            pad: 10
             spacing: 0
             Layout.fillWidth: true
             EQGraphPreview {
                 objectName: "eqPreview"
                 graph: overviewPage.m.eq.curve
-                implicitHeight: overviewPage.wide ? 150 : 130
+                implicitHeight: overviewPage.wide ? 120 : 110
                 Layout.fillWidth: true
                 Accessible.role: Accessible.Graphic
                 Accessible.name: "Equalizer preview"
@@ -544,12 +544,11 @@ Page {
         }
     }
 
-    Surface {
-        objectName: "monitorCard"
-        pad: 12
+    ColumnLayout {
         spacing: 8
         Layout.fillWidth: true
         RowLayout {
+            objectName: "monitorCard"
             spacing: 10
             Layout.fillWidth: true
             Btn {
@@ -591,11 +590,6 @@ Page {
             wrapMode: Text.Wrap
             Layout.fillWidth: true
         }
-    }
-
-    ColumnLayout {
-        spacing: 8
-        Layout.fillWidth: true
         Flow {
             spacing: 12
             Layout.fillWidth: true

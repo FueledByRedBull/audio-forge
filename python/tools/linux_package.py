@@ -65,7 +65,8 @@ FFMPEG_LIBRARIES = (
 HOST_LIBRARY_PACKAGES = {
     "libbrotli1": "MIT", "libbz2-1.0": "bzip2-1.0.6", "libexpat1": "MIT", "libffi8": "MIT",
     "liblzma5": "public domain", "libmpdec3": "BSD-2-Clause", "libncursesw6": "X11",
-    "libsqlite3-0": "public domain", "libtinfo6": "X11", "libuuid1": "BSD-3-Clause",
+    "libsqlite3-0": "public domain", "libssl3": "Apache-2.0", "libssl3t64": "Apache-2.0",
+    "libtinfo6": "X11", "libuuid1": "BSD-3-Clause",
     "libxcb-cursor0": "MIT", "libxcb-glx0": "MIT", "libxcb-icccm4": "MIT",
     "libxcb-image0": "MIT", "libxcb-keysyms1": "MIT", "libxcb-randr0": "MIT",
     "libxcb-render-util0": "MIT", "libxcb-render0": "MIT", "libxcb-shape0": "MIT",

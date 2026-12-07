@@ -15,8 +15,10 @@ problem requires an explicitly enabled external model/DLL override. Share
 privacy-safe diagnostics only; never include audio recordings, authentication
 tokens, environment files, or private device names by default.
 
-Release checks include RustSec, locked Python dependency audits, reviewed
-Semgrep findings, and exact-artifact provenance. These checks do not certify
+Release checks include RustSec (`cargo audit` on both the app and DeepFilterNet
+locks), hash-locked Python dependency audits (`pip-audit` on runtime and dev
+locks), extracted-package and MSI upgrade smoke tests, and digest-pinned
+corresponding-source verification. These checks do not certify
 the absence of vulnerabilities. Native code and opted-in external DLLs run
 with the application's permissions; external overrides must come from trusted
 sources.

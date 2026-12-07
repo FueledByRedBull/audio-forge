@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: 1.94.0
+      - name: Verify tag matches pyproject.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $expected = python -c "import sys, tomllib; sys.path.insert(0, 'python/tools'); from release_version import parse_version; print(parse_version(tomllib.load(open('pyproject.toml','rb'))['project']['version']).tag)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_REF_NAME -ne $expected) {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match pyproject.toml ($expected)"
+          }
+      - name: Create venv & install hash-locked build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Hydrate runtime assets (includes DeepFilterNet source build)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build, smoke-test & pack Windows portable bundle and MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = .\.venv\Scripts\python.exe -c "import sys, tomllib; sys.path.insert(0, 'python/tools'); from release_version import parse_version; print(parse_version(tomllib.load(open('pyproject.toml','rb'))['project']['version']).tag)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build_exe.ps1 -PythonPath .\.venv\Scripts\python.exe -Clean
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = "dist\AudioForge-$tag-win64-ultra.7z"
+          7z a -t7z -mx=9 $archive ".\dist\AudioForge"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Smoke-test the extracted portable archive (exact bytes users download).
+          $extractRoot = Join-Path $env:RUNNER_TEMP ("AudioForge-portable-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
+          7z x -y "-o$extractRoot" $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $extractedBundle = Join-Path $extractRoot "AudioForge"
+          .\.venv\Scripts\python.exe python/tools/package_smoke.py --dist $extractedBundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:AUDIOFORGE_DISABLE_UPDATE_CHECK = "1"
+          $exe = (Resolve-Path (Join-Path $extractedBundle "AudioForge.exe")).Path
+          $proc = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -WorkingDirectory (Split-Path $exe) -WindowStyle Hidden -PassThru
+          $proc | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
+          $proc.Refresh()
+          if (-not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "Windows EXE smoke test timed out after 60 seconds."
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "Windows EXE smoke test failed with exit code $($proc.ExitCode)."
+          }
+
+          # Build an uncompressed 0.0.0 baseline MSI to exercise in-place upgrade,
+          # downgrade refusal, stale-file cleanup, and clean install/uninstall.
+          $upgradeBaselineRoot = Join-Path $env:RUNNER_TEMP ("AudioForge-msi-baseline-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $upgradeBaselineRoot | Out-Null
+          Copy-Item -LiteralPath ".\dist\AudioForge" -Destination $upgradeBaselineRoot -Recurse
+          $upgradeBaselinePayload = Join-Path $upgradeBaselineRoot "AudioForge"
+          @{ schema_version = 1; version = "0.0.0" } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $upgradeBaselinePayload "_internal\audioforge-build.json") -Encoding utf8
+          Set-Content -LiteralPath (Join-Path $upgradeBaselinePayload "_internal\msi-upgrade-baseline-only.marker") -Value "baseline" -Encoding utf8
+          $upgradeBaseline = Join-Path $env:RUNNER_TEMP "AudioForge-upgrade-baseline.msi"
+          .\build_msi.ps1 -PythonPath .\.venv\Scripts\python.exe -Payload $upgradeBaselinePayload -Version "0.0.0" -Output $upgradeBaseline -CompressionLevel none -AcceptWixEula
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\build_msi.ps1 -PythonPath .\.venv\Scripts\python.exe -AcceptWixEula
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe python/tools/msi_smoke.py --msi "dist\AudioForge-$tag-win64.msi" --payload "dist\AudioForge" --install-uninstall --upgrade-from $upgradeBaseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          if-no-files-found: error
+          path: |
+            dist/AudioForge-v*-win64-ultra.7z
+            dist/AudioForge-v*-win64.msi
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: 1.94.0
+      - name: Verify tag matches pyproject.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          EXPECTED=$(python -c "import sys, tomllib; sys.path.insert(0, 'python/tools'); from release_version import parse_version; print(parse_version(tomllib.load(open('pyproject.toml','rb'))['project']['version']).tag)")
+          if [ "$GITHUB_REF_NAME" != "$EXPECTED" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match pyproject.toml ($EXPECTED)" >&2
+            exit 1
+          fi
+      - name: Install Linux build & XCB runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            appstream desktop-file-utils libasound2-dev libbrotli1 libclang-dev \
+            libdbus-1-dev libegl1 libpipewire-0.3-dev libpulse-dev libx11-xcb1 \
+            libxcb-cursor0 libxcb-glx0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-render0 libxcb-shape0 \
+            libxcb-shm0 libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xkb1 \
+            libxkbcommon-x11-0 libxkbcommon0 patchelf pkg-config
+      - name: Create venv & install hash-locked build tools
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+      - name: Hydrate assets, build, smoke-test & pack Linux tarball
+        run: |
+          .venv/bin/python python/tools/fetch_release_assets.py
+          ./build_linux.sh
+          .venv/bin/python python/tools/linux_package.py --bundle dist/AudioForge
+          TARBALL=$(ls dist/AudioForge-v*-linux-x86_64.tar.gz | head -n 1)
+          if [ ! -f "$TARBALL" ]; then
+            echo "Expected Linux release tarball was not produced" >&2
+            exit 1
+          fi
+          TMPDIR=$(mktemp -d)
+          tar -xzf "$TARBALL" -C "$TMPDIR"
+          EXTRACTED=$(find "$TMPDIR" -maxdepth 3 -name AudioForge -type f | head -n 1)
+          if [ -z "$EXTRACTED" ] || [ ! -x "$EXTRACTED" ]; then
+            echo "Extracted Linux AudioForge executable not found in $TARBALL" >&2
+            exit 1
+          fi
+          QT_QPA_PLATFORM=offscreen AUDIOFORGE_DISABLE_UPDATE_CHECK=1 timeout 60 "$EXTRACTED" --smoke-test
+          rm -rf "$TMPDIR"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-release
+          if-no-files-found: error
+          path: dist/AudioForge-v*-linux-x86_64.tar.gz
+
+  verify-release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Verify exact artifact set, corresponding-source manifest & SHA-256 checksums
+        run: |
+          TAG=$(python -c "import sys, tomllib; sys.path.insert(0, 'python/tools'); from release_version import parse_version; print(parse_version(tomllib.load(open('pyproject.toml','rb'))['project']['version']).tag)")
+          python python/tools/license_inventory.py --write-corresponding-source release-artifacts/CORRESPONDING-SOURCE.json --verify-source-urls
+          cd release-artifacts
+          EXPECTED=(
+            "AudioForge-${TAG}-win64-ultra.7z"
+            "AudioForge-${TAG}-win64.msi"
+            "AudioForge-${TAG}-linux-x86_64.tar.gz"
+            "CORRESPONDING-SOURCE.json"
+          )
+          for file in "${EXPECTED[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "Missing expected release artifact: $file" >&2
+              exit 1
+            fi
+          done
+          ACTUAL_COUNT=$(find . -mindepth 1 | wc -l)
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED[@]}" ]; then
+            echo "Unexpected extra files or directories in release-artifacts (expected ${#EXPECTED[@]}, found $ACTUAL_COUNT)" >&2
+            find . -mindepth 1 >&2
+            exit 1
+          fi
+          sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-release-bundle
+          if-no-files-found: error
+          path: release-artifacts/*
+
+  publish:
+    needs: [verify-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify CI passed on tagged commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SUCCESS_COUNT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --status completed --json conclusion --jq '[.[] | select(.conclusion == "success")] | length')
+          if [ "${SUCCESS_COUNT:-0}" -lt 1 ]; then
+            echo "Refusing to publish: no successful CI workflow run found for commit $GITHUB_SHA" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-release-bundle
+          path: release-artifacts
+      - name: Verify bundle checksums & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="release-notes/release-notes-${TAG}.md"
+          RELEASE_FILES=(
+            "release-artifacts/AudioForge-${TAG}-win64-ultra.7z"
+            "release-artifacts/AudioForge-${TAG}-win64.msi"
+            "release-artifacts/AudioForge-${TAG}-linux-x86_64.tar.gz"
+            "release-artifacts/CORRESPONDING-SOURCE.json"
+            "release-artifacts/SHA256SUMS.txt"
+          )
+          EXTRA_ARGS=(--verify-tag)
+          if [[ "$TAG" == *-rc.* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          if [ -f "$NOTES" ]; then
+            gh release create "$TAG" "${RELEASE_FILES[@]}" --title "AudioForge $TAG" --notes-file "$NOTES" "${EXTRA_ARGS[@]}"
+          else
+            gh release create "$TAG" "${RELEASE_FILES[@]}" --title "AudioForge $TAG" --generate-notes "${EXTRA_ARGS[@]}"
+          fi

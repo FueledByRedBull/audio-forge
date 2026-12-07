@@ -41,6 +41,7 @@ included:
 | `df.dll`, `DeepFilterNet3_ll_onnx.tar.gz`, `DeepFilterNet3_onnx.tar.gz` | DeepFilterNet | `DeepFilterNet-LICENSE.txt` (MIT option) | https://github.com/Rikorose/DeepFilterNet |
 | `silero_vad.onnx` | Silero VAD | `Silero-VAD-LICENSE.txt` | https://github.com/snakers4/silero-vad |
 | `onnxruntime.dll`, `onnxruntime_providers_shared.dll` | ONNX Runtime 1.23.2 CPU package | `ONNXRuntime-LICENSE.txt` and complete `ONNXRuntime-ThirdPartyNotices.txt` | https://github.com/microsoft/onnxruntime/commit/a83fc4d58cb48eb68890dd689f94f28288cf2278 |
+| `libssl-*`, `libcrypto-*`, `libssl.so.3`, `libcrypto.so.3` | OpenSSL 3.x (via CPython / Linux host runtime, used for HTTPS update checks) | Apache-2.0 (`LICENSE.txt` in CPython / `licenses/system/libssl3t64/copyright` on Linux) | https://www.openssl.org/ |
 | Runtime executable at the start of the AppImage (AppImage only) | AppImage type2-runtime 20251108 | MIT, `LICENSE` in the source archive | https://github.com/AppImage/type2-runtime/tree/20251108 |
 | Linked statically into that runtime (AppImage only) | libfuse 3.15.0 | LGPL-2.1-only, `LICENSE` and `LGPL2.txt` | https://github.com/libfuse/libfuse/releases/tag/fuse-3.15.0 |
 | Same | squashfuse 0.5.2 | BSD-2-Clause, `LICENSE` | https://github.com/vasi/squashfuse/tree/0.5.2 |
@@ -51,23 +52,19 @@ included:
 
 AudioForge's own license is included as `LICENSE`.
 
-The AppImage runtime and the libraries linked into it are in the AppImage only.
-The tarball and the Windows files carry copies of their license texts under
-`licenses/dependencies/`, with the other collected source notices, but not the
-code. libfuse is licensed under the LGPL-2.1. Its source, the type2-runtime
-build recipe and the libfuse patch `patches/libfuse/mount.c.diff` are pinned in
-`source-manifest.json` (ids `appimage-runtime-libfuse-3.15.0` and
-`appimage-runtime-type2-runtime-20251108`), and `SOURCE_DISTRIBUTION.md` explains
-how to rebuild the runtime with a modified libfuse and repack the AppImage. The
-LGPL-2.1 text is `LGPL2.txt` in the libfuse notices. appimagetool 1.9.1 packs
-the AppImage at build time and is not shipped in it.
+The AppImage runtime and the libraries linked into it apply only if an AppImage
+is built locally with `linux_package.py --appimagetool`; the default release
+tarball and Windows builds do not ship them. libfuse is licensed under the
+LGPL-2.1; its upstream source is at
+`https://github.com/libfuse/libfuse/releases/tag/fuse-3.15.0` and the
+type2-runtime build recipe is at
+`https://github.com/AppImage/type2-runtime/tree/20251108`. appimagetool 1.9.1
+packs an AppImage at build time and is not shipped in it.
 
-The release uses the official CPU-only ONNX Runtime package and does not ship
-DirectML. Its complete upstream notice file is retained beside the MIT license,
-and the corresponding-source manifest records the exact ORT source commit,
-submodules, and CPU FetchContent inputs used to rebuild the package.
-The `.lib` import library is a build input retained in the corresponding-source
-runtime archive for rebuilding; it is not a portable payload file.
+The release uses the official CPU-only ONNX Runtime package pinned by SHA-256 in
+`release-assets.json` and does not ship DirectML. Its complete upstream notice file
+is retained beside the MIT license in the bundle, and the `.lib` import library is
+a build-time input only (not shipped in portable payloads).
 
 The packaged Python and Qt distributions may carry Microsoft Visual C++ runtime
 DLLs. When those files are present in the bundle, retain the Microsoft Visual C++
@@ -136,16 +133,15 @@ The DEMAND record lists CC BY 4.0 under its rights and CC BY-SA 3.0 in its
 description. The two `noise-*.wav` files are therefore also offered under
 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/legalcode).
 
-## Corresponding source and release approval
+## Corresponding source and release verification
 
-Release preparation must make the corresponding source and build instructions
-for the distributed application and copyleft components available alongside the
-binaries, including the exact AudioForge revision, Python/Qt/PySide source, and
-required dependency modifications. An inventory or an unversioned upstream link
-alone is not fulfillment of that obligation. Preserve upstream source archives
-and notices for the exact component versions before publishing a final release.
+Each GitHub Release attaches `CORRESPONDING-SOURCE.json` (generated and verified
+by `python/tools/license_inventory.py` before publication) listing the exact upstream
+source archive URLs and pinned SHA-256 digests for the pinned PySide6 / shiboken6
+and Qt 6 submodules shipped with AudioForge, together with the AudioForge release
+tag, build instructions (`RELEASING.md`), and the DeepFilterNet upstream commit,
+archive SHA-256, and patch/build recipes (`build-support/deepfilter/provenance.json`,
+`build_deepfilter.ps1`, `python/tools/build_deepfilter.py`, `build_linux.sh`).
 
-`release-assets.json` records the verified upstream model blobs and exact CPU
-ONNX Runtime archive. The `df.dll` source, patch, lockfile, and build recipe are
-recorded separately in the corresponding-source manifest and its build
-attestation; the candidate-specific DLL itself is not a source archive.
+`release-assets.json` records the SHA-256-verified upstream model blobs and exact
+CPU ONNX Runtime archive.

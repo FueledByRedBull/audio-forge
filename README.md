@@ -9,11 +9,11 @@ recordings. Everything is processed on your own Windows or Linux PC.**
 
 AudioForge sits between your microphone and the apps you talk in. It cuts
 background noise, evens out your level, tames harsh "s" sounds and sudden
-peaks, and lets you shape your tone. A guided setup tests its suggestions on
-your own recording before you apply them. No account and no cloud service:
-your audio never leaves your PC.
+peaks, and lets you shape your tone. A guided setup tunes your mic from one
+short recording (with an optional verification check). No account and no cloud
+service: your audio never leaves your PC.
 
-**[Download for Windows](https://github.com/FueledByRedBull/audio-forge/releases/latest)** · [Linux](#linux) · [Set up in five steps](#set-up) · [What it does](#what-it-does) · [No sound?](#no-sound)
+**[Download for Windows](https://github.com/FueledByRedBull/audio-forge/releases/latest)** · [Linux](#linux) · [Set up in five steps](#download--quick-setup-windows) · [What it does](#what-it-does) · [No sound?](#no-sound)
 
 ![AudioForge Equalizer page for a studio microphone routed to the CABLE Input virtual cable, drawing each band's curve, the Auto-EQ correction, the input filter and their total over the microphone's input spectrum, with the editor for the selected band and level meters.](docs/images/audioforge-routing-eq.png)
 
@@ -49,82 +49,25 @@ your audio never leaves your PC.
 
 Screenshots use example devices and settings.
 
-## Download
+## Download & Quick Setup (Windows)
 
-Current version: `v1.25.0` ([release notes](release-notes/release-notes-v1.25.0.md)).
-This is the source-checkout version; the latest published package may be older.
-Open the [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest)
-and download **one** of these files. **Not sure? Choose the installer.**
+Open the [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest) and download **`AudioForge-v<version>-win64.msi`** (recommended installer) or `AudioForge-v<version>-win64-ultra.7z` (portable folder). Both bundle all AI models and runtimes — no Python or Rust needed. AudioForge also checks GitHub for newer releases automatically (or manually under **Settings > Help > Check for Updates**).
 
-- **Installer (recommended):** `AudioForge-v<version>-win64.msi`, where
-  `<version>` is the release number. Run it, then open AudioForge from the Start
-  menu. It installs for your Windows user only.
-- **Portable folder:** `AudioForge-v<version>-win64-ultra.7z`. Extract the whole
-  archive, then run `AudioForge.exe`. If Windows can't open `.7z` files, use
-  [7-Zip](https://www.7-zip.org/). "Ultra" is the compression level, not a
-  different edition.
+1. **Install VB-CABLE (once).** Download and install the free [VB-CABLE](https://vb-audio.com/Cable/) virtual audio cable (restart if asked). Skip this only if you're listening on headphones.
+2. **Pick devices in AudioForge.** Set **Input** to your real microphone and **Output** to **CABLE Input (VB-Audio Virtual Cable)**. (First-run setup warns you if VB-CABLE is missing and has a Refresh button once installed.)
+3. **Point Discord / OBS / Zoom at the cable.** In your call/streaming app, set the microphone (Input Device) to **CABLE Output (VB-Audio Virtual Cable)**.
+   > **Quick check:** AudioForge Output = **CABLE Input** → Discord Input = **CABLE Output**. Those two names are easy to swap!
+4. **Press Start and speak.** Check that both AudioForge's meters and Discord's mic test bar move.
+5. **Tune your voice.** Run **Auto Voice Setup** (one short room-noise + speech recording, then click **Keep & Finish** — `Ctrl+Z` always undoes), or pick **DeepFilterNet** under **Noise suppression** for stronger background noise removal. Use **Compact window** on Overview (or `Ctrl+Shift+A`) for a small always-on-top call widget.
 
-Both include everything the app needs; you don't need Python or Rust. The
-other files on the release page (source code, validation evidence, and
-checksums) are for verification and redistribution.
+<details>
+<summary>Startup, quit, and tray options</summary>
 
-**Verify your download:** the executable, the DLLs and the MSI aren't
-code-signed, so Windows SmartScreen may show "Windows protected your PC" the
-first time you run them. Download only from this repository's Releases page,
-then check the file two ways:
+- **Auto-start audio on open:** Turn on **Settings > Tray and background > Start audio when AudioForge opens**.
+- **Keep running in tray:** Turn on **Close to tray** in the same section.
+- **Launch at Windows login:** Turn on **Configure login shortcut for this copy** under **Settings > Tray and background**. If a USB mic moved ports and changed IDs, AudioForge waits briefly for the exact device, falls back to a unique name match, and shows a tray notification if audio still couldn't start.
 
-- Run `Get-FileHash -Algorithm SHA256 <file>` in PowerShell and compare the
-  result with the matching line in `AudioForge-v<version>-SHA256SUMS.txt`.
-- With the [GitHub CLI](https://cli.github.com/), run
-  `gh release verify-asset v<version> <file> --repo FueledByRedBull/audio-forge`.
-  It checks the file against the release's signed attestation.
-
-If both match, choose **More info > Run anyway**.
-
-## Set Up
-
-1. **Install a virtual cable (once).** Install
-   [VB-CABLE](https://vb-audio.com/Cable/) and restart if its installer asks you
-   to. Skip this step if you only want to listen on headphones.
-2. **Choose devices in AudioForge.** Set **Input** to your microphone and
-   **Output** to **CABLE Input (VB-Audio Virtual Cable)**. To hear yourself
-   first, choose your headphones as Output instead.
-3. **Point your app at the cable.** In Discord, OBS, Zoom, or Teams, set the
-   microphone (input device) to **CABLE Output (VB-Audio Virtual Cable)**.
-4. **Start and check.** Press **Start** and speak. The AudioForge
-   meters and your app's input meter should both move, and a short test
-   recording in your app should contain your processed voice.
-5. **Tune and save.** Noise suppression starts with RNNoise, the low-latency
-   default. Run **Auto Voice Setup** for a guided starting point, or adjust the
-   EQ and dynamics yourself. Setup starts with a three-second check of your
-   microphone level and says how much to raise or lower it when a change helps.
-   Press **Ctrl+S** to save a preset when it sounds right.
-
-Opening AudioForge normally leaves processing stopped. Turn on **Start audio
-when AudioForge opens** under **Settings > Tray and background** to start your
-saved input and output devices as the window opens. It doesn't start audio
-while Guided Setup is unfinished, and a missing device leaves processing
-stopped with the reason in the status bar. **Stop** keeps the window open. While audio runs, closing the window, **Ctrl+Q** and **Quit
-AudioForge** in the tray ask **Stop Audio and Quit?** You can quit, keep running
-in the tray (offered only while the tray icon shows) or cancel. **Don't ask
-again** skips the question, and **Ask before quitting while audio is running** under
-**Settings > Tray and background** brings it back. With close-to-tray turned on
-in the same menu, closing the window hides it and audio keeps running;
-**Ctrl+Q** and **Quit AudioForge** then quit without asking. Signing out of
-Windows or shutting it down never asks.
-
-Login startup is opt-in and off by default. Packaged copies offer
-**Settings > Tray and background > Configure login shortcut for this copy**.
-When launched by that shortcut, AudioForge stays in the tray and waits up to 60
-seconds for your exact saved input and output devices before starting,
-preserving output mute. Missing devices leave processing stopped. A login
-launch starts audio this way whether or not **Start audio when AudioForge
-opens** is on, and never starts it twice. Windows
-Settings or Task Manager can disable the shortcut; AudioForge reports it as
-configured without overriding that choice. Before moving a portable copy,
-remove its shortcut with the same switch and configure it again from the new
-location. See the
-[startup lifecycle and testing limits](RELEASING.md#login-startup-lifecycle).
+</details>
 
 ### No sound?
 
@@ -149,26 +92,20 @@ or later, Fedora 40 or later, Debian 13, Arch, and distributions based on them.
 It is developed on Arch Linux with the COSMIC desktop, which is the only setup
 tested by hand so far; the Ubuntu 24.04 build runs the automated tests.
 
-**Download** one of these from the
+**Download** the Linux tarball from the
 [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest):
 
-- **AppImage:** `AudioForge-v<version>-x86_64.AppImage`. Make it executable
-  (`chmod +x`) and run it.
 - **Tarball:** `AudioForge-v<version>-linux-x86_64.tar.gz`. Extract it anywhere
   and run `AudioForge/AudioForge`. Run `./install.sh` in the extracted folder to
   add AudioForge to your application menu, and `./install.sh --uninstall` to
   take it off again before you move or delete the folder.
 
-The AppImage is one file with nothing to unpack. Take the tarball if you want
-a plain folder or want `install.sh` to add the menu entry. On Arch, the
-`audioforge-bin` AUR package repackages the tarball: it installs AudioForge
-under `/opt/audioforge` with an `audioforge` command and a menu entry, so
-pacman manages it. It follows final releases, is updated shortly after each
-one, and is not one of the release files.
+On Arch, the `audioforge-bin` AUR package repackages the tarball: it installs
+AudioForge under `/opt/audioforge` with an `audioforge` command and a menu
+entry, so pacman manages it. It follows final releases, is updated shortly
+after each one, and is not one of the release files.
 
-Check a download with `sha256sum <file>` against
-`AudioForge-v<version>-SHA256SUMS.txt`, or with `gh release verify-asset` as
-described under [Download](#download).
+Check a download with `sha256sum <file>` against `SHA256SUMS.txt`.
 
 **No virtual cable.** While AudioForge runs, it adds a microphone called
 **AudioForge Mic** to PipeWire. AudioForge's **Output** is **AudioForge Mic
@@ -198,17 +135,17 @@ answers `gapplication action io.github.FueledByRedBull.AudioForge toggle-mute`.
 **Login startup** writes an XDG autostart entry,
 `~/.config/autostart/io.github.FueledByRedBull.AudioForge.desktop`, under the
 same rules as the Windows shortcut: it's off until you turn it on, and an entry
-another copy wrote is left alone. The AppImage registers the image file itself,
-so move the AppImage first and turn the option on afterwards.
+another copy wrote is left alone. Move the extracted bundle to its final folder
+first and turn the option on afterwards.
 
 **Realtime audio.** The processing thread and the DeepFilterNet worker ask RTKit
 for realtime priority, the way PipeWire's own threads get it. If RTKit isn't
 running or says no, AudioForge keeps working at normal priority, and DeepFilterNet
 may then drop audio on a busy system.
 
-**Latency.** AudioForge asks PipeWire for a 512-sample quantum while it runs,
-which makes the whole graph wake twice as often as PipeWire's default of 1024.
-From a PipeWire microphone node to an app recording AudioForge Mic we measured
+**Latency.** AudioForge asks PipeWire for a 480-sample (`10 ms`) quantum while it runs,
+matching the native 48 kHz processing frame cadence instead of PipeWire's 1024-sample default.
+From a PipeWire microphone node to an app recording AudioForge Mic, earlier 512-sample runs measured
 about 52 ms in Bypass and 67 ms with RNNoise. `AUDIOFORGE_FIXED_INPUT_BUFFER_FRAMES`
 and `AUDIOFORGE_FIXED_OUTPUT_BUFFER_FRAMES` change the request: with RNNoise, 256
 gave about 53 ms and 1024 about 99 ms, and 0 leaves the choice to PipeWire. A real
@@ -335,10 +272,11 @@ Sound processing:
   and declines to correct when a safe correction isn't supported.
 - Dynamic-EQ de-esser, compressor with speech-aware automatic makeup gain, and
   lookahead limiter.
-- True-peak protection with 320 samples of lookahead (6.67 ms at 48 kHz), in
+- True-peak protection with 96 samples of lookahead (2.0 ms at 48 kHz), in
   addition to other processing and device delays. Turning the limiter off
-  keeps that delay, so toggling it never shifts your timing. Turning it back
-  on while audio is above the ceiling applies the ceiling immediately.
+  keeps that delay, so toggling it never shifts your timing, while skipping
+  oversampling CPU. Turning it back on while audio is above the ceiling applies
+  the ceiling immediately without a gain dip.
 - Mono alignment for stereo microphones and adaptive 50/60 Hz hum removal.
 - Latency calibration for each input/output pair. It measures your route and
   improves the reported estimate; it can't reduce physical delay.
@@ -384,14 +322,11 @@ supported.
 
 Hardware testing so far covers Windows 11 at 48 kHz with USB microphones and
 VB-CABLE, including 30-minute runs and model switching, on earlier release
-candidates. The final release binaries haven't repeated that full hardware
-run. Windows 10, analog inputs, 44.1 kHz, device unplug and replug, and sleep
-recovery aren't hardware-tested yet. The Linux tarball gets the same kind of
-release hardware run on an Ubuntu 24.04 machine, but no release has had one
-yet. Each release's evidence archive records
-its automated validation; see the [release workflow](RELEASING.md#automated-workflow).
-Measured sound-processing decisions are indexed in
-[evaluation/README.md](evaluation/README.md).
+candidates. Windows 10, analog inputs, 44.1 kHz, device unplug and replug, sleep
+recovery, and physical Linux PipeWire runs aren't hardware-tested yet. Automated
+CI, extracted-archive smoke checks, and Windows MSI install/upgrade smoke checks
+run on every release build; see [RELEASING.md](RELEASING.md#cutting-a-release).
+Measured sound-processing decisions are indexed in [evaluation/README.md](evaluation/README.md).
 
 ## How It Works
 
@@ -494,7 +429,9 @@ AUDIOFORGE_ENABLE_DEEPFILTER=1 python -m mic_eq
 `fetch_release_assets.py` downloads the pinned ONNX Runtime and models and
 builds `libdf.so` from the pinned DeepFilterNet source. `./build_linux.sh` builds
 the bundle in `dist/AudioForge`, and `python python/tools/linux_package.py`
-turns it into the tarball (add `--appimagetool` for the AppImage). The build
+turns it into the release `.tar.gz` tarball (optional local `--appimagetool`
+packaging remains supported for developers, though GitHub Releases ship the
+tarball). The build
 needs `patchelf` only when the venv's Python names its own lib directory in its
 libraries' RUNPATH, as the actions/setup-python one does. A distribution's
 Python doesn't; if patchelf is needed and missing, the script stops and names
@@ -513,9 +450,7 @@ and requests go to
 AudioForge's original source is MIT-licensed; see [LICENSE](LICENSE). This
 source checkout uses PySide6 and LGPLv3 Qt modules. Complete component terms
 and library replacement instructions are available under Settings > Help >
-Licenses,
-in [third-party notices](licenses/THIRD_PARTY_NOTICES.md), and in the
-[corresponding-source instructions](licenses/SOURCE_DISTRIBUTION.md).
+Licenses and in [third-party notices](licenses/THIRD_PARTY_NOTICES.md).
 Previously published portable and MSI packages containing PyQt6 retain their
 GPLv3 distribution terms; this source migration does not relicense them.
 

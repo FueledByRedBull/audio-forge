@@ -45,7 +45,6 @@ components = [
     inventory["python"],
     *inventory["python_components"],
     *inventory["rust_components"],
-    *inventory["native_components"],
 ]
 for component in components:
     for notice in component["notices"]:
@@ -127,9 +126,6 @@ a = Analysis(
         "PySide6.QtVirtualKeyboard",
         # Linux builds would ship GPL libreadline for an interactive prompt the app never shows.
         "readline",
-        "ssl",
-        "_ssl",
-        "_hashlib",
         "pytest",
         "setuptools",
         "wheel",

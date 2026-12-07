@@ -81,19 +81,16 @@ cxx-qt binary drops it and keeps everything else.
 - Deployment: `windeployqt` (Windows) and a `linuxdeploy`-style step or the
   existing `readelf` walk (Linux) replace PyInstaller's collection. The prune
   rules, the QtOpenGL exception and the frozen-only failure cases would be
-  re-derived for the new layout, and `package_smoke.py` (522 lines) and the
-  reviewed path baselines (`release-bundle-path-baseline*.json`) rewritten.
+  re-derived for the new layout, and `package_smoke.py` updated.
 - MSI and AUR: small changes. The WiX source harvests a directory and keeps
   working; the PKGBUILD repackages a tarball. AppStream and desktop files are
   unaffected.
 - Licences: cxx-qt and cxx-qt-lib 0.10.0 are `MIT OR Apache-2.0`, compatible
   with the MIT project. Qt stays LGPLv3 with dynamic linking, which is the
   obligation the app already meets for the Qt inside PySide6. What changes is
-  provenance: `licenses/SOURCE_DISTRIBUTION.md` and `source-manifest.json`
-  currently point at the Qt for Python 6.11.1 source and the Qt modules behind
-  the PySide6 wheels; they would point at the Qt SDK release instead, and the
-  PySide6/shiboken6 notices go away. Static linking (supported by cxx-qt) would
-  add LGPL relinking obligations and is not worth it.
+  upstream packaging: Qt for Python wheels would be replaced by the Qt SDK
+  release, and the PySide6/shiboken6 notices go away. Static linking (supported
+  by cxx-qt) would add LGPL relinking obligations and is not worth it.
 - Build cost: an additional C++ toolchain and Qt SDK per CI image, plus
   cxx-qt's generated C++ per QObject. The current Windows release build job
   allows 120 minutes and the Linux one 90; no cxx-qt build time was measured

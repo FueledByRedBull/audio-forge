@@ -6,181 +6,76 @@ import argparse
 import hashlib
 from importlib import metadata
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import sysconfig
-import tarfile
 import tomllib
+import urllib.error
+import urllib.request
 from typing import Any
-import zipfile
 
-from packaging.markers import Marker
-
-from source_distribution import (
-    PYSIDE_SOURCE,
-    SourceDistributionError,
-    _archive_target,
-    load_manifest,
-    verify_sources,
-)
+from release_version import parse_version as parse_release_version
 from verify_release_assets import load_asset_manifest
 
-
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE_DIR_ENV = "AUDIOFORGE_SOURCE_DIR"
-SOURCE_REVISION_ENV = "AUDIOFORGE_SOURCE_REVISION"
+
+
+def _pinned_pyside_version() -> str:
+    runtime_lock = (ROOT / "requirements/runtime.txt").read_text(encoding="utf-8")
+    match = re.search(
+        r"^(?:PySide6|PySide6-Essentials)==([^\s;\\]+)",
+        runtime_lock,
+        re.MULTILINE | re.IGNORECASE,
+    )
+    if match is None:
+        raise ValueError("PySide6 pin not found in requirements/runtime.txt")
+    return match.group(1)
+
+
+PYSIDE_SOURCE = {"version": _pinned_pyside_version()}
+PYSIDE_SHA256_BY_VERSION = {
+    "6.11.1": "6ffd9835bb0dd2c56f061d62f1616bb1707cfc0202b80e3165d6be087f3965e2",
+}
+DEEPFILTER_ARCHIVE_SHA256_BY_COMMIT = {
+    "d375b2d8309e0935d165700c91da9de862a99c31": "49471f3633a24c097d82f3b0d2dbd83a0c1bac3e2f6f6c9a675ef0020ebe5c51",
+}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+QT_SHIPPED_MODULES = (
+    (
+        "qtbase",
+        "Qt base (Core, Gui, Network, Widgets, DBus, Windows and xcb platform plugins)",
+        {"6.11.1": "d9594a31228aa23ad6b531719a29b45f0f3989fe6c136d45767ea179f233c1ac"},
+    ),
+    (
+        "qtdeclarative",
+        "Qt QML and Qt Quick (Controls, Layouts, Effects, Dialogs) used by AudioForge windows",
+        {"6.11.1": "52e670f670b0304f534b24f98c47ceb8a41bb710464414ebc9527ec71cc86aa4"},
+    ),
+    (
+        "qtimageformats",
+        "Qt image format plugins shipped in the Windows bundle",
+        {"6.11.1": "b2bf6c6845ac175ed7f819145483ba4676f617aaa6a5012c8efee63c8bbac413"},
+    ),
+    (
+        "qtmultimedia",
+        "Qt Multimedia core and audio backends",
+        {"6.11.1": "390f8e52ddee3aca5c4de7eead900c84c4fa61ff6d1f0ebea9c7543365c09b0a"},
+    ),
+    (
+        "qtsvg",
+        "Qt SVG and icon/image plugins",
+        {"6.11.1": "7f3cf02f4824bf03c2c5859ea6db173bf1482a1daf24e6cdf7bc78cfa26a8a94"},
+    ),
+    (
+        "qtwayland",
+        "Qt Wayland client and platform plugins shipped in the Linux bundle",
+        {"6.11.1": "95788aa502f75441d4edf65932b235f76523084e13dbbb7b9ee2d207b32bd9b3"},
+    ),
+)
 # The Cargo target each release platform builds, for resolving its dependency graph.
 CARGO_TARGETS = {"windows": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}
-
-
-def _native_source_components(manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    components: list[dict[str, Any]] = []
-    for entry in manifest.get("entries", []):
-        if not isinstance(entry, dict) or entry.get("kind") not in {
-            "native-build-source",
-            "cargo-source-patch",
-            "qt-source",
-            "python-upstream-source",
-        }:
-            continue
-        components.append(
-            {
-                "id": str(entry["id"]),
-                "name": str(entry["name"]),
-                "version": str(entry["version"]),
-                "license": str(entry.get("license") or "unknown"),
-                "source": str(entry.get("source_of_truth") or entry["url"]),
-                "notices": [],
-            }
-        )
-    return components
-
-
-def _copy_notice_bytes(
-    data: bytes,
-    basename: str,
-    destination: Path,
-    seen: set[str],
-) -> dict[str, str] | None:
-    digest = hashlib.sha256(data).hexdigest()
-    if digest in seen:
-        return None
-    seen.add(digest)
-    destination.mkdir(parents=True, exist_ok=True)
-    name = f"{digest[:16]}-{Path(basename).name}"
-    (destination / name).write_bytes(data)
-    return {"file": f"{destination.name}/{name}", "sha256": digest}
-
-
-def _archive_member_name(name: str) -> str:
-    """Normalize an archive member without permitting traversal."""
-    normalized = name.replace("\\", "/")
-    if not normalized or normalized.startswith("/") or ".." in Path(normalized).parts:
-        raise SourceDistributionError(f"Unsafe source archive member {name!r}")
-    return normalized
-
-
-def _read_declared_archive_members(
-    archive_path: Path,
-    entry_id: str,
-    license_paths: list[Any],
-) -> list[tuple[str, bytes]]:
-    """Read declared notices from either a tar archive or a ZIP archive."""
-    if zipfile.is_zipfile(archive_path):
-        try:
-            with zipfile.ZipFile(archive_path) as archive:
-                members = {
-                    _archive_member_name(info.filename): info
-                    for info in archive.infolist()
-                    if not info.is_dir()
-                }
-                result: list[tuple[str, bytes]] = []
-                for relative in license_paths:
-                    if not isinstance(relative, str) or not relative:
-                        raise SourceDistributionError(
-                            f"Source archive {entry_id} lacks declared license {relative!r}"
-                        )
-                    relative = _archive_member_name(relative)
-                    info = members.get(relative)
-                    if info is None:
-                        raise SourceDistributionError(
-                            f"Source archive {entry_id} lacks declared license {relative!r}"
-                        )
-                    result.append((relative, archive.read(info)))
-                return result
-        except (OSError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
-            if isinstance(exc, SourceDistributionError):
-                raise
-            raise SourceDistributionError(
-                f"Could not read source license archive {entry_id}: {exc}"
-            ) from exc
-
-    try:
-        with tarfile.open(archive_path, mode="r:*") as archive:
-            members = {
-                _archive_member_name(str(member.name)): member
-                for member in archive.getmembers()
-                if member.isfile()
-            }
-            result = []
-            for relative in license_paths:
-                if not isinstance(relative, str) or not relative:
-                    raise SourceDistributionError(
-                        f"Source archive {entry_id} lacks declared license {relative!r}"
-                    )
-                relative = _archive_member_name(relative)
-                member = members.get(relative)
-                if member is None:
-                    raise SourceDistributionError(
-                        f"Source archive {entry_id} lacks declared license {relative!r}"
-                    )
-                handle = archive.extractfile(member)
-                if handle is None:
-                    raise SourceDistributionError(
-                        f"Source archive {entry_id} license is unreadable: {relative}"
-                    )
-                result.append((relative, handle.read()))
-            return result
-    except (OSError, tarfile.TarError) as exc:
-        raise SourceDistributionError(
-            f"Could not read source license archive {entry_id}: {exc}"
-        ) from exc
-
-
-def _source_archive_notices(
-    manifest: dict[str, Any],
-    source_dir: Path,
-    output: Path,
-) -> dict[str, list[dict[str, str]]]:
-    """Copy only explicitly named license members from verified source archives."""
-    notices: dict[str, list[dict[str, str]]] = {}
-    for entry in manifest.get("entries", []):
-        if not isinstance(entry, dict):
-            continue
-        license_paths = entry.get("license_paths")
-        if not isinstance(license_paths, list) or not license_paths:
-            continue
-        archive_path = _archive_target(source_dir, entry)
-        component_notices: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for relative, data in _read_declared_archive_members(
-            archive_path,
-            str(entry["id"]),
-            license_paths,
-        ):
-            record = _copy_notice_bytes(
-                data,
-                Path(relative).name,
-                output / f"source-{entry['id']}",
-                seen,
-            )
-            if record is not None:
-                component_notices.append(record)
-        notices[str(entry["id"])] = component_notices
-    return notices
 
 
 def _deepfilter_rust_components(
@@ -255,104 +150,120 @@ def _deepfilter_rust_components(
     return components
 
 
-def source_distribution_status(notice_output: Path | None = None) -> dict[str, Any]:
-    """Expose the checked-in source manifest without hiding blockers."""
-    manifest_path = ROOT / "licenses" / "source-manifest.json"
-    if not manifest_path.is_file():
-        return {
-            "status": "pending",
-            "manifest_status": "incomplete",
-            "blockers": ["licenses/source-manifest.json is missing or cannot be loaded"],
-            "manifest": "licenses/source-manifest.json",
-            "native_components": [],
+def corresponding_source_record() -> dict[str, Any]:
+    """Return exact release-scoped corresponding source URLs for LGPL/copyleft components."""
+    pyside_version = _pinned_pyside_version()
+    minor_series = ".".join(pyside_version.split(".")[:2])
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    app_version = str(project["project"]["version"])
+
+    sources: list[dict[str, Any]] = [
+        {
+            "id": f"python-pyside6-{pyside_version}",
+            "name": "PySide6 / shiboken6 (Qt for Python)",
+            "version": pyside_version,
+            "license": "LGPL-3.0-only",
+            "url": (
+                "https://download.qt.io/official_releases/QtForPython/pyside6/"
+                f"PySide6-{pyside_version}-src/pyside-setup-everywhere-src-{pyside_version}.tar.xz"
+            ),
+            "sha256": PYSIDE_SHA256_BY_VERSION.get(pyside_version),
+            "notice": f"licenses/QtForPython-{pyside_version}-NOTICES.txt",
         }
-    try:
-        manifest = load_manifest(manifest_path)
-    except (OSError, SourceDistributionError, ValueError) as exc:
-        return {
-            "status": "pending",
-            "manifest_status": "incomplete",
-            "blockers": [f"source manifest validation failed: {exc}"],
-            "manifest": "licenses/source-manifest.json",
-            "native_components": [],
-        }
-    status = manifest.get("status")
-    blockers = manifest.get("blockers")
-    if status not in {"complete", "incomplete"} or not isinstance(blockers, list):
-        return {
-            "status": "pending",
-            "manifest_status": "incomplete",
-            "blockers": ["source manifest has no truthful completion status"],
-            "manifest": "licenses/source-manifest.json",
-            "native_components": [],
-        }
-    native_components = _native_source_components(manifest)
-    source_dir_value = os.environ.get(SOURCE_DIR_ENV)
-    revision = os.environ.get(SOURCE_REVISION_ENV)
-    if not source_dir_value or not revision:
-        blockers = [
-            *[str(blocker) for blocker in blockers],
-            f"{SOURCE_DIR_ENV} and {SOURCE_REVISION_ENV} are required for a verified source receipt",
-        ]
-        return {
-            "status": "pending",
-            "manifest_status": status,
-            "blockers": blockers,
-            "manifest": "licenses/source-manifest.json",
-            "native_components": native_components,
-        }
-    source_dir = Path(source_dir_value)
-    if not source_dir.is_absolute():
-        source_dir = ROOT / source_dir
-    try:
-        verify_sources(
-            manifest,
-            source_dir.resolve(),
-            include_runtime_assets=True,
-            require_receipt=True,
-            revision=revision,
-        )
-    except SourceDistributionError as exc:
-        return {
-            "status": "pending",
-            "manifest_status": status,
-            "blockers": [*map(str, blockers), f"source hydration verification failed: {exc}"],
-            "manifest": "licenses/source-manifest.json",
-            "source_dir": "build/source-distribution"
-            if source_dir.resolve().is_relative_to((ROOT / "build").resolve())
-            else "external",
-            "native_components": native_components,
-        }
-    if notice_output is not None:
-        try:
-            source_notices = _source_archive_notices(manifest, source_dir.resolve(), notice_output)
-        except SourceDistributionError as exc:
-            return {
-                "status": "pending",
-                "manifest_status": status,
-                "blockers": [*map(str, blockers), f"source license extraction failed: {exc}"],
-                "manifest": "licenses/source-manifest.json",
-                "source_dir": "build/source-distribution"
-                if source_dir.resolve().is_relative_to((ROOT / "build").resolve())
-                else "external",
-                "native_components": native_components,
+    ]
+    for module, description, sha_map in QT_SHIPPED_MODULES:
+        sources.append(
+            {
+                "id": f"qt-{module}-{pyside_version}",
+                "name": f"Qt {module}",
+                "description": description,
+                "version": pyside_version,
+                "license": "LGPL-3.0-only",
+                "url": (
+                    f"https://download.qt.io/official_releases/qt/{minor_series}/{pyside_version}/"
+                    f"submodules/{module}-everywhere-src-{pyside_version}.tar.xz"
+                ),
+                "sha256": sha_map.get(pyside_version),
+                "notice": f"licenses/QtForPython-{pyside_version}-NOTICES.txt",
             }
-        for component in native_components:
-            component["notices"] = source_notices.get(str(component["id"]), [])
+        )
+
+    provenance_path = ROOT / "build-support" / "deepfilter" / "provenance.json"
+    if not provenance_path.is_file():
+        raise ValueError(f"Required DeepFilter provenance file is missing: {provenance_path}")
+    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    commit = provenance["upstream"]["commit"]
+    archive_sha256 = (
+        provenance["upstream"].get("archive_sha256")
+        or DEEPFILTER_ARCHIVE_SHA256_BY_COMMIT.get(commit)
+    )
+    sources.append(
+        {
+            "id": f"deepfilternet-{commit[:12]}",
+            "name": "DeepFilterNet",
+            "version": commit,
+            "license": "MIT OR Apache-2.0",
+            "url": f"https://codeload.github.com/Rikorose/DeepFilterNet/tar.gz/{commit}",
+            "sha256": archive_sha256,
+            "patches_and_recipe": [
+                "build-support/deepfilter/provenance.json",
+                "build_deepfilter.ps1",
+                "python/tools/build_deepfilter.py",
+                "build_linux.sh",
+            ],
+        }
+    )
+
     return {
-        # release_provenance uses ``pending`` for a candidate whose
-        # corresponding-source manifest is still incomplete.  Preserve the
-        # manifest's exact state alongside it so the inventory cannot imply
-        # that blockers were cleared.
-        "status": "complete" if status == "complete" else "pending",
-        "manifest_status": status,
-        "blockers": [str(blocker) for blocker in blockers],
-        "manifest": "licenses/source-manifest.json",
-        "source_dir": "build/source-distribution"
-        if source_dir.resolve().is_relative_to((ROOT / "build").resolve())
-        else "external",
-        "revision": revision,
-        "native_components": native_components,
+        "schema_version": 1,
+        "app_version": app_version,
+        "release_tag": parse_release_version(app_version).tag,
+        "pyside_version": pyside_version,
+        "build_instructions": "RELEASING.md",
+        "sources": sources,
+    }
+
+
+def verify_corresponding_source_urls(
+    record: dict[str, Any], *, timeout: float = 15.0
+) -> list[str]:
+    """Verify every corresponding-source entry has a pinned SHA-256 and HTTP 2xx URL."""
+    errors: list[str] = []
+    sources = record.get("sources")
+    if not isinstance(sources, list) or not sources:
+        return ["corresponding-source manifest contains no sources"]
+    for entry in sources:
+        entry_id = entry.get("id")
+        digest = entry.get("sha256")
+        if not isinstance(digest, str) or _SHA256_RE.fullmatch(digest.lower()) is None:
+            errors.append(f"{entry_id}: missing or invalid pinned sha256 digest ({digest!r})")
+        url = str(entry.get("url") or "")
+        if not url.startswith("https://"):
+            errors.append(f"{entry_id}: non-HTTPS source URL {url!r}")
+            continue
+        request = urllib.request.Request(
+            url,
+            method="HEAD",
+            headers={"User-Agent": "AudioForge-Release-Check/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                status = getattr(response, "status", 200)
+                if not 200 <= int(status) < 400:
+                    errors.append(f"{entry_id}: HTTP {status} for {url}")
+        except (OSError, urllib.error.URLError, ValueError) as exc:
+            errors.append(f"{entry_id}: failed to verify {url}: {exc}")
+    return errors
+
+
+def source_distribution_status() -> dict[str, Any]:
+    """Return release-scoped corresponding-source links for LGPL/copyleft components."""
+    record = corresponding_source_record()
+    return {
+        "status": "linked",
+        "blockers": [],
+        "pyside_version": record["pyside_version"],
+        "sources": record["sources"],
     }
 
 
@@ -380,6 +291,8 @@ def _notice_name(path: Path) -> bool:
 
 
 def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
+    from packaging.markers import Marker
+
     output.mkdir(parents=True, exist_ok=True)
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     # Keep only the pins whose environment marker holds on the target platform.
@@ -454,10 +367,7 @@ def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
         if platform == "windows"
         else Path(sysconfig.get_paths()["stdlib"]) / "LICENSE.txt"
     )
-    source_status = source_distribution_status(output)
-    for component in source_status.get("native_components", []):
-        if str(component["id"]).startswith(("qt-", "python-pyside6-", "python-shiboken6-")):
-            component["notices"].extend(qt_notices)
+    source_status = source_distribution_status()
     inventory = {
         "schema_version": 1, "version": project["project"]["version"],
         "distribution_license": "MIT; bundled components retain their individual licenses", "original_source_license": "MIT",
@@ -471,7 +381,6 @@ def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
         "python_components": python_components, "rust_components": rust_components,
         "native_assets": list(runtime.assets),
         "source_distribution": source_status,
-        "native_components": source_status.get("native_components", []),
     }
     (output / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
     return inventory
@@ -481,7 +390,36 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "build" / "dependency-licenses")
     parser.add_argument("--platform", choices=sorted(CARGO_TARGETS), default="windows")
+    parser.add_argument(
+        "--write-corresponding-source",
+        type=Path,
+        default=None,
+        help="Write the release-scoped corresponding-source manifest JSON and exit",
+    )
+    parser.add_argument(
+        "--verify-source-urls",
+        action="store_true",
+        help="Send HTTP HEAD requests to verify every corresponding-source URL is reachable",
+    )
     args = parser.parse_args()
+    if args.write_corresponding_source is not None or args.verify_source_urls:
+        record = corresponding_source_record()
+        if args.verify_source_urls:
+            errors = verify_corresponding_source_urls(record)
+            if errors:
+                for error in errors:
+                    print(f"ERROR: {error}", file=sys.stderr)
+                return 1
+        if args.write_corresponding_source is not None:
+            args.write_corresponding_source.parent.mkdir(parents=True, exist_ok=True)
+            args.write_corresponding_source.write_text(
+                json.dumps(record, indent=2) + "\n", encoding="utf-8"
+            )
+            print(
+                f"Wrote corresponding-source record ({len(record['sources'])} sources) "
+                f"-> {args.write_corresponding_source}"
+            )
+        return 0
     output = args.output.resolve()
     # Generated notices are build inputs; refuse to overwrite a source directory.
     if not output.is_relative_to(ROOT / "build") or output == ROOT / "build":

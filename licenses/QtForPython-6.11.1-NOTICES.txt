@@ -10,8 +10,8 @@ bundled components. This collection does not identify every listed component
 as shipped, or apply a dependency's license to AudioForge's original MIT source.
 
 The LGPL libraries may be modified and replaced with interface-compatible
-versions, including for debugging modifications. See THIRD_PARTY_NOTICES.md
-and SOURCE_DISTRIBUTION.md for source and replacement instructions.
+versions, including for debugging modifications. See THIRD_PARTY_NOTICES.md,
+CORRESPONDING-SOURCE.json, and RELEASING.md for source and replacement instructions.
 
 Verified source archives:
 

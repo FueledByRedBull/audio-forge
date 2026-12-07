@@ -4,9 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
-import tarfile
 from types import SimpleNamespace
-import zipfile
 
 import pytest
 
@@ -75,7 +73,7 @@ def test_spec_bundles_only_current_verified_notices(tmp_path: Path):
             "file": notice.name,
             "sha256": hashlib.sha256(notice.read_bytes()).hexdigest(),
         }]},
-        "python_components": [], "rust_components": [], "native_components": [],
+        "python_components": [], "rust_components": [],
     }), encoding="utf-8")
     stages: dict[str, object] = {
         name: lambda *args, **kwargs: SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[])
@@ -91,93 +89,68 @@ def test_spec_bundles_only_current_verified_notices(tmp_path: Path):
         runpy.run_path(str(root / "AudioForge.spec"), init_globals=stages)
 
 
-def test_source_status_requires_verified_receipt_and_keeps_native_records(monkeypatch):
-    manifest = {
-        "status": "complete",
-        "blockers": [],
-        "entries": [{
-            "kind": "native-build-source",
-            "id": "deepfilter-source",
-            "name": "DeepFilterNet",
-            "version": "abc123",
-            "source_of_truth": "https://github.com/example/project/commit/abc123",
-            "url": "https://github.com/example/project/archive/abc123.tar.gz",
-        }],
+def test_corresponding_source_record_pins_digests_and_verifies_urls(monkeypatch):
+    record = license_inventory.corresponding_source_record()
+    assert record["schema_version"] == 1
+    assert record["release_tag"] == f"v{record['app_version']}"
+    assert record["pyside_version"] == license_inventory.PYSIDE_SOURCE["version"]
+    by_id = {entry["id"]: entry for entry in record["sources"]}
+    assert f"python-pyside6-{record['pyside_version']}" in by_id
+    for module in ("qtbase", "qtdeclarative", "qtimageformats", "qtmultimedia", "qtsvg", "qtwayland"):
+        entry = by_id[f"qt-{module}-{record['pyside_version']}"]
+        assert entry["url"].startswith("https://download.qt.io/")
+        assert isinstance(entry["sha256"], str) and len(entry["sha256"]) == 64
+
+    # Every entry — including DeepFilterNet — must carry a non-null 64-hex SHA-256 digest.
+    df_entries = [entry for entry in record["sources"] if str(entry["id"]).startswith("deepfilternet-")]
+    assert len(df_entries) == 1
+    assert "python/tools/build_deepfilter.py" in df_entries[0]["patches_and_recipe"]
+    for entry in record["sources"]:
+        digest = entry.get("sha256")
+        assert isinstance(digest, str) and len(digest) == 64, entry
+
+    class _OkResponse:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(license_inventory.urllib.request, "urlopen", lambda *_a, **_k: _OkResponse())
+    assert license_inventory.verify_corresponding_source_urls(record) == []
+
+    # Null or malformed SHA-256 digests must fail closed even when HTTP HEAD succeeds.
+    broken = {
+        **record,
+        "sources": [{**record["sources"][0], "sha256": None}],
     }
-    monkeypatch.setattr(license_inventory, "load_manifest", lambda _path: manifest)
-    monkeypatch.setattr(license_inventory, "verify_sources", lambda *args, **kwargs: None)
-    monkeypatch.setenv("AUDIOFORGE_SOURCE_DIR", "build/source-distribution")
-    monkeypatch.setenv("AUDIOFORGE_SOURCE_REVISION", "v1.12.0")
+    digest_errors = license_inventory.verify_corresponding_source_urls(broken)
+    assert any("missing or invalid pinned sha256" in err for err in digest_errors)
 
-    result = license_inventory.source_distribution_status()
+    def _fail(*_a, **_k):
+        raise OSError("404 not found")
 
-    assert result["status"] == "complete"
-    assert result["source_dir"] == "build/source-distribution"
-    assert result["native_components"][0]["name"] == "DeepFilterNet"
-    assert result["native_components"][0]["notices"] == []
-    assert not any(Path(str(value)).is_absolute() for value in result.values() if isinstance(value, str))
+    monkeypatch.setattr(license_inventory.urllib.request, "urlopen", _fail)
+    errors = license_inventory.verify_corresponding_source_urls(record)
+    assert len(errors) == len(record["sources"])
 
 
-def test_source_archive_notice_extraction_uses_declared_members(tmp_path: Path):
-    archive_path = tmp_path / "archives" / "native-openssl--native.tar.gz"
-    archive_path.parent.mkdir(parents=True)
-    member_name = "openssl-3.0.16/LICENSE.txt"
-    payload = b"OpenSSL license\n"
-    source_file = tmp_path / "license.txt"
-    source_file.write_bytes(payload)
-    with tarfile.open(archive_path, "w:gz") as archive:
-        info = tarfile.TarInfo(member_name)
-        info.size = len(payload)
-        with source_file.open("rb") as handle:
-            archive.addfile(info, handle)
+def test_corresponding_source_record_canonicalizes_rc_tag_and_requires_deepfilter_provenance(
+    monkeypatch, tmp_path: Path
+):
+    fake_root = tmp_path
+    (fake_root / "requirements").mkdir()
+    (fake_root / "requirements/runtime.txt").write_text("PySide6-Essentials==6.11.1\n", encoding="utf-8")
+    (fake_root / "pyproject.toml").write_text('[project]\nversion = "1.26.0rc1"\n', encoding="utf-8")
+    monkeypatch.setattr(license_inventory, "ROOT", fake_root)
+    with pytest.raises(ValueError, match="DeepFilter provenance file is missing"):
+        license_inventory.corresponding_source_record()
 
-    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    archive_path.rename(archive_path.with_name(digest))
-    manifest = {
-        "entries": [{
-            "id": "native-openssl",
-            "kind": "native-build-source",
-            "sha256": digest,
-            "license_paths": [member_name],
-            "filename": "native.tar.gz",
-        }]
-    }
-    notices = license_inventory._source_archive_notices(
-        manifest,
-        tmp_path,
-        tmp_path / "notices",
+    df_dir = fake_root / "build-support" / "deepfilter"
+    df_dir.mkdir(parents=True)
+    (df_dir / "provenance.json").write_text(
+        json.dumps({"upstream": {"commit": "d375b2d8309e0935d165700c91da9de862a99c31"}}),
+        encoding="utf-8",
     )
-    record = notices["native-openssl"][0]
-    copied = tmp_path / "notices" / record["file"]
-    assert copied.read_bytes() == payload
-    assert record["sha256"] == hashlib.sha256(payload).hexdigest()
-
-
-def test_source_archive_notice_extraction_reads_zip_members(tmp_path: Path):
-    archive_path = tmp_path / "archives" / "native-ort--native.zip"
-    archive_path.parent.mkdir(parents=True)
-    member_name = "onnxruntime-1.23.2/LICENSE"
-    payload = b"ONNX Runtime license\n"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr(member_name, payload)
-
-    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    archive_path.rename(archive_path.with_name(digest))
-    manifest = {
-        "entries": [{
-            "id": "native-ort",
-            "kind": "native-build-source",
-            "sha256": digest,
-            "license_paths": [member_name],
-            "filename": "native.zip",
-        }]
-    }
-    notices = license_inventory._source_archive_notices(
-        manifest,
-        tmp_path,
-        tmp_path / "notices",
-    )
-    record = notices["native-ort"][0]
-    copied = tmp_path / "notices" / record["file"]
-    assert copied.read_bytes() == payload
-    assert record["sha256"] == hashlib.sha256(payload).hexdigest()
+    record = license_inventory.corresponding_source_record()
+    assert record["release_tag"] == "v1.26.0-rc.1"

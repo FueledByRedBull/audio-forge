@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Latency, CPU, and real-time audio
+
+- Replaced the dual 16x/4095+2047-tap true-peak limiter (320-sample / 6.67 ms lookahead) with a single 8x/767-tap Kaiser-windowed FIR (96-sample / 2.0 ms lookahead at 48 kHz — ~8x fewer MACs while remaining within 0.05 dB of a 16x/4095 reference and keeping true-peak output telemetry active across limiter toggles). Skipping the limiter FIR when limiting is off saves CPU, and a pre-delay history ring prevents gain dips on re-enable.
+- Added a scoped Windows 1 ms multimedia timer (`timeBeginPeriod(1)`) with refcounted Windows 11 `ProcessPowerThrottling` opt-out (restoring the OS default when audio stops) so audio stays smooth while minimized to the tray.
+- Reduced resampler chunk size from 1024 to 256 frames (enabling shorter resampled Windows callback queues), aligned PipeWire defaults to 480 frames (`10 ms`), added 200-callback hysteresis decay for `sustained_request_frames`, tightened Windows startup priming to 14 ms and input backlog drain to 20 ms, capped normal drift catchup at 1.2%, and bounded WASAPI low-period opens to 5 s with a concurrent-open guard.
+- Gated Silero VAD enqueueing when Threshold Only, Bypass, or Raw Monitor is active (with exact sample-boundary resume resets, unified generation validation, parked worker idle with immediate unpark on resume, and separate backend-health reporting) and cached DeepFilterNet library/model availability probes without instantiating ONNX sessions on model listing.
+
+### Noise Gate Range, onboarding, and daily usability
+
+- Added configurable **Noise Gate Range / Depth (`6–36 dB`, default `36 dB`)** downward-expander attenuation across the DSP engine, UI, diagnostics export, Voice Setup simulation, and preset schema (older `1.24.0` presets default cleanly to `36 dB`).
+- Improved Windows First-Run Setup with VB-CABLE detection, direct download link, Refresh devices (with running-audio, name-fallback, and missing-device guards), and step-aware speaker-feedback warnings across both device selection and route check.
+- Added a **Compact Window** shortcut on Overview, non-blocking 24-hour-throttled GitHub Release update checks (with periodic re-checks for long-running tray sessions, tray/un-minimize replay, and an opt-out toggle in **Settings > Help**), and login-startup unique friendly-name fallback with tray notifications.
+- Streamlined Auto Voice Setup with collapsible Advanced dynamics, optional second verification take (**Keep & Finish** with truthful unverified calibration persistence), and specific Auto-EQ retake hints.
+
+### CI and release pipeline
+
+- Simplified CI and releases into a hash-locked 3-job `.github/workflows/ci.yml` (with Silero VAD hydration, `pip-audit` on runtime and dev locks, and `cargo audit` on both the app and DeepFilterNet Cargo locks) and a single tag-triggered `.github/workflows/release.yml` (with extracted portable archive smoke tests, Windows MSI install/uninstall and in-place `--upgrade-from` smoke checks, Linux extracted tarball smoke tests, dry-run `verify-release`, and URL- and SHA-256-pinned `CORRESPONDING-SOURCE.json`).
+- Dropped the Linux AppImage release artifact from GitHub Releases in favor of the standalone `.tar.gz` bundle (developers can still build local AppImages with `python/tools/linux_package.py --appimagetool`).
+
 ## v1.25.0
 
 ### Mute shortcut and startup

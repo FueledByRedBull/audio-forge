@@ -16,15 +16,6 @@ def is_app_local_system_ucrt(path: Path) -> bool:
     )
 
 
-def is_unused_openssl_payload(path: Path) -> bool:
-    """Return whether *path* is an unused portable OpenSSL payload."""
-
-    name = path.name.casefold()
-    return name in {"_ssl.pyd", "_hashlib.pyd"} or name.startswith(
-        "libssl-"
-    ) or name.startswith("libcrypto-")
-
-
 # The FFmpeg libraries carry their soname version (avcodec-61.dll), which
 # changes with the PySide6 release, so the family is matched by pattern.
 _UNUSED_FFMPEG_PAYLOAD = re.compile(
@@ -111,10 +102,6 @@ def prune_bundle(bundle_root: Path) -> list[Path]:
             candidate.unlink()
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed system UCRT/API-set payload: {candidate}")
-        elif is_unused_openssl_payload(candidate):
-            candidate.unlink()
-            removed.append(candidate.relative_to(bundle_root))
-            print(f"Removed unused OpenSSL payload: {candidate}")
         elif is_unused_ffmpeg_payload(candidate):
             # AudioForge sends raw PCM through QAudioSink. The Windows
             # multimedia backend is sufficient; the FFmpeg backend and its

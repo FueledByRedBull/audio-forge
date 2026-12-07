@@ -94,12 +94,6 @@ def _check_release_asset_hydration() -> None:
             "fetch_release_assets.py: --release-tag default must come from release-assets.json"
         )
 
-    workflow = _read(".github/workflows/release-package.yml")
-    if ").fallback_release_tag" not in workflow:
-        raise ValueError(
-            "release-package.yml: asset fallback must come from release-assets.json"
-        )
-
 
 def _check_no_static_current_archive_claims(version: ReleaseVersion | str) -> None:
     parsed = version if isinstance(version, ReleaseVersion) else parse_version(version)
@@ -179,24 +173,15 @@ def main() -> int:
         "rust core",
     )
     lock_version = _extract_cargo_lock_version("mic_eq_core")
-    readme_tag = _single_match(
-        "README.md",
-        r"Current version:\s*`(v[^`]+)`",
-        "readme",
-    )
     checks = {
-        "licenses/source-manifest.json": json.loads(_read("licenses/source-manifest.json"))["project_version"],
         "rust-core/Cargo.toml": _version("rust-core/Cargo.toml", rust_version, "rust core").cargo,
         "Cargo.lock mic_eq_core": _version("Cargo.lock", lock_version, "Cargo.lock").cargo,
         "python/mic_eq/__init__.py": _version("python/mic_eq/__init__.py", package_version, "python package").pep440,
-        "README.md": _tag("README.md", readme_tag, "readme").tag,
     }
     expected_by_path = {
-        "licenses/source-manifest.json": expected.pep440,
         "rust-core/Cargo.toml": expected.cargo,
         "Cargo.lock mic_eq_core": expected.cargo,
         "python/mic_eq/__init__.py": expected.pep440,
-        "README.md": expected.tag,
     }
 
     release_notes_path = REPO_ROOT / "release-notes" / f"release-notes-{expected.tag}.md"

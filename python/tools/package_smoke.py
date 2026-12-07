@@ -221,9 +221,6 @@ def check_source_packaging() -> list[str]:
         ("AudioForge.spec", "models"),
         ("AudioForge.spec", "licenses"),
         ("AudioForge.spec", "AudioForge.ico"),
-        ("AudioForge.spec", '"ssl",'),
-        ("AudioForge.spec", '"_ssl",'),
-        ("AudioForge.spec", '"_hashlib",'),
     ]
     script_expectations = [
         ("build_exe.ps1", "$PSScriptRoot"),
@@ -240,11 +237,8 @@ def check_source_packaging() -> list[str]:
         ("build_exe.ps1", "prune_bundle.py"),
         ("build_exe.ps1", "audioforge-build.json"),
         ("python/tools/prune_bundle.py", "is_app_local_system_ucrt"),
-        ("python/tools/prune_bundle.py", "is_unused_openssl_payload"),
         ("python/tools/release_provenance.py", "build_bundle_manifest"),
         ("build_msi.ps1", "[string]$PythonPath"),
-        ("python/tools/run_semgrep.py", '"--exclude=.venv*"'),
-        ("python/tools/run_semgrep.py", '"--exclude=credentials.*"'),
     ]
     runtime_expectations = [
         (
@@ -414,22 +408,6 @@ def check_dist_bundle(
     retired_notice = dist / "_internal" / "licenses" / "DirectML-LICENSE.txt"
     if retired_notice.is_file():
         errors.append(f"{dist} contains the retired DirectML license notice")
-
-    openssl_payloads = sorted(
-        path.relative_to(dist).as_posix()
-        for path in dist.rglob("*")
-        if path.is_file()
-        and (
-            path.name.casefold() in {"_ssl.pyd", "_hashlib.pyd"}
-            or path.name.casefold().startswith("libssl-")
-            or path.name.casefold().startswith("libcrypto-")
-        )
-    )
-    if openssl_payloads:
-        errors.append(
-            f"{dist} contains excluded OpenSSL payload(s): "
-            + ", ".join(openssl_payloads)
-        )
 
     ffmpeg_payloads = sorted(
         path.relative_to(dist).as_posix()

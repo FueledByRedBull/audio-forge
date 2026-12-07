@@ -226,8 +226,13 @@ def _load_winhttp() -> object:
     return _winhttp_dll
 
 
+def _winhttp_last_error() -> int:
+    getter: Callable[[], int] | None = getattr(ctypes, "get_last_error", None)
+    return getter() if getter is not None else 0
+
+
 def _winhttp_error(step: str) -> OSError:
-    code = ctypes.get_last_error()
+    code = _winhttp_last_error()
     return OSError(code, f"{step} failed (WinHTTP error {code})")
 
 
@@ -327,7 +332,7 @@ def _winhttp_get_bytes(
                 None,
                 0,
             )
-            if not h_session and ctypes.get_last_error() == _ERROR_INVALID_PARAMETER:
+            if not h_session and _winhttp_last_error() == _ERROR_INVALID_PARAMETER:
                 h_session = winhttp.WinHttpOpen(  # type: ignore[attr-defined]
                     user_agent,
                     _WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,

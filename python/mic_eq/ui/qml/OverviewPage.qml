@@ -544,6 +544,55 @@ Page {
         }
     }
 
+    Surface {
+        objectName: "monitorCard"
+        pad: 12
+        spacing: 8
+        Layout.fillWidth: true
+        RowLayout {
+            spacing: 10
+            Layout.fillWidth: true
+            Btn {
+                objectName: "listenToMyselfButton"
+                proxy: overviewPage.m.monitor.toggle
+                look: overviewPage.m.monitor.toggle.checked ? "primary" : "soft"
+            }
+            Picker {
+                objectName: "monitorDevicePicker"
+                m: overviewPage.m
+                proxy: overviewPage.m.monitor.device
+                glyph: Look.hasIcons ? overviewPage.m.glyphs.speaker : ""
+                Layout.fillWidth: true
+                Layout.minimumWidth: 150
+                Layout.maximumWidth: 320
+            }
+            Caption {
+                text: "Vol"
+                Layout.leftMargin: 4
+            }
+            Fader {
+                objectName: "monitorVolumeFader"
+                proxy: overviewPage.m.monitor.volume
+                Layout.preferredWidth: 100
+                Layout.minimumWidth: 80
+            }
+            Caption {
+                objectName: "monitorVolumeValue"
+                text: Math.round(overviewPage.m.monitor.volume.value) + "%"
+                Layout.preferredWidth: 36
+            }
+        }
+        StatusText {
+            objectName: "monitorStatusText"
+            visible: text !== ""
+            text: overviewPage.m.monitor.status.text
+            color: overviewPage.m.monitor.status.state === "warn" ? Look.t.status_warn_text : Look.t.text_muted
+            font.pixelSize: Look.fsCaption
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
+        }
+    }
+
     ColumnLayout {
         spacing: 8
         Layout.fillWidth: true

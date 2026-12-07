@@ -13,7 +13,7 @@
 
 - Added configurable **Noise Gate Range / Depth (`6–36 dB`, default `36 dB`)** downward-expander attenuation across the DSP engine, UI, diagnostics export, Voice Setup simulation, and preset schema (older `1.24.0` presets default cleanly to `36 dB`).
 - Improved Windows First-Run Setup with VB-CABLE detection, direct download link, Refresh devices (with running-audio, name-fallback, and missing-device guards), and step-aware speaker-feedback warnings across both device selection and route check.
-- Added a **Compact Window** shortcut on Overview, non-blocking 24-hour-throttled GitHub Release update checks (with periodic re-checks for long-running tray sessions, tray/un-minimize replay, and an opt-out toggle in **Settings > Help**), and login-startup unique friendly-name fallback with tray notifications.
+- Added a **Compact Window** shortcut on Overview, **Listen to myself** live headphone monitoring (independent secondary output tap with headphone picker, volume fader, drift-safe cross-rate resampling, automatic mute during Voice Setup/mute, and failure isolation so unplugging headphones never interrupts Discord), non-blocking 24-hour-throttled GitHub Release update checks (with periodic re-checks for long-running tray sessions, tray/un-minimize replay, and an opt-out toggle in **Settings > Help**), **Start audio when AudioForge opens** enabled by default once First-Run Setup completes (existing explicit opt-outs stay off), and login-startup unique friendly-name fallback with tray notifications.
 - Streamlined Auto Voice Setup with collapsible Advanced dynamics, optional second verification take (**Keep & Finish** with truthful unverified calibration persistence), and specific Auto-EQ retake hints.
 
 ### CI and release pipeline

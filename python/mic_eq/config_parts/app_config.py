@@ -212,7 +212,9 @@ class AppConfig:
     confirm_quit_when_live: bool = True
     mute_hotkey: str = ""
     mute_hotkey_mode: str = "toggle"
-    start_audio_on_open: bool = False
+    start_audio_on_open: bool = True
+    monitor_device_identity: DeviceIdentity | None = None
+    monitor_volume: float = 0.8
     check_for_updates_enabled: bool = True
     last_update_check_utc: str = ""
     calibration_results: list[CalibrationResult] = field(default_factory=list)
@@ -277,6 +279,12 @@ class AppConfig:
             "mute_hotkey": self.mute_hotkey,
             "mute_hotkey_mode": self.mute_hotkey_mode,
             "start_audio_on_open": self.start_audio_on_open,
+            "monitor_device_identity": (
+                self.monitor_device_identity.to_dict()
+                if self.monitor_device_identity is not None
+                else None
+            ),
+            "monitor_volume": self.monitor_volume,
             "check_for_updates_enabled": self.check_for_updates_enabled,
             "last_update_check_utc": self.last_update_check_utc,
             "calibration_results": [result.to_dict() for result in self.calibration_results[-16:]],
@@ -299,6 +307,10 @@ class AppConfig:
         output_identity = coerce_device_identity(data.get("last_output_device_identity"))
         if output_identity is None:
             output_identity = coerce_device_identity(data.get("last_output_device"))
+
+        monitor_identity = coerce_device_identity(data.get("monitor_device_identity"))
+        raw_start_on_open = data.get("start_audio_on_open", True)
+        start_audio_on_open = raw_start_on_open if isinstance(raw_start_on_open, bool) else False
 
         raw_profiles = data.get("latency_calibration_profiles", {}) or {}
         parsed_profiles: dict[str, LatencyCalibrationProfile] = {}
@@ -440,7 +452,9 @@ class AppConfig:
             mute_hotkey_mode=(
                 data["mute_hotkey_mode"] if data.get("mute_hotkey_mode") in MUTE_HOTKEY_MODES else "toggle"
             ),
-            start_audio_on_open=_coerce_config_bool(data.get("start_audio_on_open", False), False),
+            start_audio_on_open=start_audio_on_open,
+            monitor_device_identity=monitor_identity,
+            monitor_volume=_coerce_float(data.get("monitor_volume"), 0.8, 0.0, 1.0),
             check_for_updates_enabled=_coerce_config_bool(
                 data.get("check_for_updates_enabled", True), True
             ),

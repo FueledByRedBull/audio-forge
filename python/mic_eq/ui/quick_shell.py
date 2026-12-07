@@ -896,6 +896,12 @@ class QuickBridge(QObject):
                 ),
             },
             "presets": presets,
+            "monitor": {
+                "toggle": ActionControl(w.monitor_toggle_action, self, name="Listen to myself"),
+                "device": w.monitor_choice,
+                "volume": w.monitor_volume_state,
+                "status": w.monitor_status_text,
+            },
             "palette": palette,
             "eq": {
                 "trace": False, "alert": None, "title": "EQUALIZER",

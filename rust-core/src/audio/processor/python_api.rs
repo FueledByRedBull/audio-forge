@@ -3390,6 +3390,54 @@ impl PyAudioProcessor {
     fn cancel_output_probe(&self) {
         self.processor.cancel_output_probe();
     }
+
+    // === HEADPHONE MONITORING ("Listen to myself") ===
+
+    #[pyo3(signature = (device_name=None, device_name_ordinal=0, device_endpoint_id=None))]
+    fn start_monitoring(
+        &self,
+        py: Python<'_>,
+        device_name: Option<String>,
+        device_name_ordinal: u32,
+        device_endpoint_id: Option<String>,
+    ) -> PyResult<String> {
+        py.detach(|| {
+            crate::catch_panic(|| {
+                self.processor
+                    .start_monitoring(
+                        device_name.as_deref(),
+                        device_name_ordinal,
+                        device_endpoint_id.as_deref(),
+                    )
+                    .map_err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>)
+            })
+        })
+    }
+
+    fn stop_monitoring(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            crate::catch_panic(|| {
+                self.processor.stop_monitoring();
+                Ok(())
+            })
+        })
+    }
+
+    fn is_monitoring(&self) -> bool {
+        self.processor.is_monitoring()
+    }
+
+    fn set_monitor_gain(&self, gain: f32) {
+        self.processor.set_monitor_gain(gain);
+    }
+
+    fn get_monitor_gain(&self) -> f32 {
+        self.processor.get_monitor_gain()
+    }
+
+    fn monitor_error(&self) -> Option<String> {
+        self.processor.monitor_error()
+    }
 }
 
 fn band_array_error() -> String {

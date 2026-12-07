@@ -19,7 +19,7 @@ use super::{
     COMPRESSOR_DEFAULT_RELEASE_TENTH_MS, INPUT_PREFILTER_HZ, PROCESS_IDLE_SLEEP_US,
     RT_SUPPRESSOR_COMMAND_CAPACITY, RT_SUPPRESSOR_RETIRE_CAPACITY,
 };
-use crate::audio::buffer::AudioProducer;
+use crate::audio::buffer::{AudioConsumer, AudioProducer};
 use crate::audio::input::InputChannelMode;
 use crate::audio::rt::{RtCommandQueue, RtErrorCode};
 use crate::config_ranges as ranges;
@@ -536,6 +536,15 @@ impl SuppressorShared {
     }
 }
 
+/// Secondary headphone monitor ("Listen to myself") tap and stream state.
+pub(super) struct MonitorShared {
+    pub(super) enabled: Arc<AtomicBool>,
+    pub(super) gain: Arc<AtomicU32>,
+    pub(super) failed: Arc<AtomicBool>,
+    pub(super) last_error: Arc<Mutex<Option<String>>>,
+    pub(super) consumer: Arc<Mutex<Option<AudioConsumer>>>,
+}
+
 /// Everything the control side and the worker threads share.
 pub(super) struct Shared {
     pub(super) gate: GateShared,
@@ -547,6 +556,7 @@ pub(super) struct Shared {
     pub(super) mode: ModeShared,
     pub(super) input: InputShared,
     pub(super) output: OutputShared,
+    pub(super) monitor: MonitorShared,
     pub(super) recording: RecordingShared,
     pub(super) input_spectrum: InputSpectrumShared,
     #[cfg_attr(not(feature = "vad"), allow(dead_code))]
@@ -723,6 +733,13 @@ impl Shared {
                 probe_active: Arc::new(AtomicBool::new(false)),
                 probe_complete: Arc::new(AtomicBool::new(true)),
                 probe_cancel_requested: Arc::new(AtomicBool::new(false)),
+            },
+            monitor: MonitorShared {
+                enabled: Arc::new(AtomicBool::new(false)),
+                gain: Arc::new(AtomicU32::new(0.8_f32.to_bits())),
+                failed: Arc::new(AtomicBool::new(false)),
+                last_error: Arc::new(Mutex::new(None)),
+                consumer: Arc::new(Mutex::new(None)),
             },
             recording: RecordingShared {
                 consumer: Mutex::new(None),
@@ -1044,5 +1061,10 @@ impl Shared {
         self.output
             .priming_started_at_us
             .store(0, Ordering::Relaxed);
+        self.monitor.enabled.store(false, Ordering::Release);
+        self.monitor.failed.store(false, Ordering::Release);
+        if let Ok(mut err) = self.monitor.last_error.lock() {
+            *err = None;
+        }
     }
 }

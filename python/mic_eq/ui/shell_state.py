@@ -233,3 +233,58 @@ class PageState(QObject):
             self._index = index
             self.changed.emit()
             self.selected.emit(index)
+
+
+class RangeState(QObject):
+    """Bounded numeric value proxy for QML Fader controls."""
+
+    changed = Signal()
+    valueChanged = Signal(float)
+    commitRequested = Signal()
+
+    def __init__(
+        self,
+        parent: QObject,
+        *,
+        minimum: float = 0.0,
+        maximum: float = 100.0,
+        value: float = 0.0,
+        step: float = 1.0,
+        name: str = "",
+        tip: str = "",
+        enabled: bool = True,
+    ):
+        super().__init__(parent)
+        self._minimum = float(minimum)
+        self._maximum = float(maximum)
+        self._value = max(self._minimum, min(self._maximum, float(value)))
+        self._step = float(step)
+        self._name = name
+        self._tip = tip
+        self._enabled = bool(enabled)
+
+    minimum = Property(float, lambda self: self._minimum, constant=True)
+    maximum = Property(float, lambda self: self._maximum, constant=True)
+    step = Property(float, lambda self: self._step, constant=True)
+    name = Property(str, lambda self: self._name, constant=True)
+    toolTip = Property(str, lambda self: self._tip, notify=changed)
+    enabled = Property(bool, lambda self: self._enabled, notify=changed)
+    value = Property(float, lambda self: self._value, notify=changed)
+
+    @Slot(float)
+    def setValue(self, value: float) -> None:
+        clamped = max(self._minimum, min(self._maximum, float(value)))
+        if abs(clamped - self._value) > 1e-6:
+            self._value = clamped
+            self.changed.emit()
+            self.valueChanged.emit(clamped)
+
+    @Slot()
+    def released(self) -> None:
+        self.commitRequested.emit()
+
+    def setEnabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._enabled != flag:
+            self._enabled = flag
+            self.changed.emit()

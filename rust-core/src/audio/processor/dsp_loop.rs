@@ -348,6 +348,8 @@ pub(super) struct DspLoopSetup {
     /// Dropped-sample counter of the capture ring.
     pub(super) input_dropped: Arc<AtomicU64>,
     pub(super) output: AudioProducer,
+    /// Secondary headphone monitor tap (at output sample rate, post-limiter).
+    pub(super) monitor: AudioProducer,
     /// Raw recording tap (calibration).
     pub(super) recording: AudioProducer,
     /// Queue feeding the input analyser's worker.
@@ -474,6 +476,7 @@ struct SuppressorStage {
 /// Output side: jitter control, true-peak limiting, resampling and the queue write.
 struct OutputStage {
     producer: AudioProducer,
+    monitor: AudioProducer,
     queue_control_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
     discontinuity_fade_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
     safety_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
@@ -541,6 +544,7 @@ impl DspLoop {
             input,
             input_dropped,
             output,
+            monitor,
             recording,
             input_spectrum,
             #[cfg(feature = "vad")]
@@ -715,6 +719,7 @@ impl DspLoop {
         };
         let output_stage = OutputStage {
             producer: output,
+            monitor,
             queue_control_scratch: FixedAudioBuffer::new(),
             discontinuity_fade_scratch: FixedAudioBuffer::new(),
             safety_scratch: FixedAudioBuffer::new(),
@@ -2482,12 +2487,17 @@ impl OutputStage {
                 if !writer.write_chunk(self.resampled_scratch.as_slice(), clean_path) {
                     break;
                 }
+                if shared.monitor.enabled.load(Ordering::Acquire) {
+                    let _ = self.monitor.write(writer.output_safety_scratch.as_slice());
+                }
                 if self.resample_queue.len() < input_frames_needed {
                     break;
                 }
             }
-        } else {
-            let _ = writer.write_chunk(samples, clean_path);
+        } else if writer.write_chunk(samples, clean_path)
+            && shared.monitor.enabled.load(Ordering::Acquire)
+        {
+            let _ = self.monitor.write(writer.output_safety_scratch.as_slice());
         }
         self.output_fade_remaining = writer.output_fade_remaining;
     }

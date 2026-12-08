@@ -257,8 +257,9 @@ def test_declarative_tip_chaining_opens_fast_within_window_and_expires_after_600
                 break
             QTest.qWait(10)
         assert t1.property("visible") is True
+        assert t1.property("opened") is False
 
-        # Direct pointer move to adjacent chip (even mid-fade-in) chains immediately with 0 ms delay.
+        # Direct pointer move to adjacent chip (mid-fade-in, before opened) chains immediately at 0 ms.
         QTest.mouseMove(view, p2)
         qapp.processEvents()
         assert t2.property("delay") == 0

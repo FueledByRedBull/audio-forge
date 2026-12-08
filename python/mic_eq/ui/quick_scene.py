@@ -26,6 +26,8 @@ from .theme import (
     RADIUS_TOOLBAR,
     RADIUS_TOOLBAR_CONTROL,
     RADIUS_WELL,
+    SPRING_CONTROL,
+    SPRING_PANEL,
     SYSTEM_CONTRAST_COLORS,
     TYPE_FLOOR_PX,
     TYPE_SCALE_PX,
@@ -89,6 +91,9 @@ def quick_theme() -> dict:
         # Easing.BezierSpline control points, ending at (1, 1).
         "easePanelOpen": [*EASE_PANEL_OPEN, 1.0, 1.0],
         "easePanelClose": [*EASE_PANEL_CLOSE, 1.0, 1.0],
+        # SpringAnimation parameters; a spring is off under reduced motion, so what it moves snaps.
+        "springPanel": SPRING_PANEL.qt(),
+        "springControl": SPRING_CONTROL.qt(),
     }
 
 

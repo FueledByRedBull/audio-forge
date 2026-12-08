@@ -28,7 +28,9 @@ Rectangle {
     readonly property bool inspecting: m.inspector.shown
     readonly property bool docked: wide
     readonly property int inspectorGap: 12
-    readonly property real inspectorRoom: docked ? inspector.progress * inspector.travel : 0
+    // The room is made or given back at once, so the pane lays out once per open or close; only
+    // the inspector slides, by a transform.
+    readonly property real inspectorRoom: docked && inspecting ? inspector.travel : 0
     // The sidebar row that opened the inspector, where focus returns to.
     property Item inspectorOrigin: null
 
@@ -258,8 +260,11 @@ Rectangle {
         anchors.right: parent.right
         anchors.top: toolbar.bottom
         anchors.bottom: parent.bottom
-        width: root.inspectorRoom
-        visible: width > 0
+        // It fills the room the moment it is made, so the panel slides onto it rather than
+        // past bare ground, and fades out with the panel as the pane takes the room back.
+        width: inspector.travel
+        visible: root.docked && inspector.visible
+        opacity: root.inspecting ? 1 : inspector.opacity
         color: Look.t.rail_surface
         Rectangle {
             width: 1

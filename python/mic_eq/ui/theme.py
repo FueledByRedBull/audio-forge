@@ -8,6 +8,7 @@ from drifting apart across different Windows appearance settings.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import math
 import os
 import sys
 
@@ -177,6 +178,9 @@ class SemanticPalette:
     glass_edge_modal: str = "#1fffffff"
     glass_highlight: str = "#12ffffff"
     glass_shadow: str = "#80000000"
+    # What a modal panel dims behind it; denser when the user turned transparency effects off.
+    scrim: str = "#47000000"
+    scrim_solid: str = "#73000000"
 
     # One color per EQ band, in band order; data color, not accent.
     # Desaturated, so a band reads as data and not as a state; neighbours differ in hue.
@@ -320,6 +324,7 @@ def build_palette(system: dict[str, str] | None) -> SemanticPalette:
         status_ok_dot=text, signal_in=text, signal_in_fill=text, signal_out=text,
         glass=window, glass_solid=window, glass_modal=window,
         glass_edge=text, glass_edge_modal=text, glass_highlight=window, glass_shadow="#00000000",
+        scrim="#00000000", scrim_solid="#00000000",
         window_ground=window, panel_edge=text, panel_highlight=window,
         pane_top=window, pane_bottom=window, pane_glow="#00000000",
         card_top=window, card_edge=text, card_highlight=window,
@@ -420,9 +425,48 @@ class MotionDurations:
 
 MOTION = MotionDurations()
 REDUCED_MOTION_FADE_MS = 100
-# Cubic-bezier control points: the panel decelerates as it opens and accelerates as it closes.
+# Cubic-bezier control points for a panel's fade: it decelerates as it opens, and closes on the
+# same curve played backwards (each point reflected through the centre).
 EASE_PANEL_OPEN = (0.16, 1.0, 0.3, 1.0)
-EASE_PANEL_CLOSE = (0.42, 0.0, 1.0, 1.0)
+EASE_PANEL_CLOSE = (0.7, 0.0, 0.84, 0.0)
+
+# Qt's SpringAnimation advances in fixed 16 ms ticks.
+SPRING_TICK_S = 0.016
+
+
+@dataclass(frozen=True)
+class Spring:
+    """A critically damped spring (damping ratio 1), named by Apple's ``response``: the period, in
+    seconds, of the spring without damping. ``epsilon`` is where Qt calls it settled, in the
+    animated property's own units.
+    """
+
+    response: float
+    epsilon: float
+
+    def qt(self) -> dict[str, float]:
+        """The SpringAnimation parameters that move like this spring.
+
+        Each tick Qt does ``v += spring * (to - x) - damping * v`` then ``x += v * 0.016``, with no
+        time step in the velocity line, so its parameters are not a stiffness and a damping
+        coefficient. With ``r = exp(-2 pi h / response)``, the per-tick decay of the continuous
+        spring, ``damping = 1 - r^2`` and ``spring = (1 - r)^2 / h`` give that update a double
+        root at ``r``: the same decay, and critically damped, so it never overshoots.
+        """
+
+        r = math.exp(-2 * math.pi * SPRING_TICK_S / self.response)
+        return {
+            "spring": (1 - r) ** 2 / SPRING_TICK_S,
+            "damping": 1 - r * r,
+            "mass": 1.0,
+            "epsilon": self.epsilon,
+        }
+
+
+# The inspector and the command palette, on a 0 to 1 progress; under a pixel at the inspector's travel.
+SPRING_PANEL = Spring(response=0.36, epsilon=0.001)
+# A switch's knob: its 0 to 1 place on the track (a tenth of a pixel) and its stretch in pixels.
+SPRING_CONTROL = Spring(response=0.3, epsilon=0.01)
 
 
 def motion_durations(reduced: bool) -> MotionDurations:

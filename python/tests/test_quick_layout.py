@@ -382,8 +382,12 @@ def test_the_inspector_docks_from_the_wide_breakpoint_and_lies_over_the_pane_bel
         inspector = window.findChild(InspectorState)
         assert inspector is not None
         inspector.show("compressor")
-        QTest.qWait(400)
         panel = named(window, "inspector")
+        # The slide is a spring; it is measured once at rest.
+        for _ in range(400):
+            if panel.property("progress") == 1 and panel.property("opacity") == 1:
+                break
+            QTest.qWait(5)
         glass = scene_rect(panel)
         assert glass.width() == 400
         assert glass.top() > scene_rect(named(window, "toolbar")).bottom()

@@ -19,9 +19,6 @@ Dialog {
     // Where focus goes instead when the origin is gone or hidden by then.
     property Item fallbackFocus: null
     readonly property bool shown: commands.shown
-    // Whether the running transition opens the panel; set before it starts, so its length is
-    // the opening or the closing one.
-    property bool opening: false
     // 0 while closed and 1 while open; the panel drops in by it.
     property real progress: 0
     readonly property real drop: 12
@@ -40,7 +37,7 @@ Dialog {
     header: null
     footer: null
     modal: true
-    dim: false
+    dim: true
     padding: 0
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -50,49 +47,65 @@ Dialog {
     x: area ? areaPos.x + (area.width - width) / 2 : (parent ? (parent.width - width) / 2 : 0)
     y: areaPos.y + 24
 
-    // Under reduced motion the panel does not drop in; it only fades.
+    // Under reduced motion the panel does not drop in; it only fades. A spring, so a reopen
+    // while it rises carries on from where it is and how fast it moves.
     Behavior on progress {
-        NumberAnimation {
+        enabled: !Look.reducedMotion
+        SpringAnimation {
             id: move
             objectName: "paletteMove"
-            duration: Look.movement(overlay.opening ? Look.t.motionPanelOpen : Look.t.motionPanelClose)
-            easing.type: Easing.BezierSpline
-            easing.bezierCurve: Look.t.easePanelOpen
+            spring: Look.t.springPanel.spring
+            damping: Look.t.springPanel.damping
+            mass: Look.t.springPanel.mass
+            epsilon: Look.t.springPanel.epsilon
         }
     }
 
+    // The popup holds the input until `exit` ends, so the exit is the fade alone: once the
+    // panel is clear, the scene under it takes clicks again. Its rise goes on unseen.
     enter: Transition {
         NumberAnimation {
             id: fade
             objectName: "paletteFade"
             property: "opacity"
-            from: 0
             to: 1
             duration: Look.t.motionCrossfade
+            easing.type: Easing.OutCubic
         }
     }
     exit: Transition {
-        ParallelAnimation {
-            NumberAnimation {
-                property: "opacity"
-                from: 1
-                to: 0
-                duration: Look.t.motionCrossfade
-            }
-            PauseAnimation {
-                duration: Look.movement(Look.t.motionPanelClose)
-            }
+        NumberAnimation {
+            id: fadeOut
+            objectName: "paletteFadeOut"
+            property: "opacity"
+            to: 0
+            duration: Look.t.motionCrossfade
+            easing.type: Easing.InCubic
+        }
+    }
+
+    // The scene behind the open palette dims, and brightens again as it closes. Qt sets the
+    // scrim's opacity to 1 on open and 0 on close, and drops it when the exit ends.
+    Overlay.modal: Rectangle {
+        objectName: "paletteScrim"
+        color: Look.t.reducedTransparency ? Look.t.scrim_solid : Look.t.scrim
+        Behavior on opacity {
+            NumberAnimation { duration: Look.t.motionCrossfade; easing.type: Easing.OutCubic }
         }
     }
 
     onShownChanged: {
-        opening = shown
         progress = shown ? 1 : 0
         if (shown) {
             const w = overlay.backdrop ? overlay.backdrop.Window.window
                 : (overlay.parent ? overlay.parent.Window.window : null)
             origin = w ? w.activeFocusItem : null
-            if (!overlay.opened && !overlay.visible)
+            // A closed panel fades in from clear (Popup puts back the opacity an exit started
+            // from). While the exit still runs, opening cancels it and the fade turns back from
+            // where it is.
+            if (!overlay.visible)
+                overlay.opacity = 0
+            if (!overlay.opened)
                 overlay.open()
             field.text = ""
             field.forceActiveFocus(Qt.ShortcutFocusReason)

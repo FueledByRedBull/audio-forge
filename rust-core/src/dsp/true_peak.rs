@@ -24,8 +24,11 @@ const TRUE_PEAK_MIN_LOOKAHEAD_SAMPLES: usize =
 const TRUE_PEAK_MAX_LOOKAHEAD_SAMPLES: usize = 192;
 const TRUE_PEAK_GAIN_AVERAGE_SAMPLES: usize = 32;
 const TRUE_PEAK_HOLD_SLACK_SAMPLES: usize = TRUE_PEAK_GAIN_AVERAGE_SAMPLES;
-const TRUE_PEAK_MAX_HOLD_SAMPLES: usize =
-    TRUE_PEAK_MAX_LOOKAHEAD_SAMPLES + TRUE_PEAK_HOLD_SLACK_SAMPLES;
+// The hold is independent of the lookahead: one shorter than half a cycle lets
+// the gain recover between the peaks of a low tone and ride its waveform.
+// 10 ms keeps the gain constant down to 50 Hz.
+const TRUE_PEAK_LIMITER_HOLD_MS: f32 = 10.0;
+const TRUE_PEAK_MAX_HOLD_SAMPLES: usize = 960;
 const TRUE_PEAK_TARGET_MARGIN: f32 = 0.995;
 const DEFAULT_CEILING_DB: f32 = -1.5;
 
@@ -42,15 +45,28 @@ impl TruePeakFirBank {
     }
 }
 
-fn lookahead_samples_for_rate(sample_rate: f32) -> usize {
+fn samples_for_ms(sample_rate: f32, time_ms: f32) -> usize {
     let rate = if sample_rate.is_finite() && sample_rate > 0.0 {
         sample_rate
     } else {
         48_000.0
     };
-    ((rate * (TRUE_PEAK_LIMITER_LOOKAHEAD_MS / 1000.0)).round() as usize).clamp(
+    (rate * (time_ms / 1000.0)).round() as usize
+}
+
+fn lookahead_samples_for_rate(sample_rate: f32) -> usize {
+    samples_for_ms(sample_rate, TRUE_PEAK_LIMITER_LOOKAHEAD_MS).clamp(
         TRUE_PEAK_MIN_LOOKAHEAD_SAMPLES,
         TRUE_PEAK_MAX_LOOKAHEAD_SAMPLES,
+    )
+}
+
+/// The hold always covers the delay line and the gain smoother, so a held peak
+/// outlasts the samples it protects.
+fn hold_samples_for_rate(sample_rate: f32, lookahead_samples: usize) -> usize {
+    samples_for_ms(sample_rate, TRUE_PEAK_LIMITER_HOLD_MS).clamp(
+        lookahead_samples + TRUE_PEAK_HOLD_SLACK_SAMPLES,
+        TRUE_PEAK_MAX_HOLD_SAMPLES,
     )
 }
 
@@ -344,7 +360,7 @@ impl TruePeakLimiter {
             pre_delay_history: [0.0; TRUE_PEAK_TAPS_PER_PHASE],
             pre_delay_idx: 0,
             input_oversampler: BandlimitedPeak::new(&bank.coeffs),
-            held_peaks: MaxHoldDeque::new(lookahead_samples + TRUE_PEAK_HOLD_SLACK_SAMPLES),
+            held_peaks: MaxHoldDeque::new(hold_samples_for_rate(sample_rate, lookahead_samples)),
             sample_index: 0,
             gain_history: [1.0; TRUE_PEAK_GAIN_AVERAGE_SAMPLES],
             gain_history_idx: 0,
@@ -1218,5 +1234,46 @@ mod tests {
             "residual gain reduction after release: {} dB",
             limiter.current_gain_reduction_db()
         );
+    }
+
+    /// Spread of the applied gain, in dB, over the steady second half of a
+    /// one-second sine driven 3 dB over the ceiling.
+    fn steady_gain_ripple_db(frequency_hz: f64) -> f32 {
+        let sample_rate = 48_000.0_f64;
+        let mut limiter = TruePeakLimiter::new(sample_rate as f32, -1.5, 50.0);
+        let delay = limiter.lookahead_samples();
+        let amplitude = util::db_to_linear(1.5);
+        let input: Vec<f32> = (0..48_000)
+            .map(|index| {
+                let phase = std::f64::consts::TAU * frequency_hz * index as f64 / sample_rate;
+                (amplitude * phase.sin()) as f32
+            })
+            .collect();
+        let mut output = input.clone();
+        limiter.process_block_inplace(&mut output);
+
+        let (mut lowest, mut highest) = (f32::INFINITY, 0.0_f32);
+        for index in 24_000..input.len() {
+            let dry = input[index - delay];
+            if dry.abs() > 0.3 {
+                let gain = output[index] / dry;
+                lowest = lowest.min(gain);
+                highest = highest.max(gain);
+            }
+        }
+        20.0 * (highest / lowest).log10()
+    }
+
+    #[test]
+    fn steady_low_tone_over_ceiling_is_limited_with_constant_gain() {
+        // A hold shorter than half a cycle lets the gain recover between peaks,
+        // so it rides the waveform and adds harmonics to the tone.
+        let rippling: Vec<String> = [50.0, 60.0, 80.0, 100.0, 150.0]
+            .into_iter()
+            .map(|frequency_hz| (frequency_hz, steady_gain_ripple_db(frequency_hz)))
+            .filter(|&(_, ripple_db)| ripple_db >= 1e-4)
+            .map(|(frequency_hz, ripple_db)| format!("{frequency_hz} Hz: {ripple_db} dB"))
+            .collect();
+        assert!(rippling.is_empty(), "gain ripple on {rippling:?}");
     }
 }

@@ -6111,18 +6111,19 @@ fn test_full_downstream_chain_matches_golden_tolerance() {
 
     let rms = (square_sum / sample_count as f64).sqrt();
     // Deterministic multi-block integration fingerprint (updated for 8x/767-tap
-    // Kaiser true-peak limiter with 96-sample / 2.0 ms lookahead at 48 kHz).
+    // Kaiser true-peak limiter with 96-sample / 2.0 ms lookahead and 10 ms
+    // hold at 48 kHz).
     assert!(
-        (rms - 0.141_394_703_204).abs() <= 1.0e-6,
+        (rms - 0.141_350_648_187).abs() <= 1.0e-6,
         "rms={rms:.12} peak={peak:.9} weighted={weighted_sum:.12} compressor={max_compressor_gr:.9} deesser={max_deesser_gr:.9} limiter={max_limiter_gr:.9} events={limited_events} checkpoints={checkpoints:?}"
     );
-    assert!((peak - 0.492_094_07).abs() <= 2.0e-6);
-    assert!((weighted_sum - -3_791.661_210_195).abs() <= 0.05);
+    assert!((peak - 0.492_012_38).abs() <= 2.0e-6);
+    assert!((weighted_sum - -3_793.108_868_182).abs() <= 0.05);
     assert!((max_compressor_gr - 9.894_508).abs() <= 0.001);
     assert!((max_deesser_gr - 9.932_909).abs() <= 0.001);
     assert!((max_limiter_gr - 1.139_794_8).abs() <= 0.001);
     assert!((2..=6).contains(&limited_events));
-    let expected = [0.052_541_24, 0.032_884_255, 0.053_532_21, 0.029_858_463];
+    let expected = [0.052_541_24, 0.032_884_255, 0.053_516_254, 0.029_783_363];
     assert_eq!(checkpoints.len(), expected.len());
     for (actual, expected) in checkpoints.into_iter().zip(expected) {
         assert!((actual - expected).abs() <= 2.0e-5);

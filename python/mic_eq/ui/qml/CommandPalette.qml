@@ -89,8 +89,13 @@ Dialog {
     Overlay.modal: Rectangle {
         objectName: "paletteScrim"
         color: Look.t.reducedTransparency ? Look.t.scrim_solid : Look.t.scrim
+        // On close it clears on the palette's own curve, so the two leave together.
         Behavior on opacity {
-            NumberAnimation { duration: Look.t.motionCrossfade; easing.type: Easing.OutCubic }
+            id: scrimFade
+            NumberAnimation {
+                duration: Look.t.motionCrossfade
+                easing.type: scrimFade.targetValue > 0 ? Easing.OutCubic : Easing.InCubic
+            }
         }
     }
 
@@ -219,11 +224,14 @@ Dialog {
                     required property int index
                     readonly property bool selected: index === overlay.commands.current
                     // The selected and hovered fills are the highlight under a contrast theme: all their text is the highlighted text.
-                    readonly property bool plainInk: (selected || pointer.containsMouse) && Look.t.highContrast
+                    readonly property bool plainInk: (selected || pointer.containsMouse || pointer.pressed) && Look.t.highContrast
                     width: ListView.view.width
                     height: Math.max(44, texts.implicitHeight + 12)
                     radius: Look.t.radiusControl
-                    color: selected ? Look.t.accent_fill : pointer.containsMouse ? Look.t.control_hover : "transparent"
+                    // A row darkens as the pointer goes down on it, before the click selects it.
+                    color: selected ? Look.t.accent_fill
+                           : pointer.pressed ? Look.t.control_pressed
+                           : pointer.containsMouse ? Look.t.control_hover : "transparent"
                     border.color: selected ? Look.t.accent_edge : "transparent"
                     enabled: modelData.enabled
                     Accessible.role: Accessible.ListItem

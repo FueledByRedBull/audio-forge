@@ -395,7 +395,14 @@ def test_a_click_selects_a_row_and_a_click_on_the_selected_row_runs_it(quick_win
     view = window
     first = _delegates(window)[0]
     centre = first.mapToScene(first.boundingRect().center()).toPoint()
-    QTest.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+    # The row darkens as the pointer goes down, before the release selects it.
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+    qapp.processEvents()
+    theme = window.quick_bridge.model["theme"]
+    assert palette.current == 1
+    assert first.property("color") == QColor(theme["control_pressed"])
+    assert QColor(theme["control_pressed"]) != QColor(theme["control_hover"])
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
     qapp.processEvents()
     assert palette.shown and palette.current == 0
     assert window.limiter_state.get_settings()["enabled"] is before
@@ -711,6 +718,10 @@ def test_only_the_palette_dims_the_scene_behind_it(monkeypatch, request, qapp, t
     _wait_for(lambda: scrim.property("opacity") == 1, SPRING_SETTLE_MS)
     assert 0 < QColor(expected).alphaF() <= 0.5
     _palette(window).close()
+    # The scrim clears on the palette's own curve: the dim never leaves before the panel does.
+    while overlay.property("visible"):
+        assert scrim.property("opacity") >= overlay.property("opacity") - 0.1
+        QTest.qWait(5)
     _wait_for(lambda: not overlay.property("visible"), SPRING_SETTLE_MS)
     qapp.processEvents()
     assert [item for item in _scrims(window) if item.isVisible()] == []

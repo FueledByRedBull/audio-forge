@@ -2385,6 +2385,9 @@ def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transf
     order = [child.objectName() for child in root.childItems()]
     assert order.index("inspectorRail") < order.index("mainPanel")
     for act, room in ((lambda: inspector.show("gate"), panel.property("travel")), (inspector.close, 0)):
+        if not room:
+            # Closed from rest, not mid-open, where the spring rightly carries on outward a while.
+            _wait_within(lambda: panel.property("progress") == 1, 2000)
         widths = []
         main_panel.widthChanged.connect(lambda: widths.append(main_panel.width()))
         act()
@@ -2393,6 +2396,14 @@ def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transf
         if room:
             assert rail.isVisible() and rail.mapToScene(QPointF(0, 0)).x() == window.width() - room
             assert panel.property("progress") < 1
+        else:
+            # On close the rail leaves with the panel, opaque, rather than fading where it stood.
+            lefts = []
+            while rail.isVisible():
+                lefts.append(rail.mapToScene(QPointF(0, 0)).x())
+                assert rail.property("opacity") == 1 and len(lefts) < 400
+                QTest.qWait(5)
+            assert lefts == sorted(lefts) and lefts[-1] > lefts[0]
         _wait_within(lambda: panel.property("progress") in (0, 1) and panel.property("opacity") in (0, 1), 2000)
         QTest.qWait(50)
         main_panel.widthChanged.disconnect()
@@ -2448,6 +2459,8 @@ def test_switching_stages_cross_fades_the_two_panels(quick_window, qapp) -> None
     assert [pair for pair in both if 0 < pair[0] < 1 and 0 < pair[1] < 1]
     _wait_within(lambda: incoming.property("opacity") == 1, 1000)
     assert [p.isVisible() for p in panels.values()] == [p is incoming for p in panels.values()]
+    # Once hidden it is enabled again, so its controls report their own state.
+    assert outgoing.isEnabled()
 
 
 @pytest.mark.parametrize("motion", ["reduced", "full"])

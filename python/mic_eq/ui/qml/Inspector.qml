@@ -79,8 +79,9 @@ GlassPanel {
                 ui: inspector.ui
                 anchors.fill: parent
                 z: current ? 1 : 0
-                // The outgoing stage stays visible while it fades, but takes no input.
-                enabled: current
+                // The outgoing stage stays visible while it fades, but takes no input. Hidden
+                // stages keep their own enabled state, which assistive technology reports.
+                enabled: current || opacity === 0
                 opacity: current ? 1 : 0
                 // Shown at once when current, so focus can land in it before its first frame.
                 visible: current || opacity > 0

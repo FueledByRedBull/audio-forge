@@ -24,11 +24,13 @@ from mic_eq.ui.system_preferences import (
     APPEARANCE_NAMESPACE,
     CONTRAST_KEY,
     INTERFACE_NAMESPACE,
+    REDUCED_MOTION_KEY,
     REFRESH_DELAY_MS,
     WM_SETTINGCHANGE,
     SystemPreferenceWatcher,
     _PortalListener,
     _SettingChangeFilter,
+    clear_portal_cache,
     gtk_animations_enabled,
     linux_high_contrast,
     linux_reduced_motion,
@@ -221,10 +223,53 @@ def test_a_gtk_file_that_does_not_say_is_no_answer(monkeypatch, tmp_path, text) 
 
 def test_only_the_settings_read_here_count_as_a_portal_change() -> None:
     assert portal_change_concerns_us([APPEARANCE_NAMESPACE, CONTRAST_KEY, 1])
+    assert portal_change_concerns_us([APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY, 1])
     assert portal_change_concerns_us([INTERFACE_NAMESPACE, ANIMATIONS_KEY, False])
     assert not portal_change_concerns_us([APPEARANCE_NAMESPACE, "color-scheme", 1])
     assert not portal_change_concerns_us([INTERFACE_NAMESPACE, "font-name", "Cantarell 11"])
     assert portal_change_concerns_us([]), "a signal that cannot be told apart is treated as ours"
+
+
+def test_xdg_appearance_reduced_motion_outranks_gnome_and_gtk(monkeypatch) -> None:
+    _portal(monkeypatch, **{REDUCED_MOTION_KEY: 1, ANIMATIONS_KEY: True})
+    _gtk(monkeypatch, True)
+    assert linux_reduced_motion() is True
+    _portal(monkeypatch, **{REDUCED_MOTION_KEY: 0, ANIMATIONS_KEY: False})
+    _gtk(monkeypatch, False)
+    assert linux_reduced_motion() is False
+
+
+def test_portal_cache_avoids_repeat_dbus_calls_until_setting_changed(qapp, monkeypatch) -> None:
+    _linux(monkeypatch)
+    monkeypatch.setattr(system_preferences.sys, "platform", "linux")
+    connected_bus = SimpleNamespace(
+        isConnected=lambda: True,
+        connect=lambda *_args: True,
+        disconnect=lambda *_args: True,
+    )
+    monkeypatch.setattr(QtDBus, "QDBusConnection", SimpleNamespace(sessionBus=lambda: connected_bus))
+    calls: list[tuple[str, str]] = []
+    values = {(APPEARANCE_NAMESPACE, CONTRAST_KEY): 0}
+
+    def fake_portal(ns: str, key: str):
+        calls.append((ns, key))
+        return values.get((ns, key))
+
+    monkeypatch.setattr(system_preferences, "portal_setting", fake_portal)
+    clear_portal_cache()
+    watcher = SystemPreferenceWatcher(lambda: None)
+    try:
+        assert linux_high_contrast() is False
+        assert linux_high_contrast() is False
+        assert calls == [(APPEARANCE_NAMESPACE, CONTRAST_KEY)]
+        # A matching SettingChanged clears the cache so the next read queries the portal again.
+        values[(APPEARANCE_NAMESPACE, CONTRAST_KEY)] = 1
+        assert watcher._portal is not None
+        watcher._portal.on_setting_changed(SimpleNamespace(arguments=lambda: [APPEARANCE_NAMESPACE, CONTRAST_KEY, 1]))
+        assert linux_high_contrast() is True
+        assert len(calls) == 2
+    finally:
+        watcher.stop()
 
 
 def test_a_portal_signal_for_a_setting_read_here_is_passed_on(qapp) -> None:

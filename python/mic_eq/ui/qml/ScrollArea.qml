@@ -6,6 +6,7 @@
 // flick stretches past and springs back. Content dissolves under an edge it has scrolled past.
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Effects
 
 Flickable {
     id: area
@@ -15,8 +16,11 @@ Flickable {
     property bool following: true
     // What assistive technology calls the scroll bar.
     property string scrollName
-    // The surface the content lies on, which an edge fades into.
+    // The surface the content lies on, which an edge fades into when alpha masking is unavailable.
     property color edgeColor: Look.t.pane_surface
+    // Dissolve the scrolled content's own alpha at the edges so gradients, sheens and glass behind
+    // it show through cleanly; off when a page paints an opaque ground inside the Flickable.
+    property bool maskEdges: true
     // Under reduced transparency or a contrast theme an edge is a hairline instead of a fade; off
     // where the layout around the page already draws one.
     property bool edgeDividers: true
@@ -27,8 +31,17 @@ Flickable {
     // How far the content is scrolled past each edge, up to the fade length, as 0 to 1.
     readonly property real topShade: Math.min(1, Math.max(0, contentY) / edgeFade)
     readonly property real bottomShade: Math.min(1, Math.max(0, maxY - contentY) / edgeFade)
+    readonly property bool useAlphaMask: maskEdges && !solidEdges
+        && GraphicsInfo.api !== GraphicsInfo.Software && (topShade > 0 || bottomShade > 0)
     // True while a scroll from code is gliding to its place.
     readonly property bool gliding: glide.moving
+    layer.enabled: useAlphaMask
+    layer.effect: MultiEffect {
+        maskEnabled: true
+        maskSource: edgeMask
+        maskThresholdMin: 0.0
+        maskSpreadAtMin: 1.0
+    }
     ScrollBar.vertical: ScrollBar {
         id: bar
         Accessible.name: area.scrollName
@@ -41,13 +54,23 @@ Flickable {
     }
     readonly property real lineStep: Look.fsBody * 3
     readonly property real maxY: Math.max(0, contentHeight - height)
-    boundsBehavior: Flickable.DragAndOvershootBounds
+    boundsBehavior: Look.reducedMotion ? Flickable.StopAtBounds : Flickable.DragAndOvershootBounds
     // A page that fits has nothing to stretch.
     flickableDirection: Flickable.AutoFlickIfNeeded
     clip: true
     GlideY {
         id: glide
         view: area
+    }
+    // A wheel turn against a boundary emits no movementStarted, so catch it here to end a glide.
+    WheelHandler {
+        enabled: glide.moving && (area.atYBeginning || area.atYEnd)
+        target: null
+        acceptedDevices: PointerDevice.AllDevices
+        onWheel: event => {
+            event.accepted = false
+            glide.stop()
+        }
     }
     Connections {
         target: bar
@@ -99,9 +122,54 @@ Flickable {
         else if (top + item.height > from + height - focusMargin)
             scrollTo(top + item.height - height + focusMargin)
     }
-    // One edge of the viewport. The content fades into the surface, and a hairline marks the
-    // edge where the surface is not to be matched; either shows only while content has gone
-    // past the edge. It sits above the content and takes no input.
+    // Alpha mask for the viewport: top and bottom fade the scrolled content cleanly into whatever
+    // gradient, sheen or glass lies behind the scroll area, while the scroll bar stays solid.
+    Item {
+        id: edgeMask
+        parent: area
+        width: area.width
+        height: area.height
+        visible: false
+        layer.enabled: area.useAlphaMask
+        readonly property real contentW: area.width - (area.contentHeight > area.height ? bar.width : 0)
+        Rectangle {
+            x: 0
+            y: 0
+            width: edgeMask.contentW
+            height: Math.min(area.edgeFade, edgeMask.height / 2)
+            gradient: Gradient {
+                GradientStop { position: 0; color: Qt.rgba(1, 1, 1, 1 - area.topShade) }
+                GradientStop { position: 1; color: Qt.rgba(1, 1, 1, 1) }
+            }
+        }
+        Rectangle {
+            x: 0
+            y: Math.min(area.edgeFade, edgeMask.height / 2)
+            width: edgeMask.contentW
+            height: Math.max(0, edgeMask.height - 2 * Math.min(area.edgeFade, edgeMask.height / 2))
+            color: "white"
+        }
+        Rectangle {
+            x: 0
+            y: edgeMask.height - Math.min(area.edgeFade, edgeMask.height / 2)
+            width: edgeMask.contentW
+            height: Math.min(area.edgeFade, edgeMask.height / 2)
+            gradient: Gradient {
+                GradientStop { position: 0; color: Qt.rgba(1, 1, 1, 1) }
+                GradientStop { position: 1; color: Qt.rgba(1, 1, 1, 1 - area.bottomShade) }
+            }
+        }
+        Rectangle {
+            x: edgeMask.contentW
+            y: 0
+            width: Math.max(0, edgeMask.width - edgeMask.contentW)
+            height: edgeMask.height
+            color: "white"
+        }
+    }
+    // One edge of the viewport. When alpha masking is active it fades the content directly; on the
+    // software renderer or an opaque-ground page the gradient overlays edgeColor; under reduced
+    // transparency or high contrast a hairline marks the edge. It takes no input.
     component Edge: Item {
         id: edge
         required property bool atTop
@@ -115,7 +183,7 @@ Flickable {
         Rectangle {
             visible: !area.solidEdges
             anchors.fill: parent
-            opacity: edge.shade
+            opacity: area.useAlphaMask ? 0 : edge.shade
             gradient: Gradient {
                 GradientStop { position: 0; color: edge.atTop ? area.edgeColor : Qt.alpha(area.edgeColor, 0) }
                 GradientStop { position: 1; color: edge.atTop ? Qt.alpha(area.edgeColor, 0) : area.edgeColor }

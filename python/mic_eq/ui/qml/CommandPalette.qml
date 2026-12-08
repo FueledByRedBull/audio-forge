@@ -228,10 +228,19 @@ Dialog {
                 visible: count > 0
                 clip: true
                 interactive: contentHeight > height
-                boundsBehavior: Flickable.DragAndOvershootBounds
+                boundsBehavior: Look.reducedMotion ? Flickable.StopAtBounds : Flickable.DragAndOvershootBounds
                 keyNavigationEnabled: false
                 activeFocusOnTab: false
                 model: overlay.commands.rows
+                WheelHandler {
+                    enabled: glide.moving && (list.atYBeginning || list.atYEnd)
+                    target: null
+                    acceptedDevices: PointerDevice.AllDevices
+                    onWheel: event => {
+                        event.accepted = false
+                        glide.stop()
+                    }
+                }
                 Accessible.role: Accessible.List
                 Accessible.name: "Commands"
                 delegate: Rectangle {

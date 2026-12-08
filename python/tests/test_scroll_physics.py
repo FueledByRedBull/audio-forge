@@ -243,3 +243,42 @@ def _items(item):
     yield item
     for child in item.childItems():
         yield from _items(child)
+
+
+def test_reduced_motion_disables_overshoot_and_finishes_active_glide(qapp, monkeypatch) -> None:
+    view, area = _mount(qapp, monkeypatch, motion=False)
+    try:
+        assert not _overshoots(area)
+    finally:
+        view.close()
+
+    # Turning reduced motion on mid-glide snaps to the target instead of continuing to glide.
+    from mic_eq.ui.quick_scene import track_theme
+
+    view, area = _mount(qapp, monkeypatch, motion=True)
+    track_theme(view.rootContext())
+    try:
+        area.scrollTo(300)
+        assert area.property("gliding") is True
+        monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "1")
+        assert refresh_theme()
+        qapp.processEvents()
+        assert area.property("gliding") is False
+        assert area.property("contentY") == 300
+        assert not _overshoots(area)
+    finally:
+        view.close()
+
+
+def test_a_wheel_turn_against_the_top_boundary_still_cancels_a_downward_glide(qapp, monkeypatch) -> None:
+    view, area = _mount(qapp, monkeypatch)
+    try:
+        assert area.property("contentY") == 0
+        area.scrollTo(300)
+        assert area.property("gliding") is True
+        _wheel(view, area, 120)  # up against the top boundary
+        assert area.property("gliding") is False
+        QTest.qWait(2 * GLIDE_MS)
+        assert area.property("contentY") == 0
+    finally:
+        view.close()

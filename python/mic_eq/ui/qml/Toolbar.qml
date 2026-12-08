@@ -328,7 +328,7 @@ Rectangle {
                     color: "transparent"
                     border.width: 2
                     border.color: toolbar.running ? Look.t.text_primary : Look.t.text_on_accent
-                    visible: transportBack.tinted && Look.t.highContrast
+                    visible: transport.pressed && !transport.hcDisabled && Look.t.highContrast
                 }
                 FocusRing { control: transport }
             }

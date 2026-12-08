@@ -408,11 +408,12 @@ def test_rapid_repress_interrupts_the_release_spring_smoothly(qapp, monkeypatch)
         view.close()
 
 
+@pytest.mark.parametrize("reduced", [False, True])
 @pytest.mark.parametrize("look", ["plain", "soft", "danger"])
-def test_reduced_motion_pressed_button_ink_and_hc_outline(qapp, monkeypatch, look) -> None:
+def test_high_contrast_pressed_button_ink_and_hc_outline(qapp, monkeypatch, look, reduced) -> None:
     from mic_eq.ui import quick_scene
 
-    hc_theme = {**quick_theme(), "reducedMotion": True, "highContrast": True}
+    hc_theme = {**quick_theme(), "reducedMotion": reduced, "highContrast": True}
     monkeypatch.setattr(quick_scene, "quick_theme", lambda: hc_theme)
     view = QQuickView()
     view.rootContext().setContextProperty("theme", hc_theme)
@@ -438,7 +439,8 @@ def test_reduced_motion_pressed_button_ink_and_hc_outline(qapp, monkeypatch, loo
         qapp.processEvents()
         outline = _named(button, "hcPressOutline")
         assert outline.isVisible()
-        assert QColor(button.property("contentItem").property("color")).name().lower() == hc_theme["hover_text"].lower()
+        if reduced:
+            assert QColor(button.property("contentItem").property("color")).name().lower() == hc_theme["hover_text"].lower()
     finally:
         view.close()
 

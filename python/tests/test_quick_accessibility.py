@@ -2410,10 +2410,10 @@ def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transf
         main_panel.widthChanged.connect(lambda: widths.append(main_panel.width()))
         act()
         qapp.processEvents()
-        # Both open and close move the rail and panel together as one opaque drawer.
+        # The rail fills the room at once on open (no bare window ground), and slides out opaque on close.
         if room:
             assert rail.isVisible() and rail.property("opacity") == 1
-            assert rail.mapToScene(QPointF(0, 0)).x() > window.width() - room
+            assert rail.mapToScene(QPointF(0, 0)).x() == window.width() - room
             assert panel.property("progress") < 1
         else:
             # On close the rail leaves with the panel, opaque, rather than fading where it stood.
@@ -2440,7 +2440,7 @@ def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transf
         assert rail.mapToScene(QPointF(0, 0)).x() == width - rail.width()
 
 
-def test_reversing_a_closing_docked_inspector_carries_the_rail_smoothly_and_releases_input_on_close(
+def test_reversing_a_closing_docked_inspector_restores_rail_and_releases_input_on_close(
     full_motion_window, qapp
 ) -> None:
     window = full_motion_window
@@ -2459,16 +2459,14 @@ def test_reversing_a_closing_docked_inspector_carries_the_rail_smoothly_and_rele
     qapp.processEvents()
     assert panel.isVisible() and not panel.isEnabled()
     _wait_within(lambda: 0.25 < panel.property("progress") < 0.75, 1000)
-    rail_before = rail.mapToScene(QPointF(0, 0)).x()
     resting_left = window.width() - rail.width()
-    assert rail_before > resting_left + 10
+    assert rail.mapToScene(QPointF(0, 0)).x() > resting_left + 10
 
-    # Reversing mid-close does not snap the rail back to resting_left; it glides back in lockstep.
+    # Reversing mid-close fills the rail room immediately behind the shrinking pane and glides the panel back.
     inspector.show("gate")
     qapp.processEvents()
     assert panel.isEnabled()
-    rail_after = rail.mapToScene(QPointF(0, 0)).x()
-    assert abs(rail_after - rail_before) < 40 and rail_after > resting_left + 5
+    assert rail.mapToScene(QPointF(0, 0)).x() == pytest.approx(resting_left, abs=1)
     _wait_within(lambda: panel.property("progress") == 1, 2000)
     assert rail.mapToScene(QPointF(0, 0)).x() == pytest.approx(resting_left, abs=1)
 
@@ -2476,6 +2474,20 @@ def test_reversing_a_closing_docked_inspector_carries_the_rail_smoothly_and_rele
     inspector.close()
     _wait_within(lambda: not panel.isVisible(), 2000)
     assert panel.isEnabled()
+
+
+def test_reduced_motion_inspector_rail_fades_in_with_panel(reduced_motion_window, qapp) -> None:
+    window = reduced_motion_window
+    _show(window, qapp, width=1600)
+    root = window.rootObject()
+    rail = root.findChild(QObject, "inspectorRail")
+    panel = root.findChild(QObject, "inspector")
+    window.quick_bridge.model["inspector"].show("gate")
+    # On open under reduced motion, the rail's opacity tracks the panel's fade rather than jumping to 1.
+    assert rail.property("opacity") == pytest.approx(panel.property("opacity"), abs=0.05)
+    assert rail.property("opacity") < 1
+    _wait_within(lambda: panel.property("opacity") == 1, 1000)
+    assert rail.property("opacity") == 1
 
 
 def test_under_reduced_motion_nothing_slides_or_springs(reduced_motion_window, qapp) -> None:

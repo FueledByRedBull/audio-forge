@@ -339,8 +339,6 @@ Page {
             visible: equalizerPage.view.bands
             function snapToHandle() {
                 gliding = false
-                xGlide.stop()
-                yGlide.stop()
                 const band = equalizerPage.bandIndex
                 lastBand = band
                 handleX = eqGraph.handleX(band)
@@ -356,8 +354,6 @@ Page {
                 handleX = eqGraph.handleX(band)
                 handleBottom = eqGraph.handleBottom(band)
                 if (!shouldGlide) {
-                    xGlide.stop()
-                    yGlide.stop()
                     x = Qt.binding(() => eqGraph ? eqGraph.x + Math.round(connector.handleX) : 0)
                     y = Qt.binding(() => eqGraph ? eqGraph.y + connector.handleBottom : 0)
                 }

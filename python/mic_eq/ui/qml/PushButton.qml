@@ -46,7 +46,7 @@ KeyButton {
             color: "transparent"
             border.width: 2
             border.color: caption.color
-            visible: btn.tinted && Look.t.highContrast
+            visible: btn.pressed && !btn.hcDisabled && Look.t.highContrast
         }
         FocusRing { control: btn }
     }

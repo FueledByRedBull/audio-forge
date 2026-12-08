@@ -36,4 +36,14 @@ QtObject {
             motion.stop()
         }
     }
+    readonly property Connections reduced: Connections {
+        target: Look
+        function onReducedMotionChanged() {
+            if (Look.reducedMotion && motion.running) {
+                const dest = motion.to
+                motion.stop()
+                glide.view.contentY = dest
+            }
+        }
+    }
 }

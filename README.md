@@ -53,7 +53,7 @@ Screenshots use example devices and settings.
 
 ## Download & Quick Setup (Windows)
 
-Open the [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest) and download **`AudioForge-v<version>-win64.msi`** (recommended installer) or `AudioForge-v<version>-win64-ultra.7z` (portable folder). Both bundle all AI models and runtimes — no Python or Rust needed. AudioForge also checks GitHub for newer releases automatically (or manually under **Settings > Help > Check for Updates**).
+Open the [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest) and download **`AudioForge-v<version>-win64.msi`** (recommended installer) or `AudioForge-v<version>-win64-ultra.7z` (portable folder). Both bundle all AI models and runtimes — no Python or Rust needed. AudioForge also checks GitHub for newer releases automatically (or manually under **Settings > Help > Check for updates**).
 
 1. **Install VB-CABLE (once).** Download and install the free [VB-CABLE](https://vb-audio.com/Cable/) virtual audio cable (restart if asked). Skip this only if you're listening on headphones.
 2. **Pick devices in AudioForge.** Set **Input** to your real microphone and **Output** to **CABLE Input (VB-Audio Virtual Cable)**. (First-run setup warns you if VB-CABLE is missing and has a Refresh button once installed.)
@@ -85,7 +85,7 @@ Open the [latest release](https://github.com/FueledByRedBull/audio-forge/release
   is muted, its meter is labelled **MUTE**, and any level it shows is from
   before the mute.
 - Still stuck? [Open an issue](https://github.com/FueledByRedBull/audio-forge/issues/new/choose)
-  and attach the file from **Settings > Help > Export Diagnostics**. The export
+  and attach the file from **Settings > Help > Export diagnostics**. The export
   excludes audio and real device names; check it before you share it.
 
 ## Linux
@@ -322,7 +322,7 @@ Reliability and diagnostics:
   closing the app.
 - Device refresh keeps your selection when the device is still available.
   Streams prefer 48 kHz when the device supports it.
-- **Settings > Help > Export Diagnostics** writes a size-limited support file. It
+- **Settings > Help > Export diagnostics** writes a size-limited support file. It
   includes configuration, health fields and the last setup result, replaces
   device names with report-specific codes, and excludes audio, environment
   variables, secrets, and arbitrary paths.

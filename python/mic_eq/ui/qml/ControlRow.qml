@@ -33,7 +33,12 @@ RowLayout {
         RowLayout {
             spacing: 12
             opacity: line.p.enabled || Look.t.highContrast ? 1 : 0.45
-            Fader { proxy: line.p; Layout.fillWidth: true }
+            Fader {
+                proxy: line.p
+                // Each control carries its own drag step; the box beside it stays freely typable.
+                snap: line.p && line.p.step > 0 ? line.p.step : 0
+                Layout.fillWidth: true
+            }
             ValueBox { m: line.m; proxy: line.p; display: line.row.display }
         }
     }
@@ -100,7 +105,10 @@ RowLayout {
                     property real grabOffset: 0
                     function follow(x: real) {
                         const share = Math.max(0, Math.min(1, x / width))
-                        threshold.setValue(line.p.minimumDb + share * (line.p.maximumDb - line.p.minimumDb))
+                        const raw = line.p.minimumDb + share * (line.p.maximumDb - line.p.minimumDb)
+                        const step = threshold.step
+                        const snapped = step > 0 ? Math.round(raw / step) * step : raw
+                        threshold.setValue(Math.max(threshold.minimum, Math.min(threshold.maximum, snapped)))
                     }
                     anchors.fill: parent
                     enabled: threshold.enabled

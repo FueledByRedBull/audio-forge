@@ -676,3 +676,95 @@ def test_the_equalizer_legend_with_the_input_analyser_still_fits_its_line(qapp, 
         window.close()
         window.deleteLater()
         qapp.processEvents()
+
+
+@pytest.mark.parametrize(("width", "height"), [(1100, 760), (1280, 760)])
+def test_the_entire_signal_chain_including_limiter_fits_above_the_fold_at_760_height(
+    qapp, monkeypatch, segoe_font, width, height
+) -> None:
+    window = build_minimum_window(qapp, monkeypatch, "DaBest", "Ready", width=width)
+    try:
+        window.resize(width, height)
+        settle(qapp)
+        sidebar = named(window, "sidebar")
+        nav_page = named(window, "sidebarNavPage")
+        limiter = next(item for item in navigation_rows(window) if item.objectName() == "chainNavRow_limiter")
+        assert sidebar.property("compact") is True
+        assert scene_rect(limiter).bottom() <= scene_rect(nav_page).bottom() + 0.5
+        assert nav_page.property("contentHeight") <= nav_page.height() + 0.5
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_limiter_stays_above_the_fold_at_1440x960_with_14pt_font_and_stale_calibration(
+    qapp, monkeypatch, segoe_font
+) -> None:
+    qapp.setFont(QFont(qapp.font().family(), 14))
+    window = build_minimum_window(qapp, monkeypatch, "DaBest", "Ready", width=1440)
+    try:
+        window.resize(1440, 960)
+        window.shell_texts["calibration_status_label"].update(
+            text="Calibration from 12 days ago (out of date - mic or settings changed)"
+        )
+        settle(qapp)
+        sidebar = named(window, "sidebar")
+        nav_page = named(window, "sidebarNavPage")
+        limiter = next(item for item in navigation_rows(window) if item.objectName() == "chainNavRow_limiter")
+        assert sidebar.property("compact") is True
+        assert scene_rect(limiter).bottom() <= scene_rect(nav_page).bottom() + 0.5
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_equalizer_more_button_stays_inside_viewport_at_900x640_with_18pt_font(
+    qapp, monkeypatch, segoe_font
+) -> None:
+    qapp.setFont(QFont(qapp.font().family(), 18))
+    window = build_minimum_window(qapp, monkeypatch, "DaBest", "Ready")
+    try:
+        window.shell_page.setIndex(window.EQUALIZER_PAGE_INDEX)
+        settle(qapp)
+        pane_right = scene_rect(named(window, "mainPane")).right()
+        for name in ("runAutoEqButton", "eqMore"):
+            assert scene_rect(named(window, name)).right() <= pane_right + 0.5, name
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_health_and_settings_pages_have_headings_and_settings_cards_stay_readable_at_1440(
+    qapp, monkeypatch, segoe_font
+) -> None:
+    window = build_minimum_window(qapp, monkeypatch, "DaBest", "Ready", width=1440)
+    try:
+        window.resize(1440, 960)
+        settle(qapp)
+        assert named(window, "sidebar").property("compact") is False
+        window.shell_page.setIndex(window.HEALTH_PAGE_INDEX)
+        settle(qapp)
+        health_title = named(window, "healthTitle")
+        assert health_title.isVisible()
+        assert health_title.property("text") == "Health"
+
+        window.shell_page.setIndex(window.SETTINGS_PAGE_INDEX)
+        settle(qapp)
+        settings_title = named(window, "settingsTitle")
+        assert settings_title.isVisible()
+        assert settings_title.property("text") == "Settings"
+
+        settings_page = named(window, "settingsPage")
+        assert settings_page.width() > 900
+        by_name = {item.objectName(): item for item in shown_items(settings_page) if item.objectName()}
+        for card_name in ("settingsInputCard", "settingsCard_options", "settingsCard_tray_and_background", "settingsCard_help"):
+            card = by_name[card_name]
+            assert card.isVisible()
+            assert card.width() <= 760 + 0.5, card_name
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()

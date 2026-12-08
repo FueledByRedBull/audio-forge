@@ -35,7 +35,7 @@ class UpdatesMixin:
             self._pending_update_release = None
             self.status_message.showMessage(
                 f"Update available: AudioForge {pending_update.tag} (you have v{__version__}). "
-                "Open Settings > Help > Check for Updates to download.",
+                "Open Settings > Help > Check for updates to download.",
                 12000,
             )
 

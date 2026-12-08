@@ -68,7 +68,7 @@ class PresetsMixin:
         """Set the startup preset and update checked states.
 
         Args:
-            preset_id: Stable preset ID to load on startup (empty string = Last Used)
+            preset_id: Stable preset ID to load on startup (empty string = Last used)
         """
         previous = self.config.startup_preset
         self.config.startup_preset = preset_id
@@ -94,7 +94,7 @@ class PresetsMixin:
             )
             message = f"Startup preset set to {preset_name}"
         else:
-            message = "Startup preset set to Last Used"
+            message = "Startup preset set to Last used"
         self.status_message.showMessage(message, 5000)
 
         self._update_startup_preset_menu(preset_id)

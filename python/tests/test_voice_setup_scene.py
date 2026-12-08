@@ -987,3 +987,28 @@ def test_a_view_destroyed_with_an_announcement_pending_says_nothing_and_raises_n
     delete(source)
     qapp.processEvents()
     assert spoken == [] and errors == []
+
+
+def test_review_chips_carry_a_distinct_non_colour_mark_for_every_tone(open_dialog, qapp) -> None:
+    dialog = open_dialog()
+    view = dialog.flow.view_model
+    view.set_page(recordingShown=True, reviewShown=True, summaryShown=True)
+    expected_shape = {
+        "ok": "checkShape",
+        "warn": "warnShape",
+        "bad": "badShape",
+        "info": "infoShape",
+        "idle": "idleShape",
+    }
+    all_shapes = set(expected_shape.values())
+    for tone, shape_name in expected_shape.items():
+        view.set_chip("overall", f"Overall state: {tone}", state=tone)
+        qapp.processEvents()
+        chip = scene_item(dialog, "overallChip")
+        mark = next(item for item in scene_items(chip) if item.objectName() == "chipMark")
+        assert mark.isVisible()
+        visible_shapes = {
+            item.objectName() for item in scene_items(mark)
+            if item.objectName() in all_shapes and item.isVisible()
+        }
+        assert visible_shapes == {shape_name}, tone

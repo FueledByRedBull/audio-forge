@@ -107,7 +107,7 @@ class MenusMixin:
         # Help menu
         help_menu = self._help_menu = ActionMenu("&Help", self)
 
-        diagnostics_action = QAction("Export &Diagnostics...", self)
+        diagnostics_action = QAction("Export &diagnostics...", self)
         diagnostics_action.setShortcut("Ctrl+Shift+D")
         diagnostics_action.setToolTip(
             "Save a privacy-safe support snapshot without audio or device names."
@@ -117,11 +117,11 @@ class MenusMixin:
 
         help_menu.addSeparator()
 
-        updates_action = QAction("Check for &Updates...", self)
+        updates_action = QAction("Check for &updates...", self)
         updates_action.triggered.connect(self._check_for_updates_interactive)
         help_menu.addAction(updates_action)
 
-        auto_updates_action = QAction("Automatic Update Chec&ks", self)
+        auto_updates_action = QAction("Automatic update chec&ks", self)
         auto_updates_action.setCheckable(True)
         auto_updates_action.setChecked(bool(self.config.check_for_updates_enabled))
         auto_updates_action.setToolTip(
@@ -151,13 +151,13 @@ class MenusMixin:
         options_menu.addAction(setup_action)
         options_menu.addSeparator()
 
-        # Startup Preset submenu
-        startup_menu = options_menu.addMenu("Startup &Preset...")
+        # Startup preset submenu
+        startup_menu = options_menu.addMenu("Startup &preset...")
         self._startup_preset_menu = startup_menu
         self._startup_custom_actions: list[QAction] = []
 
-        # "Last Used" option (default, checked if startup_preset is empty)
-        last_used_action = QAction("Last Used", self)
+        # "Last used" option (default, checked if startup_preset is empty)
+        last_used_action = QAction("Last used", self)
         last_used_action.setCheckable(True)
         last_used_action.setData("")
         last_used_action.triggered.connect(lambda: self._set_startup_preset(""))
@@ -184,14 +184,14 @@ class MenusMixin:
 
         options_menu.addSeparator()
 
-        device_preset_menu = options_menu.addMenu("Preset for Current &Route")
+        device_preset_menu = options_menu.addMenu("Preset for current &route")
         self._device_preset_menu = device_preset_menu
         self._device_preset_actions: dict[str, QAction] = {}
         self._device_custom_actions: list[QAction] = []
         self._device_custom_separator: QAction | None = None
 
         self.auto_apply_device_presets_action = QAction(
-            "Automatically Apply Route Presets", self
+            "Automatically apply route presets", self
         )
         self.auto_apply_device_presets_action.setCheckable(True)
         self.auto_apply_device_presets_action.setChecked(
@@ -202,7 +202,7 @@ class MenusMixin:
         )
         device_preset_menu.addAction(self.auto_apply_device_presets_action)
 
-        clear_route_preset = QAction("No Route Preset", self)
+        clear_route_preset = QAction("No route preset", self)
         clear_route_preset.setCheckable(True)
         clear_route_preset.triggered.connect(self._clear_current_route_preset)
         device_preset_menu.addAction(clear_route_preset)
@@ -227,7 +227,7 @@ class MenusMixin:
         options_menu.addSeparator()
 
         self.save_route_input_preference_action = QAction(
-            "Save Input Settings for Current Route", self
+            "Save input settings for current route", self
         )
         self.save_route_input_preference_action.setToolTip(
             "Save the selected channel and cleanup modes for this exact input/output route."
@@ -238,7 +238,7 @@ class MenusMixin:
         options_menu.addAction(self.save_route_input_preference_action)
 
         self.use_measured_latency_action = QAction(
-            "Include Measured Route Delay in Latency Estimate", self
+            "Include measured route delay in latency estimate", self
         )
         self.use_measured_latency_action.setCheckable(True)
         self.use_measured_latency_action.setChecked(self.config.use_measured_latency)
@@ -248,7 +248,7 @@ class MenusMixin:
         options_menu.addAction(self.use_measured_latency_action)
 
         # The sidebar's Measure latency link runs this same command.
-        self.latency_calibration_action = QAction("Measure Route Latency (Advanced)...", self)
+        self.latency_calibration_action = QAction("Measure route latency (advanced)...", self)
         self.latency_calibration_action.triggered.connect(
             self._on_latency_calibration_clicked
         )

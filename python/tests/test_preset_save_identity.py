@@ -371,8 +371,8 @@ def test_preset_menus_refresh_new_files_and_keep_selection(qapp, monkeypatch, tm
 
     fresh_path = tmp_path / "fresh.json"
     presets.extend([("Fresh", fresh_path), ("Fresh", selected_path)])
-    startup_menu = _submenu(window, "Startup &Preset...")
-    route_menu = _submenu(window, "Preset for Current &Route")
+    startup_menu = _submenu(window, "Startup &preset...")
+    route_menu = _submenu(window, "Preset for current &route")
     startup_menu.aboutToShow.emit()
     route_menu.aboutToShow.emit()
 
@@ -384,7 +384,7 @@ def test_preset_menus_refresh_new_files_and_keep_selection(qapp, monkeypatch, tm
         "custom-file:selected.json",
     ]
     assert not next(
-        action for action in startup_actions if action.text() == "Last Used"
+        action for action in startup_actions if action.text() == "Last used"
     ).isChecked()
     assert fresh_actions[1].isChecked()
     assert len(route_actions) == 2
@@ -417,7 +417,7 @@ def test_route_preset_menu_normalizes_only_unambiguous_legacy_bindings(
     window._current_device_route_key = lambda: "route"
     MainWindow._setup_options_menu(window)
 
-    route_menu = _submenu(window, "Preset for Current &Route")
+    route_menu = _submenu(window, "Preset for current &route")
     route_menu.aboutToShow.emit()
     actions = [action for action in route_menu.actions() if action.text() == "Fresh"]
 

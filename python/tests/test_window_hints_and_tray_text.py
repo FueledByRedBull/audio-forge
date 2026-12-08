@@ -87,8 +87,8 @@ def test_settings_rows_that_open_a_menu_show_the_current_choice(isolated_main_wi
     window: Any = isolated_main_window
     rows = {row["proxy"].text: row for card in window.shell_settings_cards for row in card["rows"]}
 
-    assert rows["Startup Preset: Last Used"]["kind"] == "menu"
-    startup = rows["Startup Preset: Last Used"]["proxy"]
+    assert rows["Startup preset: Last used"]["kind"] == "menu"
+    startup = rows["Startup preset: Last used"]["proxy"]
     seen: list[str] = []
     startup.changed.connect(lambda: seen.append(startup.text))
     window._startup_preset_menu.triggered.emit(window._startup_preset_menu.actions()[0])

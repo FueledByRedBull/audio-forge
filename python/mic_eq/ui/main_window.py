@@ -1026,7 +1026,7 @@ class MainWindow(
         if info is not None:
             banner = (
                 f"Update available: AudioForge {info.tag} (you have v{__version__}). "
-                "Open Settings > Help > Check for Updates to download."
+                "Open Settings > Help > Check for updates to download."
             )
             hidden_or_min = not self.isVisible() or self.isMinimized()
             if hidden_or_min and not interactive:
@@ -1045,7 +1045,7 @@ class MainWindow(
                 tray_icon.showMessage(
                     "AudioForge Update Available",
                     f"AudioForge {info.tag} is available (you have v{__version__}). "
-                    "Open Settings > Help > Check for Updates to download.",
+                    "Open Settings > Help > Check for updates to download.",
                     QSystemTrayIcon.MessageIcon.Information,
                     8000,
                 )
@@ -1065,7 +1065,7 @@ class MainWindow(
             if isinstance(result, update_check.UpdateCheckResult) and result.status == "error":
                 dialogs.warning(
                     self,
-                    "Could Not Check for Updates",
+                    "Could not check for updates",
                     "AudioForge could not reach GitHub right now. "
                     "Check your internet connection or try again later.",
                 )

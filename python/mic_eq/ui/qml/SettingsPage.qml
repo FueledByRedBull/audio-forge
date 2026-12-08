@@ -6,8 +6,11 @@ import QtQuick.Templates as T
 
 Page {
     id: settingsPage
+    objectName: "settingsPage"
     // The shared model.
     required property var m
+    // Cap card width on wide windows so labels stay close to their switches and chevrons.
+    readonly property int cardMaxWidth: 760
 
     // The line that records the global mute shortcut: pressed, it takes the next key combination.
     // Esc, moving focus away or the page closing cancels. A combination the shortcut cannot use
@@ -105,8 +108,18 @@ Page {
         }
     }
 
+    Heading {
+        objectName: "settingsTitle"
+        text: "Settings"
+        Layout.topMargin: 4
+        Layout.leftMargin: 2
+        Accessible.role: Accessible.Heading
+        Accessible.name: text
+    }
     Surface {
+        objectName: "settingsInputCard"
         Layout.fillWidth: true
+        Layout.maximumWidth: settingsPage.cardMaxWidth
         Title { text: "Audio input" }
         Repeater {
             model: settingsPage.m.settings.input
@@ -124,8 +137,10 @@ Page {
         delegate: Surface {
             id: menuCard
             required property var modelData
+            objectName: "settingsCard_" + modelData.title.toLowerCase().replace(/\s+/g, "_")
             spacing: 2
             Layout.fillWidth: true
+            Layout.maximumWidth: settingsPage.cardMaxWidth
             Title { text: menuCard.modelData.title; bottomPadding: 10 }
             Repeater {
                 model: menuCard.modelData.rows

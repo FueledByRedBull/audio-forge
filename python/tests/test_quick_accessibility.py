@@ -494,15 +494,15 @@ def test_settings_rows_are_switches_or_buttons_and_switches_say_if_they_are_on(
     _show(window, qapp, SETTINGS)
     with _AccessibleScene():
         rows = {_iface(row).text(Text.Name): row for row in _of_kind(window, "SettingRow")}
-        switch = rows["Include Measured Route Delay in Latency Estimate"]
-        action = rows["Export Diagnostics"]
+        switch = rows["Include measured route delay in latency estimate"]
+        action = rows["Export diagnostics"]
         assert _iface(switch).role() == Role.CheckBox
         assert _iface(switch).state().checkable
         assert _iface(action).role() == Role.Button and not _iface(action).state().checkable
 
         proxy = next(
             row["proxy"] for card in window.quick_bridge.model["settings"]["cards"]
-            for row in card["rows"] if row["proxy"].text.startswith("Include Measured")
+            for row in card["rows"] if row["proxy"].text.startswith("Include measured")
         )
         before = _iface(switch).state().checked
         assert bool(before) is proxy.checked
@@ -850,7 +850,7 @@ def test_the_keyboard_activates_a_settings_row(quick_window, qapp, key) -> None:
     _show(window, qapp, SETTINGS)
     proxy = next(
         row["proxy"] for card in window.quick_bridge.model["settings"]["cards"]
-        for row in card["rows"] if row["proxy"].text.startswith("Include Measured")
+        for row in card["rows"] if row["proxy"].text.startswith("Include measured")
     )
     row = next(r for r in _of_kind(window, "SettingRow") if r.property("p") is proxy)
     before = proxy.checked
@@ -1925,7 +1925,7 @@ def test_a_switch_row_in_settings_acts_once_whichever_way_it_is_used(quick_windo
     _show(window, qapp, SETTINGS)
     proxy = next(
         row["proxy"] for card in window.quick_bridge.model["settings"]["cards"]
-        for row in card["rows"] if row["proxy"].text.startswith("Include Measured")
+        for row in card["rows"] if row["proxy"].text.startswith("Include measured")
     )
     row = next(r for r in _of_kind(window, "SettingRow") if r.property("p") is proxy)
     with _AccessibleScene():
@@ -1988,7 +1988,7 @@ def test_an_action_row_in_settings_acts_once_on_the_press_action(quick_window, q
     monkeypatch.setattr(window, "_export_diagnostics", lambda: exported.append(True))
     _show(window, qapp, SETTINGS)
     with _AccessibleScene():
-        row = _named(window, "Export Diagnostics", "SettingRow")
+        row = _named(window, "Export diagnostics", "SettingRow")
         _perform(row, "pressAction")
         qapp.processEvents()
     assert exported == [True]

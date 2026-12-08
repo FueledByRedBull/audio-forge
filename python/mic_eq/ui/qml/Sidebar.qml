@@ -31,14 +31,24 @@ Panel {
         compressor: "M3 3.5l5 5.5-5 5.5M15 3.5L10 9l5 5.5",
         limiter: "M2.5 4.5h13M3 15c1.5 0 2-4 3.5-4s1.5 3 3 3 2-9 3.5-9"
     })
+    // Measure one row's text height so compact mode reacts to both short windows and large fonts.
+    TextMetrics { id: navBodyMetrics; text: "Signal chain"; font.pixelSize: Look.fsBody; font.weight: Font.DemiBold }
+    TextMetrics { id: navDetailMetrics; text: "Ready"; font.pixelSize: Look.fsCaption }
+    readonly property real navTextHeight: Math.ceil(navBodyMetrics.height) + 1 + Math.ceil(navDetailMetrics.height)
+    readonly property real normalRowHeight: Math.max(52, navTextHeight + 10)
+    readonly property real normalNavAvailable: height - (22 + 12 + 24 + 8) - presetBlock.implicitHeight - footer.implicitHeight
+    readonly property real normalNavNeeded: (1 + sidebar.m.sidebar.chain.length) * normalRowHeight
+        + 16 + Math.ceil(navBodyMetrics.height) + 6 + (sidebar.m.sidebar.chain.length + 1) * 2 + 24
+    // Tighten vertical padding whenever the spacious chain would spill below the navigation fold.
+    readonly property bool compact: height > 0 && normalNavNeeded > normalNavAvailable
     width: wide ? 256 : 220
     ColumnLayout {
         anchors.fill: parent
-        anchors.topMargin: 22
+        anchors.topMargin: sidebar.compact ? 12 : 22
         anchors.leftMargin: 8
         anchors.rightMargin: 8
-        anchors.bottomMargin: 12
-        spacing: 12
+        anchors.bottomMargin: sidebar.compact ? 8 : 12
+        spacing: sidebar.compact ? 6 : 12
 
         ColumnLayout {
             id: presetBlock
@@ -124,22 +134,25 @@ Panel {
         }
 
         Page {
+            objectName: "sidebarNavPage"
             leftInset: 0
             // Room for the scroll bar only when there is one.
             rightInset: contentHeight > height ? 8 : 0
-            spacing: 2
+            spacing: sidebar.compact ? 1 : 2
             scrollName: "Navigation scroll bar"
             topEdgeColor: Look.t.sidebar_top
             bottomEdgeColor: Qt.tint(Look.t.sidebar_top, Qt.alpha(Look.t.sidebar_bottom, 0.55))
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.topMargin: 8
+            Layout.topMargin: sidebar.compact ? 0 : 8
             Accessible.role: Accessible.Grouping
             Accessible.name: "Navigation"
             NavRow {
                 id: overviewRow
+                objectName: "overviewNavRow"
                 name: "Overview"
                 wide: sidebar.wide
+                compact: sidebar.compact
                 detail: sidebar.m.overview.navLine
                 icon: sidebar.rowIcons.overview
                 current: sidebar.m.page.index === 0 && !sidebar.inspecting
@@ -151,8 +164,8 @@ Panel {
             }
             SectionLabel {
                 text: "Signal chain"
-                Layout.topMargin: 16
-                Layout.bottomMargin: 6
+                Layout.topMargin: sidebar.compact ? 6 : 16
+                Layout.bottomMargin: sidebar.compact ? 2 : 6
                 Layout.leftMargin: 12
             }
             Repeater {
@@ -161,8 +174,10 @@ Panel {
                     id: chainRow
                     required property var modelData
                     readonly property var line: sidebar.m.sidebar.lines.lines[modelData.line]
+                    objectName: "chainNavRow_" + modelData.line
                     name: modelData.name
                     wide: sidebar.wide
+                    compact: sidebar.compact
                     toggle: modelData.toggle
                     detail: line.line
                     activity: line.activity

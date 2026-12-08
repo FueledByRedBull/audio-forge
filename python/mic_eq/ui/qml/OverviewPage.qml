@@ -553,9 +553,18 @@ Page {
             spacing: 10
             Layout.fillWidth: true
             Btn {
+                id: listenButton
                 objectName: "listenToMyselfButton"
                 proxy: overviewPage.m.monitor.toggle
-                look: overviewPage.m.monitor.toggle.checked ? "primary" : "soft"
+                look: overviewPage.m.monitor.toggle.checked ? "primary" : "plain"
+                // Mirror the model's check state on AbstractButton so assistive tech hears toggle state.
+                checkable: true
+                checked: overviewPage.m.monitor.toggle.checked
+                onCheckedChanged: if (checked !== overviewPage.m.monitor.toggle.checked) {
+                    checked = Qt.binding(() => overviewPage.m.monitor.toggle.checked)
+                }
+                // A button that stays pressed toggles, so assistive technology can switch it as a toggle too.
+                Accessible.onToggleAction: click()
             }
             Picker {
                 objectName: "monitorDevicePicker"

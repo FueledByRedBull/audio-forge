@@ -6,9 +6,18 @@ import AudioForge
 
 Page {
     id: healthPage
+    objectName: "healthPage"
     // The shared model, and the bridge for the diagnostics export and the drop counter.
     required property var m
     required property QuickBridge ui
+    Heading {
+        objectName: "healthTitle"
+        text: "Health"
+        Layout.topMargin: 4
+        Layout.leftMargin: 2
+        Accessible.role: Accessible.Heading
+        Accessible.name: text
+    }
     Surface {
         Layout.fillWidth: true
         Heading {

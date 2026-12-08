@@ -272,7 +272,7 @@ def test_latency_chip_is_a_lower_bound_until_the_route_is_measured(qapp):
     assert chip.state == "info"
     assert chip.toolTip == spec_tip + LATENCY_LOWER_BOUND_NOTE_NO_BUFFER
     assert "lower bound" in chip.toolTip
-    assert "Measure Route Latency" in chip.toolTip
+    assert "Measure route latency" in chip.toolTip
 
     # With the output buffer read, the note says it is counted.
     _judge(window, **{**args, "diagnostics": {"output_device_buffer_known": True}})

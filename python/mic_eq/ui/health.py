@@ -44,7 +44,7 @@ PHASE_FIX_LABELS = {
 }
 NOISE_SELECTION_DROPPED_WARNING = (
     "The noise suppression model you chose could not be applied, and the previous one is still "
-    "running. Choose it again. If it keeps failing, check the model files or use Help > Export Diagnostics."
+    "running. Choose it again. If it keeps failing, check the model files or use Help > Export diagnostics."
 )
 _BACKEND_STOPPED_WARNING = (
     "Noise suppression stopped working, so your voice is passing through unprocessed. "

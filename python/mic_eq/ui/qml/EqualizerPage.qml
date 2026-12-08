@@ -35,11 +35,14 @@ Page {
     GridLayout {
         id: eqHeader
         objectName: "equalizerHeader"
-        readonly property bool roomy: width >= eqControls.implicitWidth + 300
+        readonly property real availableWidth: equalizerPage.width - equalizerPage.leftInset - equalizerPage.rightInset
+        readonly property real controlsWidth: showControls.implicitWidth + eqControls.columnSpacing + actionControls.implicitWidth
+        readonly property bool roomy: availableWidth >= controlsWidth + 300
         columns: roomy ? 2 : 1
         columnSpacing: 12
         rowSpacing: 12
         Layout.fillWidth: true
+        Layout.maximumWidth: availableWidth
         Layout.topMargin: 4
         ColumnLayout {
             spacing: 2
@@ -64,108 +67,120 @@ Page {
                 Layout.fillWidth: true
             }
         }
-        RowLayout {
+        GridLayout {
             id: eqControls
-            spacing: 8
-            Layout.alignment: Qt.AlignTop | (eqHeader.roomy ? Qt.AlignRight : Qt.AlignLeft)
-            Caption { text: "Show" }
-            // Which layers the graph draws; one is always chosen.
-            Rectangle {
-                id: showGroup
-                objectName: "eqShow"
-                implicitWidth: showRow.implicitWidth + 6
-                implicitHeight: 32
-                Layout.rightMargin: 4
-                radius: Look.t.radiusControl + 2
-                color: Look.t.control_surface
-                border.color: Look.t.control_edge
-                Accessible.role: Accessible.Grouping
-                Accessible.name: "Show on the graph"
-                // Left and right move the choice, as in a radio group; the group is one Tab stop.
-                function step(by) {
-                    const views = equalizerPage.eq.views
-                    let index = views.findIndex(choice => choice.key === equalizerPage.show)
-                    index = (index + by + views.length) % views.length
-                    // Focus first: the choice that keeps focus keeps its Tab stop.
-                    showChoices.itemAt(index).forceActiveFocus(Qt.TabFocusReason)
-                    equalizerPage.show = views[index].key
-                }
-                Row {
-                    id: showRow
-                    x: 3
-                    y: 3
-                    Repeater {
-                        id: showChoices
-                        model: equalizerPage.eq.views
-                        delegate: KeyButton {
-                            id: choice
-                            required property var modelData
-                            // The chosen layer, worn as a current page tab wears it.
-                            readonly property bool current: equalizerPage.show === modelData.key
-                            objectName: "eqShow_" + modelData.key
-                            text: modelData.text
-                            implicitWidth: choiceText.implicitWidth + 24
-                            implicitHeight: 26
-                            focusPolicy: current ? Qt.StrongFocus : Qt.ClickFocus
-                            onClicked: equalizerPage.show = modelData.key
-                            Keys.onLeftPressed: showGroup.step(-1)
-                            Keys.onRightPressed: showGroup.step(1)
-                            Accessible.role: Accessible.RadioButton
-                            Accessible.name: text
-                            Accessible.description: modelData.tip
-                            Accessible.checkable: true
-                            Accessible.checked: current
-                            Hint { text: choice.modelData.tip }
-                            background: Rectangle {
-                                radius: Look.t.radiusControl
-                                color: choice.current ? Look.t.control_hover : "transparent"
-                                FocusRing { control: choice }
-                            }
-                            contentItem: Text {
-                                id: choiceText
-                                text: choice.text
-                                textFormat: Text.PlainText
-                                color: choice.current ? Look.t.hover_text
-                                     : choice.hovered ? Look.t.text_primary : Look.t.text_muted
-                                font.pixelSize: Look.fsBody
-                                font.weight: Font.DemiBold
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
+            readonly property bool oneRow: eqHeader.roomy || eqHeader.availableWidth >= eqHeader.controlsWidth
+            columns: oneRow ? 2 : 1
+            columnSpacing: 8
+            rowSpacing: 8
+            Layout.fillWidth: !eqHeader.roomy
+            Layout.alignment: eqHeader.roomy ? (Qt.AlignTop | Qt.AlignRight) : Qt.AlignTop
+            RowLayout {
+                id: showControls
+                spacing: 8
+                Caption { text: "Show" }
+                // Which layers the graph draws; one is always chosen.
+                Rectangle {
+                    id: showGroup
+                    objectName: "eqShow"
+                    implicitWidth: showRow.implicitWidth + 6
+                    implicitHeight: 32
+                    Layout.rightMargin: 4
+                    radius: Look.t.radiusControl + 2
+                    color: Look.t.control_surface
+                    border.color: Look.t.control_edge
+                    Accessible.role: Accessible.Grouping
+                    Accessible.name: "Show on the graph"
+                    // Left and right move the choice, as in a radio group; the group is one Tab stop.
+                    function step(by) {
+                        const views = equalizerPage.eq.views
+                        let index = views.findIndex(choice => choice.key === equalizerPage.show)
+                        index = (index + by + views.length) % views.length
+                        // Focus first: the choice that keeps focus keeps its Tab stop.
+                        showChoices.itemAt(index).forceActiveFocus(Qt.TabFocusReason)
+                        equalizerPage.show = views[index].key
+                    }
+                    Row {
+                        id: showRow
+                        x: 3
+                        y: 3
+                        Repeater {
+                            id: showChoices
+                            model: equalizerPage.eq.views
+                            delegate: KeyButton {
+                                id: choice
+                                required property var modelData
+                                // The chosen layer, worn as a current page tab wears it.
+                                readonly property bool current: equalizerPage.show === modelData.key
+                                objectName: "eqShow_" + modelData.key
+                                text: modelData.text
+                                implicitWidth: choiceText.implicitWidth + 24
+                                implicitHeight: 26
+                                focusPolicy: current ? Qt.StrongFocus : Qt.ClickFocus
+                                onClicked: equalizerPage.show = modelData.key
+                                Keys.onLeftPressed: showGroup.step(-1)
+                                Keys.onRightPressed: showGroup.step(1)
+                                Accessible.role: Accessible.RadioButton
+                                Accessible.name: text
+                                Accessible.description: modelData.tip
+                                Accessible.checkable: true
+                                Accessible.checked: current
+                                Hint { text: choice.modelData.tip }
+                                background: Rectangle {
+                                    radius: Look.t.radiusControl
+                                    color: choice.current ? Look.t.control_hover : "transparent"
+                                    FocusRing { control: choice }
+                                }
+                                contentItem: Text {
+                                    id: choiceText
+                                    text: choice.text
+                                    textFormat: Text.PlainText
+                                    color: choice.current ? Look.t.hover_text
+                                         : choice.hovered ? Look.t.text_primary : Look.t.text_muted
+                                    font.pixelSize: Look.fsBody
+                                    font.weight: Font.DemiBold
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
                             }
                         }
                     }
                 }
             }
-            Btn { proxy: equalizerPage.m.presets.autoEq; look: "soft" }
-            // The tone presets, the layer resets and the graph's help.
-            Btn {
-                id: moreButton
-                objectName: "eqMore"
-                proxy: equalizerPage.eq.menu
-                text: "More"
-                implicitWidth: moreFace.implicitWidth + 28
-                // The help it opened goes when focus moves on, or on Escape.
-                onActiveFocusChanged: if (!activeFocus) Scene.hideTip(this)
-                Keys.onEscapePressed: Scene.hideTip(this)
-                contentItem: Item {
-                    implicitWidth: moreFace.implicitWidth
-                    implicitHeight: moreFace.implicitHeight
-                    Row {
-                        id: moreFace
-                        anchors.centerIn: parent
-                        spacing: 6
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: moreButton.text
-                            textFormat: Text.PlainText
-                            color: moreButton.hovered ? Look.t.hover_text : Look.t.text_primary
-                            font.pixelSize: Look.fsBody
-                        }
-                        Chevron {
-                            m: equalizerPage.m
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: moreButton.hovered ? Look.t.hover_text : Look.t.text_muted
-                            font.pixelSize: Look.fsTick
+            RowLayout {
+                id: actionControls
+                spacing: 8
+                Btn { objectName: "runAutoEqButton"; proxy: equalizerPage.m.presets.autoEq; look: "soft" }
+                // The tone presets, the layer resets and the graph's help.
+                Btn {
+                    id: moreButton
+                    objectName: "eqMore"
+                    proxy: equalizerPage.eq.menu
+                    text: "More"
+                    implicitWidth: moreFace.implicitWidth + 28
+                    // The help it opened goes when focus moves on, or on Escape.
+                    onActiveFocusChanged: if (!activeFocus) Scene.hideTip(this)
+                    Keys.onEscapePressed: Scene.hideTip(this)
+                    contentItem: Item {
+                        implicitWidth: moreFace.implicitWidth
+                        implicitHeight: moreFace.implicitHeight
+                        Row {
+                            id: moreFace
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: moreButton.text
+                                textFormat: Text.PlainText
+                                color: moreButton.hovered ? Look.t.hover_text : Look.t.text_primary
+                                font.pixelSize: Look.fsBody
+                            }
+                            Chevron {
+                                m: equalizerPage.m
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: moreButton.hovered ? Look.t.hover_text : Look.t.text_muted
+                                font.pixelSize: Look.fsTick
+                            }
                         }
                     }
                 }

@@ -683,8 +683,14 @@ def test_every_open_fades_in_from_clear(monkeypatch, request, qapp) -> None:
     _show(window, qapp)
     overlay = _scene(window, "commandPalette")
     for _ in range(2):
-        _press(window, Qt.Key.Key_K, qapp, Qt.KeyboardModifier.ControlModifier)
-        assert overlay.property("visible") and overlay.property("opacity") == 0
+        seen: list[float] = []
+        conn = overlay.opacityChanged.connect(lambda: seen.append(overlay.property("opacity")))
+        try:
+            _press(window, Qt.Key.Key_K, qapp, Qt.KeyboardModifier.ControlModifier)
+            assert overlay.property("visible")
+            assert (0 in seen) or overlay.property("opacity") == 0
+        finally:
+            overlay.opacityChanged.disconnect(conn)
         _wait_for(lambda: overlay.property("opened") and overlay.property("opacity") == 1, SPRING_SETTLE_MS)
         _press(window, Qt.Key.Key_Escape, qapp)
         _wait_for(lambda: not overlay.property("visible"), SPRING_SETTLE_MS)
@@ -849,3 +855,30 @@ def test_every_text_on_a_hovered_row_reads_on_its_fill_in_each_theme(themed_wind
         # The dark look keeps the usual text colours on a hovered row.
         assert colours[row["title"]] == palette.text_primary
         assert colours[row["detail"]] == palette.text_muted
+
+
+def test_pressing_the_selected_palette_row_darkens_it_and_shows_hc_press_outline(themed_window, qapp) -> None:
+    from PySide6.QtCore import QPoint
+
+    window, palette, system = themed_window, themed_window.system_palette, themed_window.system_colors
+    _show(window, qapp)
+    palette_model = _palette(window)
+    palette_model.show_palette()
+    QTest.qWait(400)
+    number = next(i for i, row in enumerate(palette_model.rows) if row["enabled"])
+    palette_model.select(number)
+    qapp.processEvents()
+    selected = next(d for d in _delegates(window) if d.property("index") == number)
+    assert palette_model.current == number
+    centre = selected.parentItem().mapToScene(QPointF(selected.x() + 40, selected.y() + selected.height() / 2)).toPoint()
+    QTest.mouseMove(window, centre)
+    QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=centre)
+    qapp.processEvents()
+    try:
+        assert QColor(selected.property("color")).name().lower() == palette.control_pressed.lower()
+        outline = selected.findChild(QObject, "hcPressOutline")
+        assert outline is not None
+        assert outline.isVisible() is bool(system)
+    finally:
+        QTest.mouseMove(window, QPoint(2, 2))
+        QTest.mouseRelease(window, Qt.MouseButton.LeftButton, pos=QPoint(2, 2))

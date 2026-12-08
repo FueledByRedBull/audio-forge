@@ -92,15 +92,16 @@ Page {
                     }
                 }
             }
-            StatusText {
+            Heading {
                 id: headline
                 objectName: "overviewHeadline"
                 text: overviewPage.ov.headline
                 color: overviewPage.ov.callersAffected ? Look.t.callers_affected_text : Look.t.text_primary
                 font.pixelSize: Look.fsDisplay
-                font.weight: Font.DemiBold
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 onTextChanged: settle.restart()
                 NumberAnimation on opacity {
                     id: settle

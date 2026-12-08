@@ -938,7 +938,7 @@ class EQGraphRenderer:
     SELECTION_RING_WIDTH = 1.5
     # A handle's halo: how far it reaches past the handle, and its alpha, under the pointer
     # and while held.
-    HALO_HOVER = (3.0, 60)
+    HALO_HOVER = (3.0, 70)
     HALO_HELD = (5.0, 120)
     MARKER_RADIUS = 3.5
     # The high-pass corner's name sits beside the corner, just over the plot's floor.
@@ -1078,9 +1078,10 @@ class EQGraphRenderer:
             held = index == model.pressed_band_index
             if held or index == model.hovered_band_index:
                 halo_reach, halo_alpha = cls.HALO_HELD if held else cls.HALO_HOVER
+                outer = geometry.SELECTION_RING_RADIUS if selected else radius + ring
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(qcolor(PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)], alpha=halo_alpha))
-                painter.drawEllipse(center, radius + halo_reach, radius + halo_reach)
+                painter.drawEllipse(center, outer + halo_reach, outer + halo_reach)
             if selected:
                 painter.setPen(QPen(qcolor(PALETTE.data_handle_selected), cls.SELECTION_RING_WIDTH))
                 painter.setBrush(Qt.BrushStyle.NoBrush)

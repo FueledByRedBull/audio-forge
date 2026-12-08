@@ -19,6 +19,10 @@ Item {
     // A panel over the whole scene, which takes the keyboard until it closes: denser glass, more blur.
     property bool modal: false
 
+    // The colour the panel shows over the window's ground, for what must fade into it.
+    readonly property color fill: Qt.tint(Look.t.app_surface,
+        !effectsOn ? Look.t.glass_solid : modal ? Look.t.glass_modal : Look.t.glass)
+
     // A press, hover or wheel on bare glass stays with the panel instead of reaching what is under it.
     MouseArea {
         anchors.fill: parent

@@ -28,6 +28,16 @@ KeyButton {
              : iconBtn.hovered ? Look.t.control_hover : iconBtn.filled ? Look.t.control_surface : "transparent"
         border.width: iconBtn.hcDisabled && iconBtn.filled ? 1 : 0
         border.color: Look.t.action_disabled_border
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: Look.t.hover_text
+            visible: iconBtn.pressed && !iconBtn.hcDisabled && Look.t.highContrast
+        }
         FocusRing { control: iconBtn }
     }
     contentItem: Text {
@@ -37,7 +47,7 @@ KeyButton {
         font.family: Look.hasIcons ? Look.t.iconFont : Application.font.family
         font.pixelSize: Look.hasIcons ? Look.fsLead : Look.fsBody
         color: iconBtn.hcDisabled ? Look.t.action_disabled_text
-             : iconBtn.hovered ? Look.t.hover_text : Look.t.text_muted
+             : iconBtn.pressed || iconBtn.hovered ? Look.t.hover_text : Look.t.text_muted
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
     }

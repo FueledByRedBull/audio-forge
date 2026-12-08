@@ -13,7 +13,9 @@ import os
 import sys
 
 from PySide6.QtCore import QPointF, QRectF, QSize
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QPainter, QPalette, QPen
+
+from .system_preferences import linux_high_contrast, linux_reduced_motion
 
 
 @dataclass(frozen=True)
@@ -370,12 +372,42 @@ RADIUS_MENU = 16
 RADIUS_ITEM = 10
 MENU_HOVER_WHITE = "#17ffffff"
 UI_FONT_FAMILIES = ("Segoe UI Variable Text", "Segoe UI")
+# Windows' optical size for large text; it sets the title and display sizes when installed.
+DISPLAY_FONT_FAMILY = "Segoe UI Variable Display"
+
+
+def ui_font_families() -> tuple[str, ...]:
+    """The families the app font is set from, first choice first: the desktop's own font on
+    Linux, Segoe UI on Windows."""
+
+    if sys.platform.startswith("linux"):
+        general = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family()
+        if general:
+            return (general,)
+    return UI_FONT_FAMILIES
+
+
+def display_font_family() -> str:
+    """The family of title and display text, or "" where the app font serves them."""
+
+    if sys.platform == "win32" and DISPLAY_FONT_FAMILY in QFontDatabase.families():
+        return DISPLAY_FONT_FAMILY
+    return ""
+
 
 # Text sizes in pixels at the default app font. Text that carries information is never
 # below TYPE_FLOOR_PX; only axis ticks and keycaps use the smaller tick size.
 TYPE_FLOOR_PX = 12
 TYPE_TICK_PX = 11
 TYPE_SCALE_PX = {"caption": 12, "body": 13, "lead": 15, "heading": 18, "title": 20, "display": 28}
+# Letter spacing in em, by the size tier of the text: tight where it is large, open where it
+# is small. ``caps`` is for uppercase labels, which need room whatever their size.
+TYPE_TRACKING_EM = {
+    "caption": 0.015, "body": 0.0, "lead": 0.0, "heading": -0.01, "title": -0.01, "display": -0.02,
+    "caps": 0.085,
+}
+# Line height as a multiple of the font size, for text that wraps; one-line text keeps its own.
+TYPE_LEADING = {"body": 1.42, "heading": 1.12}
 
 
 def painter_font(
@@ -425,6 +457,8 @@ class MotionDurations:
     crossfade: int = 120
     switch: int = 120
     row: int = 120
+    # A view glides to a new scroll position (a focused control, the palette's selection).
+    scroll: int = 200
     panel_open: int = 300
     panel_close: int = 200
     # A pressed button sinks in press_in, decelerating, and comes back in press_out.
@@ -479,6 +513,8 @@ class Spring:
 SPRING_PANEL = Spring(response=0.36, epsilon=0.001)
 # A switch's knob: its 0 to 1 place on the track (a tenth of a pixel) and its stretch in pixels.
 SPRING_CONTROL = Spring(response=0.3, epsilon=0.01)
+# A button's press scale (1 to 0.98 and back), interruptible on rapid re-press.
+SPRING_PRESS = Spring(response=0.12, epsilon=0.0005)
 
 
 def motion_durations(reduced: bool) -> MotionDurations:
@@ -839,12 +875,16 @@ def prefers_reduced_motion() -> bool:
 
     ``AUDIOFORGE_REDUCED_MOTION`` provides a deterministic override for tests
     and assistive setups.  On Windows the system client-animation preference is
-    used when available.  Failure to query the OS keeps the existing behavior.
+    used when available.  On Linux the settings portal, then GTK's settings,
+    say whether the desktop's animations are off.  Failure to query the OS
+    keeps the existing behavior.
     """
 
     override = os.getenv("AUDIOFORGE_REDUCED_MOTION")
     if override is not None:
         return override.strip().lower() in {"1", "true", "yes", "on"}
+    if sys.platform.startswith("linux"):
+        return bool(linux_reduced_motion())
     if sys.platform != "win32":
         return False
     try:
@@ -889,10 +929,25 @@ def prefers_reduced_transparency() -> bool:
         return False
 
 
+def prefers_high_contrast() -> bool:
+    """Return whether the desktop asks for high contrast now.
+
+    Windows says so while a contrast theme is on; on Linux the settings portal's contrast
+    preference answers, then Qt's own hint. Unlike ``SYSTEM_CONTRAST_COLORS`` it is read
+    each time, so a change while the app runs shows.
+    """
+
+    if sys.platform == "win32":
+        return windows_contrast_colors() is not None
+    if sys.platform.startswith("linux"):
+        return bool(linux_high_contrast())
+    return False
+
+
 def apply_application_look(app: QGuiApplication) -> None:
     """The palette and the font every window starts from; ``widget_style`` adds the widgets'."""
 
     app.setPalette(application_palette())
     font = app.font()
-    font.setFamilies(list(UI_FONT_FAMILIES))
+    font.setFamilies(list(ui_font_families()))
     app.setFont(font)

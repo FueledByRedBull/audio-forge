@@ -26,10 +26,20 @@ ModelButton {
         property color fill: mute.hcDisabled ? Look.t.action_disabled_surface
              : mute.on ? Look.t.mute_fill : mute.hovered ? Look.t.control_hover : Look.t.control_surface
         color: mute.pressed && !mute.hcDisabled ? Look.t.control_pressed : fill
-        gradient: mute.raised && !mute.on && !mute.hovered && !mute.hcDisabled ? Look.raisedFill : null
+        gradient: mute.raised && !mute.on && !mute.hovered && !mute.pressed && !mute.hcDisabled ? Look.raisedFill : null
         border.color: mute.hcDisabled ? Look.t.action_disabled_border
                     : mute.on ? Look.t.mute_edge : Look.t.control_edge
         Behavior on fill { ColorAnimation { duration: Look.t.motionRow } }
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: Look.t.hover_text
+            visible: mute.pressed && !mute.hcDisabled && Look.t.highContrast
+        }
         FocusRing { control: mute }
     }
     contentItem: Text {

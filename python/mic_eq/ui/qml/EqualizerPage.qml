@@ -49,13 +49,9 @@ Page {
             RowLayout {
                 id: equalizerTitleRow
                 spacing: 8
-                Text {
+                Heading {
                     objectName: "equalizerTitle"
-                    textFormat: Text.PlainText
                     text: "Equalizer"
-                    color: Look.t.text_primary
-                    font.pixelSize: Look.fsTitle
-                    font.weight: Font.DemiBold
                 }
                 // An EQ that is off keeps its controls at full strength; this says why nothing happens.
                 Caption { text: "Off"; visible: !equalizerPage.eq.toggle.checked }
@@ -280,6 +276,7 @@ Page {
             Accessible.description: "Showing " + equalizerPage.view.text + ". "
                                     + (eqGraph.graph ? eqGraph.graph.accessibleDescription : "")
             onHandlesChanged: connector.follow()
+            onGrabbedChanged: if (eqGraph.grabbed) connector.snapToHandle()
             onActiveFocusChanged: if (!eqGraph.activeFocus) graphWell.endOriginal()
             onVisibleChanged: if (!eqGraph.visible) graphWell.endOriginal()
             Keys.onPressed: event => {
@@ -340,34 +337,54 @@ Page {
             objectName: "bandConnector"
             // The Auto-EQ view draws no band handles to run from.
             visible: equalizerPage.view.bands
-            function follow() {
+            function snapToHandle() {
+                gliding = false
+                xGlide.stop()
+                yGlide.stop()
                 const band = equalizerPage.bandIndex
-                gliding = band !== lastBand && lastBand >= 0 && visible && !eqGraph.grabbed
                 lastBand = band
                 handleX = eqGraph.handleX(band)
                 handleBottom = eqGraph.handleBottom(band)
+                x = Qt.binding(() => eqGraph ? eqGraph.x + Math.round(connector.handleX) : 0)
+                y = Qt.binding(() => eqGraph ? eqGraph.y + connector.handleBottom : 0)
             }
-            x: eqGraph.x + Math.round(handleX)
-            y: eqGraph.y + handleBottom
+            function follow() {
+                const band = equalizerPage.bandIndex
+                const shouldGlide = band !== lastBand && lastBand >= 0 && visible && !eqGraph.grabbed && !Look.reducedMotion
+                gliding = shouldGlide
+                lastBand = band
+                handleX = eqGraph.handleX(band)
+                handleBottom = eqGraph.handleBottom(band)
+                if (!shouldGlide) {
+                    xGlide.stop()
+                    yGlide.stop()
+                    x = Qt.binding(() => eqGraph ? eqGraph.x + Math.round(connector.handleX) : 0)
+                    y = Qt.binding(() => eqGraph ? eqGraph.y + connector.handleBottom : 0)
+                }
+            }
+            x: eqGraph ? eqGraph.x + Math.round(handleX) : 0
+            y: eqGraph ? eqGraph.y + handleBottom : 0
             Behavior on x {
                 enabled: !Look.reducedMotion && connector.gliding
                 SpringAnimation {
+                    id: xGlide
                     spring: Look.t.springControl.spring
                     damping: Look.t.springControl.damping
                     mass: Look.t.springControl.mass
                     epsilon: Look.t.springControl.epsilon
-                    onRunningChanged: if (!running) connector.gliding = false
+                    onRunningChanged: if (!xGlide.running && !yGlide.running) connector.gliding = false
                 }
             }
             // It hangs from the new handle as it goes, so its height eases with it.
             Behavior on y {
                 enabled: !Look.reducedMotion && connector.gliding
                 SpringAnimation {
+                    id: yGlide
                     spring: Look.t.springControl.spring
                     damping: Look.t.springControl.damping
                     mass: Look.t.springControl.mass
                     epsilon: Look.t.springControl.epsilon
-                    onRunningChanged: if (!running) connector.gliding = false
+                    onRunningChanged: if (!xGlide.running && !yGlide.running) connector.gliding = false
                 }
             }
             width: 1

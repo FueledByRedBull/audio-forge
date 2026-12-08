@@ -40,6 +40,8 @@ GlassPanel {
     height: parent.height - y - gap
     opacity: open ? 1 : 0
     visible: open || opacity > 0
+    // Release pointer input as soon as the drawer starts closing while keeping hidden AT enabled state.
+    enabled: open || !visible
     backdrop: docked ? null : pane
     backdropRect: Qt.rect(x + slide.x - pane.x, y - pane.y, width, height)
     transform: Translate { id: slide; x: (1 - inspector.progress) * inspector.travel }
@@ -77,6 +79,7 @@ GlassPanel {
                 readonly property bool current: card.key === inspector.m.inspector.stageKey
                 m: inspector.m
                 ui: inspector.ui
+                surface: inspector.fill
                 anchors.fill: parent
                 z: current ? 1 : 0
                 // The outgoing stage stays visible while it fades, but takes no input. Hidden

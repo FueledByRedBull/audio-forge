@@ -48,4 +48,31 @@ QtObject {
     readonly property int fsHeading: scaled(t.typeScale.heading, t.typeFloor)
     readonly property int fsTitle: scaled(t.typeScale.title, t.typeFloor)
     readonly property int fsDisplay: scaled(t.typeScale.display, t.typeFloor)
+    // The size tier of text of `px` pixels, the largest tier it reaches.
+    function tier(px: real): string {
+        if (px >= fsDisplay)
+            return "display"
+        if (px >= fsTitle)
+            return "title"
+        if (px >= fsHeading)
+            return "heading"
+        if (px >= fsLead)
+            return "lead"
+        return px > fsCaption ? "body" : "caption"
+    }
+    // Letter spacing in pixels: the tier's tracking in em, so it follows the text size and zoom.
+    function tracking(px: real): real {
+        return px * t.typeTracking[tier(px)]
+    }
+    // The same for uppercase text, which needs room at every size.
+    function capsTracking(px: real): real {
+        return px * t.typeTracking.caps
+    }
+    // The line height, as a multiple of the size, of text of `px` pixels that wraps: tight for
+    // headings, open for running text. One-line text keeps its natural height (leading 1).
+    function leading(px: real): real {
+        return px >= fsHeading ? t.typeLeading.heading : t.typeLeading.body
+    }
+    // The face of title and display text: Windows' display cut where installed, else the app font.
+    readonly property string displayFamily: t.displayFont !== "" ? t.displayFont : Application.font.family
 }

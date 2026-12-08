@@ -13,6 +13,9 @@ ToolTip {
         textFormat: Text.PlainText
         color: Look.t.text_primary
         font.pixelSize: Look.fsCaption
+        font.letterSpacing: Look.tracking(Look.fsCaption)
+        lineHeightMode: Text.ProportionalHeight
+        lineHeight: Look.leading(Look.fsCaption)
         wrapMode: Text.Wrap
         width: Math.min(implicitWidth, 360)
     }

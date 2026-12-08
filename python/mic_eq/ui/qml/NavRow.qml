@@ -55,6 +55,16 @@ Item {
                 Behavior on opacity { NumberAnimation { duration: Look.t.motionRow } }
             }
             // The selected fill is the focus colour under a contrast theme: ring it in the text on it.
+            Rectangle {
+                objectName: "hcPressOutline"
+                anchors.fill: parent
+                anchors.margins: 2
+                radius: Math.max(0, parent.radius - 2)
+                color: "transparent"
+                border.width: 2
+                border.color: Look.t.hover_text
+                visible: navButton.pressed && Look.t.highContrast
+            }
             FocusRing {
                 control: navButton
                 outset: -2
@@ -97,7 +107,7 @@ Item {
                     width: parent.width
                     text: nav.name
                     textFormat: Text.PlainText
-                    color: nav.current && Look.t.highContrast ? Look.t.hover_text
+                    color: (nav.current || navButton.pressed) && Look.t.highContrast ? Look.t.hover_text
                          : nav.dim ? Look.t.text_dim : Look.t.text_primary
                     font.pixelSize: Look.fsBody
                     font.weight: Font.DemiBold
@@ -113,7 +123,8 @@ Item {
                         width: Math.min(implicitWidth, parent.width - (activityBar.visible ? activityBar.width + 8 : 0))
                         text: nav.detail
                         textFormat: Text.PlainText
-                        color: nav.current ? Look.t.accent_soft : nav.dim ? Look.t.text_dim : Look.t.text_muted
+                        color: (nav.current || navButton.pressed) && Look.t.highContrast ? Look.t.hover_text
+                             : nav.current ? Look.t.accent_soft : nav.dim ? Look.t.text_dim : Look.t.text_muted
                         font.pixelSize: Look.fsCaption
                         elide: Text.ElideRight
                     }

@@ -1273,8 +1273,7 @@ def test_keyboard_focus_scrolls_its_control_into_view(quick_window, qapp) -> Non
         page = page.parentItem()
     assert page is not None and page.property("contentY") == 0
     toggle.forceActiveFocus()
-    qapp.processEvents()
-    assert page.property("contentY") > 0
+    assert _wait_until(lambda: page.property("contentY") > 0)
 
 
 def _items(root):

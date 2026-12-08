@@ -22,7 +22,7 @@ from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog, Raw
 from mic_eq.ui.listening_comparison_view import ListeningComparisonView
 from mic_eq.ui.quick_scene import DialogCode, open_dialogs
 from mic_eq.ui.theme import PALETTE
-from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text
+from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text, settle
 from test_listening_comparison import _settings
 from test_quick_shell import _AccessibleScene, _wait_until
 from test_raw_processed_listening import _Processor, _Window
@@ -299,12 +299,14 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(open_
     assert not _within_page(dialog, status)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     QTest.keyClick(dialog, Qt.Key.Key_Down)
+    settle(scroll)
     assert 0 < scroll.property("contentY") < scroll.height()
     QTest.keyClick(dialog, Qt.Key.Key_End)
-    qapp.processEvents()
+    settle(scroll)
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, status) and _within_page(dialog, scene_item(dialog, "mutedNotice"))
     QTest.keyClick(dialog, Qt.Key.Key_Home)
+    settle(scroll)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 

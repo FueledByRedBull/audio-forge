@@ -239,6 +239,15 @@ def cut_short_texts(dialog: Any) -> list[tuple[str, str]]:
     ]
 
 
+def settle(scroll: Any) -> None:
+    """Wait for a scroll the page made from code to glide to its place."""
+    for _ in range(100):
+        if not scroll.property("gliding"):
+            return
+        QTest.qWait(20)
+    raise AssertionError("the page never stopped gliding")
+
+
 def press(dialog: Any, name: str) -> None:
     """Click the middle of a scene item, as a mouse does.
 
@@ -246,6 +255,9 @@ def press(dialog: Any, name: str) -> None:
     to rest, as a person clicks what they see.
     """
     item = scene_item(dialog, name)
+    scroll = next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "contentScroll"), None)
+    if scroll is not None:
+        settle(scroll)
 
     def middle():
         return item.mapToScene(item.boundingRect().center()).toPoint()

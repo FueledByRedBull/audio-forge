@@ -19,6 +19,8 @@ FadeIn 1.0 FadeIn.qml
 Fader 1.0 Fader.qml
 FocusRing 1.0 FocusRing.qml
 GlassPanel 1.0 GlassPanel.qml
+GlideY 1.0 GlideY.qml
+Heading 1.0 Heading.qml
 HealthChip 1.0 HealthChip.qml
 HealthPage 1.0 HealthPage.qml
 HealthRow 1.0 HealthRow.qml

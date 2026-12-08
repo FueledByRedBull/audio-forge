@@ -10,7 +10,7 @@ from typing import Any
 
 from PySide6.QtCore import QEventLoop, QSize, Qt, QUrl
 from PySide6.QtGui import QAccessible, QCloseEvent, QGuiApplication, QHideEvent, QKeyEvent, QWindow
-from PySide6.QtQml import QQmlEngine, QQmlProperty
+from PySide6.QtQml import QQmlContext, QQmlEngine, QQmlProperty
 from PySide6.QtQuick import QQuickView
 import shiboken6
 
@@ -29,11 +29,16 @@ from .theme import (
     RADIUS_WELL,
     SPRING_CONTROL,
     SPRING_PANEL,
+    SPRING_PRESS,
     SYSTEM_CONTRAST_COLORS,
     TYPE_FLOOR_PX,
+    TYPE_LEADING,
     TYPE_SCALE_PX,
     TYPE_TICK_PX,
+    TYPE_TRACKING_EM,
+    display_font_family,
     motion_durations,
+    prefers_high_contrast,
     prefers_reduced_motion,
     prefers_reduced_transparency,
     qcolor,
@@ -44,6 +49,10 @@ QML_DIR = Path(__file__).parent / "qml"
 # QML import paths taken out of the environment so child processes do not inherit them; each
 # scene's engine gets them directly instead (see app_bootstrap).
 _import_paths: list[str] = []
+# The root contexts that hold a scene's `theme`, so a change of the desktop's preferences
+# reaches the scenes that are open.
+_theme_contexts: list[QQmlContext] = []
+PREFERENCE_TOKENS = ("reducedMotion", "reducedTransparency", "highContrast")
 
 
 def keep_import_paths(paths: list[str]) -> None:
@@ -74,10 +83,17 @@ def quick_theme() -> dict:
         "glassModalSaturation": GLASS.modal_saturation,
         # Glass is drawn solid, without its blur, when either is on.
         "reducedTransparency": prefers_reduced_transparency(),
-        "highContrast": SYSTEM_CONTRAST_COLORS is not None,
+        # A contrast palette the app started with stays in force until it restarts, so it
+        # holds the flag up even when the desktop has since turned contrast off.
+        "highContrast": SYSTEM_CONTRAST_COLORS is not None or prefers_high_contrast(),
         "typeFloor": TYPE_FLOOR_PX,
         "typeTick": TYPE_TICK_PX,
         "typeScale": dict(TYPE_SCALE_PX),
+        # Letter spacing in em and line height as a multiple of the size (see Look.tracking
+        # and Look.leading); the display face is "" where the app font serves.
+        "typeTracking": dict(TYPE_TRACKING_EM),
+        "typeLeading": dict(TYPE_LEADING),
+        "displayFont": display_font_family(),
         # Under reduced motion each length is the short fade; a moving property takes 0 ms
         # there through Look.movement, and a busy sweep stops.
         "reducedMotion": reduced,
@@ -86,6 +102,7 @@ def quick_theme() -> dict:
         "motionCrossfade": durations.crossfade,
         "motionSwitch": durations.switch,
         "motionRow": durations.row,
+        "motionScroll": durations.scroll,
         "motionPanelOpen": durations.panel_open,
         "motionPanelClose": durations.panel_close,
         "motionBusy": durations.busy,
@@ -99,7 +116,34 @@ def quick_theme() -> dict:
         # SpringAnimation parameters; a spring is off under reduced motion, so what it moves snaps.
         "springPanel": SPRING_PANEL.qt(),
         "springControl": SPRING_CONTROL.qt(),
+        "springPress": SPRING_PRESS.qt(),
     }
+
+
+def track_theme(context: QQmlContext) -> None:
+    """Have ``refresh_theme`` keep the `theme` of ``context`` current."""
+    _theme_contexts[:] = [known for known in _theme_contexts if shiboken6.isValid(known)]
+    if context not in _theme_contexts:
+        _theme_contexts.append(context)
+
+
+def refresh_theme() -> bool:
+    """Give every open scene the desktop's current motion, transparency and contrast
+    preferences; return whether any scene changed.
+
+    A scene reads them as `Look.reducedMotion`, `Look.t.reducedTransparency` and
+    `Look.t.highContrast`, so setting a new `theme` updates what is bound to them at once.
+    A scene that already agrees is left alone, since every `Look.t` binding re-evaluates.
+    """
+
+    theme = quick_theme()
+    changed = False
+    for context in [known for known in _theme_contexts if shiboken6.isValid(known)]:
+        shown = context.contextProperty("theme")
+        if not isinstance(shown, dict) or any(shown.get(key) != theme[key] for key in PREFERENCE_TOKENS):
+            context.setContextProperty("theme", theme)
+            changed = True
+    return changed
 
 
 def add_import_paths(engine: QQmlEngine) -> None:
@@ -122,6 +166,7 @@ def load_scene(
     view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
     view.setColor(qcolor(PALETTE.app_surface))
     view.rootContext().setContextProperty("theme", theme)
+    track_theme(view.rootContext())
     view.setInitialProperties(properties)
     view.setSource(QUrl.fromLocalFile(str(source)))
     if view.status() != QQuickView.Status.Ready:

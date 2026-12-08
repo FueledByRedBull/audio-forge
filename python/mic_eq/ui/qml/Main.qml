@@ -145,14 +145,13 @@ Rectangle {
         anchors.right: parent.right
         anchors.top: toolbar.bottom
         anchors.bottom: parent.bottom
-        // It fills the room the moment it is made, so the panel slides onto it rather than
-        // past bare ground. On close it leaves with the panel as one drawer; under reduced
-        // motion, where nothing slides, it fades with it.
+        // On both open and close it moves with the panel as one drawer, so reversing a close
+        // mid-flight carries on smoothly with no jump; under reduced motion it fades instead.
         width: inspector.travel
         visible: root.docked && inspector.visible
         opacity: root.inspecting || !Look.reducedMotion ? 1 : inspector.opacity
         transform: Translate {
-            x: root.inspecting || Look.reducedMotion ? 0 : (1 - inspector.progress) * inspector.travel
+            x: Look.reducedMotion ? 0 : (1 - inspector.progress) * inspector.travel
         }
         color: Look.t.rail_surface
         Rectangle {

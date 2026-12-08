@@ -54,6 +54,8 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/mic_eq/ui/qml/FirstRunSetup.qml",
     "_internal/mic_eq/ui/qml/FocusRing.qml",
     "_internal/mic_eq/ui/qml/GlassPanel.qml",
+    "_internal/mic_eq/ui/qml/GlideY.qml",
+    "_internal/mic_eq/ui/qml/Heading.qml",
     "_internal/mic_eq/ui/qml/HealthChip.qml",
     "_internal/mic_eq/ui/qml/HealthPage.qml",
     "_internal/mic_eq/ui/qml/HealthRow.qml",

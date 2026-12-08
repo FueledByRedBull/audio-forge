@@ -144,8 +144,9 @@ def test_reduced_motion_tints_a_pressed_button_instead_of_scaling_it(qapp, monke
 
 
 @pytest.mark.parametrize("motion", ["full", "reduced"])
-def test_the_transport_button_sinks_with_motion_and_darkens_without(request, qapp, motion) -> None:
+def test_the_transport_button_sinks_with_motion_and_darkens_without(request, qapp, monkeypatch, motion) -> None:
     window = request.getfixturevalue(f"{motion}_motion_window")
+    monkeypatch.setattr(window, "no_microphone", lambda: False)
     window.resize(1400, 900)
     window.show()
     # Without a microphone Start is off; the press is let go outside, so it starts nothing.
@@ -383,3 +384,132 @@ def test_the_band_line_does_not_glide_under_reduced_motion(reduced_motion_window
     window.quick_bridge.stepBand(1)
     QTest.qWait(50)
     assert abs(_line_x(line) - _handle_x(graph, 1)) <= 1
+
+
+def test_rapid_repress_interrupts_the_release_spring_smoothly(qapp, monkeypatch) -> None:
+    view, root = _mount(qapp, monkeypatch, PUSH % "plain")
+    try:
+        button = root.childItems()[-1]
+        centre = _centre(view, button)
+        QTest.mouseMove(view, centre)
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=centre)
+        QTest.qWait(220)
+        assert _scale(button) == pytest.approx(PRESS_SCALE)
+        # Release briefly, then press again mid-return; scale turns smoothly back down without snapping.
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=centre)
+        QTest.qWait(35)
+        mid = _scale(button)
+        assert PRESS_SCALE < mid < 1
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=centre)
+        assert _scale(button) == pytest.approx(mid, abs=0.002)
+        QTest.qWait(220)
+        assert _scale(button) == pytest.approx(PRESS_SCALE)
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("look", ["plain", "soft", "danger"])
+def test_reduced_motion_pressed_button_ink_and_hc_outline(qapp, monkeypatch, look) -> None:
+    from mic_eq.ui import quick_scene
+
+    hc_theme = {**quick_theme(), "reducedMotion": True, "highContrast": True}
+    monkeypatch.setattr(quick_scene, "quick_theme", lambda: hc_theme)
+    view = QQuickView()
+    view.rootContext().setContextProperty("theme", hc_theme)
+    component = QQmlComponent(view.engine())
+    source = (
+        "import QtQuick\nItem {\n width: 240; height: 120\n"
+        f" Tip {{ id: tip }}\n Component.onCompleted: Scene.tip = tip\n{PUSH % look}\n}}\n"
+    )
+    component.setData(QByteArray(source.encode()), QUrl.fromLocalFile(str(QML_DIR / "Probe.qml")))
+    created = component.create(view.rootContext())
+    assert isinstance(created, QQuickItem), [error.toString() for error in component.errors()]
+    created.setParentItem(view.contentItem())
+    vars(view)["keep"] = (component, created)
+    view.resize(240, 120)
+    view.show()
+    qapp.processEvents()
+    QTest.qWaitForWindowExposed(view)
+    try:
+        button = created.childItems()[-1]
+        centre = _centre(view, button)
+        QTest.mouseMove(view, centre)
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=centre)
+        qapp.processEvents()
+        outline = _named(button, "hcPressOutline")
+        assert outline.isVisible()
+        assert QColor(button.property("contentItem").property("color")).name().lower() == hc_theme["hover_text"].lower()
+    finally:
+        view.close()
+
+
+def test_mute_and_choice_drop_raised_gradient_on_press_and_icon_uses_hover_text(qapp, monkeypatch) -> None:
+    from PySide6.QtQml import QQmlEngine, QQmlExpression
+
+    raised_mute = CONTROLS["MuteButton"].replace("x: 10; y: 10;", "x: 10; y: 10; raised: true;")
+    raised_choice = "ChoiceBox { objectName: 'under'; x: 10; y: 10; raised: true; label: 'Pick'; model: ['a', 'b'] }"
+    for kind, qml in (
+        ("MuteButton", raised_mute),
+        ("ChoiceBox", raised_choice),
+        ("IconBtn", CONTROLS["IconBtn"]),
+    ):
+        view, root = _mount(qapp, monkeypatch, qml)
+        try:
+            control = root.childItems()[-1]
+            bg = control.property("background")
+            centre = _centre(view, control)
+            if kind in ("MuteButton", "ChoiceBox"):
+                had_grad, err = QQmlExpression(QQmlEngine.contextForObject(bg), bg, "Boolean(gradient)").evaluate()
+                assert not err and had_grad is True
+            QTest.mouseMove(view, centre)
+            QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=centre)
+            qapp.processEvents()
+            if kind in ("MuteButton", "ChoiceBox"):
+                has_grad, err = QQmlExpression(QQmlEngine.contextForObject(bg), bg, "Boolean(gradient)").evaluate()
+                assert not err and has_grad is False
+            if kind == "IconBtn":
+                assert QColor(control.property("contentItem").property("color")).name().lower() == PALETTE.hover_text.lower()
+            QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=centre)
+        finally:
+            view.close()
+
+
+def test_selected_handle_halo_extends_outside_selection_ring(qapp) -> None:
+    from mic_eq.ui.eq_graph import EQGraphGeometry
+
+    model, _item = _graph_item(qapp)
+    model.select_band(2)
+    x, y = model.band_handle_position(2, WIDTH, HEIGHT)
+    # Sample 2 px past SELECTION_RING_RADIUS, where hovered/held halos must be visible.
+    outside = (round(x), round(y) - int(EQGraphGeometry.SELECTION_RING_RADIUS) - 2)
+    rest = _paint(model).pixelColor(*outside)
+    model.set_hover(x, y, WIDTH, HEIGHT)
+    hovered = _paint(model).pixelColor(*outside)
+    model.mouse_press(x, y, WIDTH, HEIGHT)
+    held = _paint(model).pixelColor(*outside)
+    assert hovered != rest
+    assert held not in (rest, hovered)
+
+
+def test_grabbing_a_handle_mid_glide_stops_the_band_line_immediately(full_motion_window, qapp) -> None:
+    window = _step_window(full_motion_window, qapp)
+    graph, line = _graph_and_line(window)
+    model = window.eq_presentation.graph_model
+    # Start a long glide from band 0 toward band 5, then grab band 5 while the glide is in flight.
+    window.quick_bridge.stepBand(1)
+    QTest.qWait(30)
+    handle = graph.mapToScene(QPointF(*model.band_handle_position(5, graph.width(), graph.height()))).toPoint()
+    QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=handle)
+    qapp.processEvents()
+    assert model.pressed_band_index == 5
+    assert abs(_line_x(line) - _handle_x(graph, 5)) <= 1
+    QTest.mouseRelease(window, Qt.MouseButton.LeftButton, pos=handle)
+    qapp.processEvents()
+    # Future keyboard band steps still glide smoothly after the snap-and-rebind.
+    start = _handle_x(graph, 5)
+    end = _handle_x(graph, 4)
+    window.quick_bridge.stepBand(-1)
+    QTest.qWait(40)
+    assert min(start, end) + 1 < _line_x(line) < max(start, end) - 1
+    QTest.qWait(1200)
+    assert abs(_line_x(line) - end) <= 1

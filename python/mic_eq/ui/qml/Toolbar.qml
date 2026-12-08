@@ -287,21 +287,17 @@ Rectangle {
                 // Pressed sinks the face; where motion is reduced it darkens instead.
                 readonly property bool tinted: transport.pressed && Look.reducedMotion
                 radius: Look.t.radiusToolbarControl
-                states: State {
-                    name: "pressed"
-                    when: transport.pressed && !Look.reducedMotion
-                    PropertyChanges { target: transportBack; scale: Look.t.pressScale }
-                }
-                transitions: [
-                    Transition {
-                        to: "pressed"
-                        NumberAnimation { property: "scale"; duration: Look.movement(Look.t.motionPressIn); easing.type: Easing.OutCubic }
-                    },
-                    Transition {
-                        from: "pressed"
-                        NumberAnimation { property: "scale"; duration: Look.movement(Look.t.motionPressOut); easing.type: Easing.OutCubic }
+                scale: transport.pressed && !Look.reducedMotion ? Look.t.pressScale : 1
+                Behavior on scale {
+                    enabled: !Look.reducedMotion
+                    SpringAnimation {
+                        objectName: "transportPressSpring"
+                        spring: Look.t.springPress.spring
+                        damping: Look.t.springPress.damping
+                        mass: Look.t.springPress.mass
+                        epsilon: Look.t.springPress.epsilon
                     }
-                ]
+                }
                 color: transport.hcDisabled ? Look.t.action_disabled_surface : "transparent"
                 border.color: transport.hcDisabled ? Look.t.action_disabled_border : "transparent"
                 Gradient {
@@ -323,6 +319,16 @@ Rectangle {
                     radius: parent.radius
                     color: Look.t.transport_pressed
                     visible: transportBack.tinted
+                }
+                Rectangle {
+                    objectName: "transportHcPressOutline"
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    radius: Math.max(0, parent.radius - 2)
+                    color: "transparent"
+                    border.width: 2
+                    border.color: toolbar.running ? Look.t.text_primary : Look.t.text_on_accent
+                    visible: transportBack.tinted && Look.t.highContrast
                 }
                 FocusRing { control: transport }
             }

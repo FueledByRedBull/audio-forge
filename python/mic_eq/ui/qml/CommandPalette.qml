@@ -139,9 +139,25 @@ Dialog {
     function plain(event) {
         return (event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0
     }
+    // The list glides to the selected row: the view is put where Contain leaves it to read that
+    // place, then put back and sent there. A glide still under way counts as already there.
     function reveal() {
-        if (commands.current >= 0)
-            list.positionViewAtIndex(commands.current, ListView.Contain)
+        if (commands.current < 0)
+            return
+        const was = list.contentY
+        const heading = glide.destination
+        glide.stop()
+        list.contentY = heading
+        list.positionViewAtIndex(commands.current, ListView.Contain)
+        const target = list.contentY
+        if (Look.reducedMotion || target === was)
+            return
+        list.contentY = was
+        glide.to(target)
+    }
+    GlideY {
+        id: glide
+        view: list
     }
 
     background: GlassPanel {
@@ -212,7 +228,7 @@ Dialog {
                 visible: count > 0
                 clip: true
                 interactive: contentHeight > height
-                boundsBehavior: Flickable.StopAtBounds
+                boundsBehavior: Flickable.DragAndOvershootBounds
                 keyNavigationEnabled: false
                 activeFocusOnTab: false
                 model: overlay.commands.rows
@@ -228,11 +244,22 @@ Dialog {
                     width: ListView.view.width
                     height: Math.max(44, texts.implicitHeight + 12)
                     radius: Look.t.radiusControl
-                    // A row darkens as the pointer goes down on it, before the click selects it.
-                    color: selected ? Look.t.accent_fill
-                           : pointer.pressed ? Look.t.control_pressed
+                    // A row darkens as the pointer goes down on it, including the selected row.
+                    color: pointer.pressed ? Look.t.control_pressed
+                           : selected ? Look.t.accent_fill
                            : pointer.containsMouse ? Look.t.control_hover : "transparent"
                     border.color: selected ? Look.t.accent_edge : "transparent"
+                    // Under high contrast, pressed shares the accent fill; an inset outline marks hold.
+                    Rectangle {
+                        objectName: "hcPressOutline"
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        radius: Math.max(0, parent.radius - 2)
+                        color: "transparent"
+                        border.width: 2
+                        border.color: Look.t.hover_text
+                        visible: pointer.pressed && Look.t.highContrast
+                    }
                     enabled: modelData.enabled
                     Accessible.role: Accessible.ListItem
                     Accessible.name: modelData.value ? modelData.title + ": " + modelData.value : modelData.title

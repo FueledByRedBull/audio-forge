@@ -16,6 +16,7 @@ from PySide6.QtTest import QTest
 from mic_eq.ui.latency_calibration_dialog import LatencyCalibrationDialog, LatencyCalibrationLoadError
 from mic_eq.ui.latency_calibration_view import NO_READINGS, LatencyCalibrationView
 from mic_eq.ui.quick_scene import DialogCode, open_dialogs
+from test_first_run_setup import settle
 from test_quick_shell import _AccessibleScene, spoken_announcements
 from capture_helpers import wired_latency_dialog
 
@@ -202,7 +203,7 @@ def test_the_view_model_reports_changes_once_and_forwards_its_commands(qapp) -> 
 
 def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(dialog, qapp) -> None:
     made = dialog()
-    _resize(made, 460, 360)
+    _resize(made, 460, 420)
     qapp.processEvents()
     qapp.processEvents()
     scroll, status =_item(made, "contentScroll"), _item(made, "statusText")
@@ -217,6 +218,7 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(dialo
     def press(key: Qt.Key) -> float:
         QTest.keyClick(made, key)
         qapp.processEvents()
+        settle(scroll)
         return scroll.property("contentY")
 
     line = press(Qt.Key.Key_Down)
@@ -255,7 +257,7 @@ def test_a_details_button_that_takes_the_keyboard_is_scrolled_into_view(dialog, 
     qapp.processEvents()
     assert not _within_page(made, button)
     button.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    qapp.processEvents()
+    settle(scroll)
     assert _within_page(made, button)
 
 

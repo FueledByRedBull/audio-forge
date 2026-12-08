@@ -26,23 +26,28 @@ KeyButton {
                     : btn.look === "plain" ? Look.t.control_edge
                     : btn.look === "danger" ? Look.t.action_destructive_border
                     : btn.look === "soft" ? Look.t.accent_edge : "transparent"
-        // A state and its transitions, so the press and the release each pick their own length
-        // when they start.
-        states: State {
-            name: "pressed"
-            when: btn.pressed && !Look.reducedMotion
-            PropertyChanges { target: face; scale: Look.t.pressScale }
-        }
-        transitions: [
-            Transition {
-                to: "pressed"
-                NumberAnimation { property: "scale"; duration: Look.movement(Look.t.motionPressIn); easing.type: Easing.OutCubic }
-            },
-            Transition {
-                from: "pressed"
-                NumberAnimation { property: "scale"; duration: Look.movement(Look.t.motionPressOut); easing.type: Easing.OutCubic }
+        // Critically damped spring so a quick re-press continues from the current scale and velocity.
+        scale: btn.pressed && !Look.reducedMotion ? Look.t.pressScale : 1
+        Behavior on scale {
+            enabled: !Look.reducedMotion
+            SpringAnimation {
+                objectName: "pushButtonPressSpring"
+                spring: Look.t.springPress.spring
+                damping: Look.t.springPress.damping
+                mass: Look.t.springPress.mass
+                epsilon: Look.t.springPress.epsilon
             }
-        ]
+        }
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: caption.color
+            visible: btn.tinted && Look.t.highContrast
+        }
         FocusRing { control: btn }
     }
     contentItem: Text {
@@ -51,9 +56,9 @@ KeyButton {
         textFormat: Text.PlainText
         color: btn.hcDisabled ? Look.t.action_disabled_text
              : btn.look === "primary" ? Look.t.text_on_accent
-             : btn.look === "danger" ? Look.t.text_on_emphasis
-             : btn.look === "soft" ? Look.t.accent_bright
-             : btn.hovered ? Look.t.hover_text : Look.t.text_primary
+             : btn.look === "danger" ? (btn.tinted ? Look.t.hover_text : Look.t.text_on_emphasis)
+             : btn.look === "soft" ? (btn.tinted && Look.t.highContrast ? Look.t.hover_text : Look.t.accent_bright)
+             : btn.hovered || btn.tinted ? Look.t.hover_text : Look.t.text_primary
         font.pixelSize: Look.fsBody
         font.weight: btn.look === "plain" ? Font.Normal : Font.DemiBold
         horizontalAlignment: Text.AlignHCenter

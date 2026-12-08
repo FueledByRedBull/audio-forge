@@ -31,6 +31,8 @@ RowLayout {
         id: titleMetrics
         font.pixelSize: Look.fsTitle
         font.weight: Font.DemiBold
+        font.family: Look.displayFamily
+        font.letterSpacing: Look.tracking(Look.fsTitle)
     }
 
     Rectangle {
@@ -53,13 +55,9 @@ RowLayout {
     ColumnLayout {
         spacing: 2
         Layout.fillWidth: true
-        Text {
+        Heading {
             objectName: "dialogTitle"
             text: header.title
-            textFormat: Text.PlainText
-            color: Look.t.text_primary
-            font.pixelSize: Look.fsTitle
-            font.weight: Font.DemiBold
             elide: Text.ElideRight
             Layout.fillWidth: true
             Accessible.role: Accessible.Heading

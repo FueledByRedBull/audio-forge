@@ -11,11 +11,10 @@ Page {
     required property QuickBridge ui
     Surface {
         Layout.fillWidth: true
-        Text {
-            textFormat: Text.PlainText
+        Heading {
             text: healthPage.m.health.advice.text
-            color: Look.t.text_primary
             font.pixelSize: Look.fsHeading
+            font.weight: Font.Normal
             wrapMode: Text.Wrap
             Layout.fillWidth: true
             Accessible.name: healthPage.m.health.advice.name + ": " + text

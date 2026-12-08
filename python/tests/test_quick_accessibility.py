@@ -27,6 +27,7 @@ from test_quick_shell import (
     _AccessibleScene,
     _graph_item,
     _tab_stops,
+    _wait_until,
     spoken_announcements,
 )
 from test_quick_shell import quick_window as shell_window  # noqa: F401  (a fixture)
@@ -156,6 +157,11 @@ def _focus(window, item, qapp) -> None:
 def _press(window, key, qapp, modifiers=Qt.KeyboardModifier.NoModifier) -> None:
     QTest.keyClick(window, key, modifiers)
     qapp.processEvents()
+
+
+def _glided(page) -> None:
+    """Let a scroll from code finish gliding to its place."""
+    assert _wait_until(lambda: not page.property("gliding"))
 
 
 @pytest.fixture
@@ -1216,26 +1222,35 @@ def test_page_up_page_down_and_the_arrows_scroll_a_page_and_focus_scrolls_to_its
     _focus(window, rows[0], qapp)
     assert page.property("contentY") == 0
     _press(window, Qt.Key.Key_Down, qapp)
+    _glided(page)
     line = page.property("lineStep")
     assert page.property("contentY") == line
     _press(window, Qt.Key.Key_Up, qapp)
+    _glided(page)
     assert page.property("contentY") == 0
     _press(window, Qt.Key.Key_PageDown, qapp)
+    _glided(page)
     assert page.property("contentY") == min(page.height(), page.property("contentHeight") - page.height())
     _press(window, Qt.Key.Key_PageUp, qapp)
+    _glided(page)
     assert page.property("contentY") == 0
     _press(window, Qt.Key.Key_PageUp, qapp)
+    _glided(page)
     assert page.property("contentY") == 0, "never past the top"
     # Home and End go to the ends, as in a dialog's page.
     _press(window, Qt.Key.Key_End, qapp)
+    _glided(page)
     assert page.property("contentY") == page.property("contentHeight") - page.height()
     _press(window, Qt.Key.Key_End, qapp)
+    _glided(page)
     assert page.property("contentY") == page.property("contentHeight") - page.height(), "never past the end"
     _press(window, Qt.Key.Key_Home, qapp)
+    _glided(page)
     assert page.property("contentY") == 0
     # A modified key is a shortcut for something else.
     _press(window, Qt.Key.Key_Down, qapp, Qt.KeyboardModifier.ControlModifier)
     _press(window, Qt.Key.Key_End, qapp, Qt.KeyboardModifier.AltModifier)
+    _glided(page)
     assert page.property("contentY") == 0
     # Focus on a control that is out of view brings it in.
     _open_every_disclosure(window, qapp)
@@ -1243,6 +1258,7 @@ def test_page_up_page_down_and_the_arrows_scroll_a_page_and_focus_scrolls_to_its
     top = last.mapToItem(page.property("contentItem"), 0, 0).y()
     assert top + last.height() > page.height(), "the button starts out of view"
     _focus(window, last, qapp)
+    _glided(page)
     assert page.property("contentY") > 0
     assert page.property("contentY") <= top and top + last.height() <= page.property("contentY") + page.height()
 
@@ -1259,8 +1275,10 @@ def test_the_arrows_keep_moving_the_cursor_in_a_text_field_and_page_keys_still_s
     page = _scrolling_page(field)
     assert page.property("contentHeight") > page.height()
     _focus(window, field, qapp)
+    _glided(page)
     before = page.property("contentY")
     _press(window, Qt.Key.Key_Down, qapp)
+    _glided(page)
     assert page.property("contentY") == before
 
 
@@ -2392,9 +2410,10 @@ def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transf
         main_panel.widthChanged.connect(lambda: widths.append(main_panel.width()))
         act()
         qapp.processEvents()
-        # The rail fills the room at once, and the panel starts its slide from beyond it.
+        # Both open and close move the rail and panel together as one opaque drawer.
         if room:
-            assert rail.isVisible() and rail.mapToScene(QPointF(0, 0)).x() == window.width() - room
+            assert rail.isVisible() and rail.property("opacity") == 1
+            assert rail.mapToScene(QPointF(0, 0)).x() > window.width() - room
             assert panel.property("progress") < 1
         else:
             # On close the rail leaves with the panel, opaque, rather than fading where it stood.
@@ -2419,6 +2438,44 @@ def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transf
         right = main_panel.mapToScene(QPointF(main_panel.width(), 0)).x()
         assert right == width - panel.property("travel") - 10
         assert rail.mapToScene(QPointF(0, 0)).x() == width - rail.width()
+
+
+def test_reversing_a_closing_docked_inspector_carries_the_rail_smoothly_and_releases_input_on_close(
+    full_motion_window, qapp
+) -> None:
+    window = full_motion_window
+    _show(window, qapp, width=1600)
+    root = window.rootObject()
+    rail = root.findChild(QObject, "inspectorRail")
+    panel = root.findChild(QObject, "inspector")
+    inspector = window.quick_bridge.model["inspector"]
+
+    inspector.show("gate")
+    _wait_within(lambda: panel.property("progress") == 1, 2000)
+    assert panel.isEnabled()
+
+    # Closing drops input on the closing drawer immediately while it is still visible.
+    inspector.close()
+    qapp.processEvents()
+    assert panel.isVisible() and not panel.isEnabled()
+    _wait_within(lambda: 0.25 < panel.property("progress") < 0.75, 1000)
+    rail_before = rail.mapToScene(QPointF(0, 0)).x()
+    resting_left = window.width() - rail.width()
+    assert rail_before > resting_left + 10
+
+    # Reversing mid-close does not snap the rail back to resting_left; it glides back in lockstep.
+    inspector.show("gate")
+    qapp.processEvents()
+    assert panel.isEnabled()
+    rail_after = rail.mapToScene(QPointF(0, 0)).x()
+    assert abs(rail_after - rail_before) < 40 and rail_after > resting_left + 5
+    _wait_within(lambda: panel.property("progress") == 1, 2000)
+    assert rail.mapToScene(QPointF(0, 0)).x() == pytest.approx(resting_left, abs=1)
+
+    # Once completely hidden, the inspector keeps its AT enabled state.
+    inspector.close()
+    _wait_within(lambda: not panel.isVisible(), 2000)
+    assert panel.isEnabled()
 
 
 def test_under_reduced_motion_nothing_slides_or_springs(reduced_motion_window, qapp) -> None:

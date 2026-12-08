@@ -33,7 +33,8 @@ from .desktop_integration import (
     activate_window,
 )
 from .login_startup import APP_ID, LOGIN_STARTUP_ARGUMENT
-from .quick_scene import keep_import_paths
+from .quick_scene import keep_import_paths, refresh_theme
+from .system_preferences import watch_system_preferences
 from .virtual_microphone import VirtualMicrophoneWatch
 from .widget_style import apply_application_theme, create_application
 
@@ -566,6 +567,9 @@ def _run_qt_app(
     # Wayland matches windows to the installed .desktop file by this id.
     app.setDesktopFileName(APP_ID)
     apply_application_theme(app)
+    # Motion, transparency and contrast follow the desktop while the app runs.
+    preference_watch = watch_system_preferences(refresh_theme)
+    app.aboutToQuit.connect(preference_watch.stop)
 
     app_icon = _application_icon()
     if not app_icon.isNull():

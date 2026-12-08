@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QWindow
 from PySide6.QtQuick import QQuickView
 
+from ..quick_scene import refresh_theme
 from ..theme import contrast_theme_changed
 
 if TYPE_CHECKING:
@@ -95,6 +96,8 @@ class WindowSurfaceMixin:
         self._replay_pending_update_notice()
 
     def on_theme_changed(self: "MainWindow") -> None:
+        # The desktop's motion, transparency and contrast preferences may be what changed.
+        refresh_theme()
         if "status_message" in self.__dict__ and contrast_theme_changed():
             self.status_message.showMessage(
                 "Restart AudioForge to match the new Windows contrast colors", 8000

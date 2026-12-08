@@ -150,6 +150,8 @@ def _source_hashes() -> dict[str, str]:
         "python/mic_eq/ui/qml/FirstRunSetup.qml",
         "python/mic_eq/ui/qml/FocusRing.qml",
         "python/mic_eq/ui/qml/GlassPanel.qml",
+        "python/mic_eq/ui/qml/GlideY.qml",
+        "python/mic_eq/ui/qml/Heading.qml",
         "python/mic_eq/ui/qml/HealthChip.qml",
         "python/mic_eq/ui/qml/HealthPage.qml",
         "python/mic_eq/ui/qml/HealthRow.qml",

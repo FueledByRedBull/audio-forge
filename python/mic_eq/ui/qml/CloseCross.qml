@@ -13,6 +13,16 @@ KeyButton {
     background: Rectangle {
         radius: Look.t.radiusControl
         color: closer.pressed ? Look.t.control_pressed : closer.hovered ? Look.t.control_hover : "transparent"
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: Look.t.hover_text
+            visible: closer.pressed && Look.t.highContrast
+        }
         FocusRing { control: closer }
     }
     contentItem: Item {

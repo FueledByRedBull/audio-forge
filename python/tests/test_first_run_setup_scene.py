@@ -37,6 +37,7 @@ from test_first_run_setup import (
     scene_item,
     scene_items,
     scene_text,
+    settle,
     wired_setup_dialog,
 )
 from test_quick_shell import _AccessibleScene, _wait_until
@@ -350,6 +351,7 @@ def _seen_while_scrolling(dialog: Any, qapp: Any) -> set[str]:
     scroll = scene_item(dialog, "contentScroll")
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     QTest.keyClick(dialog, Qt.Key.Key_Home)
+    settle(scroll)
     column = scene_item(dialog, "contentColumn")
     seen: set[str] = set()
     for _ in range(80):
@@ -361,6 +363,7 @@ def _seen_while_scrolling(dialog: Any, qapp: Any) -> set[str]:
         }
         before = scroll.property("contentY")
         QTest.keyClick(dialog, Qt.Key.Key_Down)
+        settle(scroll)
         if scroll.property("contentY") == before:
             break
     return seen
@@ -370,7 +373,9 @@ def _show_status(dialog: Any, message: str) -> None:
     """Set a warning and wait for the layout to give the rewrapped text its new height."""
     dialog.view_model.set_status(message, "warn")
     status = scene_item(dialog, "statusText")
-    assert _wait_until(lambda: status.height() == status.implicitHeight())
+    # Proportional line height makes the implicit height fractional, and the layout rounds it to whole pixels.
+    assert _wait_until(lambda: abs(status.height() - status.implicitHeight()) < 1), (
+        status.height(), status.implicitHeight())
 
 
 @pytest.mark.parametrize("step", STEPS)
@@ -390,6 +395,7 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_to_every_part_of_the_page(qap
     def press_key(key: Qt.Key) -> float:
         QTest.keyClick(dialog,key)
         qapp.processEvents()
+        settle(scroll)
         return scroll.property("contentY")
 
     _show_status(dialog, MESSAGES[0])
@@ -423,6 +429,7 @@ def test_a_control_that_takes_the_keyboard_is_scrolled_into_view(qapp, open_setu
     qapp.processEvents()
     assert not _within_page(dialog, button)
     button.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    settle(scroll)
     qapp.processEvents()
     assert _within_page(dialog, button)
 
@@ -654,6 +661,8 @@ def test_the_level_check_refuses_while_mute_output_is_on_and_runs_once_it_is_off
     assert "Output is muted" in scene_text(dialog, "statusText")
     assert scene_item(dialog, "actionButton").isEnabled()
 
+    scene_item(dialog, "muteSwitch").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    settle(scene_item(dialog, "contentScroll"))
     press(dialog, "muteSwitch")
     assert owner.user_muted is False
     press(dialog, "actionButton")

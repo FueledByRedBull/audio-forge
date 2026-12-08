@@ -24,7 +24,7 @@ from mic_eq.ui.quick_scene import DialogCode
 from mic_eq.ui.theme import PALETTE, contrast_ratio, flatten
 from test_auto_eq_candidate_lifecycle import _Owner
 from test_setup_level_check_flow import HOT, _Session
-from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text
+from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text, settle
 from test_quick_shell import _AccessibleScene, spoken_announcements
 
 REJECTED = int(DialogCode.Rejected)
@@ -388,12 +388,14 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_message(open_dial
     assert not _within_page(dialog, hint)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     QTest.keyClick(dialog, Qt.Key.Key_Down)
+    settle(scroll)
     assert 0 < scroll.property("contentY") < scroll.height()
     QTest.keyClick(dialog, Qt.Key.Key_End)
-    qapp.processEvents()
+    settle(scroll)
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, hint)
     QTest.keyClick(dialog, Qt.Key.Key_Home)
+    settle(scroll)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 

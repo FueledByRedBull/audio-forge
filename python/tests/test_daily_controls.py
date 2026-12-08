@@ -19,6 +19,7 @@ from mic_eq.ui.desktop_integration import (
     shortcut_from_key,
 )
 from mic_eq.ui.main_window import DEFAULT_MUTE_HOTKEY, HOLD_MUTE_REASON, HOLD_NEEDS_PORTAL, MainWindow
+from mic_eq.ui.tray import TrayIcon
 
 CTRL = Qt.KeyboardModifier.ControlModifier.value
 ALT = Qt.KeyboardModifier.AltModifier.value
@@ -233,7 +234,7 @@ class _Hotkey:
 @pytest.fixture
 def hotkey_window(isolated_main_window, monkeypatch):
     _Hotkey.made, _Hotkey.refused = [], set()
-    monkeypatch.setattr(main_window, "GlobalMuteHotkey", _Hotkey)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey", _Hotkey)
     saves: list[tuple[str, str]] = []
     monkeypatch.setattr(
         main_window, "save_config",
@@ -458,8 +459,8 @@ def open_window(qapp, monkeypatch):
     )
     monkeypatch.setattr(main_window, "load_config", lambda: config)
     monkeypatch.setattr(main_window, "save_config", lambda _config: True)
-    monkeypatch.setattr(main_window, "list_presets", lambda: [])
-    monkeypatch.setattr(main_window.login_startup, "registration_state", lambda _: "configured")
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
+    monkeypatch.setattr("mic_eq.ui.login_startup.registration_state", lambda _: "configured")
     monkeypatch.setattr(main_window, "list_input_devices", lambda: devices["input"])
     monkeypatch.setattr(main_window, "list_output_devices", lambda: devices["output"])
     windows: list[MainWindow] = []
@@ -527,7 +528,7 @@ def test_the_smoke_test_never_starts_audio(open_window, qapp, monkeypatch):
 def test_a_login_launch_starts_once_through_its_own_path(open_window, qapp):
     build, _config, _devices = open_window
     window = build(login=True)
-    tray = main_window.TrayIcon(window.icon(), window, [])
+    tray = TrayIcon(window.icon(), window, [])
     window._tray_icon = tray
     tray.show()
     window.begin_login_startup()

@@ -483,7 +483,7 @@ def test_the_hold_leaves_no_trace_in_history_dirty_state_or_saves(live, qapp, mo
     modified, current = configuration.identity.modified, configuration.current.to_dict()
     saved: list = []
     monkeypatch.setattr(
-        "mic_eq.ui.main_window.save_preset", lambda preset, **_kw: saved.append(preset) or Path("Held.json")
+        "mic_eq.ui.main_window_parts.presets.save_preset", lambda preset, **_kw: saved.append(preset) or Path("Held.json")
     )
     _hold(window, qapp)
     QTest.qWait(300)  # past the history debounce

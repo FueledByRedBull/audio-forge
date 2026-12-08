@@ -12,7 +12,7 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 
 from engine_fakes import FakeEngine
-from mic_eq.ui import dialogs, main_window
+from mic_eq.ui import dialogs
 from mic_eq.ui.main_window import MainWindow
 
 _CONFIRM_STOP = MainWindow._confirm_stop  # conftest replaces it for every other test
@@ -130,8 +130,8 @@ def test_a_session_end_stops_audio_without_asking(live, qapp):
 
 def test_the_own_microphone_stop_does_not_ask(live, monkeypatch):
     window, engine, ask = live
-    monkeypatch.setattr(main_window, "records_own_microphone", lambda _input: True)
-    monkeypatch.setattr(main_window, "note_own_microphone_refusal", lambda: None)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.session.records_own_microphone", lambda _input: True)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.session.note_own_microphone_refusal", lambda: None)
 
     assert window._stop_for_own_microphone() is True
 

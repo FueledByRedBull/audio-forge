@@ -185,7 +185,7 @@ def test_user32_handle_keeps_the_error_code_of_a_failing_call():
 
 def test_failed_hotkey_registration_is_not_shown_or_saved_as_enabled(monkeypatch):
     hotkey = SimpleNamespace(register=lambda: (False, "Shortcut already in use"))
-    monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", lambda *_: hotkey)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey", lambda *_: hotkey)
     owner: Any = SimpleNamespace(
         config=SimpleNamespace(mute_hotkey="Ctrl+Alt+M", mute_hotkey_mode="toggle"),
         _unregister_mute_hotkey=lambda: None,
@@ -222,7 +222,7 @@ def test_a_desktop_that_cannot_hold_the_shortcut_keeps_the_saved_setting_and_say
 ):
     window: Any = isolated_main_window
     _DesktopHotkey.made = []
-    monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", _DesktopHotkey)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey", _DesktopHotkey)
     saved: list[str] = []
     monkeypatch.setattr(
         "mic_eq.ui.main_window.save_config", lambda config: saved.append(config.mute_hotkey) or True
@@ -254,7 +254,7 @@ def test_a_desktop_that_refuses_the_shortcut_still_clears_the_saved_setting(
 ):
     window: Any = isolated_main_window
     _DesktopHotkey.made = []
-    monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", _DesktopHotkey)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey", _DesktopHotkey)
     window._mute_hotkey_action.setChecked(True)
 
     _DesktopHotkey.made[-1].on_failure("BindShortcuts was refused by the desktop")
@@ -299,7 +299,7 @@ def test_the_tray_icon_carries_the_muted_badge_only_while_output_is_muted(
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
     window.setIcon(QIcon(base))
-    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.desktop.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
     tray = window._tray_icon
 
@@ -325,7 +325,7 @@ def _tray_menu(window: Any, monkeypatch):
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
     window.setIcon(QIcon(base))
-    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.desktop.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
     return window._tray_icon.menu
 
@@ -370,7 +370,7 @@ def test_the_presets_folder_opens_through_the_desktop_services_or_says_it_cannot
     folder = tmp_path / "presets"
     if folder_exists:
         folder.mkdir()
-    monkeypatch.setattr("mic_eq.ui.main_window.get_presets_dir", lambda: folder)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.get_presets_dir", lambda: folder)
     opened: list[QUrl] = []
     monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
     shown: list[str] = []
@@ -403,7 +403,7 @@ def test_a_panel_that_starts_after_the_app_still_gets_the_tray(
     monkeypatch.setattr(QDBusConnection, "sessionBus", lambda: bus)
     window._tray_host_watcher = None  # the window was built with no bus to watch
     available = False
-    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: available)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.desktop.tray_available", lambda: available)
     window._setup_desktop_integration(tray_only=True)
     assert window._tray_icon is None
 

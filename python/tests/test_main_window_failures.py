@@ -61,7 +61,7 @@ def test_a_processor_call_that_fails_is_logged_above_debug(
 @pytest.mark.parametrize(
     ("name", "target", "raising"),
     [
-        ("Kept Sound", "mic_eq.ui.main_window.load_preset", True),
+        ("Kept Sound", "mic_eq.ui.main_window_parts.presets.load_preset", True),
         # The real ``open`` inside ``load_preset`` fails; its error arrives wrapped in PresetValidationError.
         ("Locked Sound", "mic_eq.config_parts.presets.open", False),
     ],
@@ -227,7 +227,7 @@ def test_a_setup_dialog_is_destroyed_once_it_closes(
         opened.append(_FakeSetupDialog(parent, *args, **kwargs))
         return opened[-1]
 
-    monkeypatch.setattr(main_window, dialog_name, make)
+    monkeypatch.setattr(f"mic_eq.ui.main_window_parts.setup_dialogs.{dialog_name}", make)
 
     getattr(window, opener)()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

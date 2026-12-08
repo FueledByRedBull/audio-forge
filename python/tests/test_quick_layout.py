@@ -37,7 +37,7 @@ def build_minimum_window(
     """The real window at its minimum size; only the device lists are faked."""
     monkeypatch.setattr("mic_eq.ui.main_window.load_config", AppConfig)
     monkeypatch.setattr("mic_eq.ui.main_window.save_config", lambda _config: True)
-    monkeypatch.setattr("mic_eq.ui.main_window.list_presets", lambda: [])
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_input_devices", lambda: [INPUT])
     monkeypatch.setattr("mic_eq.ui.main_window.list_output_devices", lambda: [OUTPUT])
     window = MainWindow()

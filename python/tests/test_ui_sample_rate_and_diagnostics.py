@@ -238,7 +238,7 @@ def test_save_preset_file_handles_collision_and_errors(
     save_mock = Mock(side_effect=save_results)
     question = Mock(return_value=overwrite_reply)
     critical = Mock()
-    monkeypatch.setattr(main_window, "save_preset", save_mock)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.save_preset", save_mock)
     monkeypatch.setattr(main_window.dialogs, "question", question)
     monkeypatch.setattr(main_window.dialogs, "critical", critical)
     window.configuration.note_edit()

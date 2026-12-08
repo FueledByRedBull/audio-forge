@@ -1136,7 +1136,7 @@ class _HeldKey:
 def test_recording_a_shortcut_ends_when_the_settings_page_hides(quick_window, qapp, monkeypatch, focused) -> None:
     # Recording lets go of the global key; leaving the page must take it back.
     window = quick_window
-    monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", _HeldKey)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey", _HeldKey)
     window._mute_hotkey_action.setChecked(True)
     _show(window, qapp, SETTINGS)
     [row] = [item for item in _of_kind(window, "HotkeyRow") if item.isVisible()]

@@ -77,7 +77,7 @@ def _tray(window: Any, monkeypatch) -> Any:
     base = QPixmap(32, 32)
     base.fill(QColor(PALETTE.card_surface))
     window.setIcon(QIcon(base))
-    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: True)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.desktop.tray_available", lambda: True)
     window._setup_desktop_integration(tray_only=True)
     return window._tray_icon.menu
 
@@ -196,7 +196,7 @@ def test_opening_it_from_the_tray_and_closing_it_puts_the_main_window_back_as_it
 
 
 def test_without_a_tray_closing_it_brings_the_main_window_back(window, qapp, monkeypatch) -> None:
-    monkeypatch.setattr("mic_eq.ui.main_window.tray_available", lambda: False)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.desktop.tray_available", lambda: False)
     assert window._tray_icon is None
     compact = _open(window, qapp)
     compact.close()

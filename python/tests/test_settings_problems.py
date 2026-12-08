@@ -42,7 +42,7 @@ def start_window(qapp, monkeypatch):
             "save_config",
             lambda saved: (saves.append(saved.last_preset) if saves is not None else None) or True,
         )
-        monkeypatch.setattr(main_window, "list_presets", lambda: [])
+        monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
         monkeypatch.setattr(main_window, "list_input_devices", lambda: list(inputs))
         monkeypatch.setattr(main_window, "list_output_devices", lambda: list(outputs))
         window = MainWindow()
@@ -370,7 +370,7 @@ def test_a_route_preset_the_engine_refused_does_not_borrow_an_old_files_advice(
     good.write_text(__import__("json").dumps(Preset(name="Warm").to_dict()), encoding="utf-8")
     _write_old_preset(get_presets_dir(), "old-warm.json", name="Warm")
     window = start_window(AppConfig())
-    monkeypatch.setattr(main_window, "list_presets", lambda: [("Warm", good)])
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [("Warm", good)])
     monkeypatch.setattr(main_window.dialogs, "critical", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(window, "_current_device_route_key", lambda: "route")
     window.config.device_preset_bindings["route"] = DevicePresetBinding("custom:Warm")

@@ -1111,7 +1111,7 @@ def test_the_export_names_the_quick_view_and_the_graphics_backend_qt_chose(quick
 def _load_config_without_devices(monkeypatch) -> None:
     monkeypatch.setattr("mic_eq.ui.main_window.load_config", AppConfig)
     monkeypatch.setattr("mic_eq.ui.main_window.save_config", lambda _config: True)
-    monkeypatch.setattr("mic_eq.ui.main_window.list_presets", lambda: [])
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_input_devices", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_output_devices", lambda: [])
 
@@ -1205,7 +1205,7 @@ def test_settings_switch_follows_an_action_the_window_corrects_silently(
     """A refused global shortcut unchecks its action with signals blocked."""
 
     monkeypatch.setattr(
-        "mic_eq.ui.main_window.GlobalMuteHotkey.register", lambda _self: (False, "in use")
+        "mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey.register", lambda _self: (False, "in use")
     )
     action = quick_window._mute_hotkey_action
     row = _settings_row(quick_window, "Enable global mute shortcut")
@@ -1422,7 +1422,7 @@ def test_save_entrypoints_capture_only_accepted_pending_settings(
     window = quick_window
     written = _queue_limiter_ceiling(window, reject=reject)
     window.configuration.mark_saved(window.configuration.current, tmp_path / "owned.json")
-    monkeypatch.setattr("mic_eq.ui.main_window.get_presets_dir", lambda: tmp_path)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.get_presets_dir", lambda: tmp_path)
     monkeypatch.setattr("mic_eq.ui.dialogs.get_text", lambda *_args, **_kwargs: "Saved sound")
     monkeypatch.setattr("mic_eq.ui.dialogs.question", lambda *_args, **_kwargs: "Yes")
     saved: list[float] = []

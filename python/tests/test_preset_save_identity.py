@@ -144,7 +144,7 @@ def config_in_tmp_without_devices(monkeypatch, tmp_path):
 def save_window(isolated_main_window, monkeypatch, tmp_path) -> MainWindow:
     """A window showing ``previous.json``, the last-used preset; its folder is not the presets folder."""
     window = isolated_main_window
-    monkeypatch.setattr(main_window, "get_presets_dir", lambda: tmp_path / "presets")
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.get_presets_dir", lambda: tmp_path / "presets")
     previous = window.configuration.current
     previous.name = "Previous"
     assert window.configuration.mark_saved(previous, tmp_path / "previous.json")
@@ -280,7 +280,7 @@ def test_close_stops_processing_before_reporting_settings_failure(
 
 def test_prompt_save_cancel_keeps_last_used_identity(save_window, monkeypatch, tmp_path):
     save_preset = Mock()
-    monkeypatch.setattr(main_window, "save_preset", save_preset)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.save_preset", save_preset)
     monkeypatch.setattr(main_window.dialogs, "question", Mock(return_value="No"))
 
     save_window._prompt_save_current_preset(title="Save", question="Save?", preset_name="Cancelled", description="")
@@ -291,7 +291,7 @@ def test_prompt_save_cancel_keeps_last_used_identity(save_window, monkeypatch, t
 
 def test_failed_save_keeps_last_used_identity(save_window, monkeypatch, tmp_path):
     monkeypatch.setattr(main_window.dialogs, "question", Mock(return_value="Yes"))
-    monkeypatch.setattr(main_window, "save_preset", Mock(side_effect=OSError("disk full")))
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.save_preset", Mock(side_effect=OSError("disk full")))
     critical = Mock()
     monkeypatch.setattr(main_window.dialogs, "critical", critical)
 
@@ -306,7 +306,7 @@ def test_saved_file_without_identity_persistence_is_reported(
     save_window, monkeypatch, tmp_path, save_config_result
 ):
     saved_path = tmp_path / "fresh.json"
-    monkeypatch.setattr(main_window, "save_preset", Mock(return_value=saved_path))
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.save_preset", Mock(return_value=saved_path))
     if isinstance(save_config_result, Exception):
         save_config = Mock(side_effect=save_config_result)
     else:
@@ -359,7 +359,7 @@ def _menu_window(config: AppConfig) -> Any:
 
 def test_preset_menus_refresh_new_files_and_keep_selection(qapp, monkeypatch, tmp_path):
     presets: list[tuple[str, Path]] = []
-    monkeypatch.setattr(main_window, "list_presets", lambda: list(presets))
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: list(presets))
     selected_path = tmp_path / "selected.json"
     window = _menu_window(AppConfig(startup_preset=f"custom-file:{selected_path.name}"))
     window._current_device_route_key = lambda: "route"
@@ -408,7 +408,7 @@ def test_route_preset_menu_normalizes_only_unambiguous_legacy_bindings(
     qapp, monkeypatch, tmp_path, presets, binding_id, checked_filename
 ):
     custom_presets = [("Fresh", tmp_path / filename) for filename in presets]
-    monkeypatch.setattr(main_window, "list_presets", lambda: custom_presets)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: custom_presets)
     window = _menu_window(AppConfig())
     window.config.device_preset_bindings["route"] = DevicePresetBinding(
         preset_id=binding_id,
@@ -443,8 +443,8 @@ def test_automatic_route_apply_resolves_legacy_filename_and_shows_display_name(
 ):
     window = isolated_main_window
     filepath = tmp_path / "custom-voice.json"
-    monkeypatch.setattr(main_window, "list_presets", lambda: [("Warm Voice", filepath)])
-    monkeypatch.setattr(main_window, "load_preset", lambda _path: Preset())
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [("Warm Voice", filepath)])
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.load_preset", lambda _path: Preset())
     window.config.auto_apply_device_presets = True
     window.config.device_preset_bindings["route"] = DevicePresetBinding("custom:custom-voice.json")
     monkeypatch.setattr(window, "_current_device_route_key", lambda: "route")
@@ -458,7 +458,7 @@ def test_automatic_route_apply_resolves_legacy_filename_and_shows_display_name(
 
 
 def test_save_updates_owned_path_without_name_prompt(save_window, monkeypatch, tmp_path):
-    monkeypatch.setattr(main_window, "get_presets_dir", lambda: tmp_path)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.get_presets_dir", lambda: tmp_path)
     owned = save_window.configuration.current
     owned.name, owned.description = "My Sound", "Keep this description"
     save_window.configuration.mark_saved(owned, tmp_path / "previous.json")

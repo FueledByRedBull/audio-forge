@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import QApplication
 from mic_eq.config import BUILTIN_PRESETS, TARGET_CURVES, AppConfig
 from mic_eq.ui import main_window as main_window_module
 from mic_eq.ui.main_window import MainWindow
+from mic_eq.ui.main_window_parts import presets as window_presets_module
 from mic_eq.ui.quick_shell import LEVEL_HISTORY
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.ui.voice_setup_view import DYNAMICS_KEYS
@@ -97,6 +99,21 @@ def _source_hashes() -> dict[str, str]:
         "python/mic_eq/ui/theme.py",
         "python/mic_eq/ui/widget_style.py",
         "python/mic_eq/ui/main_window.py",
+        "python/mic_eq/ui/main_window_parts/desktop.py",
+        "python/mic_eq/ui/main_window_parts/devices.py",
+        "python/mic_eq/ui/main_window_parts/diagnostics.py",
+        "python/mic_eq/ui/main_window_parts/latency.py",
+        "python/mic_eq/ui/main_window_parts/menus.py",
+        "python/mic_eq/ui/main_window_parts/monitoring.py",
+        "python/mic_eq/ui/main_window_parts/mute_hotkey.py",
+        "python/mic_eq/ui/main_window_parts/presets.py",
+        "python/mic_eq/ui/main_window_parts/session.py",
+        "python/mic_eq/ui/main_window_parts/setup_dialogs.py",
+        "python/mic_eq/ui/main_window_parts/shared.py",
+        "python/mic_eq/ui/main_window_parts/shutdown.py",
+        "python/mic_eq/ui/main_window_parts/startup.py",
+        "python/mic_eq/ui/main_window_parts/updates.py",
+        "python/mic_eq/ui/main_window_parts/window_surface.py",
         "python/mic_eq/ui/quick_shell.py",
         "python/mic_eq/ui/shell_specs.py",
         "python/mic_eq/ui/quick_scene.py",
@@ -190,9 +207,10 @@ def _source_hashes() -> dict[str, str]:
     return {path: _sha256(REPO_ROOT / path) for path in paths}
 
 
+@contextmanager
 def _install_sanitized_sources():
     """Prevent capture from reading user config, presets, or audio devices."""
-    return patch.multiple(
+    with patch.multiple(
         main_window_module,
         load_config=lambda: AppConfig(
             first_run_setup_state="completed",
@@ -204,11 +222,14 @@ def _install_sanitized_sources():
             },
         ),
         save_config=lambda _config: True,
-        list_presets=lambda: [],
-        find_presets_refused_for_age=lambda: [],
         list_input_devices=lambda: list(SANITIZED_INPUT_DEVICES),
         list_output_devices=lambda: list(SANITIZED_OUTPUT_DEVICES),
-    )
+    ), patch.multiple(
+        window_presets_module,
+        list_presets=lambda: [],
+        find_presets_refused_for_age=lambda: [],
+    ):
+        yield
 
 
 def _load_capture_font(app: QGuiApplication) -> dict[str, str]:

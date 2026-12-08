@@ -249,7 +249,12 @@ def test_a_health_reading_is_set_off_in_the_colours_of_its_state(qapp, open_setu
     chip = scene_item(dialog, "outputHealth")
     assert chip.property("text") == "Output: reading" and chip.property("tone") == state
     assert chip.property("color").name() == getattr(PALETTE, f"status_{state}_surface")
-    assert chip.childItems()[0].property("color").name() == getattr(PALETTE, f"status_{state}_text")
+    label = next(item for item in scene_items(chip) if item.property("text") == "Output: reading")
+    mark = next(item for item in scene_items(chip) if item.objectName() == "chipMark")
+    expected_text = getattr(PALETTE, f"status_{state}_text")
+    assert label.property("color").name() == expected_text
+    assert mark.property("color").name() == expected_text
+    assert mark.property("state_") == state
 
 
 @pytest.mark.parametrize(

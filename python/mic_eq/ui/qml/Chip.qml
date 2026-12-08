@@ -17,8 +17,7 @@ Rectangle {
     HoverHandler { id: hover; enabled: chip.tip !== "" }
     Tip {
         text: chip.tip
-        delay: 500
-        visible: chip.tip !== "" && hover.hovered
+        shown: chip.tip !== "" && hover.hovered
     }
     Text {
         id: words

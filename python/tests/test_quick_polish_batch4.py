@@ -164,3 +164,97 @@ def test_step_strip_renders_horizontal_and_vertical_variants(qapp, monkeypatch) 
         assert _find(v, "railStep0") is not None and v_state is not None and v_state.property("text") == "This step"
     finally:
         view.close()
+
+
+def test_scroll_area_gpu_mask_uses_linear_alpha_threshold(qapp, monkeypatch) -> None:
+    body = "ScrollArea { objectName: 'sa'; anchors.fill: parent; contentWidth: width; contentHeight: 600 }"
+    view, root = _mount(qapp, monkeypatch, body)
+    try:
+        sa = _find(root, "sa")
+        assert sa is not None
+        assert _eval(sa, "(() => { const e = layer.effect.createObject(null); const ok = e.maskThresholdMin === 0.5 && e.maskSpreadAtMin === 1.0; e.destroy(); return ok; })()") is True
+    finally:
+        view.close()
+
+
+def test_toolbar_stop_hc_press_outline_uses_contrasting_text_on_stop(quick_window, qapp) -> None:  # noqa: F811
+    from PySide6.QtGui import QColor
+
+    from mic_eq.ui.theme import build_palette
+
+    hc = build_palette(
+        {
+            "window": "#000000",
+            "window_text": "#ffffff",
+            "button_face": "#000000",
+            "button_text": "#ffffff",
+            "highlight": "#1aebff",
+            "highlight_text": "#000000",
+            "gray_text": "#3ff23f",
+            "hotlight": "#ffff00",
+        }
+    )
+    # In HC themes, Stop's face is stop_top (= text_primary), so its inset outline must use text_on_stop.
+    assert hc.text_on_stop.lower() != hc.stop_top.lower()
+    quick_window.show()
+    qapp.processEvents()
+    outline = _find(quick_window.rootObject(), "transportHcPressOutline")
+    assert outline is not None
+    # Verify the QML binding uses text_on_stop when running is True.
+    toolbar = _find(quick_window.rootObject(), "toolbar")
+    assert toolbar is not None
+    toolbar.setProperty("running", True)
+    qapp.processEvents()
+    theme = quick_window.quick_bridge.model["theme"]
+    assert QColor(_eval(outline, "border.color")).name().lower() == theme["text_on_stop"].lower()
+
+
+def test_tip_leading_follows_rendered_line_count(qapp, monkeypatch) -> None:
+    from mic_eq.ui.theme import TYPE_LEADING, TYPE_SCALE_PX
+
+    body = """
+    Tip { id: one; objectName: "one"; text: "Refresh audio devices" }
+    Tip { id: wrapped; objectName: "wrapped"; width: 120; text: "A narrow tooltip that wraps onto at least two lines" }
+    """
+    view, root = _mount(qapp, monkeypatch, body)
+    try:
+        one = _find(root, "one")
+        wrapped = _find(root, "wrapped")
+        assert one is not None and wrapped is not None
+        assert _eval(one, "contentItem.lineCount") == 1
+        assert _eval(one, "contentItem.lineHeight") == 1
+        assert _eval(wrapped, "contentItem.lineCount") > 1
+        expected = TYPE_SCALE_PX["caption"] * TYPE_LEADING["body"]
+        assert _eval(wrapped, "contentItem.lineHeight") == pytest.approx(expected)
+    finally:
+        view.close()
+
+
+def test_declarative_tip_chaining_opens_fast_within_window_and_expires_after_600ms(qapp, monkeypatch) -> None:
+    body = """
+    Tip { id: first; objectName: "first"; text: "First tip" }
+    Tip { id: second; objectName: "second"; text: "Second tip" }
+    """
+    view, root = _mount(qapp, monkeypatch, body)
+    try:
+        first = _find(root, "first")
+        second = _find(root, "second")
+        assert first is not None and second is not None
+        # Reset Scene.tipClosedAt so the first request waits the full 500 ms delay.
+        _eval(first, "(Scene.tipClosedAt = 0, true)")
+        first.setProperty("shown", True)
+        assert first.property("delay") == 500
+        # Simulate closing first: records Scene.tipClosedAt = Date.now().
+        first.setProperty("shown", False)
+        _eval(first, "(Scene.tipClosedAt = Date.now(), true)")
+        # Opening second within 600 ms chains immediately (delay == 0).
+        second.setProperty("shown", True)
+        assert second.property("delay") == 0
+        second.setProperty("shown", False)
+        # Once more than 600 ms have elapsed since tipClosedAt, chaining expires back to 500 ms.
+        _eval(second, "(Scene.tipClosedAt = Date.now() - 650, true)")
+        second.setProperty("shown", True)
+        assert second.property("delay") == 500
+        second.setProperty("shown", False)
+    finally:
+        view.close()

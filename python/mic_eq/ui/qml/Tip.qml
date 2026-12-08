@@ -5,6 +5,18 @@ import QtQuick.Controls.Basic
 ToolTip {
     id: tip
     padding: 10
+    // Declarative callers bind `shown` instead of `visible` so chaining evaluates elapsed time
+    // imperatively at request time and expires cleanly after 600 ms.
+    property bool shown: false
+    onShownChanged: {
+        if (shown) {
+            delay = Date.now() - Scene.tipClosedAt < 600 ? 0 : 500
+            open()
+        } else {
+            close()
+        }
+    }
+    onClosed: Scene.tipClosedAt = Date.now()
     // Fast subtle fade-in; instant dismiss on exit so Esc/Tab/hover-leave clear immediately.
     enter: Transition {
         NumberAnimation {
@@ -18,19 +30,29 @@ ToolTip {
     exit: null
     contentItem: Text {
         id: label
-        readonly property bool multiLine: tip.text.indexOf("\n") >= 0 || tipMetrics.advanceWidth(tip.text) > 360
         text: tip.text
         textFormat: Text.PlainText
         color: Look.t.text_primary
         font.pixelSize: Look.fsCaption
         font.letterSpacing: Look.tracking(Look.fsCaption)
-        lineHeightMode: multiLine ? Text.FixedHeight : Text.ProportionalHeight
-        lineHeight: multiLine ? Look.fsCaption * Look.leading(Look.fsCaption) : 1
+        lineHeightMode: Text.ProportionalHeight
         wrapMode: Text.Wrap
         width: Math.min(implicitWidth, 360)
-        FontMetrics {
-            id: tipMetrics
-            font: label.font
+        function _syncLeading() {
+            const wrapped = lineCount > 1
+            const nextMode = wrapped ? Text.FixedHeight : Text.ProportionalHeight
+            const nextHeight = wrapped ? Look.fsCaption * Look.leading(Look.fsCaption) : 1
+            if (lineHeightMode !== nextMode)
+                lineHeightMode = nextMode
+            if (Math.abs(lineHeight - nextHeight) > 0.001)
+                lineHeight = nextHeight
+        }
+        onLineCountChanged: _syncLeading()
+        onFontChanged: _syncLeading()
+        Component.onCompleted: _syncLeading()
+        Connections {
+            target: Look
+            function onTChanged() { label._syncLeading() }
         }
     }
     background: Rectangle {

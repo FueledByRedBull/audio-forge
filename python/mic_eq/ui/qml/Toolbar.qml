@@ -327,7 +327,7 @@ Rectangle {
                     radius: Math.max(0, parent.radius - 2)
                     color: "transparent"
                     border.width: 2
-                    border.color: toolbar.running ? Look.t.text_primary : Look.t.text_on_accent
+                    border.color: toolbar.running ? Look.t.text_on_stop : Look.t.text_on_accent
                     visible: transport.pressed && !transport.hcDisabled && Look.t.highContrast
                 }
                 FocusRing { control: transport }

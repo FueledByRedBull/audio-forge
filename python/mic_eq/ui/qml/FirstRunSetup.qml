@@ -219,8 +219,7 @@ Rectangle {
                 Accessible.description: root.vm.muteTip
                 Tip {
                     text: root.vm.muteTip
-                    delay: 500
-                    visible: mute.hovered || mute.visualFocus
+                    shown: mute.hovered || mute.visualFocus
                 }
             }
 

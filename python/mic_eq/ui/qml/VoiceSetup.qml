@@ -44,7 +44,6 @@ Rectangle {
     // The room a field needs: the page and card margins around it at its narrowest.
     readonly property int minimumWidth: Math.max(actionsWidth, stepsWidth, headerWidth, 120 + 40 + 32)
     readonly property string whereText: "Step " + (page.step + 1) + " of " + vm.steps.length + ": " + stepName
-    property double tipClosedAt: 0
 
     color: Look.t.pane_surface
     focus: true
@@ -152,9 +151,7 @@ Rectangle {
             Accessible.description: numberField.spec.tip
             Tip {
                 text: numberField.spec.tip
-                delay: Date.now() - root.tipClosedAt < 600 ? 0 : 500
-                visible: numberField.spec.tip !== "" && (box.hovered || box.visualFocus)
-                onClosed: root.tipClosedAt = Date.now()
+                shown: numberField.spec.tip !== "" && (box.hovered || box.visualFocus)
             }
         }
     }

@@ -61,8 +61,6 @@ Rectangle {
         font.weight: Font.DemiBold
     }
 
-    property double tipClosedAt: 0
-
     // Enter outside a button does what the main button says; Escape is left to the dialog.
     Keys.onReturnPressed: event => activatePrimary(event)
     Keys.onEnterPressed: event => activatePrimary(event)
@@ -118,9 +116,7 @@ Rectangle {
             Accessible.description: field.tip
             Tip {
                 text: field.tip
-                delay: Date.now() - root.tipClosedAt < 600 ? 0 : 500
-                visible: field.tip !== "" && (picker.hovered || picker.visualFocus)
-                onClosed: root.tipClosedAt = Date.now()
+                shown: field.tip !== "" && (picker.hovered || picker.visualFocus)
             }
         }
     }
@@ -284,8 +280,7 @@ Rectangle {
                     HoverHandler { id: warningHover; enabled: root.status.tip !== "" }
                     Tip {
                         text: root.status.tip
-                        delay: 500
-                        visible: root.status.tip !== "" && warningHover.hovered
+                        shown: root.status.tip !== "" && warningHover.hovered
                     }
                 }
             }
@@ -362,8 +357,7 @@ Rectangle {
                 onClicked: root.vm.compare()
                 Tip {
                     text: root.tipCompare
-                    delay: 500
-                    visible: compareButton.hovered || compareButton.visualFocus
+                    shown: compareButton.hovered || compareButton.visualFocus
                 }
             }
             Item { Layout.fillWidth: true }

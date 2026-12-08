@@ -143,8 +143,7 @@ Rectangle {
                         Accessible.description: root.tipOutput
                         Tip {
                             text: root.tipOutput
-                            delay: 500
-                            visible: picker.hovered || picker.visualFocus
+                            shown: picker.hovered || picker.visualFocus
                         }
                     }
                     PushButton {
@@ -156,8 +155,7 @@ Rectangle {
                         onClicked: root.vm.refresh()
                         Tip {
                             text: root.tipRefresh
-                            delay: 500
-                            visible: refresh.hovered || refresh.visualFocus
+                            shown: refresh.hovered || refresh.visualFocus
                         }
                     }
                 }
@@ -177,8 +175,7 @@ Rectangle {
                         onClicked: root.vm.stop()
                         Tip {
                             text: root.tipStop
-                            delay: 500
-                            visible: stop.hovered || stop.visualFocus
+                            shown: stop.hovered || stop.visualFocus
                         }
                     }
                     Item { Layout.fillWidth: true }
@@ -198,8 +195,7 @@ Rectangle {
                         Layout.alignment: Qt.AlignTop
                         Tip {
                             text: root.tipLevelMatch
-                            delay: 500
-                            visible: levelMatch.hovered || levelMatch.visualFocus || levelMatchHover.hovered
+                            shown: levelMatch.hovered || levelMatch.visualFocus || levelMatchHover.hovered
                         }
                     }
                     BodyText {

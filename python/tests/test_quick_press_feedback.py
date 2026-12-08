@@ -53,7 +53,7 @@ def _fill(item) -> QColor:
 
 
 GLYPH_MODEL = "({glyphs: {expand: 'v', next: '>'}})"
-PROXY = "({shown: true, enabled: true, checked: false, text: 'Row', toolTip: 'Row', name: 'Row'})"
+PROXY = "({shown: true, enabled: true, checked: false, text: 'Row', toolTip: 'Row', name: 'Row', click: function() {}})"
 
 CONTROLS = {
     "IconBtn": "IconBtn { objectName: 'under'; x: 10; y: 10; glyph: 'x'; label: 'x'; filled: true }",

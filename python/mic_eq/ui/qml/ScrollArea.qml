@@ -39,9 +39,11 @@ Flickable {
     readonly property bool gliding: glide.moving
     layer.enabled: useAlphaMask
     layer.effect: MultiEffect {
+        objectName: "scrollEdgeEffect"
         maskEnabled: true
         maskSource: edgeMask
-        maskThresholdMin: 0.0
+        // In Qt MultiEffect, maskThresholdMin 0.5 with maskSpreadAtMin 1.0 maps alpha 0..1 linearly.
+        maskThresholdMin: 0.5
         maskSpreadAtMin: 1.0
     }
     ScrollBar.vertical: ScrollBar {

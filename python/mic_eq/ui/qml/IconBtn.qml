@@ -24,6 +24,7 @@ KeyButton {
     background: Rectangle {
         radius: iconBtn.filled ? Look.t.radiusControl + 4 : Look.t.radiusControl
         color: iconBtn.hcDisabled ? Look.t.action_disabled_surface
+             : iconBtn.pressed ? Look.t.control_pressed
              : iconBtn.hovered ? Look.t.control_hover : iconBtn.filled ? Look.t.control_surface : "transparent"
         border.width: iconBtn.hcDisabled && iconBtn.filled ? 1 : 0
         border.color: Look.t.action_disabled_border

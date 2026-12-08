@@ -108,18 +108,47 @@ class EQGraphItem(EQGraphPreview):
     HANDLES = True
     # A handle may have moved: the bands, the selection or the item's size changed.
     handlesChanged = Signal()
+    grabbedChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._grabbed = False
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
         self.setAcceptHoverEvents(True)
         for signal in (self.graphChanged, self.widthChanged, self.heightChanged):
             signal.connect(self.handlesChanged)
+        self.showChanged.connect(self._sync_pointer)
 
     @Slot()
     def _update_graph(self) -> None:
         super()._update_graph()
+        self._sync_pointer()
         self.handlesChanged.emit()
+
+    @Slot()
+    def _sync_pointer(self) -> None:
+        """The open hand over a handle, the closed one while it is held; the plain arrow elsewhere.
+
+        The Auto-EQ view has no handles to reach for.
+        """
+        graph = self._graph
+        held = graph is not None and graph.pressed_band_index is not None
+        over = graph is not None and graph.hovered_band_index is not None
+        if held:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif over and self._edits_bands():
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+        if held != self._grabbed:
+            self._grabbed = held
+            self.grabbedChanged.emit()
+
+    def _get_grabbed(self) -> bool:
+        return self._grabbed
+
+    # Whether the pointer holds a handle, from the press on; what follows a handle must not lag it.
+    grabbed = Property(bool, _get_grabbed, notify=grabbedChanged)
 
     @Slot(int, result=float)
     def handleX(self, band: int) -> float:

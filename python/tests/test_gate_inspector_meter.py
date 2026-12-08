@@ -217,6 +217,48 @@ def test_a_drag_along_the_gate_bar_sets_the_threshold(quick_window, qapp):
     assert meter.threshold_db == pytest.approx(-20.0, abs=1.0)
 
 
+def _open_gate_bar(quick_window, threshold_db: float):
+    bridge = quick_window.quick_bridge
+    meter = _lead(quick_window, "gate")["proxy"]
+    gate = quick_window.gate_state
+    gate.set_settings({"gate_mode": 0, "threshold_db": threshold_db})
+    bridge.model["inspector"].show("gate")
+    QTest.qWait(400)
+    item = _meter_item(quick_window, meter)
+    handle = _item(quick_window, lambda child: child.objectName() == "gateThresholdHandle")
+    return gate, item, handle
+
+
+def _along(item, share: float, offset_px: float = 0.0):
+    return item.mapToScene(QPointF(item.width() * share + offset_px, item.height() / 2)).toPoint()
+
+
+def test_a_press_near_the_threshold_line_holds_it_where_it_is_and_the_drag_moves_it_relatively(quick_window, qapp):
+    gate, item, handle = _open_gate_bar(quick_window, -40.0)
+    # The line is half way along a -80..0 dB bar; the press is a few pixels off it.
+    assert not handle.isVisible()
+    QTest.mousePress(quick_window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, _along(item, 0.5, 6))
+    qapp.processEvents()
+    assert gate.get_settings()["threshold_db"] == pytest.approx(-40.0)  # no jump to the pointer
+    assert handle.isVisible()  # the line is lit while it is held
+    # A quarter of the bar to the right is 20 dB, whatever the few pixels the press was off by.
+    QTest.mouseMove(quick_window, _along(item, 0.75, 6), delay=5)
+    qapp.processEvents()
+    assert gate.get_settings()["threshold_db"] == pytest.approx(-20.0, abs=0.5)
+    QTest.mouseRelease(quick_window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, _along(item, 0.75, 6))
+    qapp.processEvents()
+    assert not handle.isVisible()
+
+
+def test_a_press_far_from_the_threshold_line_still_puts_it_there(quick_window, qapp):
+    gate, item, handle = _open_gate_bar(quick_window, -40.0)
+    QTest.mousePress(quick_window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, _along(item, 0.25))
+    qapp.processEvents()
+    assert gate.get_settings()["threshold_db"] == pytest.approx(-60.0, abs=1.0)
+    assert handle.isVisible()
+    QTest.mouseRelease(quick_window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, _along(item, 0.25))
+
+
 def test_the_bar_does_not_move_a_threshold_the_gate_does_not_use(quick_window, qapp, monkeypatch):
     bridge = quick_window.quick_bridge
     meter = _lead(quick_window, "gate")["proxy"]

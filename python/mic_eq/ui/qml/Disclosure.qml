@@ -14,10 +14,12 @@ KeyButton {
     Accessible.name: (open ? "Hide " : "Show ") + subject + " " + text.toLowerCase()
     background: Rectangle {
         radius: Look.t.radiusControl
-        color: disclosure.hovered || disclosure.open
+        // The fade belongs to `fill`, so a press shows without waiting for it.
+        property color fill: disclosure.hovered || disclosure.open
                ? Look.t.control_surface : Look.t.control_surface_alt
+        color: disclosure.pressed ? Look.t.control_pressed : fill
         border.color: Look.t.control_edge
-        Behavior on color { ColorAnimation { duration: Look.t.motionColor } }
+        Behavior on fill { ColorAnimation { duration: Look.t.motionColor } }
         FocusRing { control: disclosure }
     }
     contentItem: RowLayout {

@@ -23,7 +23,8 @@ ModelButton {
     Hint { text: setting.p.toolTip !== setting.p.text ? setting.p.toolTip : "" }
     background: Rectangle {
         radius: Look.t.radiusControl
-        color: setting.hovered && setting.enabled ? Look.t.control_surface_alt : "transparent"
+        color: setting.pressed && setting.enabled ? Look.t.control_pressed
+             : setting.hovered && setting.enabled ? Look.t.control_surface_alt : "transparent"
         FocusRing { control: setting; outset: 0 }
     }
     contentItem: RowLayout {

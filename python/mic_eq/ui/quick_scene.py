@@ -20,6 +20,7 @@ from .theme import (
     EASE_PANEL_OPEN,
     GLASS,
     PALETTE,
+    PRESS_SCALE,
     RADIUS_CARD,
     RADIUS_CONTROL,
     RADIUS_PANEL,
@@ -88,6 +89,10 @@ def quick_theme() -> dict:
         "motionPanelOpen": durations.panel_open,
         "motionPanelClose": durations.panel_close,
         "motionBusy": durations.busy,
+        # A pressed button's scale; under reduced motion (Look.reducedMotion) it tints instead.
+        "pressScale": PRESS_SCALE,
+        "motionPressIn": durations.press_in,
+        "motionPressOut": durations.press_out,
         # Easing.BezierSpline control points, ending at (1, 1).
         "easePanelOpen": [*EASE_PANEL_OPEN, 1.0, 1.0],
         "easePanelClose": [*EASE_PANEL_CLOSE, 1.0, 1.0],

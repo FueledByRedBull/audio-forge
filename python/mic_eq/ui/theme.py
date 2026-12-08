@@ -62,6 +62,9 @@ class SemanticPalette:
     control_surface: str = "#1d1e21"
     control_surface_alt: str = "#191a1c"
     control_hover: str = "#27282b"
+    # A control while the pointer is down on it: a step above its hover, so the press reads
+    # before the release; the text on it is hover_text.
+    control_pressed: str = "#34363b"
     border: str = "#202124"
     border_strong: str = "#2c2d2f"
     # The edge of a control, a switch track and a slider track: 3:1 against every surface
@@ -121,6 +124,8 @@ class SemanticPalette:
     text_on_stop: str = "#121318"
     # Laid over Start or Stop while the pointer is on it.
     transport_hover: str = "#14ffffff"
+    # Laid over Start or Stop while pressed, where reduced motion leaves out the press scale.
+    transport_pressed: str = "#1a000000"
     # A button's "danger" look, for an action that ends or removes something: neutral, not amber.
     action_destructive: str = "#1d1e21"
     action_destructive_border: str = "#7d818b"
@@ -285,6 +290,7 @@ def build_palette(system: dict[str, str] | None) -> SemanticPalette:
         SemanticPalette(),
         app_surface=window, rail_surface=window, card_surface=window,
         control_surface=window, control_surface_alt=window, control_hover=accent,
+        control_pressed=accent,
         border=text, border_strong=text,
         text_primary=text, text_muted=text, text_on_emphasis=window,
         text_on_accent=on_accent, hover_text=on_accent,
@@ -313,6 +319,7 @@ def build_palette(system: dict[str, str] | None) -> SemanticPalette:
         start_top=accent, start_bottom=accent, stop_top=text, stop_bottom=text, text_on_stop=window,
         # Like the other buttons here, a contrast theme shows no hover tint on Start and Stop.
         transport_hover="#00000000",
+        transport_pressed="#00000000",
         pane_surface=window, toolbar_top=window, toolbar_bottom=window,
         sidebar_top=window, sidebar_bottom=window, focus_ring=accent, text_dim=text,
         # Highlight is a fill colour in these themes, not one made to be read on the window.
@@ -420,6 +427,9 @@ class MotionDurations:
     row: int = 120
     panel_open: int = 300
     panel_close: int = 200
+    # A pressed button sinks in press_in, decelerating, and comes back in press_out.
+    press_in: int = 90
+    press_out: int = 180
     busy: int = 900
 
 
@@ -429,6 +439,8 @@ REDUCED_MOTION_FADE_MS = 100
 # same curve played backwards (each point reflected through the centre).
 EASE_PANEL_OPEN = (0.16, 1.0, 0.3, 1.0)
 EASE_PANEL_CLOSE = (0.7, 0.0, 0.84, 0.0)
+# What a pressed button sinks to (its timing is MotionDurations.press_in and press_out).
+PRESS_SCALE = 0.98
 
 # Qt's SpringAnimation advances in fixed 16 ms ticks.
 SPRING_TICK_S = 0.016
@@ -615,6 +627,17 @@ TEXT_CONTRAST_PAIRS: tuple[tuple[str, str, str], ...] = (
     # The Show choices and a field's unit, on a control; the chosen view on its hovered fill.
     ("muted text on a control", PALETTE.text_muted, PALETTE.control_surface),
     ("chosen text on a hovered control", PALETTE.hover_text, PALETTE.control_hover),
+    ("chosen text on a pressed control", PALETTE.hover_text, PALETTE.control_pressed),
+    ("primary action text while pressed", PALETTE.text_on_accent, PALETTE.accent_pressed),
+    # Pressed lays a dark tint over the face.
+    *(
+        (f"{name} text on its pressed face, {end}", ink, flatten(PALETTE.transport_pressed, face))
+        for name, ink, faces in (
+            ("Start", PALETTE.text_on_accent, (PALETTE.start_top, PALETTE.start_bottom)),
+            ("Stop", PALETTE.text_on_stop, (PALETTE.stop_top, PALETTE.stop_bottom)),
+        )
+        for end, face in zip(("top", "bottom"), faces)
+    ),
     ("accent link text", PALETTE.accent_text, PALETTE.app_surface),
     (
         "recommended action",

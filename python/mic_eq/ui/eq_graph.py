@@ -285,8 +285,8 @@ class EQGraphModel(QObject):
     """One EQ graph snapshot and interaction state."""
 
     changed = Signal()
-    # The pointer moved over the graph; nothing else did, so no repaint of a
-    # recomputed response rides on it.
+    # The pointer moved over the graph, or took or let go of a handle; nothing else
+    # did, so no repaint of a recomputed response rides on it.
     hoverChanged = Signal()
     bandResetRequested = Signal(int)
     bandDragStarted = Signal(int)
@@ -350,6 +350,8 @@ class EQGraphModel(QObject):
         self._drag_press = (0.0, 0.0)
         self._drag_handle = (0.0, 0.0)
         self.hover: tuple[int, int] | None = None
+        # The band whose handle the pointer is on, where a press would take it.
+        self.hovered_band_index: int | None = None
         self._base_freq_points = self.generate_log_frequencies(20, 20_000, 100)
         self._drag_started = False
         self.freq_points = list(self._base_freq_points)
@@ -387,6 +389,11 @@ class EQGraphModel(QObject):
     def dragging_band_index(self) -> int | None:
         """The band a drag is moving; a press that has not travelled yet is no drag."""
         return self._drag_band_index if self._drag_started else None
+
+    @property
+    def pressed_band_index(self) -> int | None:
+        """The band the pointer holds, from the press on: it is lit before it has travelled."""
+        return self._drag_band_index
 
     def select_band(self, band_index: int) -> None:
         if band_index == self._selected_band_index:
@@ -527,14 +534,18 @@ class EQGraphModel(QObject):
             geometry.MARGIN_LEFT <= x <= geometry.MARGIN_LEFT + plot_width
             and geometry.MARGIN_TOP <= y <= geometry.MARGIN_TOP + plot_height
         )
-        self._set_hover((round(x), round(y)) if inside else None)
+        self._set_hover(
+            (round(x), round(y)) if inside else None,
+            self.nearest_band_handle(x, y, width, height),
+        )
 
     def clear_hover(self) -> None:
-        self._set_hover(None)
+        self._set_hover(None, None)
 
-    def _set_hover(self, hover: tuple[int, int] | None) -> None:
-        if hover != self.hover:
+    def _set_hover(self, hover: tuple[int, int] | None, band: int | None) -> None:
+        if (hover, band) != (self.hover, self.hovered_band_index):
             self.hover = hover
+            self.hovered_band_index = band
             self.hoverChanged.emit()
 
     def set_all_params(self, bands, *, correction=(), enabled=True) -> None:
@@ -598,13 +609,15 @@ class EQGraphModel(QObject):
         band_index = self.nearest_band_handle(x, y, width, height)
         if band_index is None:
             return False
-        self.select_band(band_index)
         self._drag_band_index = band_index
         self._drag_started = False
         band = self.bands[band_index]
         self._drag_origin = (float(band[1]), float(band[2]))
         self._drag_press = (x, y)
         self._drag_handle = self.band_handle_position(band_index, width, height)
+        # After the hold is set, so a view of the change already sees the handle held.
+        self.select_band(band_index)
+        self.hoverChanged.emit()
         return True
 
     def _request_reset(self, band_index: int) -> None:
@@ -649,6 +662,8 @@ class EQGraphModel(QObject):
             return False
         if self._drag_started:
             self._update_dragged_band(x, y, width, height)
+        # The handle has come to the pointer, so the pointer is on it.
+        self.set_hover(x, y, width, height)
         return self.finish_drag()
 
     def finish_drag(self) -> bool:
@@ -660,6 +675,7 @@ class EQGraphModel(QObject):
         started, self._drag_started = self._drag_started, False
         self._drag_band_index = None
         self._drag_origin = None
+        self.hoverChanged.emit()
         if started:
             self.bandDragFinished.emit(band_index, frequency, gain)
         return True
@@ -672,6 +688,7 @@ class EQGraphModel(QObject):
         if not self._drag_started:
             self._drag_band_index = None
             self._drag_origin = None
+            self.hoverChanged.emit()
             return True
         frequency, gain = origin
         filter_type, _frequency, _gain, q, slope, enabled = self.bands[band_index]
@@ -919,6 +936,10 @@ class EQGraphRenderer:
     # A handle that is on sits in a ring of the graph's ground, which keeps it apart from the curves.
     HANDLE_RING_WIDTH = 2.0
     SELECTION_RING_WIDTH = 1.5
+    # A handle's halo: how far it reaches past the handle, and its alpha, under the pointer
+    # and while held.
+    HALO_HOVER = (3.0, 60)
+    HALO_HELD = (5.0, 120)
     MARKER_RADIUS = 3.5
     # The high-pass corner's name sits beside the corner, just over the plot's floor.
     HIGH_PASS_LABEL = f"High-pass {PREFILTER_HIGHPASS_HZ} Hz"
@@ -1053,6 +1074,13 @@ class EQGraphRenderer:
             fill = qcolor(PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)])
             radius = geometry.SELECTED_HANDLE_RADIUS if selected else geometry.HANDLE_RADIUS
             center = QPointF(x, y)
+            # A halo in the band's colour: faint under the pointer, stronger once it holds the handle.
+            held = index == model.pressed_band_index
+            if held or index == model.hovered_band_index:
+                halo_reach, halo_alpha = cls.HALO_HELD if held else cls.HALO_HOVER
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(qcolor(PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)], alpha=halo_alpha))
+                painter.drawEllipse(center, radius + halo_reach, radius + halo_reach)
             if selected:
                 painter.setPen(QPen(qcolor(PALETTE.data_handle_selected), cls.SELECTION_RING_WIDTH))
                 painter.setBrush(Qt.BrushStyle.NoBrush)

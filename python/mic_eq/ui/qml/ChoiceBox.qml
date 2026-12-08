@@ -58,6 +58,7 @@ ComboBox {
     background: Rectangle {
         radius: picker.raised ? Look.t.radiusToolbarControl : Look.t.radiusControl
         color: picker.hcDisabled ? Look.t.action_disabled_surface
+             : picker.pressed ? Look.t.control_pressed
              : picker.hovered || picker.down ? Look.t.control_hover : Look.t.control_surface
         gradient: picker.raised && !picker.hovered && !picker.down && !picker.hcDisabled ? Look.raisedFill : null
         border.width: picker.alert ? 2 : 1

@@ -12,7 +12,7 @@ KeyButton {
     Accessible.description: "Esc"
     background: Rectangle {
         radius: Look.t.radiusControl
-        color: closer.hovered ? Look.t.control_hover : "transparent"
+        color: closer.pressed ? Look.t.control_pressed : closer.hovered ? Look.t.control_hover : "transparent"
         FocusRing { control: closer }
     }
     contentItem: Item {
@@ -25,7 +25,7 @@ KeyButton {
                 height: 2
                 radius: 1
                 rotation: modelData
-                color: closer.hovered ? Look.t.hover_text : Look.t.text_muted
+                color: closer.pressed || closer.hovered ? Look.t.hover_text : Look.t.text_muted
             }
         }
     }

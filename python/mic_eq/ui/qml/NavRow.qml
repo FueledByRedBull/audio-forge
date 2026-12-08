@@ -33,11 +33,14 @@ Item {
         Accessible.description: nav.detail
         Accessible.selectable: true
         Accessible.selected: nav.current
-        // Hover fills the row; keyboard focus only draws the ring.
+        // Hover fills the row, and a press fills it at once, the selected row too; keyboard focus
+        // only draws the ring.
         background: Rectangle {
             radius: 14
-            color: navButton.hovered && !navButton.current ? Look.t.control_hover : "transparent"
-            Behavior on color { ColorAnimation { duration: Look.t.motionRow } }
+            // The fade belongs to `fill`, so a press shows without waiting for it.
+            property color fill: navButton.hovered && !navButton.current ? Look.t.control_hover : "transparent"
+            color: navButton.pressed ? Look.t.control_pressed : fill
+            Behavior on fill { ColorAnimation { duration: Look.t.motionRow } }
             // The selected row lights from its left end.
             Rectangle {
                 anchors.fill: parent

@@ -1593,6 +1593,11 @@ def test_the_band_panel_follows_the_selected_band(quick_window, qapp, width) -> 
         assert band == step
         assert title.property("text").startswith(f"Band {band + 1} · ")
         handle = graph.mapToScene(QPointF(graph.handleX(band), graph.handleBottom(band)))
+        # The line glides to the new handle on a spring, so it is given time to arrive.
+        for _ in range(300):
+            if abs(_scene_x(connector) - handle.x()) <= 1 and abs(_scene_y(connector) - handle.y()) <= 1:
+                break
+            QTest.qWait(10)
         assert abs(_scene_x(connector) - handle.x()) <= 1
         assert abs(_scene_y(connector) - handle.y()) <= 1
     assert connector.height() > 0

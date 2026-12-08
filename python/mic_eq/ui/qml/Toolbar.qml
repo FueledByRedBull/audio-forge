@@ -283,8 +283,25 @@ Rectangle {
             implicitHeight: 34
             Accessible.name: proxy.text
             background: Rectangle {
+                id: transportBack
+                // Pressed sinks the face; where motion is reduced it darkens instead.
+                readonly property bool tinted: transport.pressed && Look.reducedMotion
                 radius: Look.t.radiusToolbarControl
-                scale: transport.pressed ? 0.98 : 1
+                states: State {
+                    name: "pressed"
+                    when: transport.pressed && !Look.reducedMotion
+                    PropertyChanges { target: transportBack; scale: Look.t.pressScale }
+                }
+                transitions: [
+                    Transition {
+                        to: "pressed"
+                        NumberAnimation { property: "scale"; duration: Look.movement(Look.t.motionPressIn); easing.type: Easing.OutCubic }
+                    },
+                    Transition {
+                        from: "pressed"
+                        NumberAnimation { property: "scale"; duration: Look.movement(Look.t.motionPressOut); easing.type: Easing.OutCubic }
+                    }
+                ]
                 color: transport.hcDisabled ? Look.t.action_disabled_surface : "transparent"
                 border.color: transport.hcDisabled ? Look.t.action_disabled_border : "transparent"
                 Gradient {
@@ -298,7 +315,14 @@ Rectangle {
                     anchors.fill: parent
                     radius: parent.radius
                     color: Look.t.transport_hover
-                    visible: transport.hovered
+                    visible: transport.hovered && !transportBack.tinted
+                }
+                Rectangle {
+                    objectName: "transportPressTint"
+                    anchors.fill: parent
+                    radius: parent.radius
+                    color: Look.t.transport_pressed
+                    visible: transportBack.tinted
                 }
                 FocusRing { control: transport }
             }

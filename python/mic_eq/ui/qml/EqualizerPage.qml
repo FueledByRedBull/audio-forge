@@ -333,15 +333,43 @@ Page {
             id: connector
             property real handleX: 0
             property real handleBottom: 0
+            // Set while the line moves to another band's handle; a handle that is dragged, or a
+            // graph that is resized, is followed 1:1 instead.
+            property bool gliding: false
+            property int lastBand: -1
             objectName: "bandConnector"
             // The Auto-EQ view draws no band handles to run from.
             visible: equalizerPage.view.bands
             function follow() {
-                handleX = eqGraph.handleX(equalizerPage.bandIndex)
-                handleBottom = eqGraph.handleBottom(equalizerPage.bandIndex)
+                const band = equalizerPage.bandIndex
+                gliding = band !== lastBand && lastBand >= 0 && visible && !eqGraph.grabbed
+                lastBand = band
+                handleX = eqGraph.handleX(band)
+                handleBottom = eqGraph.handleBottom(band)
             }
             x: eqGraph.x + Math.round(handleX)
             y: eqGraph.y + handleBottom
+            Behavior on x {
+                enabled: !Look.reducedMotion && connector.gliding
+                SpringAnimation {
+                    spring: Look.t.springControl.spring
+                    damping: Look.t.springControl.damping
+                    mass: Look.t.springControl.mass
+                    epsilon: Look.t.springControl.epsilon
+                    onRunningChanged: if (!running) connector.gliding = false
+                }
+            }
+            // It hangs from the new handle as it goes, so its height eases with it.
+            Behavior on y {
+                enabled: !Look.reducedMotion && connector.gliding
+                SpringAnimation {
+                    spring: Look.t.springControl.spring
+                    damping: Look.t.springControl.damping
+                    mass: Look.t.springControl.mass
+                    epsilon: Look.t.springControl.epsilon
+                    onRunningChanged: if (!running) connector.gliding = false
+                }
+            }
             width: 1
             height: Math.max(0, bandPanel.y - graphWell.y - y)
             color: equalizerPage.bandColor

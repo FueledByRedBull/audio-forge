@@ -573,8 +573,13 @@ Page {
             Fader {
                 objectName: "monitorVolumeFader"
                 proxy: overviewPage.m.monitor.volume
-                Layout.preferredWidth: 100
-                Layout.minimumWidth: 80
+                // A drag lands on whole percents. The handle travels the width less its own
+                // 16 and the slider's padding, so the minimum keeps a pixel per percent.
+                snap: 1
+                Layout.fillWidth: true
+                Layout.preferredWidth: 150
+                Layout.minimumWidth: 100 + 16 + leftPadding + rightPadding
+                Layout.maximumWidth: 200
             }
             Caption {
                 objectName: "monitorVolumeValue"

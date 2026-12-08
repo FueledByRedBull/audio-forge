@@ -11,7 +11,10 @@ Slider {
     from: proxy ? proxy.minimum * unit : 0
     to: proxy ? proxy.maximum * unit : unit
     value: proxy ? proxy.value * unit : 0
-    stepSize: 0
+    // The slider units a drag lands on; 0 leaves the drag continuous.
+    property real snap: 0
+    stepSize: snap
+    snapMode: snap > 0 ? Slider.SnapAlways : Slider.NoSnap
     enabled: proxy ? proxy.enabled : false
     implicitHeight: 24
     onMoved: proxy.setValue(value / unit)

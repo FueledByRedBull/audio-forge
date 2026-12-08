@@ -641,6 +641,32 @@ def test_scene_controls_drive_the_shared_state(quick_window, qapp) -> None:
     assert band_gain() > 3
 
 
+def test_dragging_the_headphone_volume_lands_on_every_whole_percent(quick_window, qapp) -> None:
+    view = quick_window
+    page = _scene_item(view, "overviewPage")
+    fader = _scene_item(view, "monitorVolumeFader")
+
+    def travel() -> float:
+        return fader.property("availableWidth") - fader.property("handle").width()
+
+    # The narrowest window gives the handle the least travel: still a pixel per percent.
+    view.resize(view.minimumWidth(), 900)
+    QTest.qWait(50)
+    assert travel() >= 100
+
+    view.resize(1400, 900)
+    QTest.qWait(50)
+    _reveal(page, fader)
+    start = fader.mapToScene(QPointF(0, fader.height() / 2)).toPoint()
+    seen = set()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+    for x in range(int(fader.width()) + 1):
+        QTest.mouseMove(view, start + QPoint(x, 0))
+        seen.add(view.monitor_volume_state.value)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(int(fader.width()), 0))
+    assert seen == {float(percent) for percent in range(101)}
+
+
 def _graph_item(item):
     for child in item.childItems():
         if isinstance(child, EQGraphItem):

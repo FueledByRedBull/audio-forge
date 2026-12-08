@@ -131,9 +131,11 @@ startup failure shows only as a hidden dialog and a process that never exits.
 
 `ci.yml` runs lint (`ruff`, `pyright`, `pip-audit`, `cargo audit`,
 `check_versions.py`, `cargo fmt`, `cargo clippy`), Rust unit/stress tests, and
-Python `pytest` on Windows and Linux. `release.yml` builds and publishes the Windows `.7z`/`.msi`, Linux
-`.tar.gz`, and `SHA256SUMS.txt` when a `v*.*.*` tag is pushed. Closing a pull
-request runs `cache-cleanup.yml`.
+Python `pytest` on Windows and Linux. A manual `release.yml` run on `master` builds
+the Windows `.7z`/`.msi`, Linux `.tar.gz`, `CORRESPONDING-SOURCE.json` and
+`SHA256SUMS.txt` into a draft release; pushing the annotated `v*.*.*` tag on the
+tested commit publishes that draft without rebuilding (see
+[RELEASING](RELEASING.md)). Closing a pull request runs `cache-cleanup.yml`.
 
 After a release is published, download the assets, recompute their SHA-256, and
 reconcile the README and notes in a later commit. Never move a tag.

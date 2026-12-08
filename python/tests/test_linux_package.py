@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import license_inventory
 import linux_package
 
 
@@ -69,6 +70,36 @@ def test_ffmpeg_and_a_bundle_without_the_xcb_libraries_are_refused(tmp_path):
     assert "bundles FFmpeg, which the app never uses: _internal/PySide6/Qt/lib/libavcodec.so.61" in errors
     assert "bundles FFmpeg, which the app never uses: _internal/libswresample.so.5" in errors
     assert len(errors) == 3
+
+
+def test_copyleft_libraries_need_a_corresponding_source_entry(tmp_path, monkeypatch):
+    bundle = _bundle(tmp_path)
+    shipped = (
+        "PySide6/Qt/lib/libQt6Core.so.6", "PySide6/Qt/lib/libQt6Svg.so.6",
+        "PySide6/Qt/lib/libQt6QuickControls2.so.6", "PySide6/Qt/lib/libQt6WaylandClient.so.6",
+        "PySide6/libpyside6.abi3.so.6.11", "libz.so.1",
+        "numpy.libs/libgfortran-83c28eba-b4027c22.so.5.0.0",
+        "numpy.libs/libquadmath-2284e583-a9307bba.so.0.0.0",
+    )
+    for relative in shipped:
+        (bundle / "_internal" / relative).parent.mkdir(parents=True, exist_ok=True)
+        (bundle / "_internal" / relative).write_bytes(b"")
+    # The release's own corresponding-source record covers everything the bundle ships.
+    assert linux_package.check_bundle(bundle, "1.2.3") == []
+
+    (bundle / "_internal/PySide6/Qt/lib/libQt6ShaderTools.so.6").write_bytes(b"")
+    record = license_inventory.corresponding_source_record()
+    without = [entry for entry in record["sources"] if not entry["id"].startswith(("gcc-runtime-", "qt-qtsvg-"))]
+    monkeypatch.setattr(linux_package, "corresponding_source_record", lambda: {"sources": without})
+
+    errors = linux_package.check_bundle(bundle, "1.2.3")
+
+    uncovered = ("PySide6/Qt/lib/libQt6ShaderTools.so.6", "PySide6/Qt/lib/libQt6Svg.so.6",
+                 *(relative for relative in shipped if relative.startswith("numpy.libs/")))
+    assert sorted(errors) == sorted(
+        f"bundles copyleft _internal/{relative}, which no CORRESPONDING-SOURCE.json entry covers"
+        for relative in uncovered
+    )
 
 
 def _elf(path, *search_paths, wide=True, order="<"):

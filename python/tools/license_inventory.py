@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 from importlib import metadata
 import json
 from pathlib import Path
@@ -14,24 +15,37 @@ import sysconfig
 import tomllib
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 from release_version import parse_version as parse_release_version
 from verify_release_assets import load_asset_manifest
 
 ROOT = Path(__file__).resolve().parents[2]
+# This repository's GitHub release that hosts a copy of every copyleft source
+# archive; the upstream servers can move or regenerate their files.
+SOURCE_RELEASE_TAG = "third-party-sources-2026-12"
+SOURCE_RELEASE_URL = (
+    f"https://github.com/FueledByRedBull/audio-forge/releases/download/{SOURCE_RELEASE_TAG}/"
+)
+# Larger than any hosted archive (the biggest, GCC's source RPM, is about 66 MB).
+MAX_SOURCE_ARCHIVE_BYTES = 256 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+_USER_AGENT = "AudioForge-Release-Check/1.0"
+
+
+def _pinned_version(pattern: str, label: str) -> str:
+    runtime_lock = (ROOT / "requirements/runtime.txt").read_text(encoding="utf-8")
+    match = re.search(
+        rf"^(?:{pattern})==([^\s;\\]+)", runtime_lock, re.MULTILINE | re.IGNORECASE
+    )
+    if match is None:
+        raise ValueError(f"{label} pin not found in requirements/runtime.txt")
+    return match.group(1)
 
 
 def _pinned_pyside_version() -> str:
-    runtime_lock = (ROOT / "requirements/runtime.txt").read_text(encoding="utf-8")
-    match = re.search(
-        r"^(?:PySide6|PySide6-Essentials)==([^\s;\\]+)",
-        runtime_lock,
-        re.MULTILINE | re.IGNORECASE,
-    )
-    if match is None:
-        raise ValueError("PySide6 pin not found in requirements/runtime.txt")
-    return match.group(1)
+    return _pinned_version("PySide6|PySide6-Essentials", "PySide6")
 
 
 PYSIDE_SOURCE = {"version": _pinned_pyside_version()}
@@ -74,6 +88,19 @@ QT_SHIPPED_MODULES = (
         {"6.11.1": "95788aa502f75441d4edf65932b235f76523084e13dbbb7b9ee2d207b32bd9b3"},
     ),
 )
+# NumPy's manylinux wheel ships libgfortran and libquadmath in numpy.libs. Their
+# debug links name AlmaLinux 8's gcc 8.5.0-28.el8_10.alma.1 build, whose source
+# RPM is recorded here per NumPy version; a new NumPy pin needs its own check.
+GCC_RUNTIME_SOURCE_BY_NUMPY = {
+    "2.5.1": {
+        "version": "8.5.0-28.el8_10.alma.1",
+        "upstream_url": (
+            "https://repo.almalinux.org/vault/8.10/BaseOS/Source/Packages/"
+            "gcc-8.5.0-28.el8_10.alma.1.src.rpm"
+        ),
+        "sha256": "c94dbbd2cd6d5d01a5a6822ea18f8ce34942c25a80e17b4682d547d5e652dbd0",
+    },
+}
 # The Cargo target each release platform builds, for resolving its dependency graph.
 CARGO_TARGETS = {"windows": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}
 
@@ -150,10 +177,22 @@ def _deepfilter_rust_components(
     return components
 
 
+def _hosted(upstream_url: str) -> dict[str, str]:
+    """The hosted copy's URL, under the upstream file name, and where it came from."""
+    return {"url": SOURCE_RELEASE_URL + upstream_url.rsplit("/", 1)[1], "upstream_url": upstream_url}
+
+
 def corresponding_source_record() -> dict[str, Any]:
     """Return exact release-scoped corresponding source URLs for LGPL/copyleft components."""
     pyside_version = _pinned_pyside_version()
     minor_series = ".".join(pyside_version.split(".")[:2])
+    numpy_version = _pinned_version("numpy", "NumPy")
+    gcc_runtime = GCC_RUNTIME_SOURCE_BY_NUMPY.get(numpy_version)
+    if gcc_runtime is None:
+        raise ValueError(
+            f"No GCC runtime source is recorded for NumPy {numpy_version}; check which "
+            "libgfortran and libquadmath its manylinux wheel ships in numpy.libs"
+        )
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     app_version = str(project["project"]["version"])
 
@@ -163,7 +202,7 @@ def corresponding_source_record() -> dict[str, Any]:
             "name": "PySide6 / shiboken6 (Qt for Python)",
             "version": pyside_version,
             "license": "LGPL-3.0-only",
-            "url": (
+            **_hosted(
                 "https://download.qt.io/official_releases/QtForPython/pyside6/"
                 f"PySide6-{pyside_version}-src/pyside-setup-everywhere-src-{pyside_version}.tar.xz"
             ),
@@ -179,7 +218,7 @@ def corresponding_source_record() -> dict[str, Any]:
                 "description": description,
                 "version": pyside_version,
                 "license": "LGPL-3.0-only",
-                "url": (
+                **_hosted(
                     f"https://download.qt.io/official_releases/qt/{minor_series}/{pyside_version}/"
                     f"submodules/{module}-everywhere-src-{pyside_version}.tar.xz"
                 ),
@@ -187,6 +226,18 @@ def corresponding_source_record() -> dict[str, Any]:
                 "notice": f"licenses/QtForPython-{pyside_version}-NOTICES.txt",
             }
         )
+    sources.append(
+        {
+            "id": f"gcc-runtime-{gcc_runtime['version']}",
+            "name": "GCC (libgfortran and libquadmath runtimes)",
+            "description": f"Source of the copies in NumPy {numpy_version}'s Linux wheel; Linux bundle only",
+            "version": gcc_runtime["version"],
+            "license": "GPL-3.0-or-later WITH GCC-exception-3.1; LGPL-2.1-or-later (libquadmath)",
+            **_hosted(gcc_runtime["upstream_url"]),
+            "sha256": gcc_runtime["sha256"],
+            "notice": "licenses/THIRD_PARTY_NOTICES.md",
+        }
+    )
 
     provenance_path = ROOT / "build-support" / "deepfilter" / "provenance.json"
     if not provenance_path.is_file():
@@ -244,7 +295,7 @@ def verify_corresponding_source_urls(
         request = urllib.request.Request(
             url,
             method="HEAD",
-            headers={"User-Agent": "AudioForge-Release-Check/1.0"},
+            headers={"User-Agent": _USER_AGENT},
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -256,15 +307,45 @@ def verify_corresponding_source_urls(
     return errors
 
 
-def source_distribution_status() -> dict[str, Any]:
-    """Return release-scoped corresponding-source links for LGPL/copyleft components."""
-    record = corresponding_source_record()
-    return {
-        "status": "linked",
-        "blockers": [],
-        "pyside_version": record["pyside_version"],
-        "sources": record["sources"],
-    }
+def verify_hosted_source_hashes(
+    record: dict[str, Any],
+    *,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+    timeout: float = 60.0,
+    max_bytes: int = MAX_SOURCE_ARCHIVE_BYTES,
+) -> list[str]:
+    """Download every hosted copyleft archive and compare its SHA-256 with the pin.
+
+    Entries without ``upstream_url`` are upstream links that this project does
+    not host, so they are not downloaded. The body is hashed as it streams.
+    """
+    errors: list[str] = []
+    for entry in record.get("sources") or []:
+        if "upstream_url" not in entry:
+            continue
+        entry_id, url = entry.get("id"), str(entry.get("url"))
+        digest = hashlib.sha256()
+        size = 0
+        request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        try:
+            with opener(request, timeout=timeout) as response:
+                for chunk in iter(lambda: response.read(_DOWNLOAD_CHUNK_BYTES), b""):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        break
+                    digest.update(chunk)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            # HTTPException covers a body cut short (IncompleteRead), which is not an OSError.
+            errors.append(f"{entry_id}: could not download {url}: {exc!r}")
+            continue
+        if size > max_bytes:
+            errors.append(f"{entry_id}: {url} is larger than the {max_bytes}-byte limit")
+        elif digest.hexdigest() != entry.get("sha256"):
+            errors.append(
+                f"{entry_id}: {url} has SHA-256 {digest.hexdigest()}, "
+                f"but the pinned digest is {entry.get('sha256')}"
+            )
+    return errors
 
 
 def copy_notices(paths: list[Path], destination: Path) -> list[dict[str, str]]:
@@ -367,7 +448,7 @@ def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
         if platform == "windows"
         else Path(sysconfig.get_paths()["stdlib"]) / "LICENSE.txt"
     )
-    source_status = source_distribution_status()
+    corresponding_source = corresponding_source_record()["sources"]
     inventory = {
         "schema_version": 1, "version": project["project"]["version"],
         "distribution_license": "MIT; bundled components retain their individual licenses", "original_source_license": "MIT",
@@ -380,7 +461,7 @@ def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
                    "notices": copy_notices([python_license], output / "cpython")},
         "python_components": python_components, "rust_components": rust_components,
         "native_assets": list(runtime.assets),
-        "source_distribution": source_status,
+        "corresponding_source": corresponding_source,
     }
     (output / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
     return inventory
@@ -401,15 +482,21 @@ def main() -> int:
         action="store_true",
         help="Send HTTP HEAD requests to verify every corresponding-source URL is reachable",
     )
+    parser.add_argument(
+        "--verify-source-hashes",
+        action="store_true",
+        help=f"Download every archive hosted on the {SOURCE_RELEASE_TAG} release and check its SHA-256",
+    )
     args = parser.parse_args()
-    if args.write_corresponding_source is not None or args.verify_source_urls:
+    if args.write_corresponding_source is not None or args.verify_source_urls or args.verify_source_hashes:
         record = corresponding_source_record()
-        if args.verify_source_urls:
-            errors = verify_corresponding_source_urls(record)
-            if errors:
-                for error in errors:
-                    print(f"ERROR: {error}", file=sys.stderr)
-                return 1
+        errors = verify_corresponding_source_urls(record) if args.verify_source_urls else []
+        if args.verify_source_hashes:
+            errors += verify_hosted_source_hashes(record)
+        if errors:
+            for error in errors:
+                print(f"ERROR: {error}", file=sys.stderr)
+            return 1
         if args.write_corresponding_source is not None:
             args.write_corresponding_source.parent.mkdir(parents=True, exist_ok=True)
             args.write_corresponding_source.write_text(

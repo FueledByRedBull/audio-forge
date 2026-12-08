@@ -1,10 +1,15 @@
 """License collection preserves notices without exposing machine paths."""
 
+from email.message import Message
 import hashlib
+import http.client
+import io
 import json
 from pathlib import Path
+import re
 import runpy
 from types import SimpleNamespace
+import urllib.error
 
 import pytest
 
@@ -51,7 +56,7 @@ def test_qt_notices_cover_normalized_wheel_distribution_names(tmp_path, monkeypa
     ))
     monkeypatch.setattr(license_inventory, "_deepfilter_rust_components", lambda *args: [])
     monkeypatch.setattr(license_inventory, "load_asset_manifest", lambda *args, **kwargs: SimpleNamespace(assets=[]))
-    monkeypatch.setattr(license_inventory, "source_distribution_status", lambda *args: {})
+    monkeypatch.setattr(license_inventory, "corresponding_source_record", lambda: {"sources": []})
     output = tmp_path / "build/dependency-licenses"
     inventory = license_inventory.build_inventory(output)
     for component in inventory["python_components"]:
@@ -98,7 +103,7 @@ def test_corresponding_source_record_pins_digests_and_verifies_urls(monkeypatch)
     assert f"python-pyside6-{record['pyside_version']}" in by_id
     for module in ("qtbase", "qtdeclarative", "qtimageformats", "qtmultimedia", "qtsvg", "qtwayland"):
         entry = by_id[f"qt-{module}-{record['pyside_version']}"]
-        assert entry["url"].startswith("https://download.qt.io/")
+        assert entry["upstream_url"].startswith("https://download.qt.io/")
         assert isinstance(entry["sha256"], str) and len(entry["sha256"]) == 64
 
     # Every entry — including DeepFilterNet — must carry a non-null 64-hex SHA-256 digest.
@@ -140,7 +145,9 @@ def test_corresponding_source_record_canonicalizes_rc_tag_and_requires_deepfilte
 ):
     fake_root = tmp_path
     (fake_root / "requirements").mkdir()
-    (fake_root / "requirements/runtime.txt").write_text("PySide6-Essentials==6.11.1\n", encoding="utf-8")
+    (fake_root / "requirements/runtime.txt").write_text(
+        "numpy==2.5.1\nPySide6-Essentials==6.11.1\n", encoding="utf-8"
+    )
     (fake_root / "pyproject.toml").write_text('[project]\nversion = "1.26.0rc1"\n', encoding="utf-8")
     monkeypatch.setattr(license_inventory, "ROOT", fake_root)
     with pytest.raises(ValueError, match="DeepFilter provenance file is missing"):
@@ -154,3 +161,139 @@ def test_corresponding_source_record_canonicalizes_rc_tag_and_requires_deepfilte
     )
     record = license_inventory.corresponding_source_record()
     assert record["release_tag"] == "v1.26.0-rc.1"
+
+    (fake_root / "requirements/runtime.txt").write_text(
+        "numpy==9.9.9\nPySide6-Essentials==6.11.1\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="No GCC runtime source is recorded for NumPy 9.9.9"):
+        license_inventory.corresponding_source_record()
+
+
+def _copyleft(entry: dict) -> bool:
+    return str(entry["id"]).startswith(("python-pyside6-", "qt-", "gcc-runtime-"))
+
+
+def test_copyleft_sources_are_hosted_on_this_projects_source_release():
+    record = license_inventory.corresponding_source_record()
+    prefix = (
+        "https://github.com/FueledByRedBull/audio-forge/releases/download/"
+        f"{license_inventory.SOURCE_RELEASE_TAG}/"
+    )
+    copyleft = [entry for entry in record["sources"] if _copyleft(entry)]
+    # PySide6, six Qt submodules and the GCC runtimes NumPy's Linux wheel ships.
+    assert len(copyleft) == 8
+    assert any(entry["id"].startswith("gcc-runtime-") for entry in copyleft)
+    for entry in copyleft:
+        assert entry["url"] == prefix + entry["upstream_url"].rsplit("/", 1)[1], entry["id"]
+        assert entry["upstream_url"].startswith("https://") and prefix not in entry["upstream_url"]
+        assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]), entry["id"]
+    for entry in record["sources"]:
+        if not _copyleft(entry):
+            assert "upstream_url" not in entry and not entry["url"].startswith(prefix), entry["id"]
+
+
+class _Body(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+
+def _hash_record(*entries: tuple[str, bytes]) -> tuple[dict, dict[str, bytes]]:
+    hosted = license_inventory.SOURCE_RELEASE_URL
+    sources = [
+        {"id": name, "url": hosted + f"{name}.tar.xz", "upstream_url": f"https://example.org/{name}.tar.xz",
+         "sha256": hashlib.sha256(data).hexdigest()}
+        for name, data in entries
+    ]
+    sources.append({"id": "deepfilternet", "url": "https://example.org/df.tar.gz", "sha256": "0" * 64})
+    return {"sources": sources}, {hosted + f"{name}.tar.xz": data for name, data in entries}
+
+
+def _opener(bodies: dict[str, bytes], requested: list[str]):
+    def open_url(request, timeout):
+        assert timeout > 0
+        requested.append(request.full_url)
+        return _Body(bodies[request.full_url])
+
+    return open_url
+
+
+def test_hosted_source_hashes_match_the_downloaded_bytes():
+    record, bodies = _hash_record(("qtbase", b"qtbase source"), ("gcc", b"gcc source"))
+    requested: list[str] = []
+    errors = license_inventory.verify_hosted_source_hashes(record, opener=_opener(bodies, requested))
+    assert errors == []
+    # Only the hosted copyleft entries are downloaded, never the upstream-only ones.
+    assert requested == list(bodies)
+
+
+def test_a_changed_byte_fails_and_names_the_entry():
+    record, bodies = _hash_record(("qtbase", b"qtbase source"), ("gcc", b"gcc source"))
+    bodies[record["sources"][1]["url"]] = b"gcc sourcE"
+    errors = license_inventory.verify_hosted_source_hashes(record, opener=_opener(bodies, []))
+    assert len(errors) == 1
+    assert errors[0].startswith("gcc: ") and "pinned digest" in errors[0]
+
+
+def test_an_http_error_fails_the_entry():
+    record, _bodies = _hash_record(("qtbase", b"qtbase source"))
+
+    def not_found(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", Message(), None)
+
+    errors = license_inventory.verify_hosted_source_hashes(record, opener=not_found)
+    assert len(errors) == 1
+    assert errors[0].startswith("qtbase: could not download") and "404" in errors[0]
+
+
+def test_a_download_cut_short_fails_its_entry_and_the_rest_are_still_checked():
+    record, bodies = _hash_record(("qtbase", b"qtbase source"), ("gcc", b"gcc source"))
+
+    class _CutShort(_Body):
+        def read(self, *_args):
+            raise http.client.IncompleteRead(b"qtbase", 7)
+
+    def open_url(request, timeout):
+        if request.full_url.endswith("qtbase.tar.xz"):
+            return _CutShort()
+        return _Body(bodies[request.full_url])
+
+    errors = license_inventory.verify_hosted_source_hashes(record, opener=open_url)
+    assert len(errors) == 1
+    assert errors[0].startswith("qtbase: could not download") and "IncompleteRead" in errors[0]
+
+
+def test_a_body_over_the_size_limit_fails():
+    record, bodies = _hash_record(("qtbase", b"x" * 64))
+    errors = license_inventory.verify_hosted_source_hashes(
+        record, opener=_opener(bodies, []), max_bytes=10
+    )
+    assert errors == [f"qtbase: {record['sources'][0]['url']} is larger than the 10-byte limit"]
+
+
+def test_writing_and_both_verifications_run_in_one_call(monkeypatch, tmp_path, capsys):
+    calls: list[str] = []
+    monkeypatch.setattr(
+        license_inventory, "verify_corresponding_source_urls", lambda record: calls.append("urls") or []
+    )
+    monkeypatch.setattr(
+        license_inventory, "verify_hosted_source_hashes", lambda record: calls.append("hashes") or []
+    )
+    output = tmp_path / "CORRESPONDING-SOURCE.json"
+    argv = ["license_inventory.py", "--write-corresponding-source", str(output),
+            "--verify-source-urls", "--verify-source-hashes"]
+    monkeypatch.setattr(license_inventory.sys, "argv", argv)
+    assert license_inventory.main() == 0
+    assert calls == ["urls", "hashes"]
+    assert json.loads(output.read_text(encoding="utf-8"))["sources"]
+
+    output.unlink()
+    monkeypatch.setattr(
+        license_inventory, "verify_hosted_source_hashes", lambda record: ["gcc: digest differs"]
+    )
+    assert license_inventory.main() == 1
+    assert "ERROR: gcc: digest differs" in capsys.readouterr().err
+    assert not output.exists()

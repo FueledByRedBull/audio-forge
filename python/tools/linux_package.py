@@ -18,8 +18,10 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+from collections.abc import Collection
 from typing import NamedTuple
 
+from license_inventory import corresponding_source_record
 from release_version import parse_version
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -73,6 +75,45 @@ HOST_LIBRARY_PACKAGES = {
     "libxcb-shm0": "MIT", "libxcb-sync1": "MIT", "libxcb-util1": "MIT", "libxcb-xfixes0": "MIT",
     "libxcb-xkb1": "MIT", "libzstd1": "BSD-3-Clause", "zlib1g": "Zlib",
 }
+# Copyleft shared libraries (LGPL Qt and Qt for Python, the GCC runtimes in
+# NumPy's wheel) by name up to the first "." or "-", and the corresponding-source
+# entry id prefix whose archive holds their source. A library of these families
+# that is not listed has no known source entry and fails the check until it is
+# added here and in license_inventory.py. Qt plugins and the PySide6 modules are
+# not named: each links its Qt module's libQt6 library, which is.
+COPYLEFT_FAMILIES = ("libQt6", "libpyside6", "libshiboken6", "libgfortran", "libquadmath")
+COPYLEFT_LIBRARY_SOURCES = {
+    **dict.fromkeys(("libpyside6", "libpyside6qml", "libshiboken6"), "python-pyside6-"),
+    **dict.fromkeys(
+        ("libQt6Concurrent", "libQt6Core", "libQt6DBus", "libQt6EglFSDeviceIntegration", "libQt6Gui",
+         "libQt6Network", "libQt6OpenGL", "libQt6Widgets", "libQt6XcbQpa"),
+        "qt-qtbase-",
+    ),
+    **dict.fromkeys(
+        ("libQt6LabsFolderListModel", "libQt6Qml", "libQt6QmlMeta", "libQt6QmlModels",
+         "libQt6QmlWorkerScript", "libQt6Quick", "libQt6QuickControls2", "libQt6QuickControls2Basic",
+         "libQt6QuickControls2BasicStyleImpl", "libQt6QuickControls2Impl", "libQt6QuickDialogs2",
+         "libQt6QuickDialogs2QuickImpl", "libQt6QuickDialogs2Utils", "libQt6QuickEffects",
+         "libQt6QuickLayouts", "libQt6QuickTemplates2"),
+        "qt-qtdeclarative-",
+    ),
+    "libQt6Multimedia": "qt-qtmultimedia-",
+    "libQt6Svg": "qt-qtsvg-",
+    "libQt6WaylandClient": "qt-qtwayland-",
+    "libQt6WlShellIntegration": "qt-qtwayland-",
+    "libgfortran": "gcc-runtime-",
+    "libquadmath": "gcc-runtime-",
+}
+
+
+def uncovered_copyleft_library(name: str, source_ids: Collection[str]) -> bool:
+    """Whether the shared library ``name`` is copyleft and no corresponding-source entry covers it."""
+    if not name.startswith(COPYLEFT_FAMILIES):
+        return False
+    source = COPYLEFT_LIBRARY_SOURCES.get(name.split(".", 1)[0].split("-", 1)[0])
+    return source is None or not any(entry.startswith(source) for entry in source_ids)
+
+
 # Qt plugins the app never loads; the GTK theme alone drags in GTK's stack.
 # QAudioSink and QMediaDevices work without a multimedia backend, and the
 # FFmpeg one would ship FFmpeg's LGPL libraries for nothing.
@@ -304,8 +345,11 @@ def check_bundle(bundle: Path, version: str) -> list[str]:
         built = None
     if built != version:
         errors.append(f"audioforge-build.json names version {built!r}, not {version}")
+    source_ids = [str(entry["id"]) for entry in corresponding_source_record()["sources"]]
     for path in sorted(internal.rglob("*.so*")):
         relative = path.relative_to(bundle).as_posix()
+        if uncovered_copyleft_library(path.name, source_ids):
+            errors.append(f"bundles copyleft {relative}, which no CORRESPONDING-SOURCE.json entry covers")
         if path.name.startswith(SYSTEM_LIBRARIES):
             errors.append(f"bundles a library that must come from the system: {relative}")
         if path.name.startswith("libreadline.so"):

@@ -74,14 +74,129 @@ def test_release_workflow_smokes_extracted_archives_upgrades_and_exact_checksums
 
     verify_runs = "\n".join(step.get("run", "") for step in rel["jobs"]["verify-release"]["steps"])
     assert "--verify-source-urls" in verify_runs
+    assert "--verify-source-hashes" in verify_runs, "hosted copyleft source archives must match their pins"
     assert "find . -mindepth 1" in verify_runs, "must reject unexpected nested files or directories"
     assert "sha256sum -c SHA256SUMS.txt" in verify_runs
 
-    publish_runs = "\n".join(step.get("run", "") for step in rel["jobs"]["publish"]["steps"])
-    assert "--event push --branch master" in publish_runs
-    assert "sha256sum -c SHA256SUMS.txt" in publish_runs
-    assert "--verify-tag" in publish_runs
-    assert "release-artifacts/*" not in publish_runs, "publish must pass explicit verified release files"
-
     cleanup = _load_yaml(REPO_ROOT / ".github" / "workflows" / "cache-cleanup.yml")
     assert cleanup["jobs"]["cleanup"]["runs-on"] == "ubuntu-24.04"
+
+
+RELEASE_FILE_NAMES = (
+    "AudioForge-${TAG}-win64-ultra.7z",
+    "AudioForge-${TAG}-win64.msi",
+    "AudioForge-${TAG}-linux-x86_64.tar.gz",
+    "CORRESPONDING-SOURCE.json",
+    "SHA256SUMS.txt",
+)
+
+
+def _job_runs(job: dict) -> str:
+    return "\n".join(step.get("run", "") for step in job["steps"])
+
+
+def test_release_workflow_builds_only_on_dispatch_and_drafts_only_on_master() -> None:
+    rel = _load_yaml(RELEASE_WORKFLOW)
+    triggers = rel[True]  # PyYAML reads the bare `on:` key as boolean true.
+    assert set(triggers) == {"push", "workflow_dispatch"}
+    assert triggers["push"] == {"tags": ["v*.*.*"]}
+    assert rel["permissions"] == {"contents": "read"}
+
+    jobs = rel["jobs"]
+    assert set(jobs) == {"build-windows", "build-linux", "verify-release", "create-draft", "publish-draft"}
+    for job_name in ("build-windows", "build-linux", "verify-release"):
+        assert jobs[job_name]["if"] == "github.event_name == 'workflow_dispatch'", (
+            f"{job_name} must not run on tag pushes; the tag publishes the tested draft"
+        )
+        assert "permissions" not in jobs[job_name], f"{job_name} must keep the read-only workflow token"
+    assert jobs["verify-release"]["needs"] == ["build-windows", "build-linux"]
+
+    draft = jobs["create-draft"]
+    assert draft["needs"] == ["verify-release"]
+    assert draft["if"] == "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'"
+    assert draft["environment"] == "release"
+    assert draft["permissions"] == {"actions": "read", "contents": "write"}
+    assert draft["concurrency"] == {"group": "release-draft", "cancel-in-progress": False}
+
+    draft_runs = _job_runs(draft)
+    for name in RELEASE_FILE_NAMES:
+        assert name in draft_runs
+    assert "release-artifacts/*" not in draft_runs, "the draft must carry explicit verified release files"
+    ordered_markers = (
+        '--commit "$GITHUB_SHA"',
+        "git/matching-refs/tags/",
+        'NOTES="release-notes/release-notes-${TAG}.md"',
+        "sha256sum -c SHA256SUMS.txt",
+        # The older draft is deleted only once its replacement is complete.
+        ".draft == true",
+        "-X DELETE",
+        'gh release create "$TAG"',
+        ".target_commitish",
+        "GITHUB_STEP_SUMMARY",
+    )
+    positions = [draft_runs.index(marker) for marker in ordered_markers]
+    assert positions == sorted(positions), "create-draft checks must run in order"
+    create_line = next(line for line in draft_runs.splitlines() if 'gh release create "$TAG"' in line)
+    assert "--draft" in create_line
+    assert '--target "$GITHUB_SHA"' in create_line
+    assert '--notes-file "$NOTES"' in create_line
+    assert "--verify-tag" not in create_line, "the tag must not exist while the draft is made"
+
+
+def test_release_workflow_tag_push_publishes_the_tested_draft_only_after_every_check() -> None:
+    rel = _load_yaml(RELEASE_WORKFLOW)
+    publish = rel["jobs"]["publish-draft"]
+    assert publish["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    assert "needs" not in publish, "publishing must never wait on or use a fresh build"
+    assert publish["permissions"] == {"actions": "read", "contents": "write"}
+    assert publish["concurrency"] == {"group": "release-draft", "cancel-in-progress": False}
+    for step in publish["steps"]:
+        uses = str(step.get("uses", ""))
+        assert not uses.startswith("actions/download-artifact@"), "publish-draft must use the draft's own files"
+        assert not uses.startswith("actions/checkout@"), "publish-draft needs no source checkout"
+
+    publish_runs = _job_runs(publish)
+    for name in RELEASE_FILE_NAMES:
+        assert name in publish_runs
+    ordered_markers = (
+        "git/ref/tags/",
+        '"$REF_TYPE" != "tag"',
+        "git/tags/",
+        'echo "commit=$TARGET_SHA" >> "$GITHUB_OUTPUT"',
+        "SHA256SUMS-SHA256: ",
+        '"$DRAFT_COUNT" -ne 1',
+        '"$DRAFT_TARGET" != "$TAG_COMMIT"',
+        '--event push --branch master --commit "$TAG_COMMIT"',
+        "Accept: application/octet-stream",
+        # The draft must hold the SHA256SUMS.txt the tag message names: the tested files.
+        '"$DRAFT_SUMS_SHA256" != "$TESTED_SUMS_SHA256"',
+        "sha256sum -c SHA256SUMS.txt",
+        "-X PATCH",
+    )
+    positions = [publish_runs.index(marker) for marker in ordered_markers]
+    assert positions == sorted(positions), "publish-draft must finish every check before publishing"
+    assert publish_runs.count("-X PATCH") == 2, "only the final step may publish"
+    assert "-X PATCH" in publish["steps"][-1]["run"], "publishing must be the last step"
+    assert "-F draft=false -F prerelease=true -f make_latest=false" in publish_runs
+    assert "-F draft=false -F prerelease=false -f make_latest=true" in publish_runs
+    assert "gh release create" not in publish_runs
+    assert "-X DELETE" not in publish_runs
+
+
+def test_release_workflow_has_no_generated_notes_and_no_expression_in_scripts() -> None:
+    text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    assert "--generate-notes" not in text, "release notes must come from the checked-in notes file"
+    rel = _load_yaml(RELEASE_WORKFLOW)
+    for job_name, job in rel["jobs"].items():
+        for step in job["steps"]:
+            assert "${{" not in step.get("run", ""), f"{job_name}/{step.get('name')} must pass values through env"
+            uses = str(step.get("uses", ""))
+            if uses:
+                ref = uses.split("@", 1)[1]
+                assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), (
+                    f"{job_name} must pin {uses} to a full commit SHA"
+                )
+            if uses.startswith("actions/checkout@"):
+                assert step["with"]["persist-credentials"] is False
+            if "pip install" in step.get("run", ""):
+                assert "--require-hashes" in step["run"]

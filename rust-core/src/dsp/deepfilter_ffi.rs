@@ -868,14 +868,14 @@ struct VerifiedLibraryCacheEntry {
     ok: bool,
 }
 
-/// Probe that a candidate DeepFilter shared library actually loads and exports
-/// the required C ABI symbols, without instantiating any ONNX model. Results
-/// are cached by canonical path + file metadata so repeated UI listing queries
-/// stay fast.
 #[cfg(test)]
 static VERIFY_LIBRARY_PROBE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Probe that a candidate DeepFilter shared library actually loads and exports
+/// the required C ABI symbols, without instantiating any ONNX model. Results
+/// are cached by canonical path + file metadata so repeated UI listing queries
+/// stay fast.
 fn verify_library_loadable_cached(path: &Path) -> bool {
     static CACHE: OnceLock<Mutex<Vec<VerifiedLibraryCacheEntry>>> = OnceLock::new();
     let Ok(meta) = std::fs::metadata(path) else {

@@ -1642,20 +1642,20 @@ fn test_output_probe_cancel_only_requests_callback_drain_when_active() {
 
 #[test]
 fn test_next_process_idle_sleep_stays_fast_when_input_is_recent() {
-    assert_eq!(next_process_idle_sleep_us(0, 500), PROCESS_IDLE_SLEEP_US);
-    assert_eq!(next_process_idle_sleep_us(8, 1_500), PROCESS_IDLE_SLEEP_US);
+    let sleep_us =
+        |wakeups, age_us| next_process_idle_sleep_us_with_pending(wakeups, age_us, false);
+    assert_eq!(sleep_us(0, 500), PROCESS_IDLE_SLEEP_US);
+    assert_eq!(sleep_us(8, 1_500), PROCESS_IDLE_SLEEP_US);
 }
 
 #[test]
 fn test_next_process_idle_sleep_uses_bounded_backoff_when_idle() {
-    assert_eq!(next_process_idle_sleep_us(0, u64::MAX), 100);
-    assert_eq!(next_process_idle_sleep_us(1, u64::MAX), 200);
-    assert_eq!(next_process_idle_sleep_us(2, u64::MAX), 400);
-    assert_eq!(next_process_idle_sleep_us(3, u64::MAX), 800);
-    assert_eq!(
-        next_process_idle_sleep_us(10, u64::MAX),
-        PROCESS_IDLE_MAX_SLEEP_US
-    );
+    let sleep_us = |wakeups| next_process_idle_sleep_us_with_pending(wakeups, u64::MAX, false);
+    assert_eq!(sleep_us(0), 100);
+    assert_eq!(sleep_us(1), 200);
+    assert_eq!(sleep_us(2), 400);
+    assert_eq!(sleep_us(3), 800);
+    assert_eq!(sleep_us(10), PROCESS_IDLE_MAX_SLEEP_US);
 }
 
 #[test]
@@ -3439,43 +3439,52 @@ fn test_raw_monitor_path_selection_and_clean_write_mode() {
 
 #[cfg(feature = "vad")]
 #[test]
-fn test_full_path_transitions_publish_vad_discontinuity() {
-    let discontinuity = AtomicU64::new(0);
+fn test_full_path_transitions_publish_vad_resume_boundary() {
+    use super::stress_harness::{OfflineLoop, OfflineLoopConfig};
 
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::Full,
-        ProcessingPath::Bypass,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 1);
+    fn pass(offline: &mut OfflineLoop) {
+        assert_eq!(offline.push_input(&[0.1; 480]), 480);
+        offline.run_until_idle();
+        offline.drain_output();
+    }
+    fn boundaries(processor: &AudioProcessor) -> (u64, u64) {
+        (
+            processor.shared.vad.resume_reset.load(Ordering::Acquire),
+            processor
+                .shared
+                .vad
+                .source_discontinuity
+                .load(Ordering::Acquire),
+        )
+    }
 
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::Bypass,
-        ProcessingPath::Full,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 2);
+    let processor = AudioProcessor::new();
+    let mut gate = GateControlState::new();
+    gate.enabled = true;
+    gate.gate_mode = crate::dsp::GateMode::VadAssisted;
+    processor.apply_gate_settings(&gate);
+    let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+    pass(&mut offline);
+    let (resume, discontinuity) = boundaries(&processor);
 
-    // Raw↔Bypass never feeds the VAD and therefore does not need a
-    // recurrent-state boundary of its own.
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::RawMonitor,
-        ProcessingPath::Bypass,
-        &discontinuity,
-    );
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::Bypass,
-        ProcessingPath::RawMonitor,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 2);
+    // Leaving and re-entering Full is one exact resume boundary, never an
+    // overflow discontinuity that would flush fresh audio.
+    processor.set_bypass(true);
+    pass(&mut offline);
+    processor.set_bypass(false);
+    pass(&mut offline);
+    assert_eq!(boundaries(&processor), (resume + 1, discontinuity));
 
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::RawMonitor,
-        ProcessingPath::Full,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 3);
+    // Raw<->Bypass never feeds the VAD, so it adds no boundary of its own.
+    processor.set_bypass(true);
+    pass(&mut offline);
+    processor.set_raw_monitor_enabled(true);
+    pass(&mut offline);
+    processor.set_raw_monitor_enabled(false);
+    pass(&mut offline);
+    processor.set_bypass(false);
+    pass(&mut offline);
+    assert_eq!(boundaries(&processor), (resume + 2, discontinuity));
 }
 
 #[test]
@@ -5856,24 +5865,26 @@ fn test_offline_output_safety_matches_live_writer() {
         processor.limiter_mut().set_ceiling(-1.5);
         let mut output = FixedAudioBuffer::<f32, 128>::new();
         let mut safety = FixedAudioBuffer::<f32, 128>::new();
-        let mut detector = TruePeakDetector::new();
         let mut limiter = TruePeakLimiter::default_settings(48_000.0);
         let enable_control = AtomicBool::new(enabled);
         let ceiling = Cell::new(10.0_f32.powf(-1.5 / 20.0));
         // Cross block boundaries and include the limiter's delayed tail.
         for value in [0.95, -1.5, 0.3, 0.0, 0.0] {
             let mut input = [value; 128];
-            let live = OutputWriteContext::<128, 128, 128>::sanitize_and_limit(
+            OutputWriteContext::<128, 128, 128>::sanitize_and_limit_samples(
                 &input,
                 &mut safety,
-                &mut detector,
                 &mut limiter,
                 &enable_control,
                 &ceiling,
                 &counters,
             );
             processor.process_block(&mut input, &mut output);
-            assert_eq!(output.as_slice(), live, "enabled={enabled}, value={value}");
+            assert_eq!(
+                output.as_slice(),
+                safety.as_slice(),
+                "enabled={enabled}, value={value}"
+            );
         }
     }
 }
@@ -7730,6 +7741,15 @@ fn test_runtime_diagnostics_report_rt_failure_counters() {
         .compressor
         .auto_makeup_error
         .store(1, Ordering::Relaxed);
+    let monitor = &wrapper.processor.shared.monitor;
+    monitor.error_count.store(4, Ordering::Relaxed);
+    monitor.dropped_samples.store(5, Ordering::Relaxed);
+    wrapper
+        .processor
+        .shared
+        .dsp
+        .timer_period_active
+        .store(true, Ordering::Relaxed);
 
     Python::initialize();
     Python::attach(|py| {
@@ -7747,6 +7767,19 @@ fn test_runtime_diagnostics_report_rt_failure_counters() {
             3
         );
         assert!(get("dsp_scheduling_degraded").extract::<bool>().unwrap());
+        assert_eq!(
+            get("dsp_timer_period_active")
+                .extract::<Option<bool>>()
+                .unwrap(),
+            cfg!(windows).then_some(true)
+        );
+        assert_eq!(
+            get("monitor_callback_error_count")
+                .extract::<u64>()
+                .unwrap(),
+            4
+        );
+        assert_eq!(get("monitor_dropped_samples").extract::<u64>().unwrap(), 5);
         assert!(get("auto_makeup_error")
             .extract::<String>()
             .unwrap()

@@ -482,6 +482,9 @@ pub(super) struct DspShared {
     /// True when the DSP thread could not get realtime scheduling (MMCSS Pro
     /// Audio on Windows, RTKit on Linux) and runs at normal priority.
     pub(super) scheduling_degraded: AtomicBool,
+    /// Whether the DSP thread's 1 ms Windows timer period took effect. Its
+    /// absence only coarsens idle sleeps, so it does not mark scheduling degraded.
+    pub(super) timer_period_active: AtomicBool,
     /// Last RT-safe error code published by callbacks or the DSP loop.
     pub(super) rt_error_code: Arc<AtomicU32>,
     /// Fixed-buffer overflow count in AudioForge RT regions.
@@ -542,6 +545,10 @@ pub(super) struct MonitorShared {
     pub(super) gain: Arc<AtomicU32>,
     pub(super) failed: Arc<AtomicBool>,
     pub(super) error_code: Arc<AtomicU32>,
+    /// Every headphone stream error since monitoring last started, fatal or not.
+    pub(super) error_count: Arc<AtomicU64>,
+    /// Samples the DSP loop could not queue because the monitor ring was full.
+    pub(super) dropped_samples: AtomicU64,
     pub(super) flush_epoch: Arc<AtomicU64>,
     pub(super) consumer: Arc<Mutex<Option<AudioConsumer>>>,
 }
@@ -740,6 +747,8 @@ impl Shared {
                 gain: Arc::new(AtomicU32::new(0.8_f32.to_bits())),
                 failed: Arc::new(AtomicBool::new(false)),
                 error_code: Arc::new(AtomicU32::new(0)),
+                error_count: Arc::new(AtomicU64::new(0)),
+                dropped_samples: AtomicU64::new(0),
                 flush_epoch: Arc::new(AtomicU64::new(0)),
                 consumer: Arc::new(Mutex::new(None)),
             },
@@ -805,6 +814,7 @@ impl Shared {
                 lock_contention_count: AtomicU64::new(0),
                 downstream_non_finite_count: AtomicU64::new(0),
                 scheduling_degraded: AtomicBool::new(false),
+                timer_period_active: AtomicBool::new(false),
                 rt_error_code: Arc::new(AtomicU32::new(RtErrorCode::None as u32)),
                 rt_buffer_overflow_count: AtomicU64::new(0),
                 rejected_control_value_count: AtomicU64::new(0),
@@ -942,6 +952,7 @@ impl Shared {
             .resampler_error_count
             .store(0, Ordering::Relaxed);
         self.dsp.scheduling_degraded.store(false, Ordering::Relaxed);
+        self.dsp.timer_period_active.store(false, Ordering::Relaxed);
         self.compressor
             .auto_makeup_error
             .store(0, Ordering::Relaxed);

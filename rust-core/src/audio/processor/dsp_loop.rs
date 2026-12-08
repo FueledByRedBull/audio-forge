@@ -69,18 +69,6 @@ use std::time::{Duration, Instant};
 #[cfg(not(any(windows, target_os = "linux")))]
 use thread_priority::{set_current_thread_priority, ThreadPriority};
 
-#[cfg(all(test, feature = "vad"))]
-#[inline]
-pub(super) fn publish_vad_processing_path_discontinuity(
-    previous_path: ProcessingPath,
-    current_path: ProcessingPath,
-    source_discontinuity: &AtomicU64,
-) {
-    if (previous_path == ProcessingPath::Full) != (current_path == ProcessingPath::Full) {
-        source_discontinuity.fetch_add(1, Ordering::Release);
-    }
-}
-
 /// Read a control snapshot before the loop starts. An unstable snapshot falls
 /// back to defaults but re-arms `dirty` (and counts the contention), so the
 /// first pass applies the real state instead of leaving the defaults in place.
@@ -2526,7 +2514,13 @@ fn write_monitor_tap(
             shared.monitor.flush_epoch.fetch_add(1, Ordering::Release);
             *was_suppressed = false;
         }
-        let _ = monitor.write(chunk);
+        let dropped = chunk.len() - monitor.write(chunk);
+        if dropped > 0 {
+            shared
+                .monitor
+                .dropped_samples
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+        }
     } else if !*was_suppressed {
         shared.monitor.flush_epoch.fetch_add(1, Ordering::Release);
         *was_suppressed = true;
@@ -2786,5 +2780,18 @@ mod realtime_tests {
             shared.stream.stop_epoch.fetch_add(1, Ordering::AcqRel);
         });
         assert!(!shared.dsp.scheduling_degraded.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_full_monitor_ring_counts_the_samples_it_drops() {
+        let shared = Shared::new(48_000);
+        shared.monitor.enabled.store(true, Ordering::Release);
+        let (mut producer, _consumer) = crate::audio::buffer::AudioRingBuffer::new(8).split();
+        let mut was_suppressed = false;
+
+        write_monitor_tap(&mut producer, &mut was_suppressed, &shared, &[0.5; 6]);
+        assert_eq!(shared.monitor.dropped_samples.load(Ordering::Relaxed), 0);
+        write_monitor_tap(&mut producer, &mut was_suppressed, &shared, &[0.5; 6]);
+        assert_eq!(shared.monitor.dropped_samples.load(Ordering::Relaxed), 4);
     }
 }

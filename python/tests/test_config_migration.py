@@ -206,9 +206,131 @@ def test_a_schema_2_config_without_the_quit_prompt_key_asks_and_then_saves_it():
     assert loaded.confirm_quit_when_live is True and loaded.close_to_tray is True
     loaded.confirm_quit_when_live = False
     saved = loaded.to_dict()
-    assert saved["schema_version"] == config.CONFIG_SCHEMA_VERSION == 2
+    assert saved["schema_version"] == config.CONFIG_SCHEMA_VERSION == 3
     assert AppConfig.from_dict(saved).confirm_quit_when_live is False
     assert AppConfig.from_dict({"confirm_quit_when_live": "no"}).confirm_quit_when_live is True
+
+
+def _config_as_1_25_0_wrote_it(start_audio_on_open: bool) -> dict:
+    """Every key 1.25.0's AppConfig.to_dict wrote, under schema 2, mostly non-default."""
+    mic = DeviceIdentity(
+        name="Studio Mic", endpoint_id="{0.0.1.00000000}.{abc}", host_api="WASAPI",
+        direction="input",
+    )
+    out = DeviceIdentity(
+        name="Speakers", endpoint_id="{0.0.0.00000000}.{def}", host_api="WASAPI",
+        direction="output",
+    )
+    route = build_device_route_key(mic, out)
+    return {
+        "schema_version": 2,
+        "last_input_device": mic.name,
+        "last_output_device": out.name,
+        "last_input_device_identity": mic.to_dict(),
+        "last_output_device_identity": out.to_dict(),
+        "preview_playback_device_id": "preview-id",
+        "input_channel_mode": "left",
+        "input_cleanup_mode": "gentle",
+        "last_preset": "builtin:voice",
+        "startup_preset": "custom:Warm",
+        "window_geometry": {"x": 10, "y": 20, "width": 900, "height": 700},
+        "use_measured_latency": False,
+        "voice_setup_dynamics_intensity": "custom",
+        "voice_setup_custom_p95_db": 4.5,
+        "voice_setup_custom_peak_cap_db": 9.0,
+        "latency_calibration_profiles": {},
+        "auto_apply_device_presets": False,
+        "device_preset_bindings": {
+            route: {"preset_id": "custom:Warm", "provenance": "explicit_user"}
+        },
+        "input_device_preferences": {
+            build_input_device_preference_key(mic): {
+                "channel_mode": "left", "cleanup_mode": "gentle",
+                "provenance": "explicit_user",
+            }
+        },
+        "route_input_preferences": {},
+        "user_muted": True,
+        "close_to_tray": True,
+        "confirm_quit_when_live": False,
+        "mute_hotkey": "Ctrl+Alt+M",
+        "mute_hotkey_mode": "hold",
+        "start_audio_on_open": start_audio_on_open,
+        "calibration_results": [],
+        "first_run_setup_state": "completed",
+        "first_run_setup_step": "voice",
+        "first_run_setup_steps": {
+            step: "completed" for step in app_config_module.FIRST_RUN_SETUP_STEPS
+        },
+    }
+
+
+@pytest.mark.parametrize("start_audio_on_open", [True, False])
+def test_a_1_25_0_config_upgrades_to_schema_3_on_the_next_save(
+    tmp_path, monkeypatch, start_audio_on_open
+):
+    stored = _config_as_1_25_0_wrote_it(start_audio_on_open)
+    assert set(stored) == set(AppConfig().to_dict()) - {
+        "monitor_device_identity", "monitor_volume", "check_for_updates_enabled",
+        "last_update_check_utc",
+    }
+    filepath = tmp_path / "config.json"
+    source = json.dumps(stored, indent=2)
+    filepath.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(app_config_module, "get_config_file", lambda: filepath)
+
+    loaded = app_config_module.load_config()
+
+    assert loaded.load_warning is None and loaded.save_blocked_reason is None
+    assert filepath.read_text(encoding="utf-8") == source
+    assert not filepath.with_name("config.json.corrupt").exists()
+    written = loaded.to_dict()
+    assert {key: written[key] for key in stored if key != "schema_version"} == {
+        key: value for key, value in stored.items() if key != "schema_version"
+    }
+    assert loaded.start_audio_on_open is start_audio_on_open
+    assert loaded.monitor_device_identity is None
+    assert loaded.monitor_volume == 0.8
+    assert loaded.check_for_updates_enabled is True
+    assert loaded.last_update_check_utc == ""
+
+    assert app_config_module.save_config(loaded) is True
+    assert json.loads(filepath.read_text(encoding="utf-8"))["schema_version"] == 3
+    assert app_config_module.load_config() == loaded
+
+
+def test_a_schema_2_config_without_start_on_open_keeps_audio_off_at_open():
+    stored = _config_as_1_25_0_wrote_it(True)
+    del stored["start_audio_on_open"]
+    assert AppConfig.from_dict(stored).start_audio_on_open is False
+    assert AppConfig.from_dict({**stored, "start_audio_on_open": "yes"}).start_audio_on_open is False
+    del stored["schema_version"]
+    assert AppConfig.from_dict({**stored, "schema_version": 3}).start_audio_on_open is True
+
+
+def test_a_schema_3_config_keeps_the_monitor_and_update_check_settings(
+    tmp_path, monkeypatch
+):
+    original = AppConfig(
+        monitor_device_identity=DeviceIdentity(
+            name="Headphones", endpoint_id="render-hp", host_api="WASAPI", direction="output"
+        ),
+        monitor_volume=0.35,
+        check_for_updates_enabled=False,
+        last_update_check_utc="2026-12-01T09:30:00Z",
+    )
+    filepath = tmp_path / "config.json"
+    monkeypatch.setattr(app_config_module, "get_config_file", lambda: filepath)
+
+    assert app_config_module.save_config(original) is True
+    written = json.loads(filepath.read_text(encoding="utf-8"))
+    loaded = app_config_module.load_config()
+
+    assert written["schema_version"] == 3
+    assert loaded.load_warning is None
+    assert loaded == original
+    assert loaded.check_for_updates_enabled is False
+    assert loaded.monitor_device_identity == original.monitor_device_identity
 
 
 def test_negative_config_schema_is_rejected():

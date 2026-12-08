@@ -65,7 +65,7 @@ Open the [latest release](https://github.com/FueledByRedBull/audio-forge/release
 <details>
 <summary>Startup, quit, and tray options</summary>
 
-- **Auto-start audio on open:** Enabled by default once Guided Setup completes (toggle anytime under **Settings > Tray and background > Start audio when AudioForge opens**).
+- **Auto-start audio on open:** On by default for new setups, once Guided Setup completes; an upgrade keeps your saved setting (toggle anytime under **Settings > Tray and background > Start audio when AudioForge opens**).
 - **Listen to myself:** Use the **Listen to myself** bar on Overview to hear your processed voice live in headphones (with its own volume slider) while keeping **Output** routed to **CABLE Input** / **AudioForge Mic Input**.
 - **Keep running in tray:** Turn on **Close to tray** in the same section.
 - **Launch at Windows login:** Turn on **Configure login shortcut for this copy** under **Settings > Tray and background**. If a USB mic moved ports and changed IDs, AudioForge waits briefly for the exact device, falls back to a unique name match, and shows a tray notification if audio still couldn't start.

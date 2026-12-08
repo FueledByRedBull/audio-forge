@@ -1013,13 +1013,7 @@ class MainWindow(
                 config = self.__dict__.get("config")
                 if config is not None and hasattr(config, "last_update_check_utc"):
                     config.last_update_check_utc = update_check.utc_now_iso()
-                    try:
-                        save_config(config)
-                    except OSError:
-                        logger.warning(
-                            "Could not persist last_update_check_utc timestamp",
-                            exc_info=True,
-                        )
+                    self._save_config_safely()
             elif result.status == "error" and not interactive:
                 # Back off background retries for 1 hour after a network/API error.
                 self._update_check_retry_after = time.monotonic() + 3600.0

@@ -88,7 +88,7 @@ const OUTPUT_TARGET_HIGH_MS: u32 = 40;
 #[cfg(not(target_os = "linux"))]
 const OUTPUT_HARD_BACKLOG_MS: u32 = 60;
 // While the device really calls back every 10 ms and no resampler writes in
-// 1024-sample chunks, the queue needs only one callback plus a reserve.
+// `RESAMPLER_CHUNK_SIZE` chunks, the queue needs only one callback plus a reserve.
 const OUTPUT_SHORT_CALLBACK_MAX_MS: u32 = 12;
 const OUTPUT_SHORT_TARGET_LOW_MS: u32 = 10;
 const OUTPUT_SHORT_TARGET_HIGH_MS: u32 = 20;

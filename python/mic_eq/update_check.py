@@ -219,21 +219,6 @@ def should_check_now(
     return (current - previous) >= timedelta(hours=min_interval_hours)
 
 
-def fetch_latest_release(
-    *,
-    current_version: str,
-    api_url: str = RELEASES_API_URL,
-    timeout: float = DEFAULT_TIMEOUT_S,
-) -> ReleaseInfo | None:
-    """Query GitHub's latest release endpoint; return ReleaseInfo only when newer."""
-    result = check_for_update(
-        current_version=current_version,
-        api_url=api_url,
-        timeout=timeout,
-    )
-    return result.release if result.status == "update" else None
-
-
 def check_for_update(
     *,
     current_version: str,

@@ -2903,6 +2903,10 @@ impl PyAudioProcessor {
                 "dsp_scheduling_degraded",
                 self.processor.is_dsp_scheduling_degraded() || deepfilter_worker_degraded(),
             )?;
+            diagnostics.set_item(
+                "dsp_timer_period_active",
+                self.processor.is_dsp_timer_period_active(),
+            )?;
             diagnostics.set_item("auto_makeup_error", self.processor.get_auto_makeup_error())?;
             #[cfg(feature = "vad")]
             diagnostics.set_item("vad_worker_error", self.processor.get_vad_worker_error())?;
@@ -3033,6 +3037,14 @@ impl PyAudioProcessor {
             diagnostics.set_item(
                 "output_callback_error_count",
                 self.processor.get_output_callback_error_count(),
+            )?;
+            diagnostics.set_item(
+                "monitor_callback_error_count",
+                self.processor.get_monitor_callback_error_count(),
+            )?;
+            diagnostics.set_item(
+                "monitor_dropped_samples",
+                self.processor.get_monitor_dropped_samples(),
             )?;
             diagnostics.set_item(
                 "rt_buffer_overflow_count",
@@ -3437,6 +3449,14 @@ impl PyAudioProcessor {
 
     fn monitor_error(&self) -> Option<String> {
         self.processor.monitor_error()
+    }
+
+    fn get_monitor_callback_error_count(&self) -> u64 {
+        self.processor.get_monitor_callback_error_count()
+    }
+
+    fn get_monitor_dropped_samples(&self) -> u64 {
+        self.processor.get_monitor_dropped_samples()
     }
 }
 

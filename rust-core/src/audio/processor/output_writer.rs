@@ -395,7 +395,7 @@ impl<
         discontinuity_fade_scratch.as_slice()
     }
 
-    fn sanitize_and_limit_samples(
+    pub(super) fn sanitize_and_limit_samples(
         write_slice: &[f32],
         output_safety_scratch: &mut FixedAudioBuffer<f32, OUTPUT_SAFETY_CAPACITY>,
         true_peak_limiter: &mut TruePeakLimiter,
@@ -441,33 +441,6 @@ impl<
             counters.output_clip_peak_db,
         );
         (limiting, output_ceiling)
-    }
-
-    #[cfg(test)]
-    pub(super) fn sanitize_and_limit<'b>(
-        write_slice: &[f32],
-        output_safety_scratch: &'b mut FixedAudioBuffer<f32, OUTPUT_SAFETY_CAPACITY>,
-        true_peak_detector: &mut TruePeakDetector,
-        true_peak_limiter: &mut TruePeakLimiter,
-        limiter_enabled: &AtomicBool,
-        output_ceiling_linear: &Cell<f32>,
-        counters: &OutputWriteCounters<'_>,
-    ) -> &'b [f32] {
-        let (_limiting, output_ceiling) = Self::sanitize_and_limit_samples(
-            write_slice,
-            output_safety_scratch,
-            true_peak_limiter,
-            limiter_enabled,
-            output_ceiling_linear,
-            counters,
-        );
-        Self::record_true_peak(
-            true_peak_detector,
-            output_safety_scratch.as_slice(),
-            output_ceiling,
-            counters,
-        );
-        output_safety_scratch.as_slice()
     }
 
     fn record_true_peak(

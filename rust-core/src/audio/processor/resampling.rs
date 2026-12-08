@@ -69,14 +69,6 @@ pub(super) fn signal_input_resampler_failure(
     restart_requested.store(true, Ordering::Release);
 }
 
-#[cfg(test)]
-pub(super) fn next_process_idle_sleep_us(
-    consecutive_idle_wakeups: u32,
-    input_callback_age_us: u64,
-) -> u64 {
-    next_process_idle_sleep_us_with_pending(consecutive_idle_wakeups, input_callback_age_us, false)
-}
-
 pub(super) fn next_process_idle_sleep_us_with_pending(
     consecutive_idle_wakeups: u32,
     input_callback_age_us: u64,

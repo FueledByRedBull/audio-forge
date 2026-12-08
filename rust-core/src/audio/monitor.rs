@@ -64,6 +64,25 @@ fn classify_stream_error(error: &StreamError) -> Option<u32> {
     }
 }
 
+/// Monitor stream error callback: count every error; a device loss or an
+/// invalidated stream also publishes its code and stops monitoring.
+fn handle_monitor_stream_error(
+    error: &StreamError,
+    error_count: &AtomicU64,
+    error_code: &AtomicU32,
+    enabled: &AtomicBool,
+    failed: &AtomicBool,
+) {
+    // RT_REGION_START: monitor_error_callback
+    error_count.fetch_add(1, Ordering::Relaxed);
+    if let Some(code) = classify_stream_error(error) {
+        error_code.store(code, Ordering::Release);
+        enabled.store(false, Ordering::Release);
+        failed.store(true, Ordering::Release);
+    }
+    // RT_REGION_END: monitor_error_callback
+}
+
 /// Wraps the monitor ring's consumer so dropping the CPAL stream hands the
 /// consumer back to `MonitorShared::consumer`, allowing repeated ON/OFF toggles
 /// while the DSP loop stays running.
@@ -364,6 +383,7 @@ impl MonitorStream {
         flush_epoch: Arc<AtomicU64>,
         failed: Arc<AtomicBool>,
         error_code: Arc<AtomicU32>,
+        error_count: Arc<AtomicU64>,
     ) -> Result<Self, AudioError> {
         let sample_format = setup.supported_config.sample_format();
         let stream_config: StreamConfig = setup.supported_config.config();
@@ -380,7 +400,15 @@ impl MonitorStream {
         );
         let stream = dispatch_sample_format!(
             sample_format,
-            S => Self::build_stream::<S>(setup.device, stream_config, renderer, enabled, failed, error_code),
+            S => Self::build_stream::<S>(
+                setup.device,
+                stream_config,
+                renderer,
+                enabled,
+                failed,
+                error_code,
+                error_count,
+            ),
             _ => Err(AudioError::UnsupportedSampleFormat(sample_format.to_string()))
         )?;
         stream
@@ -399,6 +427,7 @@ impl MonitorStream {
         enabled: Arc<AtomicBool>,
         failed: Arc<AtomicBool>,
         error_code: Arc<AtomicU32>,
+        error_count: Arc<AtomicU64>,
     ) -> Result<Stream, AudioError>
     where
         T: SizedSample + FromSample<f32>,
@@ -408,13 +437,7 @@ impl MonitorStream {
                 stream_config_arg(&stream_config),
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.render(data),
                 move |err| {
-                    // RT_REGION_START: monitor_error_callback
-                    if let Some(code) = classify_stream_error(&err) {
-                        error_code.store(code, Ordering::Release);
-                        enabled.store(false, Ordering::Release);
-                        failed.store(true, Ordering::Release);
-                    }
-                    // RT_REGION_END: monitor_error_callback
+                    handle_monitor_stream_error(&err, &error_count, &error_code, &enabled, &failed)
                 },
                 None,
             )
@@ -575,6 +598,36 @@ mod tests {
             max_seen_backlog < (48_000 * MONITOR_MAX_BACKLOG_MS) / 1000,
             "proportional drift control should stay well below hard trim: max={max_seen_backlog}"
         );
+    }
+
+    #[test]
+    fn monitor_stream_error_counts_every_error_and_fails_only_on_device_loss() {
+        #[cfg(windows)]
+        let (unclassified, device_lost) = (
+            cpal::StreamError::BufferUnderrun,
+            cpal::StreamError::DeviceNotAvailable,
+        );
+        #[cfg(not(windows))]
+        let (unclassified, device_lost) = (
+            cpal::Error::new(cpal::ErrorKind::Xrun),
+            cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable),
+        );
+        let count = AtomicU64::new(0);
+        let code = AtomicU32::new(MONITOR_ERR_NONE);
+        let enabled = AtomicBool::new(true);
+        let failed = AtomicBool::new(false);
+
+        handle_monitor_stream_error(&unclassified, &count, &code, &enabled, &failed);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(code.load(Ordering::Relaxed), MONITOR_ERR_NONE);
+        assert!(enabled.load(Ordering::Relaxed));
+        assert!(!failed.load(Ordering::Relaxed));
+
+        handle_monitor_stream_error(&device_lost, &count, &code, &enabled, &failed);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert_eq!(code.load(Ordering::Relaxed), MONITOR_ERR_DEVICE_UNAVAILABLE);
+        assert!(!enabled.load(Ordering::Relaxed));
+        assert!(failed.load(Ordering::Relaxed));
     }
 
     #[test]

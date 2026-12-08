@@ -46,7 +46,8 @@ class MonitoringMixin:
             try:
                 setter(clamped)
             except Exception:
-                logger.debug("Could not apply monitor gain", exc_info=True)
+                logger.warning("Could not apply monitor gain", exc_info=True)
+                self.status_message.showMessage("Could not change the headphone volume.", 6000)
 
     def _on_monitor_volume_changed(self: "MainWindow", percent: float) -> None:
         gain = max(0.0, min(1.0, float(percent) / 100.0))
@@ -77,20 +78,17 @@ class MonitoringMixin:
         monitor_action = self.monitor_toggle_action
         monitor_status = self.monitor_status_text
         if not self.processor.is_running():
-            _set_checked_quietly(monitor_action, False)
-            monitor_action.setText("Listen to myself")
+            self._reset_monitor_toggle()
             monitor_status.update(text="Start audio first to listen to yourself.", status="warn")
             return
         starter = getattr(self.processor, "start_monitoring", None)
         if not callable(starter):
-            _set_checked_quietly(monitor_action, False)
-            monitor_action.setText("Listen to myself")
+            self._reset_monitor_toggle()
             monitor_status.update(text="Headphone monitoring is unavailable in this build.", status="warn")
             return
         identity = self._combo_device_identity(self.monitor_choice)
         if identity is None:
-            _set_checked_quietly(monitor_action, False)
-            monitor_action.setText("Listen to myself")
+            self._reset_monitor_toggle()
             monitor_status.update(text="Choose headphones first.", status="warn")
             return
         self._apply_monitor_gain(self.config.monitor_volume)
@@ -119,17 +117,34 @@ class MonitoringMixin:
             self.config.monitor_device_identity = identity
             self._save_config_safely()
 
+    def _reset_monitor_toggle(self: "MainWindow") -> None:
+        monitor_action = self.__dict__.get("monitor_toggle_action")
+        if monitor_action is not None:
+            _set_checked_quietly(monitor_action, False)
+            monitor_action.setText("Listen to myself")
+
     def _stop_live_monitoring(self: "MainWindow", *, status_message: str = "") -> None:
         stopper = getattr(self.processor, "stop_monitoring", None)
         if callable(stopper):
             try:
                 stopper()
             except Exception:
-                logger.debug("Could not stop monitor stream", exc_info=True)
-        monitor_action = self.__dict__.get("monitor_toggle_action")
-        if monitor_action is not None:
-            _set_checked_quietly(monitor_action, False)
-            monitor_action.setText("Listen to myself")
+                logger.warning("Could not stop monitor stream", exc_info=True)
+                self.status_message.showMessage("Could not stop headphone monitoring.", 6000)
+                is_monitoring = getattr(self.processor, "is_monitoring", None)
+                if callable(is_monitoring) and is_monitoring():
+                    # The stream is still open, so the switch must keep saying so.
+                    monitor_action = self.__dict__.get("monitor_toggle_action")
+                    if monitor_action is not None:
+                        _set_checked_quietly(monitor_action, True)
+                        monitor_action.setText("Listening")
+                    monitor_status = self.__dict__.get("monitor_status_text")
+                    if monitor_status is not None:
+                        monitor_status.update(
+                            text="Could not turn off headphone monitoring; it is still on.", status="warn"
+                        )
+                    return
+        self._reset_monitor_toggle()
         monitor_status = self.__dict__.get("monitor_status_text")
         if monitor_status is not None:
             monitor_status.update(text=status_message, status="warn" if status_message else "")

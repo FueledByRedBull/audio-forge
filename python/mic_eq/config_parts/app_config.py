@@ -30,7 +30,10 @@ from .validation import _coerce_config_bool, _coerce_window_geometry
 
 logger = logging.getLogger(__name__)
 
-CONFIG_SCHEMA_VERSION = 2
+CONFIG_SCHEMA_VERSION = 3
+# The oldest stamp this build still reads; 2 (1.24.0 and 1.25.0) lacks the
+# monitor and update-check fields, which then take their defaults.
+MIN_CONFIG_SCHEMA_VERSION = 2
 _last_blocked_save_reason: str | None = None
 
 INPUT_CHANNEL_MODES = frozenset(
@@ -298,7 +301,7 @@ class AppConfig:
         if not isinstance(data, dict):
             return cls()
 
-        _check_config_version(data)
+        schema_version = _check_config_version(data)
 
         input_identity = coerce_device_identity(data.get("last_input_device_identity"))
         if input_identity is None:
@@ -309,7 +312,8 @@ class AppConfig:
             output_identity = coerce_device_identity(data.get("last_output_device"))
 
         monitor_identity = coerce_device_identity(data.get("monitor_device_identity"))
-        raw_start_on_open = data.get("start_audio_on_open", True)
+        # Schema 2 builds started audio on open only when the user turned it on.
+        raw_start_on_open = data.get("start_audio_on_open", schema_version >= 3)
         start_audio_on_open = raw_start_on_open if isinstance(raw_start_on_open, bool) else False
 
         raw_profiles = data.get("latency_calibration_profiles", {}) or {}
@@ -481,20 +485,20 @@ def _config_schema_is_older(data: object) -> bool:
     return (
         isinstance(version, int)
         and not isinstance(version, bool)
-        and version < CONFIG_SCHEMA_VERSION
+        and version < MIN_CONFIG_SCHEMA_VERSION
     )
 
 
 def _older_schema_error() -> PresetValidationError:
     return PresetValidationError(
-        f"Configuration was saved before settings schema {CONFIG_SCHEMA_VERSION}, "
+        f"Configuration was saved before settings schema {MIN_CONFIG_SCHEMA_VERSION}, "
         f"which this version no longer converts. Run AudioForge "
         f"{LAST_CONVERTING_VERSION} once to convert it."
     )
 
 
-def _check_config_version(data: dict) -> None:
-    """Refuse a config stamped with a schema this build cannot read as written."""
+def _check_config_version(data: dict) -> int:
+    """Return the config's schema, refusing one this build cannot read as written."""
     raw_version = data.get("schema_version", CONFIG_SCHEMA_VERSION)
     if isinstance(raw_version, bool) or not isinstance(raw_version, int):
         raise PresetValidationError("Configuration schema_version must be an integer")
@@ -504,8 +508,9 @@ def _check_config_version(data: dict) -> None:
         raise PresetValidationError(
             "Configuration was written by a newer AudioForge build"
         )
-    if raw_version < CONFIG_SCHEMA_VERSION:
+    if raw_version < MIN_CONFIG_SCHEMA_VERSION:
         raise _older_schema_error()
+    return raw_version
 
 
 def save_config(config: AppConfig) -> bool:
@@ -667,6 +672,7 @@ def _preserve_invalid_config(filepath: Path) -> bool:
 __all__ = [
     "AppConfig",
     "CONFIG_SCHEMA_VERSION",
+    "MIN_CONFIG_SCHEMA_VERSION",
     "DevicePresetBinding",
     "InputDevicePreference",
     "build_input_device_preference_key",

@@ -42,7 +42,7 @@ def test_is_newer_version():
     assert update_check.is_newer_version("bad", "1.25.0") is False
 
 
-def test_fetch_latest_release_parses_valid_github_payload():
+def test_check_for_update_parses_valid_github_payload():
     payload = {
         "tag_name": "v1.26.0",
         "html_url": "https://github.com/FueledByRedBull/audio-forge/releases/tag/v1.26.0",
@@ -51,24 +51,28 @@ def test_fetch_latest_release_parses_valid_github_payload():
     }
     raw = json.dumps(payload).encode("utf-8")
     with patch("mic_eq.update_check._http_get_bytes", return_value=raw):
-        info = update_check.fetch_latest_release(current_version="1.25.0")
-    assert info == update_check.ReleaseInfo(
+        result = update_check.check_for_update(current_version="1.25.0")
+    assert result.status == "update"
+    assert result.release == update_check.ReleaseInfo(
         tag="v1.26.0",
         version=(1, 26, 0),
         url="https://github.com/FueledByRedBull/audio-forge/releases/tag/v1.26.0",
     )
 
 
-def test_fetch_latest_release_ignores_prerelease_and_sanitizes_url():
+def test_check_for_update_ignores_prerelease_and_sanitizes_url():
     prerelease = json.dumps({"tag_name": "v1.26.0", "prerelease": True}).encode("utf-8")
     with patch("mic_eq.update_check._http_get_bytes", return_value=prerelease):
-        assert update_check.fetch_latest_release(current_version="1.25.0") is None
+        prerelease_result = update_check.check_for_update(current_version="1.25.0")
+    assert prerelease_result.status == "up_to_date"
+    assert prerelease_result.release is None
 
     odd_url = json.dumps({"tag_name": "v1.26.0", "html_url": "http://example.com/evil"}).encode("utf-8")
     with patch("mic_eq.update_check._http_get_bytes", return_value=odd_url):
-        info = update_check.fetch_latest_release(current_version="1.25.0")
-    assert info is not None
-    assert info.url == update_check.RELEASES_PAGE_URL
+        result = update_check.check_for_update(current_version="1.25.0")
+    assert result.status == "update"
+    assert result.release is not None
+    assert result.release.url == update_check.RELEASES_PAGE_URL
 
 
 def test_check_for_update_distinguishes_up_to_date_and_network_errors():
@@ -83,7 +87,9 @@ def test_check_for_update_distinguishes_up_to_date_and_network_errors():
     assert error_result.release is None
 
     with patch("mic_eq.update_check._http_get_bytes", side_effect=OSError("offline")):
-        assert update_check.fetch_latest_release(current_version="1.25.0") is None
+        offline = update_check.check_for_update(current_version="1.25.0")
+    assert offline.status == "error"
+    assert offline.release is None
 
     bad_local = update_check.check_for_update(current_version="not-a-version")
     assert bad_local.status == "error"
@@ -100,18 +106,19 @@ def test_auto_check_is_disabled_under_pytest():
     assert update_check.should_auto_check() is False
 
 
-def test_fetch_latest_release_returns_none_when_up_to_date_and_pins_repo_url():
+def test_check_for_update_reports_no_update_when_current_and_pins_repo_url():
     current_payload = json.dumps({"tag_name": "v1.25.0"}).encode("utf-8")
     with patch("mic_eq.update_check._http_get_bytes", return_value=current_payload):
-        assert update_check.fetch_latest_release(current_version="1.25.0") is None
+        assert update_check.check_for_update(current_version="1.25.0").status == "up_to_date"
 
     other_repo = json.dumps(
         {"tag_name": "v1.26.0", "html_url": "https://github.com/other-org/fake/releases/tag/v1.26.0"}
     ).encode("utf-8")
     with patch("mic_eq.update_check._http_get_bytes", return_value=other_repo):
-        info = update_check.fetch_latest_release(current_version="1.25.0")
-    assert info is not None
-    assert info.url == update_check.RELEASES_PAGE_URL
+        result = update_check.check_for_update(current_version="1.25.0")
+    assert result.status == "update"
+    assert result.release is not None
+    assert result.release.url == update_check.RELEASES_PAGE_URL
 
 
 def test_should_check_now_enforces_24_hour_throttle():
@@ -173,7 +180,12 @@ def test_main_window_update_controller_throttle_unminimize_and_opt_out(monkeypat
     from mic_eq.ui.main_window import MainWindow
 
     saved_configs: list[AppConfig] = []
-    monkeypatch.setattr(main_window, "save_config", lambda cfg: saved_configs.append(cfg))
+
+    def _save_ok(cfg: AppConfig) -> bool:
+        saved_configs.append(cfg)
+        return True
+
+    monkeypatch.setattr(main_window, "save_config", _save_ok)
 
     class _FakeWindow:
         def __init__(self) -> None:
@@ -182,6 +194,7 @@ def test_main_window_update_controller_throttle_unminimize_and_opt_out(monkeypat
             self._update_check_retry_after = 0.0
             self._pending_update_release: update_check.ReleaseInfo | None = None
             self.config = AppConfig()
+            self.problems: list[tuple[str, str | None]] = []
             self.status_message = SimpleNamespace(messages=[], showMessage=lambda msg, ms=0: self.status_message.messages.append((msg, ms)))
             self._tray_icon = SimpleNamespace(isVisible=lambda: True, showMessage=Mock())
             self._visible = True
@@ -199,6 +212,10 @@ def test_main_window_update_controller_throttle_unminimize_and_opt_out(monkeypat
         _on_window_state_changed = MainWindow._on_window_state_changed
         _on_auto_update_checks_toggled = MainWindow._on_auto_update_checks_toggled
         _on_update_check_result = MainWindow._on_update_check_result
+        _save_config_safely = MainWindow._save_config_safely
+
+        def _set_problem(self, key: str, message: str | None) -> None:
+            self.problems.append((key, message))
 
     w = _FakeWindow()
     # 1) Background up_to_date persists last_update_check_utc so 24h throttle engages.
@@ -206,6 +223,15 @@ def test_main_window_update_controller_throttle_unminimize_and_opt_out(monkeypat
     assert w._update_check_in_flight is False
     assert w.config.last_update_check_utc != ""
     assert len(saved_configs) == 1
+    assert w.problems == [("save", None)]
+
+    # A failed timestamp save raises the same banner as every other save.
+    w.problems.clear()
+    monkeypatch.setattr(main_window, "save_config", lambda cfg: False)
+    w._on_update_check_result(update_check.UpdateCheckResult(status="up_to_date"), False)
+    assert w.problems == [("save", main_window.SAVE_PROBLEM)]
+    monkeypatch.setattr(main_window, "save_config", _save_ok)
+    w.problems.clear()
 
     # 2) Background update received while minimized is saved and replayed on taskbar un-minimize.
     release = update_check.ReleaseInfo(

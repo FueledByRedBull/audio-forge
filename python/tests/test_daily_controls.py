@@ -30,12 +30,12 @@ META = Qt.KeyboardModifier.MetaModifier.value
 # --- settings -------------------------------------------------------------------------------
 
 
-def test_the_new_settings_default_and_round_trip_without_a_schema_change():
-    old = AppConfig.from_dict({"schema_version": 2, "mute_hotkey": "Ctrl+Alt+M"})
+def test_the_new_settings_default_and_round_trip():
+    old = AppConfig.from_dict({"schema_version": 3, "mute_hotkey": "Ctrl+Alt+M"})
     assert old.mute_hotkey_mode == "toggle" and old.start_audio_on_open is True
     assert old.monitor_device_identity is None and old.monitor_volume == pytest.approx(0.8)
 
-    explicit_off = AppConfig.from_dict({"schema_version": 2, "start_audio_on_open": False})
+    explicit_off = AppConfig.from_dict({"schema_version": 3, "start_audio_on_open": False})
     assert explicit_off.start_audio_on_open is False
 
     old.mute_hotkey_mode = "hold"
@@ -45,7 +45,7 @@ def test_the_new_settings_default_and_round_trip_without_a_schema_change():
     )
     old.monitor_volume = 0.65
     saved = old.to_dict()
-    assert saved["schema_version"] == 2
+    assert saved["schema_version"] == 3
     again = AppConfig.from_dict(saved)
     assert again.mute_hotkey_mode == "hold" and again.start_audio_on_open is False
     assert again.monitor_device_identity == old.monitor_device_identity
@@ -682,3 +682,53 @@ def test_listen_to_myself_reconciles_rejected_switch_and_automatic_recovery(open
     assert monitoring[0] is False
     window.processor.stop_monitoring.assert_called_once()
     assert window.monitor_toggle_action.isChecked() is False
+
+
+def _monitoring_window(open_window, qapp):
+    build, _config, devices = open_window
+    devices["output"] = [
+        _endpoint("CABLE Input (VB-Audio Virtual Cable)", "render-A"),
+        _endpoint("Headphones (USB Audio)", "render-hp"),
+    ]
+    window = build()
+    qapp.processEvents()
+    return window
+
+
+def test_a_failed_headphone_volume_change_is_logged_and_shown(open_window, qapp, caplog):
+    window = _monitoring_window(open_window, qapp)
+    window.processor.set_monitor_gain = Mock(side_effect=RuntimeError("stream gone"))
+
+    window.monitor_volume_state.setValue(40.0)
+
+    assert window.status_message.text == "Could not change the headphone volume."
+    assert any(
+        record.levelname == "WARNING" and "monitor gain" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("still_open", [True, False])
+def test_a_failed_stop_shows_the_engines_real_monitor_state(open_window, qapp, caplog, still_open):
+    window = _monitoring_window(open_window, qapp)
+    window.processor.start_monitoring = Mock(return_value="Headphones (USB Audio)")
+    window.processor.set_monitor_gain = Mock()
+    window.processor.monitor_error = Mock(return_value=None)
+    window.processor.stop_monitoring = Mock(side_effect=RuntimeError("stream busy"))
+    window.processor.is_monitoring = Mock(return_value=True)
+    window._sync_processing_controls()
+    window.monitor_toggle_action.setChecked(True)
+    assert window.monitor_toggle_action.text() == "Listening"
+    window.processor.is_monitoring.return_value = still_open
+
+    window.monitor_toggle_action.setChecked(False)
+
+    assert window.status_message.text == "Could not stop headphone monitoring."
+    assert any(
+        record.levelname == "WARNING" and "monitor stream" in record.getMessage() for record in caplog.records
+    )
+    assert window.monitor_toggle_action.isChecked() is still_open
+    if still_open:
+        assert window.monitor_toggle_action.text() == "Listening"
+        assert "still on" in window.monitor_status_text.text
+    else:
+        assert window.monitor_toggle_action.text() == "Listen to myself"

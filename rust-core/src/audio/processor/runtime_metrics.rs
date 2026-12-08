@@ -280,6 +280,12 @@ impl AudioProcessor {
         self.shared.dsp.scheduling_degraded.load(Ordering::Relaxed)
     }
 
+    /// Whether the DSP thread's 1 ms Windows timer period took effect for the
+    /// current run; `None` off Windows, where there is no such timer.
+    pub fn is_dsp_timer_period_active(&self) -> Option<bool> {
+        cfg!(windows).then(|| self.shared.dsp.timer_period_active.load(Ordering::Relaxed))
+    }
+
     /// Why the live compressor's auto makeup is off or not tracking, if it is.
     pub fn get_auto_makeup_error(&self) -> Option<&'static str> {
         Compressor::auto_makeup_error_text(
@@ -317,6 +323,18 @@ impl AudioProcessor {
             .output
             .callback_error_count
             .load(Ordering::Relaxed)
+    }
+
+    /// Headphone monitor stream errors since monitoring last started, including
+    /// the ones that did not stop it.
+    pub fn get_monitor_callback_error_count(&self) -> u64 {
+        self.shared.monitor.error_count.load(Ordering::Relaxed)
+    }
+
+    /// Samples the headphone monitor ring had no room for since monitoring
+    /// last started.
+    pub fn get_monitor_dropped_samples(&self) -> u64 {
+        self.shared.monitor.dropped_samples.load(Ordering::Relaxed)
     }
 
     pub fn get_rt_buffer_overflow_count(&self) -> u64 {

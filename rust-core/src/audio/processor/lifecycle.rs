@@ -404,6 +404,11 @@ impl AudioProcessor {
         self.shared.monitor.enabled.store(false, Ordering::Release);
         self.shared.monitor.failed.store(false, Ordering::Release);
         self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared.monitor.error_count.store(0, Ordering::Relaxed);
+        self.shared
+            .monitor
+            .dropped_samples
+            .store(0, Ordering::Relaxed);
         self.shared
             .monitor
             .flush_epoch
@@ -537,6 +542,11 @@ impl AudioProcessor {
             .max(1);
         self.shared.monitor.failed.store(false, Ordering::Release);
         self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared.monitor.error_count.store(0, Ordering::Relaxed);
+        self.shared
+            .monitor
+            .dropped_samples
+            .store(0, Ordering::Relaxed);
         self.shared
             .monitor
             .flush_epoch
@@ -556,6 +566,7 @@ impl AudioProcessor {
             Arc::clone(&self.shared.monitor.flush_epoch),
             Arc::clone(&self.shared.monitor.failed),
             Arc::clone(&self.shared.monitor.error_code),
+            Arc::clone(&self.shared.monitor.error_count),
         ) {
             Ok(stream) => {
                 let opened_name = stream.device_info().name.clone();
@@ -901,11 +912,23 @@ impl AudioProcessor {
                 &shared.dsp.scheduling_degraded,
             );
             #[cfg(windows)]
-            let _fallback_high_res_timer = if scheduling.is_none() {
+            let fallback_high_res_timer = if scheduling.is_none() {
                 Some(HighResTimer::enter())
             } else {
                 None
             };
+            #[cfg(windows)]
+            shared.dsp.timer_period_active.store(
+                scheduling.as_ref().map_or_else(
+                    || {
+                        fallback_high_res_timer
+                            .as_ref()
+                            .is_some_and(HighResTimer::is_active)
+                    },
+                    ProAudioThread::timer_active,
+                ),
+                Ordering::Relaxed,
+            );
             // RTKit has the same degrade-and-report rule, and its answer is
             // awaited here, before the streams start, for a bounded time.
             #[cfg(target_os = "linux")]

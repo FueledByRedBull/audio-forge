@@ -53,7 +53,7 @@ Per-case detail stays out of Git (`--details-output` under ignored
 | RNNoise backend | Keep `nnnoiseless`; upstream Xiph was slower and regressed clean preservation. | `rnnoise-backend-comparison.json` |
 | DPDFNet | Rejected; it failed clean-speech preservation. Historical failures aren't independently reproducible from this checkout. | `dpdfnet-vs-deepfilternet3-report.json`, `dpdfnet-official-evalset-report.json` |
 | ONNX Runtime | Official CPU-only 1.23.2 matched the preserved baseline across 498 captures. | `onnxruntime-cpu-probe.json` |
-| Release integrity | Reviewed package paths gate the candidate; archive sidecars own artifact facts. | `release-bundle-path-baseline.json`, `release-bundle-path-baseline-linux.json`, `archive-format-benchmark.json` |
+| Release integrity | File-by-file bundle path baselines are retired (1.26.0, [ADR 0005](../docs/adr/0005-low-latency-dsp-and-lean-ci.md)); the release workflow's smoke tests of the extracted archives and the published `SHA256SUMS.txt` check the artifacts. The archive-format measurement stays. | `archive-format-benchmark.json` |
 | Rust shell (cxx-qt) | Not now (2026-11-19). Keep the PySide6 shell: replacing it means porting about 41,000 lines of Python, including NumPy analysis that a Rust port matches only to rounding, for no change to the audio path. Reopen once no UI module uses QtWidgets and the remaining Python is mostly view-model glue. | [Evaluation](../docs/cxx-qt-evaluation.md) |
 
 The historical reports retain their measured pipeline and source identities.
@@ -548,19 +548,21 @@ tag that shipped them.
 A tool and its tests leave the tree once its decision row records a final
 outcome, every report it produced has shipped in a release tag unedited, and
 nothing that stays imports it. The reports, their manifests and the decision row
-stay unchanged. Never edit a report after its release, since the hygiene check
-reads it at that tag; a new measurement goes in a new report. Never retire
-`check_evaluation_hygiene.py` or a tool the release or CI workflows run.
+stay unchanged. Never edit a report after its release; a new measurement goes in
+a new report. Never retire a tool the release or CI workflows run.
 
 ## Provenance and hygiene
 
-`python/tools/check_evaluation_hygiene.py` rejects absolute paths, stale
-source hashes, malformed audible-change contracts, privacy leaks, and
-oversized reports. A report with `source_revision` was committed unchanged at
-that revision and its source hashes are checked there. A released report is
-checked at the first release tag that shipped it unchanged, so later code
-changes don't make released evidence stale. New or edited reports are checked against
-the working tree. Merge branches that carry reports with a merge commit, since
+No script checks reports any more: `check_evaluation_hygiene.py` was retired
+with the lean CI ([ADR 0005](../docs/adr/0005-low-latency-dsp-and-lean-ci.md)).
+Its rules are now a manual convention. Before a report merges, check by hand
+that it has no absolute paths, that its source hashes match the sources it
+names, that its numbers are finite, that any audible-change contract is
+complete, that it holds no personal data, and that it stays small. A report with `source_revision` was committed
+unchanged at that revision, and its source hashes are those of the files there.
+Compare a released report with the first release tag that shipped it unchanged,
+not with the working tree, so later code changes don't make released evidence
+look stale. Merge branches that carry reports with a merge commit, since
 squash or rebase drops the pinned commits. Superseded reports and the
 evaluators of closed decisions have been removed over time; their reports stay,
 and the Retired evaluators table names the release whose source still has each
@@ -600,7 +602,9 @@ A new report carries `"decision": {"outcome", "reason", "decided", "by"}`.
 
 `python/tools/bench_report.py` writes the block as `measured`; `--decision
 adopt|retain --reason "..." --by NAME` records the maintainer's call.
-`check_evaluation_hygiene.py` rejects a malformed block.
+`decision_block` and `read_decision` in `python/tools/evaluation_decision.py`
+refuse a malformed block, and `python/tests/test_evaluation_decision.py` reads
+every tracked report.
 
 The reports released before the block state their decision in eight ways: a token
 in `decision` with the reason in `summary` or `reason`; a sentence in `decision`; an
@@ -613,8 +617,9 @@ It takes the outcome from a table, because `retained` and `retain` name the
 candidate in some reports and the incumbent in others. `reason` is null when the
 report holds no text for it, `decided` is null when it has no timestamp (otherwise
 it is the day the report was generated), and `by` is always null, since they do not
-record who decided. A test fails for a report that has neither the block nor a
-table entry. Released reports are not edited.
+record who decided. `python/tests/test_evaluation_decision.py` fails for a
+report that has neither the block nor a table entry. Released reports are not
+edited.
 
 ## Interpretation
 

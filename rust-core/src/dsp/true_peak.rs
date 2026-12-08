@@ -28,7 +28,8 @@ const TRUE_PEAK_HOLD_SLACK_SAMPLES: usize = TRUE_PEAK_GAIN_AVERAGE_SAMPLES;
 // the gain recover between the peaks of a low tone and ride its waveform.
 // 10 ms keeps the gain constant down to 50 Hz.
 const TRUE_PEAK_LIMITER_HOLD_MS: f32 = 10.0;
-const TRUE_PEAK_MAX_HOLD_SAMPLES: usize = 960;
+// 10 ms at 192 kHz, the highest supported rate.
+const TRUE_PEAK_MAX_HOLD_SAMPLES: usize = 1920;
 const TRUE_PEAK_TARGET_MARGIN: f32 = 0.995;
 const DEFAULT_CEILING_DB: f32 = -1.5;
 
@@ -1238,12 +1239,11 @@ mod tests {
 
     /// Spread of the applied gain, in dB, over the steady second half of a
     /// one-second sine driven 3 dB over the ceiling.
-    fn steady_gain_ripple_db(frequency_hz: f64) -> f32 {
-        let sample_rate = 48_000.0_f64;
+    fn steady_gain_ripple_db(sample_rate: f64, frequency_hz: f64) -> f32 {
         let mut limiter = TruePeakLimiter::new(sample_rate as f32, -1.5, 50.0);
         let delay = limiter.lookahead_samples();
         let amplitude = util::db_to_linear(1.5);
-        let input: Vec<f32> = (0..48_000)
+        let input: Vec<f32> = (0..sample_rate as usize)
             .map(|index| {
                 let phase = std::f64::consts::TAU * frequency_hz * index as f64 / sample_rate;
                 (amplitude * phase.sin()) as f32
@@ -1253,7 +1253,7 @@ mod tests {
         limiter.process_block_inplace(&mut output);
 
         let (mut lowest, mut highest) = (f32::INFINITY, 0.0_f32);
-        for index in 24_000..input.len() {
+        for index in input.len() / 2..input.len() {
             let dry = input[index - delay];
             if dry.abs() > 0.3 {
                 let gain = output[index] / dry;
@@ -1268,11 +1268,19 @@ mod tests {
     fn steady_low_tone_over_ceiling_is_limited_with_constant_gain() {
         // A hold shorter than half a cycle lets the gain recover between peaks,
         // so it rides the waveform and adds harmonics to the tone.
-        let rippling: Vec<String> = [50.0, 60.0, 80.0, 100.0, 150.0]
+        let rippling: Vec<String> = [48_000.0, 96_000.0, 192_000.0]
             .into_iter()
-            .map(|frequency_hz| (frequency_hz, steady_gain_ripple_db(frequency_hz)))
-            .filter(|&(_, ripple_db)| ripple_db >= 1e-4)
-            .map(|(frequency_hz, ripple_db)| format!("{frequency_hz} Hz: {ripple_db} dB"))
+            .flat_map(|sample_rate| {
+                [50.0, 60.0, 80.0, 100.0, 150.0].map(|frequency_hz| (sample_rate, frequency_hz))
+            })
+            .map(|(sample_rate, frequency_hz)| {
+                let ripple_db = steady_gain_ripple_db(sample_rate, frequency_hz);
+                (sample_rate, frequency_hz, ripple_db)
+            })
+            .filter(|&(_, _, ripple_db)| ripple_db >= 1e-4)
+            .map(|(sample_rate, frequency_hz, ripple_db)| {
+                format!("{frequency_hz} Hz at {sample_rate} Hz: {ripple_db} dB")
+            })
             .collect();
         assert!(rippling.is_empty(), "gain ripple on {rippling:?}");
     }

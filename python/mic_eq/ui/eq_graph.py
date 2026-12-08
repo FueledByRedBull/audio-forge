@@ -122,6 +122,21 @@ def format_frequency_hz(frequency_hz: float, *, exact: bool = False) -> str:
     return f"{hertz} Hz"
 
 
+LEVEL_LINES_DB = (-12, -6, 0, 6, 12)
+
+
+def numbered_levels(plot_height: float) -> tuple[int, ...]:
+    """The level lines that carry their number.
+
+    A short plot, as on the Overview, draws its lines closer than a line of
+    text is tall; there only the ends and 0 dB are numbered.
+    """
+    step_db = LEVEL_LINES_DB[1] - LEVEL_LINES_DB[0]
+    line_gap = plot_height * step_db / (EQGraphGeometry.DISPLAY_DB_MAX - EQGraphGeometry.DISPLAY_DB_MIN)
+    # Two pixels of air between one number and the next.
+    return LEVEL_LINES_DB if line_gap >= TYPE_TICK_PX + 2 else (LEVEL_LINES_DB[0], 0, LEVEL_LINES_DB[-1])
+
+
 class EQGraphGeometry:
     """Size-dependent coordinate mapping and handle hit testing."""
 
@@ -1002,10 +1017,13 @@ class EQGraphRenderer:
         painter.setFont(painter_font(TYPE_TICK_PX, floor=TYPE_TICK_PX))
         right_aligned = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         centered = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
-        for db in (-12, -6, 0, 6, 12):
+        numbered = numbered_levels(plot_height)
+        for db in LEVEL_LINES_DB:
             y = db_to_y(db)
             painter.setPen(zero_pen if db == 0 else grid_pen)
             painter.drawLine(margin_left, int(y), width - margin_right, int(y))
+            if db not in numbered:
+                continue
             painter.setPen(qcolor(PALETTE.data_text if db == 0 else PALETTE.data_text_muted))
             painter.drawText(
                 QRectF(0, int(y) - 8, margin_left - 8, 16),

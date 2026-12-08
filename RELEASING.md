@@ -32,9 +32,45 @@ and `SHA256SUMS.txt`, then publishes them to GitHub Releases.
      `cargo fmt --check`, `cargo clippy`, and `--no-default-features` / `--features vad` checks.
    - `rust-tests`: Rust unit and stress tests on Windows and Linux.
    - `python-tests`: Native extension build (`maturin develop --release --locked`) + full `pytest` suite on Windows and Linux.
-3. **Tag and push.**
+3. **Real-audio check (about 10 minutes, plus build time).** CI cannot hear audio,
+   so this is the release's only test on a real mic, cable and headphones. Tag only
+   after every Windows item passes; Linux may be recorded as not run.
+   1. Run **Actions → Release → Run workflow** on `master`. Note the commit SHA the
+      run built, download its `verified-release-bundle` artifact, and extract the
+      Windows portable `.7z`. Steps 3.2-3.4 use that extracted build, and step 4
+      tags that SHA.
+   2. **Counters (2 minutes, unattended).** Before opening AudioForge, run from the
+      repository root, with device names exactly as Windows lists them:
+      ```powershell
+      .\.venv\Scripts\python.exe python/tools/health_check.py --duration 120 --noise-model deepfilter --bundle-root "<folder containing AudioForge.exe>" --input-device "<exact mic name>" --output-device "CABLE Input (VB-Audio Virtual Cable)"
+      ```
+      It must exit 0. It fails on dropped samples, underruns, stream restarts and a
+      growing noise-suppressor backlog.
+   3. **Route.** Open the extracted `AudioForge.exe`, send the mic to **CABLE Input**,
+      and record **CABLE Output** in OBS with OBS audio monitoring off. Run
+      **Auto Voice Setup → Keep & Finish**; speech must still reach OBS afterwards.
+   4. **Five minutes with Listen to myself on** (headphones on a separate audio device
+      if you have one), recording in OBS the whole time:
+      - Say the same short phrase at the start, middle and end, softly and loudly.
+        During loud speech the Limiter card's gain-reduction meter must move.
+      - Toggle **Listen to myself** and move its volume: only the headphones change.
+      - Mute, then unmute: both the headphones and OBS go silent and come back.
+      - Pick **CABLE Input** as the headphones device: AudioForge refuses it and OBS
+        keeps receiving speech.
+      - Afterwards, replay the OBS recording and listen for clicks, gaps and missing
+        syllables. The headphone delay must feel the same at the end as at the start,
+        and **Health** must show no new drops, dropouts or restarts.
+   5. **Linux.** When the changes since the last release touched
+      `rust-core/src/audio/` or the PipeWire path and a Linux machine is available,
+      repeat 3.3-3.4 with the `.tar.gz`: send to **AudioForge Mic Input**, record
+      **AudioForge Mic** in OBS, and use **AudioForge Mic Input** for the refusal
+      check. Otherwise write down "Linux: not run".
+   6. Write one line: `Tested on: <OS>, <mic>, <headphones>, Release run <id>` (plus
+      the Linux result). After `publish` succeeds, append it to the GitHub Release
+      text. Do not commit it: a new commit would change the SHA you tested.
+4. **Tag and push** the SHA tested in step 3.
    ```powershell
-   git tag -a v<version> -m "AudioForge v<version>"
+   git tag -a v<version> <tested-sha> -m "AudioForge v<version>"
    git push origin v<version>
    ```
    Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml` automatically:

@@ -111,6 +111,7 @@ Rectangle {
         }
 
         ScrollPage {
+            id: scrollPage
             label: "Audio setup page"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -322,11 +323,14 @@ Rectangle {
                 text: "Pause setup"
                 onClicked: root.vm.pause()
             }
+            // Back on the second step lands on the first, where there is no way back; the
+            // button would keep a keyboard it can no longer use, so the page takes it.
             PushButton {
                 objectName: "backButton"
                 text: "Back"
                 enabled: root.page.backEnabled
                 onClicked: root.vm.back()
+                onActiveFocusChanged: if (!activeFocus && !enabled) scrollPage.focusPage()
             }
             PushButton {
                 objectName: "skipButton"
@@ -340,6 +344,8 @@ Rectangle {
                 enabled: root.page.actionEnabled
                 look: "primary"
                 onClicked: root.vm.act()
+                // Locked while the route is checked; Enter on the page presses it again after.
+                onActiveFocusChanged: if (!activeFocus && !enabled) scrollPage.focusPage()
             }
         }
     }

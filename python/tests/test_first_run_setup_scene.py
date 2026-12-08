@@ -506,6 +506,23 @@ def test_the_keyboard_goes_to_the_main_button_when_the_launching_button_is_gone(
     assert _focus_name(dialog) == "actionButton"
 
 
+@pytest.mark.parametrize("button, locked", [("backButton", "backEnabled"), ("actionButton", "actionEnabled")])
+def test_a_button_that_disables_itself_hands_the_keyboard_to_the_page(qapp, open_setup, button, locked) -> None:
+    dialog = open_setup(_owner())
+    dialog.view_model.set_page(**{locked: True})
+    scene_item(dialog, button).forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    assert _focus_name(dialog) == button
+    dialog.view_model.set_page(**{locked: False})
+    qapp.processEvents()
+    assert _focus_name(dialog) == "contentScroll"
+    # A button that locks while it is not focused moves nothing.
+    dialog.view_model.set_page(**{locked: True})
+    scene_item(dialog, "pauseButton").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    dialog.view_model.set_page(**{locked: False})
+    qapp.processEvents()
+    assert _focus_name(dialog) == "pauseButton"
+
+
 def test_the_dialog_is_never_narrower_than_its_widest_main_button(qapp, open_setup) -> None:
     with _text_size(qapp):
         dialog = open_setup(_owner())

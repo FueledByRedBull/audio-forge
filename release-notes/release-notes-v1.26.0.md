@@ -60,6 +60,14 @@ VB-CABLE to feed Discord, OBS, or Zoom; setup steps are in the
   and Refresh button, Auto Voice Setup lets you skip the second verification
   take with **Keep & Finish**, and non-blocking GitHub update checks run at most
   once every 24 hours (with an opt-out toggle in **Settings > Help**).
+- **Interface polish and live accessibility sync.** Refined motion with
+  critically damped springs (inspector, command palette, switches, buttons, EQ
+  band connector), immediate pointer-down press states, high-contrast press
+  outlines, overshoot scroll with soft edge fades, optical display headings and
+  calibrated line leading, a grounded EQ band card, glass blur materialization,
+  origin-anchored menu pop-ins, unified wizard step headers, and 600 ms tooltip
+  chaining. Reduced motion, reduced transparency, and high-contrast desktop
+  changes now apply live on Windows and Linux without restarting.
 - **Leaner Windows package and lower memory reserve.** Capped OpenBLAS threads
   to 1 (cutting Windows virtual commit reserve), pruned the unused Mesa
   `opengl32sw.dll` fallback, and moved Windows update checks to Qt Network over

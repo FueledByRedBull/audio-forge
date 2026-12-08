@@ -4,8 +4,10 @@
 recordings. Everything is processed on your own Windows or Linux PC.**
 
 [![Download the latest release](https://img.shields.io/github/v/release/FueledByRedBull/audio-forge?label=download&color=287dba)](https://github.com/FueledByRedBull/audio-forge/releases/latest)
+[![CI on master](https://github.com/FueledByRedBull/audio-forge/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/FueledByRedBull/audio-forge/actions/workflows/ci.yml?query=branch%3Amaster)
 [![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows_10%20%7C%2011-x64-287dba)](#compatibility)
 [![Linux x86_64 with PipeWire](https://img.shields.io/badge/Linux-x86__64-287dba)](#linux)
+[![License: MIT](https://img.shields.io/badge/license-MIT-287dba)](LICENSE)
 
 AudioForge sits between your microphone and the apps you talk in. It cuts
 background noise, evens out your level, tames harsh "s" sounds and sudden
@@ -28,11 +30,11 @@ service: your audio never leaves your PC.
 
 | Your goal | What AudioForge gives you |
 | --- | --- |
-| Remove background noise | RNNoise or DeepFilterNet noise suppression, a speech-aware noise gate, and hum cleanup. |
+| Remove background noise | RNNoise or DeepFilterNet noise suppression, a speech-aware noise gate with adjustable depth (6–36 dB), and hum cleanup. |
 | Sound consistent | A compressor with speech-aware automatic makeup gain, plus peak protection that stops clipping. |
 | Shape your voice | A ten-band EQ you can drag or type into, Auto-EQ, and guided Auto Voice Setup. |
 | Tame harshness | A de-esser for sharp "s" and "sh" sounds and persistent harshness. |
-| Stay in control | Presets, undo and redo, a mute shortcut, level meters that flag clipping, and health advice that says what to change. |
+| Stay in control | Live headphone monitoring ("Listen to myself"), presets, undo and redo, a mute shortcut, level meters that flag clipping, and health advice that says what to change. |
 
 <details>
 <summary>More screenshots: Overview and Auto Voice Setup</summary>
@@ -175,12 +177,22 @@ there.
   -90 dBFS to -18 dBFS at the 0 dB line. It shows only on the Equalizer page.
   **Hold to hear original** plays your voice without the EQ while you hold the
   button or **B**.
+- **Listen to myself:** turn on the live headphone monitor bar on Overview to
+  hear your processed voice through headphones with its own volume slider while
+  **Output** stays routed to your virtual cable or **AudioForge Mic Input**. It
+  mutes automatically when your mic is muted or during setup dialogs, refuses to
+  route onto your primary output device, and isolates headphone disconnects so
+  your call stays uninterrupted.
 - **Command palette and compact window:** **Ctrl+K** opens a palette that
   starts or stops processing, mutes, runs Auto Voice Setup or Test my sound,
   switches a stage, loads a built-in preset and nudges key settings.
-  **Ctrl+Shift+A**, or **Compact window** in the tray menu, opens a small
-  always-on-top window with the status, meters, Mute and Presets to keep beside
-  a call.
+  **Ctrl+Shift+A**, the **Compact window** button on Overview, or **Compact
+  window** in the tray menu opens a small always-on-top window with the status,
+  meters, Mute and Presets to keep beside a call.
+- **Accessibility preferences:** AudioForge follows your desktop's reduced
+  motion, reduced transparency, and high-contrast settings live on Windows and
+  Linux (XDG settings portal, GTK, and Qt), switching sliding and spring motion
+  to short fades and frosted glass to solid surfaces without restarting.
 - **Shortcuts:** **Ctrl+S** saves your preset, **Ctrl+Shift+S** saves a copy,
   and **Ctrl+Z** / **Ctrl+Shift+Z** undo and redo. **Ctrl+Return** starts and
   **Ctrl+.** stops processing, and stopping live audio asks first.
@@ -249,11 +261,12 @@ there.
   lets the limiter take up to 3 dB off the loudest peaks. If no allowed loudness
   keeps headroom, the result stays advisory; for a microphone that is too hot,
   lower its input gain by the amount shown and run it again.
-- **Verified before it sticks.** A suggestion stays temporary until a second
-  passage checks it through the full chain. Adjustments reuse a valid take, and
-  your previous sound comes back if verification can't succeed. Recorded
-  checks can't reproduce live device dropouts, so confirm the result in your
-  destination app.
+- **Optional verification take.** After the first recording, you can click
+  **Keep & Finish** to apply the recommended settings right away (recorded as
+  unverified) or run a second verification passage through the full chain before
+  committing. Adjustments reuse a valid take, and your previous sound comes back
+  if verification can't succeed. Recorded checks can't reproduce live device
+  dropouts, so confirm the result in your destination app.
 
 </details>
 
@@ -263,7 +276,8 @@ there.
 Sound processing:
 
 - Noise suppression with RNNoise or DeepFilterNet (both included).
-- Noise gate with Threshold Only, VAD Assisted, and VAD Only modes, smooth
+- Noise gate with Threshold Only, VAD Assisted, and VAD Only modes, configurable
+  attenuation depth (**Range**, 6–36 dB, default 36 dB), smooth
   speech-confidence gain control, and an automatic threshold that tracks the
   room's noise floor in the VAD modes.
 - Ten-band EQ with bell, notch, shelf, and pass filters, 12–48 dB/octave pass
@@ -363,14 +377,13 @@ that device. Other outputs keep the standard period.
 
 ## Quick Start From Source
 
-[![CI on master](https://github.com/FueledByRedBull/audio-forge/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/FueledByRedBull/audio-forge/actions/workflows/ci.yml?query=branch%3Amaster)
-
 These steps are for building AudioForge, not for running the download. The
 engine is written in Rust and the interface in PySide6. You need Windows 10
-(1809+) or 11 x64, PowerShell 7+, Git, CPython 3.13.17 x64, uv, rustup with the
-toolchain selected by `rust-toolchain.toml`, MSVC C++ Build Tools, GitHub CLI
-(`gh`), and 7-Zip. Install these prerequisites separately; `dev.ps1` does not
-install system tools or download Python.
+(1809+) or 11 x64, PowerShell 7+, Git, CPython 3.13 x64 (exact version in
+`.python-version`), uv, rustup with the toolchain selected by
+`rust-toolchain.toml`, MSVC C++ Build Tools, GitHub CLI (`gh`), and 7-Zip.
+Install these prerequisites separately; `dev.ps1` does not install system tools
+or download Python.
 
 ```powershell
 git clone https://github.com/FueledByRedBull/audio-forge.git

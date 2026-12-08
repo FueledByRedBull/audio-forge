@@ -129,9 +129,9 @@ after a local bundle build also run `dist\AudioForge\AudioForge.exe --smoke-test
 hidden, with a 60 second limit, and require exit code 0. Without that run, a
 startup failure shows only as a hidden dialog and a process that never exits.
 
-`ci.yml` runs lint (`ruff`, `pyright`, `check_versions.py`, `cargo fmt`,
-`cargo clippy`), Rust unit/stress tests, and Python `pytest` on Windows and
-Linux. `release.yml` builds and publishes the Windows `.7z`/`.msi`, Linux
+`ci.yml` runs lint (`ruff`, `pyright`, `pip-audit`, `cargo audit`,
+`check_versions.py`, `cargo fmt`, `cargo clippy`), Rust unit/stress tests, and
+Python `pytest` on Windows and Linux. `release.yml` builds and publishes the Windows `.7z`/`.msi`, Linux
 `.tar.gz`, and `SHA256SUMS.txt` when a `v*.*.*` tag is pushed. Closing a pull
 request runs `cache-cleanup.yml`.
 

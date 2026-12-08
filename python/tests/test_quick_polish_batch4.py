@@ -231,30 +231,43 @@ def test_tip_leading_follows_rendered_line_count(qapp, monkeypatch) -> None:
 
 
 def test_declarative_tip_chaining_opens_fast_within_window_and_expires_after_600ms(qapp, monkeypatch) -> None:
+    from PySide6.QtCore import QPoint
+
     body = """
-    Tip { id: first; objectName: "first"; text: "First tip" }
-    Tip { id: second; objectName: "second"; text: "Second tip" }
+    Chip { id: c1; objectName: "c1"; x: 10; y: 10; width: 140; text: "One"; tip: "First chip tip" }
+    Chip { id: c2; objectName: "c2"; x: 10; y: 10 + c1.height; width: 140; text: "Two"; tip: "Second chip tip" }
     """
     view, root = _mount(qapp, monkeypatch, body)
     try:
-        first = _find(root, "first")
-        second = _find(root, "second")
-        assert first is not None and second is not None
-        # Reset Scene.tipClosedAt so the first request waits the full 500 ms delay.
-        _eval(first, "(Scene.tipClosedAt = 0, true)")
-        first.setProperty("shown", True)
-        assert first.property("delay") == 500
-        # Simulate closing first: records Scene.tipClosedAt = Date.now().
-        first.setProperty("shown", False)
-        _eval(first, "(Scene.tipClosedAt = Date.now(), true)")
-        # Opening second within 600 ms chains immediately (delay == 0).
-        second.setProperty("shown", True)
-        assert second.property("delay") == 0
-        second.setProperty("shown", False)
-        # Once more than 600 ms have elapsed since tipClosedAt, chaining expires back to 500 ms.
-        _eval(second, "(Scene.tipClosedAt = Date.now() - 650, true)")
-        second.setProperty("shown", True)
-        assert second.property("delay") == 500
-        second.setProperty("shown", False)
+        c1 = _find(root, "c1")
+        c2 = _find(root, "c2")
+        assert isinstance(c1, QQuickItem) and isinstance(c2, QQuickItem)
+        t1 = next(child for child in c1.children() if child.property("shown") is not None)
+        t2 = next(child for child in c2.children() if child.property("shown") is not None)
+        _eval(t1, "(Scene.tipClosedAt = 0, Scene.openTip = null, true)")
+
+        # Hover first chip: full 500 ms delay before opening.
+        p1 = QPoint(80, 20)
+        p2 = QPoint(80, int(10 + c1.height() + 10))
+        QTest.mouseMove(view, p1)
+        qapp.processEvents()
+        assert t1.property("delay") == 500
+        QTest.qWait(620)
+        assert t1.property("visible") is True
+
+        # Direct pointer move to adjacent chip chains immediately with 0 ms delay (no manual timestamp).
+        QTest.mouseMove(view, p2)
+        qapp.processEvents()
+        assert t2.property("delay") == 0
+        assert t2.property("visible") is True
+
+        # Move away, wait > 600 ms so chaining expires, then re-hover first chip -> back to 500 ms.
+        QTest.mouseMove(view, QPoint(300, 200))
+        qapp.processEvents()
+        assert t2.property("visible") is False
+        QTest.qWait(650)
+        QTest.mouseMove(view, p1)
+        qapp.processEvents()
+        assert t1.property("delay") == 500
     finally:
         view.close()

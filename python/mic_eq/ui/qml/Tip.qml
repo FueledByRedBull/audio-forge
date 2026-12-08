@@ -10,13 +10,25 @@ ToolTip {
     property bool shown: false
     onShownChanged: {
         if (shown) {
-            delay = Date.now() - Scene.tipClosedAt < 600 ? 0 : 500
+            const handedOff = Scene.openTip !== null && Scene.openTip !== tip && Scene.openTip.visible
+            if (handedOff) {
+                Scene.tipClosedAt = Date.now()
+                Scene.openTip.close()
+            }
+            delay = handedOff || Date.now() - Scene.tipClosedAt < 600 ? 0 : 500
             open()
         } else {
+            if (visible)
+                Scene.tipClosedAt = Date.now()
             close()
         }
     }
-    onClosed: Scene.tipClosedAt = Date.now()
+    onOpened: Scene.openTip = tip
+    onClosed: {
+        Scene.tipClosedAt = Date.now()
+        if (Scene.openTip === tip)
+            Scene.openTip = null
+    }
     // Fast subtle fade-in; instant dismiss on exit so Esc/Tab/hover-leave clear immediately.
     enter: Transition {
         NumberAnimation {

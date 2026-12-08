@@ -38,7 +38,7 @@ UNUSED_QT_PLUGIN_FILES = (
     ),
     *(
         f"{QT_PLUGINS}/tls/{name}.dll"
-        for name in ("qcertonlybackend", "qopensslbackend", "qschannelbackend")
+        for name in ("qcertonlybackend", "qopensslbackend")
     ),
     f"{QT_PLUGINS}/generic/qtuiotouchplugin.dll",
     f"{QT_PLUGINS}/networkinformation/qnetworklistmanager.dll",
@@ -719,7 +719,7 @@ def test_prune_bundle_removes_unused_qt_plugins_and_keeps_the_used_ones(tmp_path
     prune_bundle.prune_bundle(bundle)
 
     assert not any((bundle / relative_path).exists() for relative_path in UNUSED_QT_PLUGIN_FILES)
-    assert not (bundle / QT_PLUGINS / "tls").exists()
+    assert [path.name for path in (bundle / QT_PLUGINS / "tls").iterdir()] == ["qschannelbackend.dll"]
     assert all((bundle / relative_path).is_file() for relative_path in KEPT_PAYLOAD_FILES)
     assert package_smoke.check_dist_bundle(bundle) == []
 

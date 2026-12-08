@@ -36,7 +36,7 @@ _UNUSED_WINDOWS_OPENSSL_PAYLOAD = re.compile(
 
 
 def is_unused_windows_openssl_payload(path: Path) -> bool:
-    """Return whether *path* is bundled OpenSSL/Python SSL unused on Windows (WinHTTP is used)."""
+    """Return whether *path* is bundled OpenSSL/Python SSL, unused on Windows (Qt uses Schannel)."""
 
     return _UNUSED_WINDOWS_OPENSSL_PAYLOAD.fullmatch(path.name.casefold()) is not None
 
@@ -74,8 +74,9 @@ UNUSED_QT_PLUGIN_PATHS = (
     Path("_internal/PySide6/plugins/imageformats/qtiff.dll"),
     Path("_internal/PySide6/plugins/imageformats/qwbmp.dll"),
     Path("_internal/PySide6/plugins/imageformats/qwebp.dll"),
-    # The app has no TLS use; QLocalServer is the only QtNetwork feature.
-    Path("_internal/PySide6/plugins/tls"),
+    # Update checks use Qt Network over Windows' Schannel (qschannelbackend.dll).
+    Path("_internal/PySide6/plugins/tls/qopensslbackend.dll"),
+    Path("_internal/PySide6/plugins/tls/qcertonlybackend.dll"),
     Path("_internal/PySide6/plugins/generic/qtuiotouchplugin.dll"),
     Path("_internal/PySide6/plugins/networkinformation/qnetworklistmanager.dll"),
 )
@@ -121,7 +122,7 @@ def prune_bundle(bundle_root: Path) -> list[Path]:
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed unused FFmpeg payload: {candidate}")
         elif is_unused_windows_openssl_payload(candidate):
-            # Windows update checks use built-in WinHTTP instead of bundled OpenSSL.
+            # Windows update checks use Qt Network over Schannel, not bundled OpenSSL.
             candidate.unlink()
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed unused Windows OpenSSL payload: {candidate}")

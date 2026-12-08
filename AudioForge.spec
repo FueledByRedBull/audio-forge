@@ -143,7 +143,7 @@ a = Analysis(
 
 if windows:
     # The tray's Linux-only panel watcher imports QtDBus; PyInstaller can't see that branch.
-    # Windows update checks use the OS-provided WinHTTP stack instead of bundled OpenSSL.
+    # Windows update checks use Qt Network over Schannel instead of bundled OpenSSL.
     def _excluded_windows_binary(entry: tuple[str, str, str]) -> bool:
         dest = entry[0]
         name = Path(dest).name.casefold()

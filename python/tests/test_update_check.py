@@ -298,185 +298,89 @@ def test_urllib_get_bytes_reads_bounded_response():
     assert got == raw[:12]
 
 
-def test_winhttp_get_bytes_streams_chunks_enforces_status_limits_and_closes_handles():
-    import ctypes
+def _serve(routes: dict[str, tuple[int, bytes]]):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen_headers: list[dict[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_headers.append(dict(self.headers.items()))
+            status, body = routes.get(self.path, (404, b"missing"))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}", seen_headers
+
+
+def _qt_get_on_worker(url: str, *, max_bytes: int = 1024, headers: dict[str, str] | None = None):
+    import threading
+
+    outcome: list[object] = []
+
+    def _work() -> None:
+        try:
+            outcome.append(
+                update_check._qt_get_bytes(url, headers=headers or {}, timeout=5.0, max_bytes=max_bytes)
+            )
+        except Exception as exc:
+            outcome.append(exc)
+
+    # The production check runs on a worker thread with its own event loop.
+    worker = threading.Thread(target=_work)
+    worker.start()
+    worker.join(timeout=15.0)
+    assert outcome, "Qt request did not finish"
+    return outcome[0]
+
+
+def test_qt_get_bytes_reads_body_sends_headers_and_reports_http_errors(qapp):
+    body = b'{"tag_name":"v1.26.0"}'
+    server, base, seen_headers = _serve({"/latest": (200, body), "/big": (200, b"x" * 4096)})
+    try:
+        got = _qt_get_on_worker(
+            f"{base}/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "AudioForge/1.25.0"},
+        )
+        assert got == body
+        assert seen_headers[0]["Accept"] == "application/vnd.github+json"
+        assert seen_headers[0]["User-Agent"] == "AudioForge/1.25.0"
+
+        missing = _qt_get_on_worker(f"{base}/nope")
+        assert isinstance(missing, OSError)
+
+        oversized = _qt_get_on_worker(f"{base}/big", max_bytes=1024)
+        assert isinstance(oversized, OSError)
+        assert "larger than 1024 bytes" in str(oversized)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_qt_get_bytes_rejects_non_ascii_header_values(qapp):
     import pytest
 
-    class _FakeWinHttp:
-        def __init__(self, *, status: int = 200, chunks: list[bytes] | None = None, fail_send: bool = False):
-            self.status = status
-            self.chunks = list(chunks if chunks is not None else [b'{"tag_name":', b'"v1.26.0"}'])
-            self.fail_send = fail_send
-            self.closed: list[int] = []
-            self.seen_agent: str | None = None
-            self.seen_connect: tuple[str, int] | None = None
-            self.seen_request: tuple[str, str, int] | None = None
-            self.seen_headers: str | None = None
-            self.seen_options: list[tuple[int, int]] = []
-
-        def WinHttpOpen(self, agent, access_type, _proxy, _bypass, _flags):
-            self.seen_agent = agent
-            assert access_type == update_check._WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-            return 101
-
-        def WinHttpSetTimeouts(self, h_session, r, c, s, recv):
-            assert h_session == 101
-            assert r == c == s == recv == 3500
-            return 1
-
-        def WinHttpConnect(self, h_session, host, port, _reserved):
-            assert h_session == 101
-            self.seen_connect = (host, port)
-            return 202
-
-        def WinHttpOpenRequest(self, h_connect, verb, obj, _ver, _ref, _accept, flags):
-            assert h_connect == 202
-            self.seen_request = (verb, obj, flags)
-            return 303
-
-        def WinHttpSetOption(self, h_request, option, buf_ptr, size):
-            assert h_request == 303
-            val = ctypes.c_uint32.from_address(ctypes.addressof(buf_ptr._obj)).value
-            self.seen_options.append((option, val))
-            assert size == ctypes.sizeof(ctypes.c_uint32)
-            return 1
-
-        def WinHttpAddRequestHeaders(self, h_request, hdrs, length, _modifiers):
-            assert h_request == 303
-            assert length == len(hdrs)
-            self.seen_headers = hdrs
-            return 1
-
-        def WinHttpSendRequest(self, h_request, *_args):
-            assert h_request == 303
-            return 0 if self.fail_send else 1
-
-        def WinHttpReceiveResponse(self, h_request, _reserved):
-            assert h_request == 303
-            return 1
-
-        def WinHttpQueryHeaders(self, h_request, _level, _name, buf_ptr, _len_ptr, _idx):
-            assert h_request == 303
-            buf_ptr._obj.value = self.status
-            return 1
-
-        def WinHttpQueryDataAvailable(self, h_request, avail_ptr):
-            assert h_request == 303
-            avail_ptr._obj.value = len(self.chunks[0]) if self.chunks else 0
-            return 1
-
-        def WinHttpReadData(self, h_request, buf, to_read, read_ptr):
-            assert h_request == 303
-            chunk = self.chunks[0]
-            take = chunk[:to_read]
-            if len(take) < len(chunk):
-                self.chunks[0] = chunk[to_read:]
-            else:
-                self.chunks.pop(0)
-            ctypes.memmove(buf, take, len(take))
-            read_ptr._obj.value = len(take)
-            return 1
-
-        def WinHttpCloseHandle(self, handle):
-            self.closed.append(handle)
-            return 1
-
-    fake = _FakeWinHttp()
-    data = update_check._winhttp_get_bytes(
-        "https://api.github.com/repos/FueledByRedBull/audio-forge/releases/latest?per_page=1",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "AudioForge/1.25.0"},
-        timeout=3.5,
-        max_bytes=1024,
-        dll=fake,
-    )
-    assert data == b'{"tag_name":"v1.26.0"}'
-    assert fake.seen_agent == "AudioForge/1.25.0"
-    assert fake.seen_connect == ("api.github.com", 443)
-    assert fake.seen_request == (
-        "GET",
-        "/repos/FueledByRedBull/audio-forge/releases/latest?per_page=1",
-        update_check._WINHTTP_FLAG_SECURE,
-    )
-    assert fake.seen_headers == "Accept: application/vnd.github+json"
-    assert (
-        update_check._WINHTTP_OPTION_REDIRECT_POLICY,
-        update_check._WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-    ) in fake.seen_options
-    assert fake.closed == [303, 202, 101]
-
-    # Respects max_bytes cap across chunks.
-    capped = _FakeWinHttp(chunks=[b"abcdef", b"ghijkl"])
-    assert (
-        update_check._winhttp_get_bytes(
-            "https://api.github.com/test",
-            headers={},
-            timeout=3.5,
-            max_bytes=8,
-            dll=capped,
+    with pytest.raises(UnicodeEncodeError):
+        update_check._qt_get_bytes(
+            "http://127.0.0.1:9/", headers={"User-Agent": "AudioForge/é"}, timeout=1.0, max_bytes=64
         )
-        == b"abcdefgh"
-    )
-    assert capped.closed == [303, 202, 101]
-
-    # Non-2xx status raises OSError and still closes all handles.
-    not_found = _FakeWinHttp(status=404)
-    with pytest.raises(OSError, match="HTTP 404"):
-        update_check._winhttp_get_bytes(
-            "https://api.github.com/missing",
-            headers={},
-            timeout=3.5,
-            max_bytes=1024,
-            dll=not_found,
-        )
-    assert not_found.closed == [303, 202, 101]
-
-    # Send failure still closes all handles cleanly.
-    failed = _FakeWinHttp(fail_send=True)
-    with pytest.raises(OSError):
-        update_check._winhttp_get_bytes(
-            "https://api.github.com/fail",
-            headers={},
-            timeout=3.5,
-            max_bytes=1024,
-            dll=failed,
-        )
-    assert failed.closed == [303, 202, 101]
-
-    # Rejects non-HTTP(S) schemes, bad headers, and invalid timeouts before touching DLL.
-    with pytest.raises(ValueError, match="Unsupported URL scheme"):
-        update_check._winhttp_get_bytes("file:///C:/Windows/win.ini", headers={}, timeout=1.0, max_bytes=64, dll=fake)
-    with pytest.raises(ValueError, match="Invalid HTTP header"):
-        update_check._winhttp_get_bytes("https://api.github.com/x", headers={"X-Bad": "a\r\nb"}, timeout=1.0, max_bytes=64, dll=fake)
-    with pytest.raises(ValueError, match="Invalid timeout"):
-        update_check._winhttp_get_bytes("https://api.github.com/x", headers={}, timeout=0.0, max_bytes=64, dll=fake)
 
 
-def test_winhttp_honors_process_proxy_env_and_formats_step_errors(monkeypatch):
-    monkeypatch.setenv("https_proxy", "http://127.0.0.1:8888")
-    monkeypatch.delenv("no_proxy", raising=False)
-    assert update_check._resolve_winhttp_proxy("https", "api.github.com") == "127.0.0.1:8888"
+def test_http_get_bytes_uses_qt_on_windows_and_urllib_elsewhere(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(update_check, "_qt_get_bytes", lambda *_a, **_k: calls.append("qt") or b"")
+    monkeypatch.setattr(update_check, "_urllib_get_bytes", lambda *_a, **_k: calls.append("urllib") or b"")
+    for platform in ("win32", "linux"):
+        monkeypatch.setattr(update_check.sys, "platform", platform)
+        update_check._http_get_bytes("https://api.github.com/x", headers={}, timeout=1.0, max_bytes=8)
+    assert calls == ["qt", "urllib"]
 
-    monkeypatch.setenv("no_proxy", "api.github.com")
-    assert update_check._resolve_winhttp_proxy("https", "api.github.com") is None
 
-    monkeypatch.delenv("no_proxy", raising=False)
-    seen: list[tuple[int, str | None]] = []
-
-    class _ProxyWinHttp:
-        def WinHttpOpen(self, _agent, access_type, proxy, _bypass, _flags):
-            seen.append((access_type, proxy))
-            return 0
-
-    try:
-        update_check._winhttp_get_bytes(
-            "https://api.github.com/repos/FueledByRedBull/audio-forge/releases/latest",
-            headers={},
-            timeout=2.0,
-            max_bytes=64,
-            dll=_ProxyWinHttp(),
-        )
-    except OSError as exc:
-        assert "WinHttpOpen failed (WinHTTP error" in str(exc)
-    else:
-        raise AssertionError("Expected WinHttpOpen failure")
-    assert seen == [(update_check._WINHTTP_ACCESS_TYPE_NAMED_PROXY, "127.0.0.1:8888")]

@@ -62,8 +62,9 @@ VB-CABLE to feed Discord, OBS, or Zoom; setup steps are in the
   once every 24 hours (with an opt-out toggle in **Settings > Help**).
 - **Leaner Windows package and lower memory reserve.** Capped OpenBLAS threads
   to 1 (cutting Windows virtual commit reserve), pruned the unused Mesa
-  `opengl32sw.dll` fallback, and moved Windows update checks to built-in WinHTTP
-  so OpenSSL is no longer bundled on Windows.
+  `opengl32sw.dll` fallback, and moved Windows update checks to Qt Network over
+  Windows' own TLS (Schannel), which follows Windows proxy settings, so OpenSSL
+  is no longer bundled on Windows.
 - **Release format.** Dropped the Linux AppImage and the large source mirror
   archive from GitHub Releases in favor of the Linux `.tar.gz` tarball and
   `CORRESPONDING-SOURCE.json`.

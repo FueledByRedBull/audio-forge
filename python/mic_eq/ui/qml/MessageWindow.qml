@@ -44,7 +44,6 @@ Window {
                 title: root.title
                 glyph: root.glyph
                 Layout.fillWidth: true
-                onCloseRequested: root.vm.dismiss()
             }
             BodyText {
                 objectName: "messageText"

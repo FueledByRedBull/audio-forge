@@ -156,12 +156,12 @@ def test_latency_dialog_shows_the_two_readings_that_matter_and_keeps_the_rest_be
         assert _scene_item(dialog, "totalReading").isVisible()
         assert _scene_item(dialog, "confidenceReading").isVisible()
         agreement = _scene_item(dialog, "agreementReading")
-        assert not details.isVisible() and not agreement.isVisible() and button.property("text") == "Show details"
+        assert not details.isVisible() and not agreement.isVisible() and button.property("text") == "Details" and not button.property("open")
 
         _click_scene_item(dialog, button, qapp)
-        assert details.isVisible() and agreement.isVisible() and button.property("text") == "Hide details"
+        assert details.isVisible() and agreement.isVisible() and button.property("open")
         _click_scene_item(dialog, button, qapp)
-        assert not details.isVisible() and not agreement.isVisible()
+        assert not details.isVisible() and not agreement.isVisible() and not button.property("open")
     finally:
         dialog.close()
 

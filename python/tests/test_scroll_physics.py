@@ -64,14 +64,21 @@ def _overshoots(view) -> bool:
     return bool(value)
 
 
-def test_the_page_and_the_palette_list_stretch_past_their_ends(qapp, monkeypatch, quick_window) -> None:  # noqa: F811
+@pytest.fixture
+def full_motion_window(request, monkeypatch):
+    # CI runners and desktop settings can report animations off; glide and overshoot tests need full motion.
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0")
+    return request.getfixturevalue("quick_window")
+
+
+def test_the_page_and_the_palette_list_stretch_past_their_ends(qapp, monkeypatch, full_motion_window) -> None:
     view, area = _mount(qapp, monkeypatch)
     try:
         assert _overshoots(area)
     finally:
         view.close()
-    _show(quick_window, qapp)
-    assert _overshoots(_scene(quick_window, "paletteList"))
+    _show(full_motion_window, qapp)
+    assert _overshoots(_scene(full_motion_window, "paletteList"))
 
 
 def test_a_scroll_from_code_glides_to_its_place_in_an_ease_out(qapp, monkeypatch) -> None:
@@ -143,13 +150,13 @@ def test_the_scroll_bar_taking_hold_ends_a_glide(qapp, monkeypatch) -> None:
 
 
 def test_the_palette_list_glides_to_the_selected_row_and_jumps_once_motion_is_reduced(
-    qapp, monkeypatch, quick_window  # noqa: F811
+    qapp, monkeypatch, full_motion_window
 ) -> None:
-    _show(quick_window, qapp)
-    palette = quick_window.quick_bridge.model["palette"]
+    _show(full_motion_window, qapp)
+    palette = full_motion_window.quick_bridge.model["palette"]
     palette.show_palette()
     qapp.processEvents()
-    listing = _scene(quick_window, "paletteList")
+    listing = _scene(full_motion_window, "paletteList")
     end = listing.property("contentHeight") - listing.height()
     assert end > 0, "there are more rows than fit"
 

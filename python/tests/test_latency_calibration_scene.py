@@ -203,10 +203,14 @@ def test_the_view_model_reports_changes_once_and_forwards_its_commands(qapp) -> 
 
 def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(dialog, qapp) -> None:
     made = dialog()
-    _resize(made, 460, 420)
+    scroll, status = _item(made, "contentScroll"), _item(made, "statusText")
+    _resize(made, 460, int(made.height() - scroll.height() + 200))
     qapp.processEvents()
     qapp.processEvents()
-    scroll, status =_item(made, "contentScroll"), _item(made, "statusText")
+    # Re-read chrome after width wrap so the viewport sits below statusText on every font metric.
+    _resize(made, 460, int(made.height() - scroll.height() + 200))
+    qapp.processEvents()
+    qapp.processEvents()
     assert scroll.property("contentHeight") > scroll.height() and not _within_page(made, status)
 
     for _ in range(3):

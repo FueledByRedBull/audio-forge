@@ -347,6 +347,7 @@ def _flags(root) -> tuple[bool, bool, bool]:
 def test_a_change_of_the_desktops_preferences_reaches_a_running_scene(qapp, monkeypatch) -> None:
     for name in ("AUDIOFORGE_REDUCED_MOTION", "AUDIOFORGE_REDUCED_TRANSPARENCY"):
         monkeypatch.setenv(name, "0")
+    monkeypatch.setattr(quick_scene, "_theme_contexts", [])
     monkeypatch.setattr(quick_scene, "SYSTEM_CONTRAST_COLORS", None)
     monkeypatch.setattr(quick_scene, "prefers_high_contrast", lambda: False)
     view, root = _mount(qapp)

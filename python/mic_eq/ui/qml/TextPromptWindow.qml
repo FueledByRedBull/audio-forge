@@ -41,7 +41,6 @@ Window {
                 id: header
                 title: root.title
                 Layout.fillWidth: true
-                onCloseRequested: root.vm.dismiss()
             }
             BodyText {
                 text: root.label

@@ -599,6 +599,39 @@ def test_the_top_bar_shows_the_mark_and_the_route_chevron_in_order(qapp, monkeyp
         qapp.processEvents()
 
 
+def test_a_wide_toolbar_shows_the_whole_meter_readings(qapp, monkeypatch, segoe_font) -> None:
+    window = build_minimum_window(qapp, monkeypatch, "DaBest", "Ready", width=1440)
+    try:
+        settle(qapp)
+        assert named(window, "toolbar").property("full")
+        readings = [item for item in shown_items(named(window, "meterGrid")) if item.property("text") == "no signal"]
+        assert len(readings) == 2
+        assert not any(item.property("truncated") for item in readings)
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_the_equalizer_legend_wraps_inside_the_pane_before_any_calibration(qapp, monkeypatch, segoe_font) -> None:
+    qapp.setFont(QFont(qapp.font().family(), 14))
+    window = build_minimum_window(qapp, monkeypatch, "DaBest", "Ready")
+    try:
+        window.stop_btn_action.setEnabled(True)  # what a running stream does
+        window.shell_page.setIndex(3)
+        settle(qapp)
+        # No calibration line to share the row with, and still too long for it.
+        assert not named(window, "eqStatus").isVisible()
+        assert named(window, "legendRow").property("naturalWidth") > named(window, "eqFooter").width()
+        pane_right = scene_rect(named(window, "mainPane")).right()
+        for name in ("eqGraphWell", "eqFooter", "legendRow"):
+            assert scene_rect(named(window, name)).right() <= pane_right + 0.5, name
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
 @pytest.mark.parametrize("point_size", [9, 14])
 def test_the_equalizer_legend_leaves_the_calibration_line_its_words(qapp, monkeypatch, segoe_font, point_size) -> None:
     qapp.setFont(QFont(qapp.font().family(), point_size))

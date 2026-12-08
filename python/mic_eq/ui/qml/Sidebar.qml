@@ -192,6 +192,7 @@ Panel {
                 id: healthChip
                 objectName: "healthChip"
                 proxy: sidebar.m.status.health
+                current: healthToggle.on
                 // A long reading is cut short; the tooltip and the name carry all of it.
                 Layout.maximumWidth: footer.width - 24
                 Layout.leftMargin: 12
@@ -227,12 +228,14 @@ Panel {
                 LinkBtn { proxy: sidebar.m.sidebar.measureLatency; Layout.leftMargin: -4 }
                 Item { Layout.fillWidth: true }
                 IconBtn {
+                    objectName: "settingsButton"
                     glyph: sidebar.m.glyphs.settings
                     label: "Settings"
                     hint: "Settings"
+                    current: sidebar.m.page.index === sidebar.m.settingsPage
                     onClicked: sidebar.m.page.setIndex(sidebar.m.settingsPage)
                     Accessible.selectable: true
-                    Accessible.selected: sidebar.m.page.index === sidebar.m.settingsPage
+                    Accessible.selected: current
                 }
             }
         }

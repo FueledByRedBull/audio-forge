@@ -667,6 +667,68 @@ def test_dragging_the_headphone_volume_lands_on_every_whole_percent(quick_window
     assert seen == {float(percent) for percent in range(101)}
 
 
+def test_dragging_a_band_gain_lands_on_every_half_decibel_and_the_keys_set_the_tenths(quick_window, qapp) -> None:
+    view = quick_window
+
+    def band_gain() -> float:
+        return view.eq_state.get_eq_settings().bands[0].gain_db
+
+    view.shell_page.setIndex(view.EQUALIZER_PAGE_INDEX)
+    view.resize(1400, 900)
+    QTest.qWait(50)
+    fader = _scene_item(view, "bandGainFader")
+    start = fader.mapToScene(QPointF(0, fader.height() / 2)).toPoint()
+    seen = set()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+    for x in range(int(fader.width()) + 1):
+        QTest.mouseMove(view, start + QPoint(x, 0))
+        seen.add(band_gain())
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(int(fader.width()), 0))
+    assert seen == {half / 2 for half in range(-24, 25)}
+
+    fader.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(view, Qt.Key.Key_Left)
+    assert band_gain() == pytest.approx(11.9)
+
+
+def test_the_sidebar_marks_the_health_and_settings_pages_while_they_are_shown(quick_window, qapp) -> None:
+    view = quick_window
+    ground = _scene_item(view, "healthCurrentGround")
+    settings = _scene_item(view, "settingsButton")
+
+    def marked() -> tuple[bool, bool]:
+        qapp.processEvents()
+        return ground.isVisible(), settings.property("current")
+
+    assert marked() == (False, False)
+    view.shell_page.setIndex(view.HEALTH_PAGE_INDEX)
+    assert marked() == (True, False)
+    view.shell_page.setIndex(view.SETTINGS_PAGE_INDEX)
+    assert marked() == (False, True)
+    # The chosen button wears the ground a hovered one does, without the pointer.
+    assert not settings.property("hovered")
+    assert settings.property("background").property("color") == QColor(PALETTE.control_hover)
+    view.shell_page.setIndex(0)
+    assert marked() == (False, False)
+
+
+def test_the_health_mark_is_drawn_again_in_a_new_theme(quick_window, qapp, monkeypatch) -> None:
+    from mic_eq.ui.quick_scene import refresh_theme
+
+    view = quick_window
+    mark = next(
+        item for item in _items(_scene_item(view, "healthChip")) if "StateMark" in item.metaObject().className()
+    )
+    meta = mark.metaObject()
+    QTest.qWait(50)
+    paints = QSignalSpy(mark, meta.method(meta.indexOfSignal("painted()")))
+    # Whichever way the desktop has it, the other way is a new theme.
+    reduced = view.quick_bridge.model["theme"]["reducedMotion"]
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0" if reduced else "1")
+    assert refresh_theme()
+    assert _wait_until(lambda: paints.count() > 0)
+
+
 def _graph_item(item):
     for child in item.childItems():
         if isinstance(child, EQGraphItem):

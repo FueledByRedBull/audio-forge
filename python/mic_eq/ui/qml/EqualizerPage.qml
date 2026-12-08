@@ -496,8 +496,12 @@ Page {
                     Picker { m: equalizerPage.m; proxy: equalizerPage.band.type; implicitWidth: 140 }
                     Caption { text: "Gain"; font.pixelSize: Look.fsCaption; Layout.leftMargin: 8 }
                     Fader {
+                        objectName: "bandGainFader"
                         proxy: equalizerPage.band.gain
                         unit: 0.1
+                        // A drag lands on half decibels, which the shortest fader can tell
+                        // apart; the arrow keys and the graph set the tenths between.
+                        snap: 0.5
                         implicitWidth: 90
                         Layout.minimumWidth: 80
                         Layout.fillWidth: true
@@ -549,8 +553,8 @@ Page {
     GridLayout {
         id: eqFooter
         objectName: "eqFooter"
-        readonly property bool oneLine: !eqStatus.visible
-                                        || eqStatus.implicitWidth + columnSpacing + legendRow.naturalWidth <= width
+        readonly property bool oneLine: (eqStatus.visible ? eqStatus.implicitWidth + columnSpacing : 0)
+                                        + legendRow.naturalWidth <= width
         columns: oneLine ? 2 : 1
         columnSpacing: 24
         rowSpacing: 6
@@ -585,7 +589,7 @@ Page {
                 Hint { text: Scene.hintFor(statusWords, eqStatus.proxy.toolTip) }
             }
         }
-        Item { visible: !eqStatus.visible; implicitHeight: 1; Layout.fillWidth: true }
+        Item { visible: !eqStatus.visible && eqFooter.oneLine; implicitHeight: 1; Layout.fillWidth: true }
         Flow {
             id: legendRow
             objectName: "legendRow"

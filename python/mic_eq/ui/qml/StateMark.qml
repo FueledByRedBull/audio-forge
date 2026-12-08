@@ -3,15 +3,21 @@
 import QtQuick
 
 Canvas {
+    id: mark
     property string level: "idle"
     implicitWidth: 14
     implicitHeight: 14
     Accessible.ignored: true
     onLevelChanged: requestPaint()
+    // The mark is drawn in theme colours, so a new theme draws it again.
+    Connections {
+        target: Look
+        function onTChanged() { mark.requestPaint() }
+    }
     onPaint: {
         const ctx = getContext("2d")
         const s = width
-        const mark = Look.t.app_surface
+        const ink = Look.t.app_surface
         ctx.reset()
         ctx.lineCap = "round"
         ctx.lineJoin = "round"
@@ -36,7 +42,7 @@ Canvas {
             ctx.stroke()
             return
         }
-        ctx.strokeStyle = mark
+        ctx.strokeStyle = ink
         ctx.lineWidth = Math.max(1.4, s / 9)
         ctx.beginPath()
         if (level === "ok") {
@@ -50,7 +56,7 @@ Canvas {
         ctx.moveTo(s / 2, top * s)
         ctx.lineTo(s / 2, (top + 0.28) * s)
         ctx.stroke()
-        ctx.fillStyle = mark
+        ctx.fillStyle = ink
         ctx.beginPath()
         ctx.arc(s / 2, (top + 0.44) * s, ctx.lineWidth * 0.6, 0, 2 * Math.PI)
         ctx.fill()

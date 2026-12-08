@@ -52,7 +52,13 @@ Rectangle {
     color: "transparent"
     TextMetrics { id: clipMetrics; text: "CLIP"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
     TextMetrics { id: outMetrics; text: "OUT"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
-    TextMetrics { id: valueMetrics; text: "no signal"; font.pixelSize: Look.fsCaption }
+    // Tracked as the reading is drawn, or its last letters are cut.
+    TextMetrics {
+        id: valueMetrics
+        text: "no signal"
+        font.pixelSize: Look.fsCaption
+        font.letterSpacing: Look.tracking(Look.fsCaption)
+    }
     // A dark rim just outside the pane, so its edge holds against the ground.
     Rectangle {
         x: island.x - 1

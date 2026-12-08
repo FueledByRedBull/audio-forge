@@ -310,7 +310,8 @@ Rectangle {
                 objectName: "voiceCard"
                 visible: root.page.voiceShown
                 Layout.fillWidth: true
-                pad: 16
+                pad: 14
+                spacing: 10
                 Accessible.role: Accessible.Grouping
                 Accessible.name: voiceTitle.text
                 Title { id: voiceTitle; text: root.page.readTitle; Accessible.ignored: true }
@@ -337,7 +338,8 @@ Rectangle {
                 objectName: "recordingCard"
                 visible: root.page.recordingShown
                 Layout.fillWidth: true
-                pad: 16
+                pad: 14
+                spacing: 10
                 Accessible.role: Accessible.Grouping
                 Accessible.name: recordingTitle.text
                 Title { id: recordingTitle; text: root.page.recordingTitle; Accessible.ignored: true }

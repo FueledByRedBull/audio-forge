@@ -254,18 +254,18 @@ Rectangle {
                 ui: root.ui
                 running: root.running
                 wide: root.wide
-                topEdgeColor: Qt.tint(Look.t.pane_top, Look.t.pane_glow)
+                topEdgeColor: Look.t.pane_top
                 bottomEdgeColor: Look.t.pane_bottom
             }
             HealthPage {
                 m: root.m
                 ui: root.ui
-                topEdgeColor: Qt.tint(Look.t.pane_top, Look.t.pane_glow)
+                topEdgeColor: Look.t.pane_top
                 bottomEdgeColor: Look.t.pane_bottom
             }
             SettingsPage {
                 m: root.m
-                topEdgeColor: Qt.tint(Look.t.pane_top, Look.t.pane_glow)
+                topEdgeColor: Look.t.pane_top
                 bottomEdgeColor: Look.t.pane_bottom
             }
             EqualizerPage {

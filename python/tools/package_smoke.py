@@ -100,6 +100,7 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/mic_eq/ui/qml/StatusMark.qml",
     "_internal/mic_eq/ui/qml/StatusText.qml",
     "_internal/mic_eq/ui/qml/StepMark.qml",
+    "_internal/mic_eq/ui/qml/StepStrip.qml",
     "_internal/mic_eq/ui/qml/Surface.qml",
     "_internal/mic_eq/ui/qml/SwitchButton.qml",
     "_internal/mic_eq/ui/qml/TextPromptWindow.qml",

@@ -904,7 +904,7 @@ def test_a_picker_chooses_by_keyboard_with_the_arrows_or_the_open_list(quick_win
     _press(window, Qt.Key.Key_Down, qapp)
     assert window.eq_state.get_band(0).filter_type == kinds[start], "moving through the list chooses nothing yet"
     _press(window, Qt.Key.Key_Return, qapp)
-    assert not QQmlProperty.read(picker, "popup.visible")
+    _wait_within(lambda: not QQmlProperty.read(picker, "popup.visible"), 500)
     assert window.eq_state.get_band(0).filter_type == kinds[start + 2]
     assert picker.property("displayText") == proxy.items[start + 2]
 

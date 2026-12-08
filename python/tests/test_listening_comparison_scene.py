@@ -585,10 +585,9 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
     title = "Test my sound" if test_my_sound else "Before/After Listening Comparison"
     assert scene_text(dialog, "dialogTitle") == title == dialog.title()
     assert scene_text(dialog, "scopeText") == dialog.view_model.shown["scope"] != ""
-    with _AccessibleScene() as scene:
-        close = scene_item(dialog, "closeButton")
-        assert scene.name(close) == "Close" and scene.description(close) == "Esc"
-    press(dialog, "closeButton")
+    # OS-framed dialogs carry no duplicate header cross; bottom Close/Reject and Esc dismiss them.
+    assert next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "closeButton"), None) is None
+    press(dialog, "rejectButton")
     qapp.processEvents()
     assert closes == [False]
     assert not dialog.isVisible() and dialog.result() == REJECTED

@@ -108,7 +108,6 @@ Rectangle {
             Layout.fillWidth: true
             Layout.margins: 16
             Layout.bottomMargin: 0
-            onCloseRequested: root.vm.pause()
         }
 
         ScrollPage {
@@ -125,45 +124,13 @@ Rectangle {
             }
 
             // The steps from first to last, each with a mark and the word for its state.
-            ColumnLayout {
+            StepStrip {
                 objectName: "stepRail"
-                spacing: 8
+                vertical: true
+                itemPrefix: "railStep"
+                statePrefix: "railState"
+                steps: root.page.steps
                 Layout.fillWidth: true
-                Repeater {
-                    model: root.page.steps
-                    delegate: RowLayout {
-                        id: railStep
-                        required property int index
-                        required property var modelData
-                        readonly property string state_: modelData.state
-                        objectName: "railStep" + index
-                        spacing: 10
-                        Layout.fillWidth: true
-                        Accessible.role: Accessible.StaticText
-                        Accessible.name: modelData.name + ": " + modelData.word
-                        StepMark {
-                            shape: ({ current: "dot", completed: "check", skipped: "dash" })[railStep.state_] ?? "ring"
-                            color: railStep.state_ === "current" ? Look.t.accent
-                                 : railStep.state_ === "completed" ? Look.t.status_ok_dot : Look.t.text_muted
-                        }
-                        Text {
-                            text: railStep.modelData.name
-                            textFormat: Text.PlainText
-                            color: railStep.state_ === "current" ? Look.t.text_primary : Look.t.text_muted
-                            font.pixelSize: Look.fsBody
-                            font.weight: railStep.state_ === "current" ? Font.DemiBold : Font.Normal
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
-                            Accessible.ignored: true
-                        }
-                        MutedText {
-                            objectName: "railState" + railStep.index
-                            text: railStep.modelData.word
-                            font.pixelSize: Look.fsCaption
-                            Accessible.ignored: true
-                        }
-                    }
-                }
             }
 
             BodyText {

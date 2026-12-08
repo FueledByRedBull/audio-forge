@@ -826,10 +826,9 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(qapp, open_setup, monkeyp
     dialog = open_setup(_owner())
     assert scene_text(dialog, "dialogTitle") == "AudioForge Setup"
     assert scene_text(dialog, "progressText") == "0 of 3 steps completed"
-    with _AccessibleScene() as scene:
-        close = scene_item(dialog, "closeButton")
-        assert scene.name(close) == "Close" and scene.description(close) == "Esc"
-    press(dialog, "closeButton")
+    # OS-framed dialogs have no duplicate header close cross; Esc and Pause setup dismiss them.
+    assert next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "closeButton"), None) is None
+    press(dialog, "pauseButton")
     qapp.processEvents()
     assert len(rejects) == 1
     assert not dialog.isVisible() and dialog.result() == DialogCode.Rejected

@@ -196,6 +196,7 @@ def _source_hashes() -> dict[str, str]:
         "python/mic_eq/ui/qml/StatusMark.qml",
         "python/mic_eq/ui/qml/StatusText.qml",
         "python/mic_eq/ui/qml/StepMark.qml",
+        "python/mic_eq/ui/qml/StepStrip.qml",
         "python/mic_eq/ui/qml/Surface.qml",
         "python/mic_eq/ui/qml/SwitchButton.qml",
         "python/mic_eq/ui/qml/TextPromptWindow.qml",

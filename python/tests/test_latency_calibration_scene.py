@@ -353,11 +353,11 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(dialog, qapp, monkeypatch
     made = dialog()
     assert _item(made, "dialogTitle").property("text") == "Latency Calibration"
     assert _item(made, "dialogSubtitle").property("text").startswith("Measure the delay of the selected microphone")
+    # OS-framed dialogs carry no duplicate header cross; Close button and Esc dismiss the dialog.
+    assert _items_named(made, "headerCloseButton") == []
     with _AccessibleScene() as scene:
-        cross = _item(made, "headerCloseButton")
-        assert scene.name(cross) == "Close" and scene.description(cross) == "Esc"
         assert scene.name(_item(made, "closeButton")) == "Close latency calibration"
-    item = _item(made, "headerCloseButton")
+    item = _item(made, "closeButton")
     centre = item.mapToScene(item.boundingRect().center()).toPoint()
     QTest.mouseClick(made, Qt.MouseButton.LeftButton, pos=centre)
     qapp.processEvents()

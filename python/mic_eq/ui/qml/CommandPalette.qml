@@ -168,6 +168,7 @@ Dialog {
         backdropRect: overlay.area
             ? Qt.rect(overlay.x - overlay.areaPos.x, overlay.y + slide.y - overlay.areaPos.y, width, height)
             : Qt.rect(0, 0, 0, 0)
+        materialize: Look.reducedMotion ? overlay.opacity : overlay.progress
         transform: Translate { id: slide; y: (overlay.progress - 1) * overlay.drop }
         Accessible.ignored: true
     }

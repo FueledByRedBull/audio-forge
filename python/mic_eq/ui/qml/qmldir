@@ -58,6 +58,7 @@ StatusChip 1.0 StatusChip.qml
 StatusMark 1.0 StatusMark.qml
 StatusText 1.0 StatusText.qml
 StepMark 1.0 StepMark.qml
+StepStrip 1.0 StepStrip.qml
 Surface 1.0 Surface.qml
 SwitchButton 1.0 SwitchButton.qml
 Tip 1.0 Tip.qml

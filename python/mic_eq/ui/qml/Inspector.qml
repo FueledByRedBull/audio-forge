@@ -44,6 +44,7 @@ GlassPanel {
     enabled: open || !visible
     backdrop: docked ? null : pane
     backdropRect: Qt.rect(x + slide.x - pane.x, y - pane.y, width, height)
+    materialize: Look.reducedMotion ? opacity : progress
     transform: Translate { id: slide; x: (1 - inspector.progress) * inspector.travel }
     Accessible.role: Accessible.Grouping
     Accessible.name: panel ? panel.card.name + " inspector" : ""

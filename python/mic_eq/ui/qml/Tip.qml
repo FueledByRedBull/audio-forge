@@ -5,8 +5,16 @@ import QtQuick.Controls.Basic
 ToolTip {
     id: tip
     padding: 10
-    // Hover help is not animated, and the ToolTip style's own fade is not either.
-    enter: null
+    // Fast subtle fade-in; instant dismiss on exit so Esc/Tab/hover-leave clear immediately.
+    enter: Transition {
+        NumberAnimation {
+            property: "opacity"
+            from: 0
+            to: 1
+            duration: Math.round(Look.t.motionCrossfade * 0.75)
+            easing.type: Easing.OutCubic
+        }
+    }
     exit: null
     contentItem: Text {
         id: label

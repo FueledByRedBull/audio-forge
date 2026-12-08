@@ -129,6 +129,8 @@ Panel {
             rightInset: contentHeight > height ? 8 : 0
             spacing: 2
             scrollName: "Navigation scroll bar"
+            topEdgeColor: Look.t.sidebar_top
+            bottomEdgeColor: Qt.tint(Look.t.sidebar_top, Qt.alpha(Look.t.sidebar_bottom, 0.55))
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.topMargin: 8

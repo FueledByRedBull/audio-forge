@@ -119,7 +119,8 @@ ComboBox {
         }
         background: Rectangle {
             radius: 4
-            color: option.highlighted ? Look.t.control_hover : "transparent"
+            color: option.down ? Look.t.control_pressed
+                 : option.highlighted ? Look.t.control_hover : "transparent"
         }
     }
     popup: Popup {
@@ -130,6 +131,27 @@ ComboBox {
         topMargin: 6
         bottomMargin: 6
         implicitHeight: Math.min(contentItem.implicitHeight + 8, 320, picker.windowHeight - 12)
+        transformOrigin: Item.TopLeft
+        enter: Transition {
+            ParallelAnimation {
+                NumberAnimation {
+                    property: "opacity"
+                    from: 0
+                    to: 1
+                    duration: Look.t.motionCrossfade
+                    easing.type: Easing.OutCubic
+                }
+                NumberAnimation {
+                    property: "scale"
+                    from: Look.reducedMotion ? 1 : 0.96
+                    to: 1
+                    duration: Look.movement(Look.t.motionCrossfade)
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+        // Dismiss briskly on selection so keyboard focus and Enter handling return to the dialog at once.
+        exit: null
         contentItem: ListView {
             clip: true
             implicitHeight: contentHeight
@@ -151,6 +173,13 @@ ComboBox {
             color: Look.t.control_surface
             border.color: Look.t.border_strong
             radius: Look.t.radiusControl
+            Rectangle {
+                x: parent.radius
+                y: 1
+                width: parent.width - 2 * parent.radius
+                height: 1
+                color: Look.t.panel_highlight
+            }
         }
     }
 }

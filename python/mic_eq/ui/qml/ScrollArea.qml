@@ -18,6 +18,8 @@ Flickable {
     property string scrollName
     // The surface the content lies on, which an edge fades into when alpha masking is unavailable.
     property color edgeColor: Look.t.pane_surface
+    property color topEdgeColor: edgeColor
+    property color bottomEdgeColor: edgeColor
     // Dissolve the scrolled content's own alpha at the edges so gradients, sheens and glass behind
     // it show through cleanly; off when a page paints an opaque ground inside the Flickable.
     property bool maskEdges: true
@@ -181,12 +183,14 @@ Flickable {
         height: area.edgeFade
         visible: shade > 0
         Rectangle {
+            id: fadeRect
             visible: !area.solidEdges
             anchors.fill: parent
             opacity: area.useAlphaMask ? 0 : edge.shade
+            readonly property color edgeFill: edge.atTop ? area.topEdgeColor : area.bottomEdgeColor
             gradient: Gradient {
-                GradientStop { position: 0; color: edge.atTop ? area.edgeColor : Qt.alpha(area.edgeColor, 0) }
-                GradientStop { position: 1; color: edge.atTop ? Qt.alpha(area.edgeColor, 0) : area.edgeColor }
+                GradientStop { position: 0; color: edge.atTop ? fadeRect.edgeFill : Qt.alpha(fadeRect.edgeFill, 0) }
+                GradientStop { position: 1; color: edge.atTop ? Qt.alpha(fadeRect.edgeFill, 0) : fadeRect.edgeFill }
             }
         }
         Rectangle {

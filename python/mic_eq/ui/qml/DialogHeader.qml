@@ -1,5 +1,6 @@
-// The head of a dialog scene: its glyph, its title and where it is, the key that closes it and
-// a cross that does the same. `closeRequested` goes to the dialog's own cancel command.
+// The head of an OS-framed dialog scene: its glyph, its title, and where it is.
+// OS-framed dialogs already provide a native titlebar close button, Esc, and bottom Cancel/Close,
+// so no duplicate client-area close chrome is painted here.
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
@@ -15,16 +16,11 @@ RowLayout {
     property string subtitleName: "dialogSubtitle"
     // A subtitle that is a whole instruction wraps instead of being cut off at the edge.
     property bool subtitleWraps: false
-    // The name of the cross, for a dialog whose own Close button already has the default.
-    property string closeName: "closeButton"
-    signal closeRequested()
     spacing: 12
-    // The narrowest the header can be without cutting off its title: the tile, the title, the
-    // key chip and the cross, with the gaps between them.
+    // The narrowest the header can be without cutting off its title: the tile and the title.
     readonly property int minimumWidth: {
         titleMetrics.font
-        return 30 + Math.ceil(titleMetrics.advanceWidth(header.title)) + 2
-               + Math.ceil(esc.implicitWidth) + 30 + 3 * spacing
+        return 30 + Math.ceil(titleMetrics.advanceWidth(header.title)) + 2 + spacing
     }
 
     FontMetrics {
@@ -74,15 +70,5 @@ RowLayout {
             Accessible.role: Accessible.StaticText
             Accessible.name: text
         }
-    }
-    EscChip {
-        id: esc
-    }
-    // Esc and the Cancel button reach the same command from the keyboard, so the cross stays
-    // out of the Tab order.
-    CloseCross {
-        objectName: header.closeName
-        focusPolicy: Qt.NoFocus
-        onClicked: header.closeRequested()
     }
 }

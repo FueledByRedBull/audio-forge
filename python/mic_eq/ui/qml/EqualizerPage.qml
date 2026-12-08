@@ -2,6 +2,7 @@
 // calibration found.
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Layouts
 import AudioForge
 
@@ -391,18 +392,42 @@ Page {
         }
     }
 
-    // The selected band on a slim strip of glass, docked under the graph in the page's flow;
-    // it never covers the graph.
-    GlassPanel {
+    // The selected band on a grounded card docked under the graph in the page's flow;
+    // it sits on the page rather than floating over it, so it uses an honest opaque card.
+    Item {
         id: bandPanel
         objectName: "bandPanel"
-        holdsWheel: false
+        readonly property bool shadows: GraphicsInfo.api !== GraphicsInfo.Software
         implicitHeight: panelColumn.implicitHeight + 2 * 16
         Layout.fillWidth: true
         Layout.maximumWidth: 760
         Layout.alignment: Qt.AlignHCenter
         Accessible.role: Accessible.Grouping
         Accessible.name: "EQ band " + (equalizerPage.bandIndex + 1)
+        Rectangle {
+            anchors.fill: parent
+            radius: Look.t.radiusCard
+            border.color: Look.t.card_edge
+            gradient: Gradient {
+                GradientStop { position: 0; color: Look.t.card_top }
+                GradientStop { position: 1; color: Look.t.card_surface }
+            }
+            Rectangle {
+                x: parent.radius
+                y: 1
+                width: parent.width - 2 * parent.radius
+                height: 1
+                color: Look.t.card_highlight
+            }
+            layer.enabled: bandPanel.shadows
+            layer.effect: MultiEffect {
+                shadowEnabled: true
+                shadowColor: "black"
+                shadowOpacity: 0.4
+                shadowBlur: 0.8
+                shadowVerticalOffset: 5
+            }
+        }
         ColumnLayout {
             id: panelColumn
             x: 24

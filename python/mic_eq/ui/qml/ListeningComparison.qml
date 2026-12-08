@@ -93,7 +93,6 @@ Rectangle {
         spacing: 0
 
         DialogHeader {
-
             id: header
             title: root.page.title
             subtitle: root.page.scope
@@ -103,7 +102,6 @@ Rectangle {
             Layout.fillWidth: true
             Layout.margins: 16
             Layout.bottomMargin: 0
-            onCloseRequested: root.vm.reject()
         }
 
         ScrollPage {

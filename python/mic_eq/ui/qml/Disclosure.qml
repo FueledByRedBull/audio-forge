@@ -4,14 +4,23 @@ import QtQuick.Layouts
 
 KeyButton {
     id: disclosure
-    // The shared model, for the chevron.
-    required property var m
+    // Either the shared main-window model or an explicit expand glyph (for dialog scenes).
+    property var m: null
+    property string glyph: ""
     property bool open: false
+    // When true, the caller owns `open` via a binding and responds to `toggleRequested()`.
+    property bool managed: false
     property string subject: ""
+    signal toggleRequested()
     implicitHeight: 38
-    onClicked: open = !open
+    onClicked: {
+        if (managed)
+            toggleRequested()
+        else
+            open = !open
+    }
     Accessible.role: Accessible.Button
-    Accessible.name: (open ? "Hide " : "Show ") + subject + " " + text.toLowerCase()
+    Accessible.name: (open ? "Hide " : "Show ") + (subject !== "" ? subject + " " : "") + text.toLowerCase()
     background: Rectangle {
         radius: Look.t.radiusControl
         // The fade belongs to `fill`, so a press shows without waiting for it.
@@ -52,6 +61,7 @@ KeyButton {
         }
         Chevron {
             m: disclosure.m
+            glyph: disclosure.glyph
             color: parent.hcPressed ? Look.t.hover_text : Look.t.text_primary
             Layout.rightMargin: 14
             rotation: disclosure.open ? 180 : 0

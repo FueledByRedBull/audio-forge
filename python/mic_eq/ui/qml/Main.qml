@@ -139,6 +139,25 @@ Rectangle {
         onChainRowOpened: (row, button) => root.openChainRow(row, button)
     }
 
+    // Declared before the main panel, so the pane covers it while it fades out on close.
+    Rectangle {
+        objectName: "inspectorRail"
+        anchors.right: parent.right
+        anchors.top: toolbar.bottom
+        anchors.bottom: parent.bottom
+        // It fills the room the moment it is made, so the panel slides onto it rather than
+        // past bare ground, and fades out with the panel as the pane takes the room back.
+        width: inspector.travel
+        visible: root.docked && inspector.visible
+        opacity: root.inspecting ? 1 : inspector.opacity
+        color: Look.t.rail_surface
+        Rectangle {
+            width: 1
+            height: parent.height
+            color: Look.t.border
+        }
+    }
+
     // The main pane's raised panel, with a cool sheen across its top. It gives way to the rail
     // of a docked inspector.
     Panel {
@@ -252,24 +271,6 @@ Rectangle {
             Layout.leftMargin: 8
             Layout.rightMargin: 16
             tip: truncated ? text : ""
-        }
-    }
-
-    Rectangle {
-        objectName: "inspectorRail"
-        anchors.right: parent.right
-        anchors.top: toolbar.bottom
-        anchors.bottom: parent.bottom
-        // It fills the room the moment it is made, so the panel slides onto it rather than
-        // past bare ground, and fades out with the panel as the pane takes the room back.
-        width: inspector.travel
-        visible: root.docked && inspector.visible
-        opacity: root.inspecting ? 1 : inspector.opacity
-        color: Look.t.rail_surface
-        Rectangle {
-            width: 1
-            height: parent.height
-            color: Look.t.border
         }
     }
 

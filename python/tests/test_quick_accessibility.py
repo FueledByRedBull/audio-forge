@@ -2376,6 +2376,9 @@ def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transf
     panel = root.findChild(QObject, "inspector")
     inspector = window.quick_bridge.model["inspector"]
     full = main_panel.width()
+    # The rail paints under the pane, so it never covers the widened pane while it fades out.
+    order = [child.objectName() for child in root.childItems()]
+    assert order.index("inspectorRail") < order.index("mainPanel")
     for act, room in ((lambda: inspector.show("gate"), panel.property("travel")), (inspector.close, 0)):
         widths = []
         main_panel.widthChanged.connect(lambda: widths.append(main_panel.width()))
@@ -2415,6 +2418,8 @@ def test_under_reduced_motion_nothing_slides_or_springs(reduced_motion_window, q
     palette = root.findChild(QObject, "commandPalette")
     window.quick_bridge.model["palette"].show_palette()
     assert palette.property("progress") == 1
+    # Nor does it rise as it fades out on close.
+    assert palette.property("drop") == 0
 
 
 def test_switching_stages_cross_fades_the_two_panels(quick_window, qapp) -> None:
@@ -2427,6 +2432,8 @@ def test_switching_stages_cross_fades_the_two_panels(quick_window, qapp) -> None
     qapp.processEvents()
     # The incoming panel shows at once, on top, so focus and the pointer go to it.
     assert incoming.isVisible() and incoming.z() > outgoing.z()
+    # The fading panel takes no input where the incoming one has no control.
+    assert incoming.isEnabled() and not outgoing.isEnabled()
     both = []
     while outgoing.isVisible():
         QTest.qWait(5)
@@ -2454,9 +2461,12 @@ def test_a_pressed_switch_knob_stretches_only_with_full_motion(request, qapp, mo
     assert knob.width() == (12 if motion == "reduced" else pytest.approx(16, abs=0.5))
     end = knob.x() + knob.width() if was_on else knob.x()
     assert end == pytest.approx(track.width() - 3 if was_on else 3, abs=0.5)
+    # Either way the track's edge thickens while held, a cue that does not move.
+    assert QQmlProperty.read(track, "border.width") == 2
     QTest.mouseRelease(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
     qapp.processEvents()
     assert switch.property("on") is not was_on
+    assert QQmlProperty.read(track, "border.width") == (0 if not was_on else 1)
     _wait_within(lambda: knob.width() == 12 and knob.x() == (3 if was_on else track.width() - 15), 1500)
 
 

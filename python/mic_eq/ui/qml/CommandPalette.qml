@@ -21,7 +21,7 @@ Dialog {
     readonly property bool shown: commands.shown
     // 0 while closed and 1 while open; the panel drops in by it.
     property real progress: 0
-    readonly property real drop: 12
+    readonly property real drop: Look.reducedMotion ? 0 : 12
     readonly property Item area: overlay.backdrop
     readonly property point areaPos: {
         if (!area || !overlay.parent)

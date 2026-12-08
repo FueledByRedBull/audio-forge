@@ -79,6 +79,8 @@ GlassPanel {
                 ui: inspector.ui
                 anchors.fill: parent
                 z: current ? 1 : 0
+                // The outgoing stage stays visible while it fades, but takes no input.
+                enabled: current
                 opacity: current ? 1 : 0
                 // Shown at once when current, so focus can land in it before its first frame.
                 visible: current || opacity > 0

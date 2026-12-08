@@ -23,7 +23,7 @@ ToolTip {
             close()
         }
     }
-    onOpened: Scene.openTip = tip
+    onVisibleChanged: if (visible) Scene.openTip = tip
     onClosed: {
         Scene.tipClosedAt = Date.now()
         if (Scene.openTip === tip)

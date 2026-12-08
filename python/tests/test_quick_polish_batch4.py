@@ -246,16 +246,19 @@ def test_declarative_tip_chaining_opens_fast_within_window_and_expires_after_600
         t2 = next(child for child in c2.children() if child.property("shown") is not None)
         _eval(t1, "(Scene.tipClosedAt = 0, Scene.openTip = null, true)")
 
-        # Hover first chip: full 500 ms delay before opening.
+        # Hover first chip: full 500 ms delay; wait until it becomes visible (mid-fade-in, before opened).
         p1 = QPoint(80, 20)
         p2 = QPoint(80, int(10 + c1.height() + 10))
         QTest.mouseMove(view, p1)
         qapp.processEvents()
         assert t1.property("delay") == 500
-        QTest.qWait(620)
+        for _ in range(80):
+            if t1.property("visible"):
+                break
+            QTest.qWait(10)
         assert t1.property("visible") is True
 
-        # Direct pointer move to adjacent chip chains immediately with 0 ms delay (no manual timestamp).
+        # Direct pointer move to adjacent chip (even mid-fade-in) chains immediately with 0 ms delay.
         QTest.mouseMove(view, p2)
         qapp.processEvents()
         assert t2.property("delay") == 0

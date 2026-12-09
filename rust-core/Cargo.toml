@@ -80,7 +80,7 @@ audio_thread_priority = { version = "=0.35.1", default-features = false, feature
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 # Ignoring SIGXCPU before the first realtime promotion (audio/processor/dsp_loop.rs).
 libc = "0.2"
-ort = { version = "=2.0.0-rc.11", optional = true, default-features = false, features = ["load-dynamic"] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic"] }
 
 [features]
 default = ["vad", "deepfilter"]

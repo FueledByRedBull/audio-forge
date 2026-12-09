@@ -8,11 +8,14 @@ from drifting apart across different Windows appearance settings.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import math
 import os
 import sys
 
 from PySide6.QtCore import QPointF, QRectF, QSize
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QPainter, QPalette, QPen
+
+from .system_preferences import linux_high_contrast, linux_reduced_motion
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,9 @@ class SemanticPalette:
     control_surface: str = "#1d1e21"
     control_surface_alt: str = "#191a1c"
     control_hover: str = "#27282b"
+    # A control while the pointer is down on it: a step above its hover, so the press reads
+    # before the release; the text on it is hover_text.
+    control_pressed: str = "#34363b"
     border: str = "#202124"
     border_strong: str = "#2c2d2f"
     # The edge of a control, a switch track and a slider track: 3:1 against every surface
@@ -120,6 +126,8 @@ class SemanticPalette:
     text_on_stop: str = "#121318"
     # Laid over Start or Stop while the pointer is on it.
     transport_hover: str = "#14ffffff"
+    # Laid over Start or Stop while pressed, where reduced motion leaves out the press scale.
+    transport_pressed: str = "#1a000000"
     # A button's "danger" look, for an action that ends or removes something: neutral, not amber.
     action_destructive: str = "#1d1e21"
     action_destructive_border: str = "#7d818b"
@@ -177,6 +185,9 @@ class SemanticPalette:
     glass_edge_modal: str = "#1fffffff"
     glass_highlight: str = "#12ffffff"
     glass_shadow: str = "#80000000"
+    # What a modal panel dims behind it; denser when the user turned transparency effects off.
+    scrim: str = "#47000000"
+    scrim_solid: str = "#73000000"
 
     # One color per EQ band, in band order; data color, not accent.
     # Desaturated, so a band reads as data and not as a state; neighbours differ in hue.
@@ -281,6 +292,7 @@ def build_palette(system: dict[str, str] | None) -> SemanticPalette:
         SemanticPalette(),
         app_surface=window, rail_surface=window, card_surface=window,
         control_surface=window, control_surface_alt=window, control_hover=accent,
+        control_pressed=accent,
         border=text, border_strong=text,
         text_primary=text, text_muted=text, text_on_emphasis=window,
         text_on_accent=on_accent, hover_text=on_accent,
@@ -309,6 +321,7 @@ def build_palette(system: dict[str, str] | None) -> SemanticPalette:
         start_top=accent, start_bottom=accent, stop_top=text, stop_bottom=text, text_on_stop=window,
         # Like the other buttons here, a contrast theme shows no hover tint on Start and Stop.
         transport_hover="#00000000",
+        transport_pressed="#00000000",
         pane_surface=window, toolbar_top=window, toolbar_bottom=window,
         sidebar_top=window, sidebar_bottom=window, focus_ring=accent, text_dim=text,
         # Highlight is a fill colour in these themes, not one made to be read on the window.
@@ -320,6 +333,7 @@ def build_palette(system: dict[str, str] | None) -> SemanticPalette:
         status_ok_dot=text, signal_in=text, signal_in_fill=text, signal_out=text,
         glass=window, glass_solid=window, glass_modal=window,
         glass_edge=text, glass_edge_modal=text, glass_highlight=window, glass_shadow="#00000000",
+        scrim="#00000000", scrim_solid="#00000000",
         window_ground=window, panel_edge=text, panel_highlight=window,
         pane_top=window, pane_bottom=window, pane_glow="#00000000",
         card_top=window, card_edge=text, card_highlight=window,
@@ -358,12 +372,42 @@ RADIUS_MENU = 16
 RADIUS_ITEM = 10
 MENU_HOVER_WHITE = "#17ffffff"
 UI_FONT_FAMILIES = ("Segoe UI Variable Text", "Segoe UI")
+# Windows' optical size for large text; it sets the title and display sizes when installed.
+DISPLAY_FONT_FAMILY = "Segoe UI Variable Display"
+
+
+def ui_font_families() -> tuple[str, ...]:
+    """The families the app font is set from, first choice first: the desktop's own font on
+    Linux, Segoe UI on Windows."""
+
+    if sys.platform.startswith("linux"):
+        general = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family()
+        if general:
+            return (general,)
+    return UI_FONT_FAMILIES
+
+
+def display_font_family() -> str:
+    """The family of title and display text, or "" where the app font serves them."""
+
+    if sys.platform == "win32" and DISPLAY_FONT_FAMILY in QFontDatabase.families():
+        return DISPLAY_FONT_FAMILY
+    return ""
+
 
 # Text sizes in pixels at the default app font. Text that carries information is never
 # below TYPE_FLOOR_PX; only axis ticks and keycaps use the smaller tick size.
 TYPE_FLOOR_PX = 12
 TYPE_TICK_PX = 11
 TYPE_SCALE_PX = {"caption": 12, "body": 13, "lead": 15, "heading": 18, "title": 20, "display": 28}
+# Letter spacing in em, by the size tier of the text: tight where it is large, open where it
+# is small. ``caps`` is for uppercase labels, which need room whatever their size.
+TYPE_TRACKING_EM = {
+    "caption": 0.015, "body": 0.0, "lead": 0.0, "heading": -0.01, "title": -0.01, "display": -0.02,
+    "caps": 0.085,
+}
+# Line height as a multiple of the font size, for text that wraps; one-line text keeps its own.
+TYPE_LEADING = {"body": 1.42, "heading": 1.12}
 
 
 def painter_font(
@@ -413,16 +457,64 @@ class MotionDurations:
     crossfade: int = 120
     switch: int = 120
     row: int = 120
+    # A view glides to a new scroll position (a focused control, the palette's selection).
+    scroll: int = 200
     panel_open: int = 300
     panel_close: int = 200
+    # A pressed button sinks in press_in, decelerating, and comes back in press_out.
+    press_in: int = 90
+    press_out: int = 180
     busy: int = 900
 
 
 MOTION = MotionDurations()
 REDUCED_MOTION_FADE_MS = 100
-# Cubic-bezier control points: the panel decelerates as it opens and accelerates as it closes.
+# Cubic-bezier control points for a panel's fade: it decelerates as it opens, and closes on the
+# same curve played backwards (each point reflected through the centre).
 EASE_PANEL_OPEN = (0.16, 1.0, 0.3, 1.0)
-EASE_PANEL_CLOSE = (0.42, 0.0, 1.0, 1.0)
+EASE_PANEL_CLOSE = (0.7, 0.0, 0.84, 0.0)
+# What a pressed button sinks to (its timing is MotionDurations.press_in and press_out).
+PRESS_SCALE = 0.98
+
+# Qt's SpringAnimation advances in fixed 16 ms ticks.
+SPRING_TICK_S = 0.016
+
+
+@dataclass(frozen=True)
+class Spring:
+    """A critically damped spring (damping ratio 1), named by Apple's ``response``: the period, in
+    seconds, of the spring without damping. ``epsilon`` is where Qt calls it settled, in the
+    animated property's own units.
+    """
+
+    response: float
+    epsilon: float
+
+    def qt(self) -> dict[str, float]:
+        """The SpringAnimation parameters that move like this spring.
+
+        Each tick Qt does ``v += spring * (to - x) - damping * v`` then ``x += v * 0.016``, with no
+        time step in the velocity line, so its parameters are not a stiffness and a damping
+        coefficient. With ``r = exp(-2 pi h / response)``, the per-tick decay of the continuous
+        spring, ``damping = 1 - r^2`` and ``spring = (1 - r)^2 / h`` give that update a double
+        root at ``r``: the same decay, and critically damped, so it never overshoots.
+        """
+
+        r = math.exp(-2 * math.pi * SPRING_TICK_S / self.response)
+        return {
+            "spring": (1 - r) ** 2 / SPRING_TICK_S,
+            "damping": 1 - r * r,
+            "mass": 1.0,
+            "epsilon": self.epsilon,
+        }
+
+
+# The inspector and the command palette, on a 0 to 1 progress; under a pixel at the inspector's travel.
+SPRING_PANEL = Spring(response=0.36, epsilon=0.001)
+# A switch's knob: its 0 to 1 place on the track (a tenth of a pixel) and its stretch in pixels.
+SPRING_CONTROL = Spring(response=0.3, epsilon=0.01)
+# A button's press scale (1 to 0.98 and back), interruptible on rapid re-press.
+SPRING_PRESS = Spring(response=0.12, epsilon=0.0005)
 
 
 def motion_durations(reduced: bool) -> MotionDurations:
@@ -571,6 +663,17 @@ TEXT_CONTRAST_PAIRS: tuple[tuple[str, str, str], ...] = (
     # The Show choices and a field's unit, on a control; the chosen view on its hovered fill.
     ("muted text on a control", PALETTE.text_muted, PALETTE.control_surface),
     ("chosen text on a hovered control", PALETTE.hover_text, PALETTE.control_hover),
+    ("chosen text on a pressed control", PALETTE.hover_text, PALETTE.control_pressed),
+    ("primary action text while pressed", PALETTE.text_on_accent, PALETTE.accent_pressed),
+    # Pressed lays a dark tint over the face.
+    *(
+        (f"{name} text on its pressed face, {end}", ink, flatten(PALETTE.transport_pressed, face))
+        for name, ink, faces in (
+            ("Start", PALETTE.text_on_accent, (PALETTE.start_top, PALETTE.start_bottom)),
+            ("Stop", PALETTE.text_on_stop, (PALETTE.stop_top, PALETTE.stop_bottom)),
+        )
+        for end, face in zip(("top", "bottom"), faces)
+    ),
     ("accent link text", PALETTE.accent_text, PALETTE.app_surface),
     (
         "recommended action",
@@ -772,12 +875,16 @@ def prefers_reduced_motion() -> bool:
 
     ``AUDIOFORGE_REDUCED_MOTION`` provides a deterministic override for tests
     and assistive setups.  On Windows the system client-animation preference is
-    used when available.  Failure to query the OS keeps the existing behavior.
+    used when available.  On Linux the settings portal, then GTK's settings,
+    say whether the desktop's animations are off.  Failure to query the OS
+    keeps the existing behavior.
     """
 
     override = os.getenv("AUDIOFORGE_REDUCED_MOTION")
     if override is not None:
         return override.strip().lower() in {"1", "true", "yes", "on"}
+    if sys.platform.startswith("linux"):
+        return bool(linux_reduced_motion())
     if sys.platform != "win32":
         return False
     try:
@@ -818,8 +925,23 @@ def prefers_reduced_transparency() -> bool:
         ) as key:
             value, _kind = winreg.QueryValueEx(key, "EnableTransparency")
         return value == 0
-    except OSError:
+    except (ImportError, OSError):
         return False
+
+
+def prefers_high_contrast() -> bool:
+    """Return whether the desktop asks for high contrast now.
+
+    Windows says so while a contrast theme is on; on Linux the settings portal's contrast
+    preference answers, then Qt's own hint. Unlike ``SYSTEM_CONTRAST_COLORS`` it is read
+    each time, so a change while the app runs shows.
+    """
+
+    if sys.platform == "win32":
+        return windows_contrast_colors() is not None
+    if sys.platform.startswith("linux"):
+        return bool(linux_high_contrast())
+    return False
 
 
 def apply_application_look(app: QGuiApplication) -> None:
@@ -827,5 +949,5 @@ def apply_application_look(app: QGuiApplication) -> None:
 
     app.setPalette(application_palette())
     font = app.font()
-    font.setFamilies(list(UI_FONT_FAMILIES))
+    font.setFamilies(list(ui_font_families()))
     app.setFont(font)

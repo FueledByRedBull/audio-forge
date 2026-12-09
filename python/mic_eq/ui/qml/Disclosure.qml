@@ -4,28 +4,50 @@ import QtQuick.Layouts
 
 KeyButton {
     id: disclosure
-    // The shared model, for the chevron.
-    required property var m
+    // Either the shared main-window model or an explicit expand glyph (for dialog scenes).
+    property var m: null
+    property string glyph: ""
     property bool open: false
+    // When true, the caller owns `open` via a binding and responds to `toggleRequested()`.
+    property bool managed: false
     property string subject: ""
+    signal toggleRequested()
     implicitHeight: 38
-    onClicked: open = !open
+    onClicked: {
+        if (managed)
+            toggleRequested()
+        else
+            open = !open
+    }
     Accessible.role: Accessible.Button
-    Accessible.name: (open ? "Hide " : "Show ") + subject + " " + text.toLowerCase()
+    Accessible.name: (open ? "Hide " : "Show ") + (subject !== "" ? subject + " " : "") + text.toLowerCase()
     background: Rectangle {
         radius: Look.t.radiusControl
-        color: disclosure.hovered || disclosure.open
+        // The fade belongs to `fill`, so a press shows without waiting for it.
+        property color fill: disclosure.hovered || disclosure.open
                ? Look.t.control_surface : Look.t.control_surface_alt
+        color: disclosure.pressed ? Look.t.control_pressed : fill
         border.color: Look.t.control_edge
-        Behavior on color { ColorAnimation { duration: Look.t.motionColor } }
+        Behavior on fill { ColorAnimation { duration: Look.t.motionColor } }
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: Look.t.hover_text
+            visible: disclosure.pressed && Look.t.highContrast
+        }
         FocusRing { control: disclosure }
     }
     contentItem: RowLayout {
         spacing: 8
+        readonly property bool hcPressed: disclosure.pressed && Look.t.highContrast
         Text {
             textFormat: Text.PlainText
             text: disclosure.text
-            color: Look.t.text_primary
+            color: parent.hcPressed ? Look.t.hover_text : Look.t.text_primary
             font.pixelSize: Look.fsBody
             font.weight: Font.Medium
             leftPadding: 12
@@ -34,12 +56,13 @@ KeyButton {
         Text {
             textFormat: Text.PlainText
             text: disclosure.open ? "Hide" : "Show"
-            color: Look.t.text_muted
+            color: parent.hcPressed ? Look.t.hover_text : Look.t.text_muted
             font.pixelSize: Look.fsCaption
         }
         Chevron {
             m: disclosure.m
-            color: Look.t.text_primary
+            glyph: disclosure.glyph
+            color: parent.hcPressed ? Look.t.hover_text : Look.t.text_primary
             Layout.rightMargin: 14
             rotation: disclosure.open ? 180 : 0
             Behavior on rotation { NumberAnimation { duration: Look.movement(Look.t.motionColor) } }

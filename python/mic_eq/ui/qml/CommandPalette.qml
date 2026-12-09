@@ -19,12 +19,9 @@ Dialog {
     // Where focus goes instead when the origin is gone or hidden by then.
     property Item fallbackFocus: null
     readonly property bool shown: commands.shown
-    // Whether the running transition opens the panel; set before it starts, so its length is
-    // the opening or the closing one.
-    property bool opening: false
     // 0 while closed and 1 while open; the panel drops in by it.
     property real progress: 0
-    readonly property real drop: 12
+    readonly property real drop: Look.reducedMotion ? 0 : 12
     readonly property Item area: overlay.backdrop
     readonly property point areaPos: {
         if (!area || !overlay.parent)
@@ -40,7 +37,7 @@ Dialog {
     header: null
     footer: null
     modal: true
-    dim: false
+    dim: true
     padding: 0
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -50,49 +47,70 @@ Dialog {
     x: area ? areaPos.x + (area.width - width) / 2 : (parent ? (parent.width - width) / 2 : 0)
     y: areaPos.y + 24
 
-    // Under reduced motion the panel does not drop in; it only fades.
+    // Under reduced motion the panel does not drop in; it only fades. A spring, so a reopen
+    // while it rises carries on from where it is and how fast it moves.
     Behavior on progress {
-        NumberAnimation {
+        enabled: !Look.reducedMotion
+        SpringAnimation {
             id: move
             objectName: "paletteMove"
-            duration: Look.movement(overlay.opening ? Look.t.motionPanelOpen : Look.t.motionPanelClose)
-            easing.type: Easing.BezierSpline
-            easing.bezierCurve: Look.t.easePanelOpen
+            spring: Look.t.springPanel.spring
+            damping: Look.t.springPanel.damping
+            mass: Look.t.springPanel.mass
+            epsilon: Look.t.springPanel.epsilon
         }
     }
 
+    // The popup holds the input until `exit` ends, so the exit is the fade alone: once the
+    // panel is clear, the scene under it takes clicks again. Its rise goes on unseen.
     enter: Transition {
         NumberAnimation {
             id: fade
             objectName: "paletteFade"
             property: "opacity"
-            from: 0
             to: 1
             duration: Look.t.motionCrossfade
+            easing.type: Easing.OutCubic
         }
     }
     exit: Transition {
-        ParallelAnimation {
+        NumberAnimation {
+            id: fadeOut
+            objectName: "paletteFadeOut"
+            property: "opacity"
+            to: 0
+            duration: Look.t.motionCrossfade
+            easing.type: Easing.InCubic
+        }
+    }
+
+    // The scene behind the open palette dims, and brightens again as it closes. Qt sets the
+    // scrim's opacity to 1 on open and 0 on close, and drops it when the exit ends.
+    Overlay.modal: Rectangle {
+        objectName: "paletteScrim"
+        color: Look.t.reducedTransparency ? Look.t.scrim_solid : Look.t.scrim
+        // On close it clears on the palette's own curve, so the two leave together.
+        Behavior on opacity {
+            id: scrimFade
             NumberAnimation {
-                property: "opacity"
-                from: 1
-                to: 0
                 duration: Look.t.motionCrossfade
-            }
-            PauseAnimation {
-                duration: Look.movement(Look.t.motionPanelClose)
+                easing.type: scrimFade.targetValue > 0 ? Easing.OutCubic : Easing.InCubic
             }
         }
     }
 
     onShownChanged: {
-        opening = shown
         progress = shown ? 1 : 0
         if (shown) {
             const w = overlay.backdrop ? overlay.backdrop.Window.window
                 : (overlay.parent ? overlay.parent.Window.window : null)
             origin = w ? w.activeFocusItem : null
-            if (!overlay.opened && !overlay.visible)
+            // A closed panel fades in from clear (Popup puts back the opacity an exit started
+            // from). While the exit still runs, opening cancels it and the fade turns back from
+            // where it is.
+            if (!overlay.visible)
+                overlay.opacity = 0
+            if (!overlay.opened)
                 overlay.open()
             field.text = ""
             field.forceActiveFocus(Qt.ShortcutFocusReason)
@@ -121,9 +139,25 @@ Dialog {
     function plain(event) {
         return (event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0
     }
+    // The list glides to the selected row: the view is put where Contain leaves it to read that
+    // place, then put back and sent there. A glide still under way counts as already there.
     function reveal() {
-        if (commands.current >= 0)
-            list.positionViewAtIndex(commands.current, ListView.Contain)
+        if (commands.current < 0)
+            return
+        const was = list.contentY
+        const heading = glide.destination
+        glide.stop()
+        list.contentY = heading
+        list.positionViewAtIndex(commands.current, ListView.Contain)
+        const target = list.contentY
+        if (Look.reducedMotion || target === was)
+            return
+        list.contentY = was
+        glide.to(target)
+    }
+    GlideY {
+        id: glide
+        view: list
     }
 
     background: GlassPanel {
@@ -134,6 +168,7 @@ Dialog {
         backdropRect: overlay.area
             ? Qt.rect(overlay.x - overlay.areaPos.x, overlay.y + slide.y - overlay.areaPos.y, width, height)
             : Qt.rect(0, 0, 0, 0)
+        materialize: Look.reducedMotion ? overlay.opacity : overlay.progress
         transform: Translate { id: slide; y: (overlay.progress - 1) * overlay.drop }
         Accessible.ignored: true
     }
@@ -194,10 +229,19 @@ Dialog {
                 visible: count > 0
                 clip: true
                 interactive: contentHeight > height
-                boundsBehavior: Flickable.StopAtBounds
+                boundsBehavior: Look.reducedMotion ? Flickable.StopAtBounds : Flickable.DragAndOvershootBounds
                 keyNavigationEnabled: false
                 activeFocusOnTab: false
                 model: overlay.commands.rows
+                WheelHandler {
+                    enabled: glide.moving && (list.atYBeginning || list.atYEnd)
+                    target: null
+                    acceptedDevices: PointerDevice.AllDevices
+                    onWheel: event => {
+                        event.accepted = false
+                        glide.stop()
+                    }
+                }
                 Accessible.role: Accessible.List
                 Accessible.name: "Commands"
                 delegate: Rectangle {
@@ -206,12 +250,26 @@ Dialog {
                     required property int index
                     readonly property bool selected: index === overlay.commands.current
                     // The selected and hovered fills are the highlight under a contrast theme: all their text is the highlighted text.
-                    readonly property bool plainInk: (selected || pointer.containsMouse) && Look.t.highContrast
+                    readonly property bool plainInk: (selected || pointer.containsMouse || pointer.pressed) && Look.t.highContrast
                     width: ListView.view.width
                     height: Math.max(44, texts.implicitHeight + 12)
                     radius: Look.t.radiusControl
-                    color: selected ? Look.t.accent_fill : pointer.containsMouse ? Look.t.control_hover : "transparent"
+                    // A row darkens as the pointer goes down on it, including the selected row.
+                    color: pointer.pressed ? Look.t.control_pressed
+                           : selected ? Look.t.accent_fill
+                           : pointer.containsMouse ? Look.t.control_hover : "transparent"
                     border.color: selected ? Look.t.accent_edge : "transparent"
+                    // Under high contrast, pressed shares the accent fill; an inset outline marks hold.
+                    Rectangle {
+                        objectName: "hcPressOutline"
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        radius: Math.max(0, parent.radius - 2)
+                        color: "transparent"
+                        border.width: 2
+                        border.color: Look.t.hover_text
+                        visible: pointer.pressed && Look.t.highContrast
+                    }
                     enabled: modelData.enabled
                     Accessible.role: Accessible.ListItem
                     Accessible.name: modelData.value ? modelData.title + ": " + modelData.value : modelData.title

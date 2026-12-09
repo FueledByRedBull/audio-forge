@@ -211,45 +211,61 @@ def validate_analysis(eq_settings, spectrum_db, freqs):
         headroom_explained = headroom.get("status") in ("risk_not_worsened", "risk_worse")
 
     # Evaluate all criteria. Use tiered gating to reduce false rejections.
-    hard_fail_reasons = []
-    soft_failures = []
+    hard_fail_reasons: list[str] = []
+    hard_fail_codes: set[str] = set()
+    soft_failures: list[str] = []
+    soft_fail_codes: set[str] = set()
 
     if peak_count < max(2, ANALYSIS_MIN_PEAK_COUNT - 1):
         hard_fail_reasons.append(f"peak_count ({peak_count} too low)")
+        hard_fail_codes.add("peak_count")
 
     if flatness > min(0.92, ANALYSIS_MAX_SPECTRAL_FLATNESS + 0.10):
         hard_fail_reasons.append(f"flatness ({flatness:.2f} too noise-like)")
+        hard_fail_codes.add("flatness")
 
     if clipped_gains >= 6:
         hard_fail_reasons.append(f"clipped_gains ({clipped_gains} >= 6)")
+        hard_fail_codes.add("clipped_gains")
     if gain_rms > 10.0:
         hard_fail_reasons.append(f"gain_rms ({gain_rms:.1f} > 10.0 dB)")
+        hard_fail_codes.add("gain_rms")
     if not headroom_safe and not headroom_unavailable and not headroom_explained:
         hard_fail_reasons.append("headroom risk after downstream simulation")
+        hard_fail_codes.add("headroom_risk")
 
     if peak_count < ANALYSIS_MIN_PEAK_COUNT:
         soft_failures.append(f"peak_count ({peak_count} < {ANALYSIS_MIN_PEAK_COUNT})")
+        soft_fail_codes.add("peak_count")
     if dynamic_range < ANALYSIS_MIN_DYNAMIC_RANGE:
         soft_failures.append(
             f"dynamic_range ({dynamic_range:.1f} < {ANALYSIS_MIN_DYNAMIC_RANGE} dB)"
         )
+        soft_fail_codes.add("dynamic_range")
     if snr_db is not None and snr_db < ANALYSIS_MIN_SNR:
         soft_failures.append(f"snr ({snr_db:.1f} < {ANALYSIS_MIN_SNR} dB)")
+        soft_fail_codes.add("snr")
     if not snr_reference_available and spectral_contrast_db < ANALYSIS_MIN_SNR:
         soft_failures.append(
             f"spectral_contrast ({spectral_contrast_db:.1f} < {ANALYSIS_MIN_SNR} dB)"
         )
+        soft_fail_codes.add("spectral_contrast")
     if flatness > ANALYSIS_MAX_SPECTRAL_FLATNESS:
         soft_failures.append(f"flatness ({flatness:.2f} > {ANALYSIS_MAX_SPECTRAL_FLATNESS})")
+        soft_fail_codes.add("flatness")
     if clipped_gains >= 4:
         soft_failures.append(f"clipped_gains ({clipped_gains} >= 4)")
+        soft_fail_codes.add("clipped_gains")
     if gain_rms > 8.0:
         soft_failures.append(f"gain_rms ({gain_rms:.1f} > 8.0 dB)")
+        soft_fail_codes.add("gain_rms")
 
     # Fail only on a hard criterion, or when multiple soft criteria fail together.
     failures = list(hard_fail_reasons)
+    failure_codes = set(hard_fail_codes)
     if not failures and len(soft_failures) >= 2:
         failures = soft_failures
+        failure_codes = set(soft_fail_codes)
 
     # DEBUG: Log validation results
     debug_log(
@@ -266,11 +282,25 @@ def validate_analysis(eq_settings, spectrum_db, freqs):
 
     # Build result
     if failures:
-        reason = (
-            _headroom_refusal(headroom)
-            if failures == ["headroom risk after downstream simulation"]
-            else "Recording too unclear. Please try again."
-        )
+        if failure_codes == {"headroom_risk"}:
+            reason = _headroom_refusal(headroom)
+        else:
+            hints: list[str] = []
+            if failure_codes & {"snr", "spectral_contrast"}:
+                hints.append("background noise was too close to your voice — move closer to the mic or quiet the room")
+            if "dynamic_range" in failure_codes:
+                hints.append("the recorded voice spectrum looked too flat or muted — check mic gain and speak closer")
+            if failure_codes & {"flatness", "peak_count"}:
+                hints.append("your voice sounded too quiet or noise-like — check mic gain and speak closer")
+            if failure_codes & {"clipped_gains", "gain_rms"}:
+                hints.append("the room or mic frequency balance was too uneven to correct safely")
+            if "headroom_risk" in failure_codes:
+                hints.append(_headroom_refusal(headroom).rstrip("."))
+            reason = (
+                "Recording too unclear: " + "; ".join(hints) + ". Please try again."
+                if hints
+                else "Recording too unclear. Please try again."
+            )
         return ValidationResult(
             passed=False,
             reason=reason,

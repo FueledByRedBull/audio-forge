@@ -21,11 +21,13 @@ from mic_eq.config import DeviceIdentity
 from mic_eq.ui.chain_presentation import PREFILTER_HIGHPASS_HZ
 from mic_eq.ui.eq_state import EQ_FILTER_OPTIONS
 from mic_eq.ui.level_meter import CLIP_FLAT_TOP_SAMPLES
+from mic_eq.ui.theme import SPRING_PANEL
 from test_quick_layout import segoe_font  # noqa: F401  (a fixture)
 from test_quick_shell import (
     _AccessibleScene,
     _graph_item,
     _tab_stops,
+    _wait_until,
     spoken_announcements,
 )
 from test_quick_shell import quick_window as shell_window  # noqa: F401  (a fixture)
@@ -127,7 +129,16 @@ def _inspect(window, qapp, key: str) -> None:
     """Open the inspector of the stage ``key`` and let it finish opening."""
     window.quick_bridge.model["inspector"].show(key)
     qapp.processEvents()
-    QTest.qWait(400)
+    # The slide is a spring, which comes to rest a while after it looks there; a stage that
+    # replaces another cross-fades in.
+    panel = window.rootObject().findChild(QObject, "inspector")
+    cards = _of_kind(window, "InspectorPanel")
+    _wait_within(
+        lambda: panel.property("progress") == 1 and panel.property("opacity") == 1
+        and all(card.isVisible() == (card.property("card")["key"] == key) for card in cards)
+        and all(card.property("opacity") == 1 for card in cards if card.isVisible()),
+        2000,
+    )
 
 
 def _open_every_disclosure(window, qapp) -> None:
@@ -146,6 +157,11 @@ def _focus(window, item, qapp) -> None:
 def _press(window, key, qapp, modifiers=Qt.KeyboardModifier.NoModifier) -> None:
     QTest.keyClick(window, key, modifiers)
     qapp.processEvents()
+
+
+def _glided(page) -> None:
+    """Let a scroll from code finish gliding to its place."""
+    assert _wait_until(lambda: not page.property("gliding"))
 
 
 @pytest.fixture
@@ -478,15 +494,15 @@ def test_settings_rows_are_switches_or_buttons_and_switches_say_if_they_are_on(
     _show(window, qapp, SETTINGS)
     with _AccessibleScene():
         rows = {_iface(row).text(Text.Name): row for row in _of_kind(window, "SettingRow")}
-        switch = rows["Include Measured Route Delay in Latency Estimate"]
-        action = rows["Export Diagnostics"]
+        switch = rows["Include measured route delay in latency estimate"]
+        action = rows["Export diagnostics"]
         assert _iface(switch).role() == Role.CheckBox
         assert _iface(switch).state().checkable
         assert _iface(action).role() == Role.Button and not _iface(action).state().checkable
 
         proxy = next(
             row["proxy"] for card in window.quick_bridge.model["settings"]["cards"]
-            for row in card["rows"] if row["proxy"].text.startswith("Include Measured")
+            for row in card["rows"] if row["proxy"].text.startswith("Include measured")
         )
         before = _iface(switch).state().checked
         assert bool(before) is proxy.checked
@@ -834,7 +850,7 @@ def test_the_keyboard_activates_a_settings_row(quick_window, qapp, key) -> None:
     _show(window, qapp, SETTINGS)
     proxy = next(
         row["proxy"] for card in window.quick_bridge.model["settings"]["cards"]
-        for row in card["rows"] if row["proxy"].text.startswith("Include Measured")
+        for row in card["rows"] if row["proxy"].text.startswith("Include measured")
     )
     row = next(r for r in _of_kind(window, "SettingRow") if r.property("p") is proxy)
     before = proxy.checked
@@ -888,7 +904,7 @@ def test_a_picker_chooses_by_keyboard_with_the_arrows_or_the_open_list(quick_win
     _press(window, Qt.Key.Key_Down, qapp)
     assert window.eq_state.get_band(0).filter_type == kinds[start], "moving through the list chooses nothing yet"
     _press(window, Qt.Key.Key_Return, qapp)
-    assert not QQmlProperty.read(picker, "popup.visible")
+    _wait_within(lambda: not QQmlProperty.read(picker, "popup.visible"), 500)
     assert window.eq_state.get_band(0).filter_type == kinds[start + 2]
     assert picker.property("displayText") == proxy.items[start + 2]
 
@@ -1136,7 +1152,7 @@ class _HeldKey:
 def test_recording_a_shortcut_ends_when_the_settings_page_hides(quick_window, qapp, monkeypatch, focused) -> None:
     # Recording lets go of the global key; leaving the page must take it back.
     window = quick_window
-    monkeypatch.setattr("mic_eq.ui.main_window.GlobalMuteHotkey", _HeldKey)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey", _HeldKey)
     window._mute_hotkey_action.setChecked(True)
     _show(window, qapp, SETTINGS)
     [row] = [item for item in _of_kind(window, "HotkeyRow") if item.isVisible()]
@@ -1206,26 +1222,35 @@ def test_page_up_page_down_and_the_arrows_scroll_a_page_and_focus_scrolls_to_its
     _focus(window, rows[0], qapp)
     assert page.property("contentY") == 0
     _press(window, Qt.Key.Key_Down, qapp)
+    _glided(page)
     line = page.property("lineStep")
     assert page.property("contentY") == line
     _press(window, Qt.Key.Key_Up, qapp)
+    _glided(page)
     assert page.property("contentY") == 0
     _press(window, Qt.Key.Key_PageDown, qapp)
+    _glided(page)
     assert page.property("contentY") == min(page.height(), page.property("contentHeight") - page.height())
     _press(window, Qt.Key.Key_PageUp, qapp)
+    _glided(page)
     assert page.property("contentY") == 0
     _press(window, Qt.Key.Key_PageUp, qapp)
+    _glided(page)
     assert page.property("contentY") == 0, "never past the top"
     # Home and End go to the ends, as in a dialog's page.
     _press(window, Qt.Key.Key_End, qapp)
+    _glided(page)
     assert page.property("contentY") == page.property("contentHeight") - page.height()
     _press(window, Qt.Key.Key_End, qapp)
+    _glided(page)
     assert page.property("contentY") == page.property("contentHeight") - page.height(), "never past the end"
     _press(window, Qt.Key.Key_Home, qapp)
+    _glided(page)
     assert page.property("contentY") == 0
     # A modified key is a shortcut for something else.
     _press(window, Qt.Key.Key_Down, qapp, Qt.KeyboardModifier.ControlModifier)
     _press(window, Qt.Key.Key_End, qapp, Qt.KeyboardModifier.AltModifier)
+    _glided(page)
     assert page.property("contentY") == 0
     # Focus on a control that is out of view brings it in.
     _open_every_disclosure(window, qapp)
@@ -1233,6 +1258,7 @@ def test_page_up_page_down_and_the_arrows_scroll_a_page_and_focus_scrolls_to_its
     top = last.mapToItem(page.property("contentItem"), 0, 0).y()
     assert top + last.height() > page.height(), "the button starts out of view"
     _focus(window, last, qapp)
+    _glided(page)
     assert page.property("contentY") > 0
     assert page.property("contentY") <= top and top + last.height() <= page.property("contentY") + page.height()
 
@@ -1249,8 +1275,10 @@ def test_the_arrows_keep_moving_the_cursor_in_a_text_field_and_page_keys_still_s
     page = _scrolling_page(field)
     assert page.property("contentHeight") > page.height()
     _focus(window, field, qapp)
+    _glided(page)
     before = page.property("contentY")
     _press(window, Qt.Key.Key_Down, qapp)
+    _glided(page)
     assert page.property("contentY") == before
 
 
@@ -1583,6 +1611,11 @@ def test_the_band_panel_follows_the_selected_band(quick_window, qapp, width) -> 
         assert band == step
         assert title.property("text").startswith(f"Band {band + 1} · ")
         handle = graph.mapToScene(QPointF(graph.handleX(band), graph.handleBottom(band)))
+        # The line glides to the new handle on a spring, so it is given time to arrive.
+        for _ in range(300):
+            if abs(_scene_x(connector) - handle.x()) <= 1 and abs(_scene_y(connector) - handle.y()) <= 1:
+                break
+            QTest.qWait(10)
         assert abs(_scene_x(connector) - handle.x()) <= 1
         assert abs(_scene_y(connector) - handle.y()) <= 1
     assert connector.height() > 0
@@ -1892,7 +1925,7 @@ def test_a_switch_row_in_settings_acts_once_whichever_way_it_is_used(quick_windo
     _show(window, qapp, SETTINGS)
     proxy = next(
         row["proxy"] for card in window.quick_bridge.model["settings"]["cards"]
-        for row in card["rows"] if row["proxy"].text.startswith("Include Measured")
+        for row in card["rows"] if row["proxy"].text.startswith("Include measured")
     )
     row = next(r for r in _of_kind(window, "SettingRow") if r.property("p") is proxy)
     with _AccessibleScene():
@@ -1955,7 +1988,7 @@ def test_an_action_row_in_settings_acts_once_on_the_press_action(quick_window, q
     monkeypatch.setattr(window, "_export_diagnostics", lambda: exported.append(True))
     _show(window, qapp, SETTINGS)
     with _AccessibleScene():
-        row = _named(window, "Export Diagnostics", "SettingRow")
+        row = _named(window, "Export diagnostics", "SettingRow")
         _perform(row, "pressAction")
         qapp.processEvents()
     assert exported == [True]
@@ -2320,21 +2353,208 @@ def _slide(window, qapp, act, limit_ms: int) -> tuple[int, list[tuple[int, float
     return timer.elapsed(), samples
 
 
-def test_the_inspector_slides_on_the_panel_tokens(full_motion_window, qapp) -> None:
+def test_the_inspector_slides_on_the_panel_spring(full_motion_window, qapp) -> None:
     window = full_motion_window
-    theme = window.quick_bridge.model["theme"]
     inspector = window.quick_bridge.model["inspector"]
+    response = SPRING_PANEL.response * 1000
     _show(window, qapp)
-    opening, samples = _slide(window, qapp, lambda: inspector.show("gate"), 2000)
-    assert theme["motionPanelOpen"] * 0.8 <= opening <= theme["motionPanelOpen"] + 300
-    # Opening eases out: most of the way is covered in the first half of the time.
-    early = [progress for elapsed, progress in samples if elapsed <= theme["motionPanelOpen"] * 0.4]
-    assert early and max(early) > 0.75
-    closing, samples = _slide(window, qapp, inspector.close, 2000)
-    assert theme["motionPanelClose"] * 0.8 <= closing <= theme["motionPanelClose"] + 300
-    # Closing eases in: it starts slowly and leaves fast.
-    early = [progress for elapsed, progress in samples if elapsed <= theme["motionPanelClose"] * 0.4]
-    assert early and min(early) > 0.6
+    for act, target in ((lambda: inspector.show("gate"), 1), (inspector.close, 0)):
+        took, samples = _slide(window, qapp, act, 2000)
+        moved = [progress for _, progress in samples]
+        # Critically damped: it heads straight there and comes to rest without passing it.
+        assert moved == sorted(moved, reverse=target == 0)
+        assert all(0 <= progress <= 1 for progress in moved)
+        # Most of the way is covered within the response; the tail is the spring settling.
+        within = [progress for elapsed, progress in samples if elapsed <= response]
+        assert within and abs(within[-1] - target) < 0.1
+        assert response <= took <= 3 * response + 300
+
+
+def test_a_reversed_inspector_turns_back_from_where_it_is(full_motion_window, qapp) -> None:
+    window = full_motion_window
+    inspector = window.quick_bridge.model["inspector"]
+    panel = window.rootObject().findChild(QObject, "inspector")
+    _show(window, qapp)
+    inspector.show("gate")
+    _wait_within(lambda: 0.2 < panel.property("progress") < 0.7, 1000)
+    reversed_at = panel.property("progress")
+    inspector.close()
+    samples = [reversed_at]
+    while panel.property("progress") > 0:
+        QTest.qWait(5)
+        samples.append(panel.property("progress"))
+        assert len(samples) < 400
+    # No jump: each frame is a small step on from the last, starting where it was turned.
+    assert max(abs(b - a) for a, b in zip(samples, samples[1:])) < 0.2
+    # It carries its speed into the turn, so it drifts on a little before it heads back.
+    assert max(samples[1:4]) >= reversed_at
+
+
+def test_a_docked_inspector_makes_room_with_one_layout_and_slides_in_by_a_transform(full_motion_window, qapp) -> None:
+    window = full_motion_window
+    _show(window, qapp, width=1600)
+    root = window.rootObject()
+    main_panel = root.findChild(QObject, "mainPanel")
+    rail = root.findChild(QObject, "inspectorRail")
+    panel = root.findChild(QObject, "inspector")
+    inspector = window.quick_bridge.model["inspector"]
+    full = main_panel.width()
+    # The rail paints under the pane, so it never covers the widened pane while it fades out.
+    order = [child.objectName() for child in root.childItems()]
+    assert order.index("inspectorRail") < order.index("mainPanel")
+    for act, room in ((lambda: inspector.show("gate"), panel.property("travel")), (inspector.close, 0)):
+        if not room:
+            # Closed from rest, not mid-open, where the spring rightly carries on outward a while.
+            _wait_within(lambda: panel.property("progress") == 1, 2000)
+        widths = []
+        main_panel.widthChanged.connect(lambda: widths.append(main_panel.width()))
+        act()
+        qapp.processEvents()
+        # The rail fills the room at once on open (no bare window ground), and slides out opaque on close.
+        if room:
+            assert rail.isVisible() and rail.property("opacity") == 1
+            assert rail.mapToScene(QPointF(0, 0)).x() == window.width() - room
+            assert panel.property("progress") < 1
+        else:
+            # On close the rail leaves with the panel, opaque, rather than fading where it stood.
+            lefts = []
+            while rail.isVisible():
+                lefts.append(rail.mapToScene(QPointF(0, 0)).x())
+                assert rail.property("opacity") == 1 and len(lefts) < 400
+                QTest.qWait(5)
+            assert lefts == sorted(lefts) and lefts[-1] > lefts[0]
+        _wait_within(lambda: panel.property("progress") in (0, 1) and panel.property("opacity") in (0, 1), 2000)
+        QTest.qWait(50)
+        main_panel.widthChanged.disconnect()
+        # The pane takes its new width once, as the slide starts, not on every frame of it.
+        assert widths == [full - room]
+        assert rail.width() == panel.property("travel") and rail.isVisible() is bool(room)
+    # A docked inspector keeps its room as the window resizes.
+    inspector.show("gate")
+    _wait_within(lambda: panel.property("progress") == 1, 2000)
+    for width in (1400, 1900):
+        window.resize(width, 900)
+        qapp.processEvents()
+        right = main_panel.mapToScene(QPointF(main_panel.width(), 0)).x()
+        assert right == width - panel.property("travel") - 10
+        assert rail.mapToScene(QPointF(0, 0)).x() == width - rail.width()
+
+
+def test_reversing_a_closing_docked_inspector_restores_rail_and_releases_input_on_close(
+    full_motion_window, qapp
+) -> None:
+    window = full_motion_window
+    _show(window, qapp, width=1600)
+    root = window.rootObject()
+    rail = root.findChild(QObject, "inspectorRail")
+    panel = root.findChild(QObject, "inspector")
+    inspector = window.quick_bridge.model["inspector"]
+
+    inspector.show("gate")
+    _wait_within(lambda: panel.property("progress") == 1, 2000)
+    assert panel.isEnabled()
+
+    # Closing drops input on the closing drawer immediately while it is still visible.
+    inspector.close()
+    qapp.processEvents()
+    assert panel.isVisible() and not panel.isEnabled()
+    _wait_within(lambda: 0.25 < panel.property("progress") < 0.75, 1000)
+    resting_left = window.width() - rail.width()
+    assert rail.mapToScene(QPointF(0, 0)).x() > resting_left + 10
+
+    # Reversing mid-close fills the rail room immediately behind the shrinking pane and glides the panel back.
+    inspector.show("gate")
+    qapp.processEvents()
+    assert panel.isEnabled()
+    assert rail.mapToScene(QPointF(0, 0)).x() == pytest.approx(resting_left, abs=1)
+    _wait_within(lambda: panel.property("progress") == 1, 2000)
+    assert rail.mapToScene(QPointF(0, 0)).x() == pytest.approx(resting_left, abs=1)
+
+    # Once completely hidden, the inspector keeps its AT enabled state.
+    inspector.close()
+    _wait_within(lambda: not panel.isVisible(), 2000)
+    assert panel.isEnabled()
+
+
+def test_reduced_motion_inspector_rail_fades_in_with_panel(reduced_motion_window, qapp) -> None:
+    window = reduced_motion_window
+    _show(window, qapp, width=1600)
+    root = window.rootObject()
+    rail = root.findChild(QObject, "inspectorRail")
+    panel = root.findChild(QObject, "inspector")
+    window.quick_bridge.model["inspector"].show("gate")
+    # On open under reduced motion, the rail's opacity tracks the panel's fade rather than jumping to 1.
+    assert rail.property("opacity") == pytest.approx(panel.property("opacity"), abs=0.05)
+    assert rail.property("opacity") < 1
+    _wait_within(lambda: panel.property("opacity") == 1, 1000)
+    assert rail.property("opacity") == 1
+
+
+def test_under_reduced_motion_nothing_slides_or_springs(reduced_motion_window, qapp) -> None:
+    window = reduced_motion_window
+    _show(window, qapp)
+    root = window.rootObject()
+    panel = root.findChild(QObject, "inspector")
+    rail = root.findChild(QObject, "inspectorRail")
+    window.quick_bridge.model["inspector"].show("gate")
+    # In place before any frame has run: only its opacity changes from here.
+    assert panel.property("progress") == 1 and rail.isVisible()
+    assert rail.mapToScene(QPointF(0, 0)).x() == window.width() - rail.width()
+    palette = root.findChild(QObject, "commandPalette")
+    window.quick_bridge.model["palette"].show_palette()
+    assert palette.property("progress") == 1
+    # Nor does it rise as it fades out on close.
+    assert palette.property("drop") == 0
+
+
+def test_switching_stages_cross_fades_the_two_panels(quick_window, qapp) -> None:
+    window = quick_window
+    _show(window, qapp)
+    _inspect(window, qapp, "gate")
+    panels = {panel.property("card")["key"]: panel for panel in _of_kind(window, "InspectorPanel")}
+    outgoing, incoming = panels["gate"], panels["compressor"]
+    window.quick_bridge.model["inspector"].show("compressor")
+    qapp.processEvents()
+    # The incoming panel shows at once, on top, so focus and the pointer go to it.
+    assert incoming.isVisible() and incoming.z() > outgoing.z()
+    # The fading panel takes no input where the incoming one has no control.
+    assert incoming.isEnabled() and not outgoing.isEnabled()
+    both = []
+    while outgoing.isVisible():
+        QTest.qWait(5)
+        both.append((outgoing.property("opacity"), incoming.property("opacity")))
+        assert len(both) < 200
+    # On the way, both are there, one fading out as the other fades in.
+    assert [pair for pair in both if 0 < pair[0] < 1 and 0 < pair[1] < 1]
+    _wait_within(lambda: incoming.property("opacity") == 1, 1000)
+    assert [p.isVisible() for p in panels.values()] == [p is incoming for p in panels.values()]
+    # Once hidden it is enabled again, so its controls report their own state.
+    assert outgoing.isEnabled()
+
+
+@pytest.mark.parametrize("motion", ["reduced", "full"])
+def test_a_pressed_switch_knob_stretches_only_with_full_motion(request, qapp, motion) -> None:
+    window = request.getfixturevalue(f"{motion}_motion_window")
+    _show(window, qapp)
+    toggle = next(row["toggle"] for row in window.quick_bridge.model["sidebar"]["chain"] if row["toggle"])
+    switch = _with_proxy(window, "ChainSwitch", toggle)
+    track = switch.property("contentItem").childItems()[0]
+    knob = next(child for child in track.childItems() if child.objectName() == "switchKnob")
+    centre = track.mapToScene(QPointF(track.width() / 2, track.height() / 2)).toPoint()
+    was_on = switch.property("on")
+    QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+    QTest.qWait(300)
+    # The knob keeps to its end of the track and grows toward the other.
+    assert knob.width() == (12 if motion == "reduced" else pytest.approx(16, abs=0.5))
+    end = knob.x() + knob.width() if was_on else knob.x()
+    assert end == pytest.approx(track.width() - 3 if was_on else 3, abs=0.5)
+    # Either way the track's edge thickens while held, a cue that does not move.
+    assert QQmlProperty.read(track, "border.width") == 2
+    QTest.mouseRelease(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+    qapp.processEvents()
+    assert switch.property("on") is not was_on
+    assert QQmlProperty.read(track, "border.width") == (0 if not was_on else 1)
+    _wait_within(lambda: knob.width() == 12 and knob.x() == (3 if was_on else track.width() - 15), 1500)
 
 
 def _wait_within(condition, limit_ms: int) -> None:

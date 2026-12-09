@@ -16,15 +16,6 @@ def is_app_local_system_ucrt(path: Path) -> bool:
     )
 
 
-def is_unused_openssl_payload(path: Path) -> bool:
-    """Return whether *path* is an unused portable OpenSSL payload."""
-
-    name = path.name.casefold()
-    return name in {"_ssl.pyd", "_hashlib.pyd"} or name.startswith(
-        "libssl-"
-    ) or name.startswith("libcrypto-")
-
-
 # The FFmpeg libraries carry their soname version (avcodec-61.dll), which
 # changes with the PySide6 release, so the family is matched by pattern.
 _UNUSED_FFMPEG_PAYLOAD = re.compile(
@@ -37,6 +28,17 @@ def is_unused_ffmpeg_payload(path: Path) -> bool:
     """Return whether *path* belongs to the unused Qt FFmpeg backend."""
 
     return _UNUSED_FFMPEG_PAYLOAD.fullmatch(path.name.casefold()) is not None
+
+
+_UNUSED_WINDOWS_OPENSSL_PAYLOAD = re.compile(
+    r"(?:lib(?:ssl|crypto)-[^/\\]+\.dll|_(?:ssl|hashlib)(?:\.[^/\\]+)?\.pyd)"
+)
+
+
+def is_unused_windows_openssl_payload(path: Path) -> bool:
+    """Return whether *path* is bundled OpenSSL/Python SSL, unused on Windows (Qt uses Schannel)."""
+
+    return _UNUSED_WINDOWS_OPENSSL_PAYLOAD.fullmatch(path.name.casefold()) is not None
 
 
 def _expected_extension_name() -> str:
@@ -72,8 +74,9 @@ UNUSED_QT_PLUGIN_PATHS = (
     Path("_internal/PySide6/plugins/imageformats/qtiff.dll"),
     Path("_internal/PySide6/plugins/imageformats/qwbmp.dll"),
     Path("_internal/PySide6/plugins/imageformats/qwebp.dll"),
-    # The app has no TLS use; QLocalServer is the only QtNetwork feature.
-    Path("_internal/PySide6/plugins/tls"),
+    # Update checks use Qt Network over Windows' Schannel (qschannelbackend.dll).
+    Path("_internal/PySide6/plugins/tls/qopensslbackend.dll"),
+    Path("_internal/PySide6/plugins/tls/qcertonlybackend.dll"),
     Path("_internal/PySide6/plugins/generic/qtuiotouchplugin.dll"),
     Path("_internal/PySide6/plugins/networkinformation/qnetworklistmanager.dll"),
 )
@@ -111,10 +114,6 @@ def prune_bundle(bundle_root: Path) -> list[Path]:
             candidate.unlink()
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed system UCRT/API-set payload: {candidate}")
-        elif is_unused_openssl_payload(candidate):
-            candidate.unlink()
-            removed.append(candidate.relative_to(bundle_root))
-            print(f"Removed unused OpenSSL payload: {candidate}")
         elif is_unused_ffmpeg_payload(candidate):
             # AudioForge sends raw PCM through QAudioSink. The Windows
             # multimedia backend is sufficient; the FFmpeg backend and its
@@ -122,8 +121,16 @@ def prune_bundle(bundle_root: Path) -> list[Path]:
             candidate.unlink()
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed unused FFmpeg payload: {candidate}")
+        elif is_unused_windows_openssl_payload(candidate):
+            # Windows update checks use Qt Network over Schannel, not bundled OpenSSL.
+            candidate.unlink()
+            removed.append(candidate.relative_to(bundle_root))
+            print(f"Removed unused Windows OpenSSL payload: {candidate}")
 
     for relative_path in (
+        # AudioForge requires Windows 10 1809+ where Qt Quick 6 uses Direct3D 11
+        # (with Windows' built-in D3D11 WARP software fallback), not Mesa OpenGL.
+        Path("_internal/PySide6/opengl32sw.dll"),
         Path("_internal/PySide6/Qt6Pdf.dll"),
         Path("_internal/PySide6/Qt6Svg.dll"),
         Path("_internal/PySide6/QtPdf.pyd"),

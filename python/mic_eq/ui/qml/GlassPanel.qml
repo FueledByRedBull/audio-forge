@@ -18,6 +18,12 @@ Item {
     property bool holdsWheel: true
     // A panel over the whole scene, which takes the keyboard until it closes: denser glass, more blur.
     property bool modal: false
+    // 0 to 1: drives blur radius and saturation so glass materializes as the panel opens.
+    property real materialize: 1
+
+    // The colour the panel shows over the window's ground, for what must fade into it.
+    readonly property color fill: Qt.tint(Look.t.app_surface,
+        !effectsOn ? Look.t.glass_solid : modal ? Look.t.glass_modal : Look.t.glass)
 
     // A press, hover or wheel on bare glass stays with the panel instead of reaching what is under it.
     MouseArea {
@@ -63,9 +69,10 @@ Item {
                 source: behind
                 blurEnabled: true
                 blurMax: glass.modal ? Look.t.glassModalBlur : Look.t.glassBlur
-                blur: 1
+                blur: Math.max(0, Math.min(1, glass.materialize))
                 // The effect's saturation is a change from the source, where the token is a factor.
-                saturation: (glass.modal ? Look.t.glassModalSaturation : Look.t.glassSaturation) - 1
+                saturation: ((glass.modal ? Look.t.glassModalSaturation : Look.t.glassSaturation) - 1)
+                    * Math.max(0, Math.min(1, glass.materialize))
                 maskEnabled: true
                 maskSource: shape
             }

@@ -534,9 +534,14 @@ fn test_short_queue_degraded_scheduling_keeps_qualified_limits() {
 #[test]
 fn test_short_queue_for_needs_windows_and_no_resampler() {
     assert!(short_queue_for(false, false, false, 48_000).is_none());
-    assert!(short_queue_for(true, true, false, 48_000).is_none());
-    assert!(short_queue_for(true, false, true, 48_000).is_none());
-    assert!(short_queue_for(true, true, true, 48_000).is_none());
+    // With 256-sample resampler chunks (5.3 ms), resampled Windows streams
+    // qualify for the standard short-callback tier (15 ms center) while staying
+    // out of the ultra-tight low-period tier (8 ms center).
+    for (in_rs, out_rs) in [(true, false), (false, true), (true, true)] {
+        let short = short_queue_for(true, in_rs, out_rs, 48_000).unwrap();
+        assert!(short.standard.max_callback_frames > 0);
+        assert_eq!(short.low_period.max_callback_frames, 0);
+    }
     for sample_rate in [44_100, 48_000, 96_000] {
         let short = short_queue_for(true, false, false, sample_rate).unwrap();
         assert_eq!(
@@ -770,6 +775,7 @@ fn test_vad_publication_rejects_discontinuity_after_final_generation_check() {
     let last_update_us = AtomicU64::new(0);
     let source_sample_end = AtomicU64::new(0);
     let source_discontinuity = AtomicU64::new(0);
+    let resume_reset = AtomicU64::new(0);
     let result = VadResultAtomics {
         sequence: &sequence,
         result_generation: &result_generation,
@@ -778,20 +784,39 @@ fn test_vad_publication_rejects_discontinuity_after_final_generation_check() {
         last_update_us: &last_update_us,
         source_sample_end: &source_sample_end,
         source_discontinuity: &source_discontinuity,
+        resume_reset: &resume_reset,
     };
 
-    assert!(result.publish_vad_inference_result(0, 0.91, 48_000, 1_000, true));
+    assert!(result.publish_vad_inference_result(
+        pack_vad_generation(0, 0),
+        0.91,
+        48_000,
+        1_000,
+        true
+    ));
     let fresh = result.snapshot().expect("initial VAD result");
     assert!(fresh.is_fresh(48_480, 1_010, 48_000));
 
     source_discontinuity.fetch_add(1, Ordering::Release);
-    assert!(!result.publish_vad_inference_result(0, 0.33, 48_500, 1_015, true));
+    assert!(!result.publish_vad_inference_result(
+        pack_vad_generation(0, 0),
+        0.33,
+        48_500,
+        1_015,
+        true
+    ));
     assert!(result.snapshot().is_none());
     result.invalidate(true);
     assert!(result.snapshot().is_some());
 
     VAD_WORKER_FORCE_DISCONTINUITY_AFTER_FINAL_CHECK.with(|flag| flag.set(true));
-    assert!(result.publish_vad_inference_result(1, 0.12, 49_000, 1_020, true));
+    assert!(result.publish_vad_inference_result(
+        pack_vad_generation(1, 0),
+        0.12,
+        49_000,
+        1_020,
+        true
+    ));
     assert!(
         result.snapshot().is_none(),
         "a fresh source-age result must be rejected after its generation changes"
@@ -802,6 +827,180 @@ fn test_vad_publication_rejects_discontinuity_after_final_generation_check() {
     assert!(reset.backend_available);
     assert!(!reset.is_fresh(49_000, 1_020, 48_000));
     VAD_WORKER_FORCE_DISCONTINUITY_AFTER_FINAL_CHECK.with(|flag| flag.set(false));
+
+    // A resume_reset transition also immediately rejects pre-pause snapshots
+    // and in-flight pre-resume publications until the worker publishes under
+    // the new resume generation.
+    assert!(result.publish_vad_inference_result(
+        pack_vad_generation(2, 0),
+        0.88,
+        50_000,
+        2_000,
+        true
+    ));
+    assert!(result.snapshot().is_some());
+    resume_reset.fetch_add(1, Ordering::Release);
+    assert!(
+        result.snapshot().is_none(),
+        "pre-pause VAD snapshot must be rejected immediately on resume_reset"
+    );
+    assert!(
+        !result.publish_vad_inference_result(pack_vad_generation(2, 0), 0.77, 50_480, 2_010, true),
+        "in-flight pre-resume inference must not publish after resume_reset"
+    );
+    assert!(result.publish_vad_inference_result(
+        pack_vad_generation(2, 1),
+        0.65,
+        50_960,
+        2_020,
+        true
+    ));
+    assert!(result.snapshot().is_some());
+}
+
+#[cfg(feature = "vad")]
+#[test]
+fn vad_resume_tracker_drains_pre_pause_across_iterations_and_keeps_post_resume() {
+    use super::vad_worker::{PostReadAction, PreReadAction, VadResumeTracker};
+
+    // 1) Pre-read resume: drains only pre-pause samples strictly before resume_pos
+    //    and leaves every post-resume sample intact for the reset model.
+    let (mut prod, mut cons) = AudioRingBuffer::new(1024).split();
+    let pre: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    let post: Vec<f32> = (100..160).map(|i| i as f32).collect();
+    assert_eq!(prod.write(&pre), 100);
+    assert_eq!(prod.write(&post), 60);
+
+    let mut tracker = VadResumeTracker::new(0, 0);
+    let mut local = Vec::new();
+    let mut resets = 0_usize;
+    assert_eq!(
+        tracker.reconcile_before_read(&mut cons, &mut local, 0, 1, 100, || resets += 1),
+        PreReadAction::Ready
+    );
+    assert_eq!(resets, 1);
+    assert_eq!(tracker.source_samples_read, 100);
+    assert_eq!(tracker.vad_source_base, 100);
+    assert!(tracker.pending_resume_target.is_none());
+    local.resize(cons.len(), 0.0);
+    let read = cons.read(&mut local);
+    local.truncate(read);
+    assert_eq!(local, post);
+
+    // 2) Post-read partial boundary: read ends BEFORE resume_pos, so tracker must
+    //    keep pending_resume_target armed and finish draining on the next iteration
+    //    instead of feeding remaining pre-pause samples into the reset model.
+    let (mut prod2, mut cons2) = AudioRingBuffer::new(1024).split();
+    assert_eq!(prod2.write(&[1.0_f32; 40]), 40);
+    let mut tracker2 = VadResumeTracker::new(0, 0);
+    let mut local2 = vec![0.0_f32; 40];
+    let read_start = tracker2.source_samples_read;
+    let r = cons2.read(&mut local2);
+    local2.truncate(r);
+    tracker2.source_samples_read += r as u64;
+    // Resume boundary is at sample 100 (60 pre-pause samples still to come).
+    assert_eq!(
+        tracker2.reconcile_after_read(read_start, &mut local2, 0, 1, 100),
+        PostReadAction::DiscardAndContinue { reset_model: true }
+    );
+    assert!(local2.is_empty());
+    assert_eq!(tracker2.pending_resume_target, Some(100));
+
+    // Remaining 60 pre-pause + 50 post-resume arrive.
+    assert_eq!(prod2.write(&[2.0_f32; 60]), 60);
+    assert_eq!(prod2.write(&[9.0_f32; 50]), 50);
+    let mut resets2 = 0_usize;
+    assert_eq!(
+        tracker2.reconcile_before_read(&mut cons2, &mut local2, 0, 1, 100, || resets2 += 1),
+        PreReadAction::Ready
+    );
+    assert_eq!(resets2, 0, "already reset on post-read trigger");
+    assert_eq!(tracker2.source_samples_read, 100);
+    assert!(tracker2.pending_resume_target.is_none());
+    local2.resize(cons2.len(), 0.0);
+    let n = cons2.read(&mut local2);
+    local2.truncate(n);
+    assert_eq!(local2, vec![9.0_f32; 50]);
+
+    // 3) Post-read split inside buffer: pre-pause prefix drained, post-resume suffix kept.
+    let mut tracker3 = VadResumeTracker::new(0, 0);
+    tracker3.source_samples_read = 80;
+    let mut local3: Vec<f32> = (0..80).map(|i| i as f32).collect();
+    assert_eq!(
+        tracker3.reconcile_after_read(0, &mut local3, 0, 1, 30),
+        PostReadAction::Process { reset_model: true }
+    );
+    assert_eq!(tracker3.vad_source_base, 30);
+    assert_eq!(local3, (30..80).map(|i| i as f32).collect::<Vec<_>>());
+
+    // 4) Simultaneous overflow + resume clears pending_resume_target and syncs both counters.
+    let (mut prod4, mut cons4) = AudioRingBuffer::new(1024).split();
+    assert_eq!(prod4.write(&[3.0_f32; 50]), 50);
+    let mut tracker4 = VadResumeTracker::new(0, 0);
+    tracker4.pending_resume_target = Some(200);
+    let mut resets4 = 0_usize;
+    assert_eq!(
+        tracker4.reconcile_before_read(&mut cons4, &mut local, 1, 2, 200, || resets4 += 1),
+        PreReadAction::OverflowReset(50)
+    );
+    assert_eq!(resets4, 1);
+    assert_eq!(tracker4.observed_discontinuity, 1);
+    assert_eq!(tracker4.observed_resume_reset, 2);
+    assert!(tracker4.pending_resume_target.is_none());
+}
+
+#[cfg(feature = "vad")]
+#[test]
+fn vad_worker_wakes_immediately_on_control_wake_without_reparking() {
+    let processor = AudioProcessor::new();
+    processor
+        .shared
+        .vad
+        .worker_running
+        .store(true, Ordering::Release);
+    processor
+        .shared
+        .vad
+        .inference_needed
+        .store(false, Ordering::Release);
+
+    let shared = Arc::clone(&processor.shared);
+    let woke_quickly = Arc::new(AtomicBool::new(false));
+    let woke_clone = Arc::clone(&woke_quickly);
+
+    let handle = std::thread::spawn(move || {
+        shared.vad.worker_parked.store(true, Ordering::Release);
+        if !shared.vad.inference_needed.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(250));
+        }
+        shared.vad.worker_parked.store(false, Ordering::Relaxed);
+        if shared.vad.inference_needed.load(Ordering::Acquire) {
+            woke_clone.store(true, Ordering::Release);
+        }
+    });
+    if let Ok(mut slot) = processor.shared.vad.worker_thread.lock() {
+        *slot = Some(handle.thread().clone());
+    }
+    // Wait until the worker enters the parked state.
+    let wait_start = Instant::now();
+    while !processor.shared.vad.worker_parked.load(Ordering::Acquire) {
+        assert!(wait_start.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(5));
+
+    let wake_start = Instant::now();
+    processor.wake_vad_worker();
+    handle.join().unwrap();
+    assert!(
+        woke_quickly.load(Ordering::Acquire),
+        "wake_vad_worker must set inference_needed=true before unparking so worker does not re-park"
+    );
+    assert!(
+        wake_start.elapsed() < Duration::from_millis(100),
+        "wake_vad_worker took {:?} instead of waking immediately",
+        wake_start.elapsed()
+    );
 }
 
 #[cfg(feature = "vad")]
@@ -1443,20 +1642,20 @@ fn test_output_probe_cancel_only_requests_callback_drain_when_active() {
 
 #[test]
 fn test_next_process_idle_sleep_stays_fast_when_input_is_recent() {
-    assert_eq!(next_process_idle_sleep_us(0, 500), PROCESS_IDLE_SLEEP_US);
-    assert_eq!(next_process_idle_sleep_us(8, 1_500), PROCESS_IDLE_SLEEP_US);
+    let sleep_us =
+        |wakeups, age_us| next_process_idle_sleep_us_with_pending(wakeups, age_us, false);
+    assert_eq!(sleep_us(0, 500), PROCESS_IDLE_SLEEP_US);
+    assert_eq!(sleep_us(8, 1_500), PROCESS_IDLE_SLEEP_US);
 }
 
 #[test]
 fn test_next_process_idle_sleep_uses_bounded_backoff_when_idle() {
-    assert_eq!(next_process_idle_sleep_us(0, u64::MAX), 100);
-    assert_eq!(next_process_idle_sleep_us(1, u64::MAX), 200);
-    assert_eq!(next_process_idle_sleep_us(2, u64::MAX), 400);
-    assert_eq!(next_process_idle_sleep_us(3, u64::MAX), 800);
-    assert_eq!(
-        next_process_idle_sleep_us(10, u64::MAX),
-        PROCESS_IDLE_MAX_SLEEP_US
-    );
+    let sleep_us = |wakeups| next_process_idle_sleep_us_with_pending(wakeups, u64::MAX, false);
+    assert_eq!(sleep_us(0), 100);
+    assert_eq!(sleep_us(1), 200);
+    assert_eq!(sleep_us(2), 400);
+    assert_eq!(sleep_us(3), 800);
+    assert_eq!(sleep_us(10), PROCESS_IDLE_MAX_SLEEP_US);
 }
 
 #[test]
@@ -1469,8 +1668,9 @@ fn test_build_sinc_resampler_for_valid_rates() {
 fn product_resampler_offline_hook_reports_delay_count_and_timings() {
     let input = vec![0.0; 44_100];
     let (output, delay, expected, timings) =
-        simulate_product_resampler(input, 44_100, 48_000, 1024, None, None).unwrap();
-    let native_delay = build_sinc_resampler(44_100, 48_000, 1024)
+        simulate_product_resampler(input, 44_100, 48_000, RESAMPLER_CHUNK_SIZE, None, None)
+            .unwrap();
+    let native_delay = build_sinc_resampler(44_100, 48_000, RESAMPLER_CHUNK_SIZE)
         .unwrap()
         .output_delay();
 
@@ -1496,22 +1696,56 @@ fn product_resampler_metadata_matches_native_defaults() {
 
 #[test]
 fn product_resampler_offline_hook_rejects_invalid_inputs() {
-    assert!(simulate_product_resampler(vec![0.0], 0, 48_000, 1024, None, None).is_err());
-    assert!(simulate_product_resampler(vec![f64::NAN], 48_000, 44_100, 1024, None, None).is_err());
+    assert!(
+        simulate_product_resampler(vec![0.0], 0, 48_000, RESAMPLER_CHUNK_SIZE, None, None).is_err()
+    );
+    assert!(simulate_product_resampler(
+        vec![f64::NAN],
+        48_000,
+        44_100,
+        RESAMPLER_CHUNK_SIZE,
+        None,
+        None
+    )
+    .is_err());
     assert!(simulate_product_resampler(vec![0.0], 48_000, 44_100, 0, None, None).is_err());
     assert!(simulate_product_resampler(
         vec![0.0],
         48_000,
         44_100,
-        RESAMPLER_CHUNK_SIZE + 1,
+        resampling::MAX_SIMULATED_RESAMPLER_CHUNK_SIZE + 1,
         None,
         None
     )
     .is_err());
-    assert!(simulate_product_resampler(vec![0.0], 48_000, 44_100, 1024, Some(96), None).is_err());
-    assert!(
-        simulate_product_resampler(vec![0.0], 48_000, 44_100, 1024, None, Some("unknown")).is_err()
-    );
+    // Explicit legacy 1024-frame simulation calls remain supported.
+    assert!(simulate_product_resampler(
+        vec![0.0; 1024],
+        48_000,
+        44_100,
+        resampling::MAX_SIMULATED_RESAMPLER_CHUNK_SIZE,
+        None,
+        None
+    )
+    .is_ok());
+    assert!(simulate_product_resampler(
+        vec![0.0],
+        48_000,
+        44_100,
+        RESAMPLER_CHUNK_SIZE,
+        Some(96),
+        None
+    )
+    .is_err());
+    assert!(simulate_product_resampler(
+        vec![0.0],
+        48_000,
+        44_100,
+        RESAMPLER_CHUNK_SIZE,
+        None,
+        Some("unknown")
+    )
+    .is_err());
 }
 
 #[test]
@@ -3205,43 +3439,52 @@ fn test_raw_monitor_path_selection_and_clean_write_mode() {
 
 #[cfg(feature = "vad")]
 #[test]
-fn test_full_path_transitions_publish_vad_discontinuity() {
-    let discontinuity = AtomicU64::new(0);
+fn test_full_path_transitions_publish_vad_resume_boundary() {
+    use super::stress_harness::{OfflineLoop, OfflineLoopConfig};
 
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::Full,
-        ProcessingPath::Bypass,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 1);
+    fn pass(offline: &mut OfflineLoop) {
+        assert_eq!(offline.push_input(&[0.1; 480]), 480);
+        offline.run_until_idle();
+        offline.drain_output();
+    }
+    fn boundaries(processor: &AudioProcessor) -> (u64, u64) {
+        (
+            processor.shared.vad.resume_reset.load(Ordering::Acquire),
+            processor
+                .shared
+                .vad
+                .source_discontinuity
+                .load(Ordering::Acquire),
+        )
+    }
 
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::Bypass,
-        ProcessingPath::Full,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 2);
+    let processor = AudioProcessor::new();
+    let mut gate = GateControlState::new();
+    gate.enabled = true;
+    gate.gate_mode = crate::dsp::GateMode::VadAssisted;
+    processor.apply_gate_settings(&gate);
+    let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+    pass(&mut offline);
+    let (resume, discontinuity) = boundaries(&processor);
 
-    // Raw↔Bypass never feeds the VAD and therefore does not need a
-    // recurrent-state boundary of its own.
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::RawMonitor,
-        ProcessingPath::Bypass,
-        &discontinuity,
-    );
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::Bypass,
-        ProcessingPath::RawMonitor,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 2);
+    // Leaving and re-entering Full is one exact resume boundary, never an
+    // overflow discontinuity that would flush fresh audio.
+    processor.set_bypass(true);
+    pass(&mut offline);
+    processor.set_bypass(false);
+    pass(&mut offline);
+    assert_eq!(boundaries(&processor), (resume + 1, discontinuity));
 
-    publish_vad_processing_path_discontinuity(
-        ProcessingPath::RawMonitor,
-        ProcessingPath::Full,
-        &discontinuity,
-    );
-    assert_eq!(discontinuity.load(Ordering::Acquire), 3);
+    // Raw<->Bypass never feeds the VAD, so it adds no boundary of its own.
+    processor.set_bypass(true);
+    pass(&mut offline);
+    processor.set_raw_monitor_enabled(true);
+    pass(&mut offline);
+    processor.set_raw_monitor_enabled(false);
+    pass(&mut offline);
+    processor.set_bypass(false);
+    pass(&mut offline);
+    assert_eq!(boundaries(&processor), (resume + 2, discontinuity));
 }
 
 #[test]
@@ -5622,24 +5865,26 @@ fn test_offline_output_safety_matches_live_writer() {
         processor.limiter_mut().set_ceiling(-1.5);
         let mut output = FixedAudioBuffer::<f32, 128>::new();
         let mut safety = FixedAudioBuffer::<f32, 128>::new();
-        let mut detector = TruePeakDetector::new();
         let mut limiter = TruePeakLimiter::default_settings(48_000.0);
         let enable_control = AtomicBool::new(enabled);
         let ceiling = Cell::new(10.0_f32.powf(-1.5 / 20.0));
         // Cross block boundaries and include the limiter's delayed tail.
         for value in [0.95, -1.5, 0.3, 0.0, 0.0] {
             let mut input = [value; 128];
-            let live = OutputWriteContext::<128, 128, 128>::sanitize_and_limit(
+            OutputWriteContext::<128, 128, 128>::sanitize_and_limit_samples(
                 &input,
                 &mut safety,
-                &mut detector,
                 &mut limiter,
                 &enable_control,
                 &ceiling,
                 &counters,
             );
             processor.process_block(&mut input, &mut output);
-            assert_eq!(output.as_slice(), live, "enabled={enabled}, value={value}");
+            assert_eq!(
+                output.as_slice(),
+                safety.as_slice(),
+                "enabled={enabled}, value={value}"
+            );
         }
     }
 }
@@ -5817,7 +6062,7 @@ fn test_full_downstream_chain_matches_golden_tolerance() {
     processor.compressor_mut().set_adaptive_release(true);
     processor.limiter_mut().set_ceiling(-6.0);
     processor.limiter_mut().set_release_time(55.0);
-    assert_eq!(processor.latency_samples(), 344);
+    assert_eq!(processor.latency_samples(), 120);
 
     let mut noise_state = 0x6a09_e667_f3bc_c909_u64;
     let mut output = FixedAudioBuffer::<f32, 960>::new();
@@ -5876,19 +6121,20 @@ fn test_full_downstream_chain_matches_golden_tolerance() {
     }
 
     let rms = (square_sum / sample_count as f64).sqrt();
-    // Deterministic multi-block integration fingerprint; component tests
-    // independently check envelope timing, spectral response, and ceilings.
+    // Deterministic multi-block integration fingerprint (updated for 8x/767-tap
+    // Kaiser true-peak limiter with 96-sample / 2.0 ms lookahead and 10 ms
+    // hold at 48 kHz).
     assert!(
-        (rms - 0.141_311_179_443).abs() <= 1.0e-6,
+        (rms - 0.141_350_648_187).abs() <= 1.0e-6,
         "rms={rms:.12} peak={peak:.9} weighted={weighted_sum:.12} compressor={max_compressor_gr:.9} deesser={max_deesser_gr:.9} limiter={max_limiter_gr:.9} events={limited_events} checkpoints={checkpoints:?}"
     );
-    assert!((peak - 0.493_321_36).abs() <= 2.0e-6);
-    assert!((weighted_sum - 1_565.372_487_073).abs() <= 0.05);
+    assert!((peak - 0.492_012_38).abs() <= 2.0e-6);
+    assert!((weighted_sum - -3_793.108_868_182).abs() <= 0.05);
     assert!((max_compressor_gr - 9.894_508).abs() <= 0.001);
     assert!((max_deesser_gr - 9.932_909).abs() <= 0.001);
     assert!((max_limiter_gr - 1.139_794_8).abs() <= 0.001);
     assert!((2..=6).contains(&limited_events));
-    let expected = [-0.012_534_169, 0.209_899_89, 0.296_986_37, 0.021_112_22];
+    let expected = [0.052_541_24, 0.032_884_255, 0.053_516_254, 0.029_783_363];
     assert_eq!(checkpoints.len(), expected.len());
     for (actual, expected) in checkpoints.into_iter().zip(expected) {
         assert!((actual - expected).abs() <= 2.0e-5);
@@ -7495,6 +7741,15 @@ fn test_runtime_diagnostics_report_rt_failure_counters() {
         .compressor
         .auto_makeup_error
         .store(1, Ordering::Relaxed);
+    let monitor = &wrapper.processor.shared.monitor;
+    monitor.error_count.store(4, Ordering::Relaxed);
+    monitor.dropped_samples.store(5, Ordering::Relaxed);
+    wrapper
+        .processor
+        .shared
+        .dsp
+        .timer_period_active
+        .store(true, Ordering::Relaxed);
 
     Python::initialize();
     Python::attach(|py| {
@@ -7512,6 +7767,19 @@ fn test_runtime_diagnostics_report_rt_failure_counters() {
             3
         );
         assert!(get("dsp_scheduling_degraded").extract::<bool>().unwrap());
+        assert_eq!(
+            get("dsp_timer_period_active")
+                .extract::<Option<bool>>()
+                .unwrap(),
+            cfg!(windows).then_some(true)
+        );
+        assert_eq!(
+            get("monitor_callback_error_count")
+                .extract::<u64>()
+                .unwrap(),
+            4
+        );
+        assert_eq!(get("monitor_dropped_samples").extract::<u64>().unwrap(), 5);
         assert!(get("auto_makeup_error")
             .extract::<String>()
             .unwrap()
@@ -7734,12 +8002,12 @@ fn a_cycle_reserve_keeps_room_for_a_whole_callback_above_the_target() {
 
 #[test]
 fn the_reported_latency_counts_the_two_pipewire_stream_cycles() {
-    let expected = if cfg!(target_os = "linux") { 2048 } else { 0 };
-    assert_eq!(stream_delay_samples(1024), expected);
+    assert_eq!(stream_delay_samples(1024, true), 2048);
+    assert_eq!(stream_delay_samples(1024, false), 0);
     let total = total_reported_latency_us(LatencyComponents {
         input_resampler_delay_samples: 0,
         output_buffer_samples: 0,
-        stream_delay_samples: stream_delay_samples(1024),
+        stream_delay_samples: stream_delay_samples(1024, true),
         output_sample_rate: 48_000,
         output_resampler_delay_samples: 0,
         suppressor_latency_samples: 0,
@@ -7747,5 +8015,161 @@ fn the_reported_latency_counts_the_two_pipewire_stream_cycles() {
         true_peak_lookahead_samples: 0,
         processing_sample_rate: 48_000,
     });
-    assert_eq!(total, expected * 1_000_000 / 48_000);
+    assert_eq!(total, 2048 * 1_000_000 / 48_000);
+
+    // Total latency and output-device component latency must agree on PipeWire
+    // and exclude PipeWire cycles on non-PipeWire backends (ALSA, WASAPI, etc.).
+    let processor = AudioProcessor::new();
+    processor
+        .shared
+        .dsp
+        .latency_us
+        .store(5_000, Ordering::Relaxed);
+    processor
+        .shared
+        .output
+        .sample_rate
+        .store(48_000, Ordering::Relaxed);
+    processor
+        .shared
+        .output
+        .sustained_callback_frames
+        .store(480, Ordering::Relaxed);
+    processor
+        .shared
+        .output
+        .pipewire_backend
+        .store(true, Ordering::Relaxed);
+    assert!((processor.get_output_device_latency_ms() - 20.0).abs() < 0.05);
+    assert!((processor.get_latency_ms() - 25.0).abs() < 0.05);
+
+    processor
+        .shared
+        .output
+        .pipewire_backend
+        .store(false, Ordering::Relaxed);
+    assert!((processor.get_output_device_latency_ms() - 0.0).abs() < 0.05);
+    assert!((processor.get_latency_ms() - 5.0).abs() < 0.05);
+}
+
+#[test]
+fn idle_sleep_stays_fast_while_pending_work_is_in_flight() {
+    assert_eq!(
+        next_process_idle_sleep_us_with_pending(10, PROCESS_IDLE_RECENT_INPUT_WINDOW_US * 10, true),
+        PROCESS_IDLE_SLEEP_US
+    );
+    assert!(
+        next_process_idle_sleep_us_with_pending(
+            10,
+            PROCESS_IDLE_RECENT_INPUT_WINDOW_US * 10,
+            false
+        ) > PROCESS_IDLE_SLEEP_US
+    );
+}
+
+#[test]
+fn raw_monitor_drift_trim_uses_hysteresis_and_mean_fill_reporting() {
+    let rb = AudioRingBuffer::new(4_800);
+    let (mut producer, mut consumer) = rb.split();
+    let limits = OutputWriteLimits {
+        output_target_center_samples: 480,
+        output_hard_backlog_samples: 1_200,
+        output_cycle_reserve_samples: None,
+        discontinuity_fade_samples: 48,
+        max_catchup_ratio: 1.012,
+        max_emergency_catchup_ratio: 1.06,
+    };
+    let mut drift_retimer = DriftRetimer::default();
+    let mut drift_error_ema = 0.0_f32;
+    let mut output_queue_control_scratch = FixedAudioBuffer::<f32, 4_096>::new();
+    let mut discontinuity_fade_scratch = FixedAudioBuffer::<f32, 4_096>::new();
+    let mut output_safety_scratch = FixedAudioBuffer::<f32, 4_096>::new();
+    let mut true_peak_detector = TruePeakDetector::new();
+    let mut true_peak_limiter = TruePeakLimiter::default_settings(48_000.0);
+    let limiter_enabled = AtomicBool::new(false);
+    let output_ceiling_linear = Cell::new(1.0_f32);
+    let discontinuity_fade_remaining = Cell::new(0_usize);
+    let output_fade_remaining = 0_usize;
+    let processor = AudioProcessor::new();
+    let shared = &processor.shared;
+    let counters = OutputWriteCounters::new(shared);
+
+    // Pre-fill above the hard backlog threshold to trigger RawMonitor trim hysteresis.
+    let prefill = vec![0.1_f32; 1_300];
+    assert_eq!(producer.write(&prefill), 1_300);
+
+    let block = vec![0.25_f32; 480];
+    let mut ctx = OutputWriteContext {
+        output_producer: &mut producer,
+        drift_error_ema: &mut drift_error_ema,
+        output_queue_control_scratch: &mut output_queue_control_scratch,
+        discontinuity_fade_scratch: &mut discontinuity_fade_scratch,
+        output_safety_scratch: &mut output_safety_scratch,
+        drift_retimer: &mut drift_retimer,
+        true_peak_detector: &mut true_peak_detector,
+        true_peak_limiter: &mut true_peak_limiter,
+        limiter_enabled: &limiter_enabled,
+        output_ceiling_linear: &output_ceiling_linear,
+        discontinuity_fade_remaining: &discontinuity_fade_remaining,
+        output_fade_remaining,
+        limits,
+        counters,
+    };
+    assert!(ctx.write_chunk(&block, true));
+    assert!(ctx.drift_retimer.raw_trim_active);
+    // Catch-up ratio is bounded at <= 1.2% normal (or <= 6% emergency): never drops whole blocks.
+    assert!(
+        shared
+            .output
+            .retime_adjustment_count
+            .load(Ordering::Relaxed)
+            >= 1
+    );
+    let fill_after = producer.capacity() - producer.free_len();
+    let reported_mean = shared.output.buffer_len.load(Ordering::Relaxed) as usize;
+    assert!(reported_mean < fill_after);
+
+    // Drain down to midpoint (between target 480 and hard 1200): hysteresis keeps trimming active.
+    let mut scratch = vec![0.0_f32; 900];
+    let _ = consumer.read(&mut scratch);
+    let mut ctx2 = OutputWriteContext {
+        output_producer: &mut producer,
+        drift_error_ema: &mut drift_error_ema,
+        output_queue_control_scratch: &mut output_queue_control_scratch,
+        discontinuity_fade_scratch: &mut discontinuity_fade_scratch,
+        output_safety_scratch: &mut output_safety_scratch,
+        drift_retimer: &mut drift_retimer,
+        true_peak_detector: &mut true_peak_detector,
+        true_peak_limiter: &mut true_peak_limiter,
+        limiter_enabled: &limiter_enabled,
+        output_ceiling_linear: &output_ceiling_linear,
+        discontinuity_fade_remaining: &discontinuity_fade_remaining,
+        output_fade_remaining: 0,
+        limits,
+        counters: OutputWriteCounters::new(shared),
+    };
+    assert!(ctx2.write_chunk(&block, true));
+    assert!(ctx2.drift_retimer.raw_trim_active);
+
+    // Drain below target_center (480): hysteresis exits cleanly.
+    let mut drain_all = vec![0.0_f32; 2_000];
+    let _ = consumer.read(&mut drain_all);
+    let mut ctx3 = OutputWriteContext {
+        output_producer: &mut producer,
+        drift_error_ema: &mut drift_error_ema,
+        output_queue_control_scratch: &mut output_queue_control_scratch,
+        discontinuity_fade_scratch: &mut discontinuity_fade_scratch,
+        output_safety_scratch: &mut output_safety_scratch,
+        drift_retimer: &mut drift_retimer,
+        true_peak_detector: &mut true_peak_detector,
+        true_peak_limiter: &mut true_peak_limiter,
+        limiter_enabled: &limiter_enabled,
+        output_ceiling_linear: &output_ceiling_linear,
+        discontinuity_fade_remaining: &discontinuity_fade_remaining,
+        output_fade_remaining: 0,
+        limits,
+        counters: OutputWriteCounters::new(shared),
+    };
+    assert!(ctx3.write_chunk(&block, true));
+    assert!(!ctx3.drift_retimer.raw_trim_active);
 }

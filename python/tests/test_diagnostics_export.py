@@ -804,5 +804,19 @@ def test_a_stalled_input_analyser_shows_in_the_export() -> None:
     assert _exported_runtime({**_runtime(), "input_spectrum_dropped_blocks": "many"})["input_spectrum_dropped_blocks"] is None
 
 
+def test_headphone_monitor_faults_and_the_timer_period_show_in_the_export() -> None:
+    exported = _exported_runtime({
+        **_runtime(),
+        "monitor_callback_error_count": 2,
+        "monitor_dropped_samples": 960,
+        "dsp_timer_period_active": False,
+    })
+    assert exported["monitor_callback_error_count"] == 2
+    assert exported["monitor_dropped_samples"] == 960
+    assert exported["dsp_timer_period_active"] is False
+    # Off Windows the engine sends None for the timer period, and the export leaves it out.
+    assert "dsp_timer_period_active" not in _exported_runtime({**_runtime(), "dsp_timer_period_active": None})
+
+
 def test_a_failed_input_analyser_worker_shows_in_the_export() -> None:
     assert _exported_runtime({**_runtime(), "input_spectrum_worker_failed": True})["input_spectrum_worker_failed"] is True

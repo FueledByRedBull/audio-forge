@@ -109,7 +109,15 @@ class CalibrationResult:
         if not isinstance(compatibility, str) or not 1 <= len(compatibility) <= 80:
             return None
         stages = value.get("verified_stages")
-        if not isinstance(stages, (list, tuple)) or not stages or len(stages) > 7:
+        scope = value.get("scope")
+        # Voice Setup's "Keep & Finish" applies settings without a second
+        # verification recording, leaving `verified_stages` empty. Auto-EQ
+        # records always require at least one verified stage.
+        if (
+            not isinstance(stages, (list, tuple))
+            or len(stages) > 7
+            or (not stages and scope != "full_voice_setup")
+        ):
             return None
         if any(
             not isinstance(stage, str)
@@ -209,7 +217,8 @@ class CalibrationResult:
 
     def matches_verification(self, settings: Mapping[str, Any]) -> bool:
         return (
-            self.compatibility == CALIBRATION_COMPATIBILITY
+            bool(self.verified_stages)
+            and self.compatibility == CALIBRATION_COMPATIBILITY
             and self.verification_hash == calibration_fingerprint(settings)
         )
 

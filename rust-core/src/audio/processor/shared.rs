@@ -19,7 +19,7 @@ use super::{
     COMPRESSOR_DEFAULT_RELEASE_TENTH_MS, INPUT_PREFILTER_HZ, PROCESS_IDLE_SLEEP_US,
     RT_SUPPRESSOR_COMMAND_CAPACITY, RT_SUPPRESSOR_RETIRE_CAPACITY,
 };
-use crate::audio::buffer::AudioProducer;
+use crate::audio::buffer::{AudioConsumer, AudioProducer};
 use crate::audio::input::InputChannelMode;
 use crate::audio::rt::{RtCommandQueue, RtErrorCode};
 use crate::config_ranges as ranges;
@@ -281,6 +281,8 @@ pub(super) struct OutputShared {
     pub(super) device_period_frames: AtomicU32,
     /// HRESULT of the failed device buffer read; 0 when it was read or not attempted
     pub(super) device_buffer_failure_code: AtomicU32,
+    /// Whether the active output stream uses CPAL's PipeWire host on Linux
+    pub(super) pipewire_backend: AtomicBool,
     /// Largest output callback request since the stream was primed (diagnostic)
     pub(super) largest_callback_frames: Arc<AtomicU32>,
     /// Largest request that the last few output callbacks all reached; gates the short queue
@@ -428,6 +430,25 @@ pub(super) struct VadShared {
     /// model must restart at the next contiguous source sample.
     pub(super) source_discontinuity: AtomicU64,
     #[cfg(feature = "vad")]
+    /// Incremented when VAD inference resumes after an intentional pause
+    /// (e.g. ThresholdOnly -> VadAssisted). Resets model recurrent state
+    /// at `resume_source_pos` without discarding post-resume samples.
+    pub(super) resume_reset: AtomicU64,
+    #[cfg(feature = "vad")]
+    /// Exact source sample position of the first post-resume sample.
+    pub(super) resume_source_pos: AtomicU64,
+    #[cfg(feature = "vad")]
+    /// Whether the realtime DSP loop is currently feeding VAD blocks.
+    /// Allows the worker to park with zero wakeups while paused.
+    pub(super) inference_needed: AtomicBool,
+    #[cfg(feature = "vad")]
+    /// Whether the VAD worker thread is parked waiting for `inference_needed`.
+    pub(super) worker_parked: AtomicBool,
+    #[cfg(feature = "vad")]
+    /// Control-thread handle for unparking the parked VAD worker without
+    /// performing OS syscalls on the real-time DSP thread.
+    pub(super) worker_thread: Mutex<Option<std::thread::Thread>>,
+    #[cfg(feature = "vad")]
     /// Seqlock for the worker-owned VAD result fields.
     pub(super) result_sequence: AtomicU64,
     #[cfg(feature = "vad")]
@@ -461,6 +482,9 @@ pub(super) struct DspShared {
     /// True when the DSP thread could not get realtime scheduling (MMCSS Pro
     /// Audio on Windows, RTKit on Linux) and runs at normal priority.
     pub(super) scheduling_degraded: AtomicBool,
+    /// Whether the DSP thread's 1 ms Windows timer period took effect. Its
+    /// absence only coarsens idle sleeps, so it does not mark scheduling degraded.
+    pub(super) timer_period_active: AtomicBool,
     /// Last RT-safe error code published by callbacks or the DSP loop.
     pub(super) rt_error_code: Arc<AtomicU32>,
     /// Fixed-buffer overflow count in AudioForge RT regions.
@@ -515,6 +539,20 @@ impl SuppressorShared {
     }
 }
 
+/// Secondary headphone monitor ("Listen to myself") tap and stream state.
+pub(super) struct MonitorShared {
+    pub(super) enabled: Arc<AtomicBool>,
+    pub(super) gain: Arc<AtomicU32>,
+    pub(super) failed: Arc<AtomicBool>,
+    pub(super) error_code: Arc<AtomicU32>,
+    /// Every headphone stream error since monitoring last started, fatal or not.
+    pub(super) error_count: Arc<AtomicU64>,
+    /// Samples the DSP loop could not queue because the monitor ring was full.
+    pub(super) dropped_samples: AtomicU64,
+    pub(super) flush_epoch: Arc<AtomicU64>,
+    pub(super) consumer: Arc<Mutex<Option<AudioConsumer>>>,
+}
+
 /// Everything the control side and the worker threads share.
 pub(super) struct Shared {
     pub(super) gate: GateShared,
@@ -526,6 +564,7 @@ pub(super) struct Shared {
     pub(super) mode: ModeShared,
     pub(super) input: InputShared,
     pub(super) output: OutputShared,
+    pub(super) monitor: MonitorShared,
     pub(super) recording: RecordingShared,
     pub(super) input_spectrum: InputSpectrumShared,
     #[cfg_attr(not(feature = "vad"), allow(dead_code))]
@@ -675,6 +714,7 @@ impl Shared {
                 device_buffer_frames: AtomicU32::new(0),
                 device_period_frames: AtomicU32::new(0),
                 device_buffer_failure_code: AtomicU32::new(0),
+                pipewire_backend: AtomicBool::new(false),
                 largest_callback_frames: Arc::new(AtomicU32::new(0)),
                 sustained_callback_frames: Arc::new(AtomicU32::new(0)),
                 priming_started_at_us: Arc::new(AtomicU64::new(0)),
@@ -701,6 +741,16 @@ impl Shared {
                 probe_active: Arc::new(AtomicBool::new(false)),
                 probe_complete: Arc::new(AtomicBool::new(true)),
                 probe_cancel_requested: Arc::new(AtomicBool::new(false)),
+            },
+            monitor: MonitorShared {
+                enabled: Arc::new(AtomicBool::new(false)),
+                gain: Arc::new(AtomicU32::new(0.8_f32.to_bits())),
+                failed: Arc::new(AtomicBool::new(false)),
+                error_code: Arc::new(AtomicU32::new(0)),
+                error_count: Arc::new(AtomicU64::new(0)),
+                dropped_samples: AtomicU64::new(0),
+                flush_epoch: Arc::new(AtomicU64::new(0)),
+                consumer: Arc::new(Mutex::new(None)),
             },
             recording: RecordingShared {
                 consumer: Mutex::new(None),
@@ -738,6 +788,16 @@ impl Shared {
                 #[cfg(feature = "vad")]
                 source_discontinuity: AtomicU64::new(0),
                 #[cfg(feature = "vad")]
+                resume_reset: AtomicU64::new(0),
+                #[cfg(feature = "vad")]
+                resume_source_pos: AtomicU64::new(0),
+                #[cfg(feature = "vad")]
+                inference_needed: AtomicBool::new(true),
+                #[cfg(feature = "vad")]
+                worker_parked: AtomicBool::new(false),
+                #[cfg(feature = "vad")]
+                worker_thread: Mutex::new(None),
+                #[cfg(feature = "vad")]
                 result_sequence: AtomicU64::new(0),
                 #[cfg(feature = "vad")]
                 result_generation: AtomicU64::new(0),
@@ -754,6 +814,7 @@ impl Shared {
                 lock_contention_count: AtomicU64::new(0),
                 downstream_non_finite_count: AtomicU64::new(0),
                 scheduling_degraded: AtomicBool::new(false),
+                timer_period_active: AtomicBool::new(false),
                 rt_error_code: Arc::new(AtomicU32::new(RtErrorCode::None as u32)),
                 rt_buffer_overflow_count: AtomicU64::new(0),
                 rejected_control_value_count: AtomicU64::new(0),
@@ -891,6 +952,7 @@ impl Shared {
             .resampler_error_count
             .store(0, Ordering::Relaxed);
         self.dsp.scheduling_degraded.store(false, Ordering::Relaxed);
+        self.dsp.timer_period_active.store(false, Ordering::Relaxed);
         self.compressor
             .auto_makeup_error
             .store(0, Ordering::Relaxed);
@@ -1012,5 +1074,9 @@ impl Shared {
         self.output
             .priming_started_at_us
             .store(0, Ordering::Relaxed);
+        self.monitor.enabled.store(false, Ordering::Release);
+        self.monitor.failed.store(false, Ordering::Release);
+        self.monitor.error_code.store(0, Ordering::Release);
+        self.monitor.flush_epoch.fetch_add(1, Ordering::Release);
     }
 }

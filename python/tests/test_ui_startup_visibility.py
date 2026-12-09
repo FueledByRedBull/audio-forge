@@ -11,8 +11,8 @@ from mic_eq.ui.main_window import MainWindow
 def test_startup_shows_only_the_completed_main_window(qapp, monkeypatch):
     monkeypatch.setattr("mic_eq.ui.main_window.load_config", AppConfig)
     monkeypatch.setattr("mic_eq.ui.main_window.save_config", lambda _config: True)
-    for name in ("list_presets", "list_input_devices", "list_output_devices"):
-        monkeypatch.setattr(f"mic_eq.ui.main_window.{name}", lambda: [])
+    for name in ("main_window_parts.presets.list_presets", "main_window.list_input_devices", "main_window.list_output_devices"):
+        monkeypatch.setattr(f"mic_eq.ui.{name}", lambda: [])
     monkeypatch.setattr(MainWindow, "_setup_desktop_integration", lambda _self: None)
     monkeypatch.setattr(MainWindow, "_maybe_show_first_run_setup", lambda _self: None)
     shown = []

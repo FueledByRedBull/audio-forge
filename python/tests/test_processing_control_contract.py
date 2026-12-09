@@ -62,7 +62,7 @@ def test_qml_adapter_reads_shared_control_specs(qapp, section, state_type):
 def test_catalog_keeps_the_quick_row_labels(qapp):
     quick_labels = {
         "gate": {
-            "threshold_db": "Threshold", "auto_threshold_enabled": "Auto threshold",
+            "threshold_db": "Threshold", "range_db": "Range", "auto_threshold_enabled": "Auto threshold",
             "attack_ms": "Attack", "release_ms": "Release", "gate_mode": "Gate mode",
             "vad_threshold": "Voice threshold", "vad_hold_time_ms": "Hold time",
             "vad_pre_gain": "Voice pre-gain", "gate_margin_db": "Margin",

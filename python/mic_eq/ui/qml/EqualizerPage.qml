@@ -2,6 +2,7 @@
 // calibration found.
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Layouts
 import AudioForge
 
@@ -34,11 +35,14 @@ Page {
     GridLayout {
         id: eqHeader
         objectName: "equalizerHeader"
-        readonly property bool roomy: width >= eqControls.implicitWidth + 300
+        readonly property real availableWidth: equalizerPage.width - equalizerPage.leftInset - equalizerPage.rightInset
+        readonly property real controlsWidth: showControls.implicitWidth + eqControls.columnSpacing + actionControls.implicitWidth
+        readonly property bool roomy: availableWidth >= controlsWidth + 300
         columns: roomy ? 2 : 1
         columnSpacing: 12
         rowSpacing: 12
         Layout.fillWidth: true
+        Layout.maximumWidth: availableWidth
         Layout.topMargin: 4
         ColumnLayout {
             spacing: 2
@@ -49,13 +53,9 @@ Page {
             RowLayout {
                 id: equalizerTitleRow
                 spacing: 8
-                Text {
+                Heading {
                     objectName: "equalizerTitle"
-                    textFormat: Text.PlainText
                     text: "Equalizer"
-                    color: Look.t.text_primary
-                    font.pixelSize: Look.fsTitle
-                    font.weight: Font.DemiBold
                 }
                 // An EQ that is off keeps its controls at full strength; this says why nothing happens.
                 Caption { text: "Off"; visible: !equalizerPage.eq.toggle.checked }
@@ -67,108 +67,120 @@ Page {
                 Layout.fillWidth: true
             }
         }
-        RowLayout {
+        GridLayout {
             id: eqControls
-            spacing: 8
-            Layout.alignment: Qt.AlignTop | (eqHeader.roomy ? Qt.AlignRight : Qt.AlignLeft)
-            Caption { text: "Show" }
-            // Which layers the graph draws; one is always chosen.
-            Rectangle {
-                id: showGroup
-                objectName: "eqShow"
-                implicitWidth: showRow.implicitWidth + 6
-                implicitHeight: 32
-                Layout.rightMargin: 4
-                radius: Look.t.radiusControl + 2
-                color: Look.t.control_surface
-                border.color: Look.t.control_edge
-                Accessible.role: Accessible.Grouping
-                Accessible.name: "Show on the graph"
-                // Left and right move the choice, as in a radio group; the group is one Tab stop.
-                function step(by) {
-                    const views = equalizerPage.eq.views
-                    let index = views.findIndex(choice => choice.key === equalizerPage.show)
-                    index = (index + by + views.length) % views.length
-                    // Focus first: the choice that keeps focus keeps its Tab stop.
-                    showChoices.itemAt(index).forceActiveFocus(Qt.TabFocusReason)
-                    equalizerPage.show = views[index].key
-                }
-                Row {
-                    id: showRow
-                    x: 3
-                    y: 3
-                    Repeater {
-                        id: showChoices
-                        model: equalizerPage.eq.views
-                        delegate: KeyButton {
-                            id: choice
-                            required property var modelData
-                            // The chosen layer, worn as a current page tab wears it.
-                            readonly property bool current: equalizerPage.show === modelData.key
-                            objectName: "eqShow_" + modelData.key
-                            text: modelData.text
-                            implicitWidth: choiceText.implicitWidth + 24
-                            implicitHeight: 26
-                            focusPolicy: current ? Qt.StrongFocus : Qt.ClickFocus
-                            onClicked: equalizerPage.show = modelData.key
-                            Keys.onLeftPressed: showGroup.step(-1)
-                            Keys.onRightPressed: showGroup.step(1)
-                            Accessible.role: Accessible.RadioButton
-                            Accessible.name: text
-                            Accessible.description: modelData.tip
-                            Accessible.checkable: true
-                            Accessible.checked: current
-                            Hint { text: choice.modelData.tip }
-                            background: Rectangle {
-                                radius: Look.t.radiusControl
-                                color: choice.current ? Look.t.control_hover : "transparent"
-                                FocusRing { control: choice }
-                            }
-                            contentItem: Text {
-                                id: choiceText
-                                text: choice.text
-                                textFormat: Text.PlainText
-                                color: choice.current ? Look.t.hover_text
-                                     : choice.hovered ? Look.t.text_primary : Look.t.text_muted
-                                font.pixelSize: Look.fsBody
-                                font.weight: Font.DemiBold
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
+            readonly property bool oneRow: eqHeader.roomy || eqHeader.availableWidth >= eqHeader.controlsWidth
+            columns: oneRow ? 2 : 1
+            columnSpacing: 8
+            rowSpacing: 8
+            Layout.fillWidth: !eqHeader.roomy
+            Layout.alignment: eqHeader.roomy ? (Qt.AlignTop | Qt.AlignRight) : Qt.AlignTop
+            RowLayout {
+                id: showControls
+                spacing: 8
+                Caption { text: "Show" }
+                // Which layers the graph draws; one is always chosen.
+                Rectangle {
+                    id: showGroup
+                    objectName: "eqShow"
+                    implicitWidth: showRow.implicitWidth + 6
+                    implicitHeight: 32
+                    Layout.rightMargin: 4
+                    radius: Look.t.radiusControl + 2
+                    color: Look.t.control_surface
+                    border.color: Look.t.control_edge
+                    Accessible.role: Accessible.Grouping
+                    Accessible.name: "Show on the graph"
+                    // Left and right move the choice, as in a radio group; the group is one Tab stop.
+                    function step(by) {
+                        const views = equalizerPage.eq.views
+                        let index = views.findIndex(choice => choice.key === equalizerPage.show)
+                        index = (index + by + views.length) % views.length
+                        // Focus first: the choice that keeps focus keeps its Tab stop.
+                        showChoices.itemAt(index).forceActiveFocus(Qt.TabFocusReason)
+                        equalizerPage.show = views[index].key
+                    }
+                    Row {
+                        id: showRow
+                        x: 3
+                        y: 3
+                        Repeater {
+                            id: showChoices
+                            model: equalizerPage.eq.views
+                            delegate: KeyButton {
+                                id: choice
+                                required property var modelData
+                                // The chosen layer, worn as a current page tab wears it.
+                                readonly property bool current: equalizerPage.show === modelData.key
+                                objectName: "eqShow_" + modelData.key
+                                text: modelData.text
+                                implicitWidth: choiceText.implicitWidth + 24
+                                implicitHeight: 26
+                                focusPolicy: current ? Qt.StrongFocus : Qt.ClickFocus
+                                onClicked: equalizerPage.show = modelData.key
+                                Keys.onLeftPressed: showGroup.step(-1)
+                                Keys.onRightPressed: showGroup.step(1)
+                                Accessible.role: Accessible.RadioButton
+                                Accessible.name: text
+                                Accessible.description: modelData.tip
+                                Accessible.checkable: true
+                                Accessible.checked: current
+                                Hint { text: choice.modelData.tip }
+                                background: Rectangle {
+                                    radius: Look.t.radiusControl
+                                    color: choice.current ? Look.t.control_hover : "transparent"
+                                    FocusRing { control: choice }
+                                }
+                                contentItem: Text {
+                                    id: choiceText
+                                    text: choice.text
+                                    textFormat: Text.PlainText
+                                    color: choice.current ? Look.t.hover_text
+                                         : choice.hovered ? Look.t.text_primary : Look.t.text_muted
+                                    font.pixelSize: Look.fsBody
+                                    font.weight: Font.DemiBold
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
                             }
                         }
                     }
                 }
             }
-            Btn { proxy: equalizerPage.m.presets.autoEq; look: "soft" }
-            // The tone presets, the layer resets and the graph's help.
-            Btn {
-                id: moreButton
-                objectName: "eqMore"
-                proxy: equalizerPage.eq.menu
-                text: "More"
-                implicitWidth: moreFace.implicitWidth + 28
-                // The help it opened goes when focus moves on, or on Escape.
-                onActiveFocusChanged: if (!activeFocus) Scene.hideTip(this)
-                Keys.onEscapePressed: Scene.hideTip(this)
-                contentItem: Item {
-                    implicitWidth: moreFace.implicitWidth
-                    implicitHeight: moreFace.implicitHeight
-                    Row {
-                        id: moreFace
-                        anchors.centerIn: parent
-                        spacing: 6
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: moreButton.text
-                            textFormat: Text.PlainText
-                            color: moreButton.hovered ? Look.t.hover_text : Look.t.text_primary
-                            font.pixelSize: Look.fsBody
-                        }
-                        Chevron {
-                            m: equalizerPage.m
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: moreButton.hovered ? Look.t.hover_text : Look.t.text_muted
-                            font.pixelSize: Look.fsTick
+            RowLayout {
+                id: actionControls
+                spacing: 8
+                Btn { objectName: "runAutoEqButton"; proxy: equalizerPage.m.presets.autoEq; look: "soft" }
+                // The tone presets, the layer resets and the graph's help.
+                Btn {
+                    id: moreButton
+                    objectName: "eqMore"
+                    proxy: equalizerPage.eq.menu
+                    text: "More"
+                    implicitWidth: moreFace.implicitWidth + 28
+                    // The help it opened goes when focus moves on, or on Escape.
+                    onActiveFocusChanged: if (!activeFocus) Scene.hideTip(this)
+                    Keys.onEscapePressed: Scene.hideTip(this)
+                    contentItem: Item {
+                        implicitWidth: moreFace.implicitWidth
+                        implicitHeight: moreFace.implicitHeight
+                        Row {
+                            id: moreFace
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: moreButton.text
+                                textFormat: Text.PlainText
+                                color: moreButton.hovered ? Look.t.hover_text : Look.t.text_primary
+                                font.pixelSize: Look.fsBody
+                            }
+                            Chevron {
+                                m: equalizerPage.m
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: moreButton.hovered ? Look.t.hover_text : Look.t.text_muted
+                                font.pixelSize: Look.fsTick
+                            }
                         }
                     }
                 }
@@ -280,6 +292,7 @@ Page {
             Accessible.description: "Showing " + equalizerPage.view.text + ". "
                                     + (eqGraph.graph ? eqGraph.graph.accessibleDescription : "")
             onHandlesChanged: connector.follow()
+            onGrabbedChanged: if (eqGraph.grabbed) connector.snapToHandle()
             onActiveFocusChanged: if (!eqGraph.activeFocus) graphWell.endOriginal()
             onVisibleChanged: if (!eqGraph.visible) graphWell.endOriginal()
             Keys.onPressed: event => {
@@ -333,15 +346,59 @@ Page {
             id: connector
             property real handleX: 0
             property real handleBottom: 0
+            // Set while the line moves to another band's handle; a handle that is dragged, or a
+            // graph that is resized, is followed 1:1 instead.
+            property bool gliding: false
+            property int lastBand: -1
             objectName: "bandConnector"
             // The Auto-EQ view draws no band handles to run from.
             visible: equalizerPage.view.bands
-            function follow() {
-                handleX = eqGraph.handleX(equalizerPage.bandIndex)
-                handleBottom = eqGraph.handleBottom(equalizerPage.bandIndex)
+            function snapToHandle() {
+                gliding = false
+                const band = equalizerPage.bandIndex
+                lastBand = band
+                handleX = eqGraph.handleX(band)
+                handleBottom = eqGraph.handleBottom(band)
+                x = Qt.binding(() => eqGraph ? eqGraph.x + Math.round(connector.handleX) : 0)
+                y = Qt.binding(() => eqGraph ? eqGraph.y + connector.handleBottom : 0)
             }
-            x: eqGraph.x + Math.round(handleX)
-            y: eqGraph.y + handleBottom
+            function follow() {
+                const band = equalizerPage.bandIndex
+                const shouldGlide = band !== lastBand && lastBand >= 0 && visible && !eqGraph.grabbed && !Look.reducedMotion
+                gliding = shouldGlide
+                lastBand = band
+                handleX = eqGraph.handleX(band)
+                handleBottom = eqGraph.handleBottom(band)
+                if (!shouldGlide) {
+                    x = Qt.binding(() => eqGraph ? eqGraph.x + Math.round(connector.handleX) : 0)
+                    y = Qt.binding(() => eqGraph ? eqGraph.y + connector.handleBottom : 0)
+                }
+            }
+            x: eqGraph ? eqGraph.x + Math.round(handleX) : 0
+            y: eqGraph ? eqGraph.y + handleBottom : 0
+            Behavior on x {
+                enabled: !Look.reducedMotion && connector.gliding
+                SpringAnimation {
+                    id: xGlide
+                    spring: Look.t.springControl.spring
+                    damping: Look.t.springControl.damping
+                    mass: Look.t.springControl.mass
+                    epsilon: Look.t.springControl.epsilon
+                    onRunningChanged: if (!xGlide.running && !yGlide.running) connector.gliding = false
+                }
+            }
+            // It hangs from the new handle as it goes, so its height eases with it.
+            Behavior on y {
+                enabled: !Look.reducedMotion && connector.gliding
+                SpringAnimation {
+                    id: yGlide
+                    spring: Look.t.springControl.spring
+                    damping: Look.t.springControl.damping
+                    mass: Look.t.springControl.mass
+                    epsilon: Look.t.springControl.epsilon
+                    onRunningChanged: if (!xGlide.running && !yGlide.running) connector.gliding = false
+                }
+            }
             width: 1
             height: Math.max(0, bandPanel.y - graphWell.y - y)
             color: equalizerPage.bandColor
@@ -350,22 +407,46 @@ Page {
         }
     }
 
-    // The selected band on a slim strip of glass, docked under the graph in the page's flow;
-    // it never covers the graph.
-    GlassPanel {
+    // The selected band on a grounded card docked under the graph in the page's flow;
+    // it sits on the page rather than floating over it, so it uses an honest opaque card.
+    Item {
         id: bandPanel
         objectName: "bandPanel"
-        holdsWheel: false
-        implicitHeight: panelColumn.implicitHeight + 2 * 16
+        readonly property bool shadows: GraphicsInfo.api !== GraphicsInfo.Software
+        implicitHeight: panelColumn.implicitHeight + 2 * 14
         Layout.fillWidth: true
         Layout.maximumWidth: 760
         Layout.alignment: Qt.AlignHCenter
         Accessible.role: Accessible.Grouping
         Accessible.name: "EQ band " + (equalizerPage.bandIndex + 1)
+        Rectangle {
+            anchors.fill: parent
+            radius: Look.t.radiusCard
+            border.color: Look.t.card_edge
+            gradient: Gradient {
+                GradientStop { position: 0; color: Look.t.card_top }
+                GradientStop { position: 1; color: Look.t.card_surface }
+            }
+            Rectangle {
+                x: parent.radius
+                y: 1
+                width: parent.width - 2 * parent.radius
+                height: 1
+                color: Look.t.card_highlight
+            }
+            layer.enabled: bandPanel.shadows
+            layer.effect: MultiEffect {
+                shadowEnabled: true
+                shadowColor: "black"
+                shadowOpacity: 0.4
+                shadowBlur: 0.8
+                shadowVerticalOffset: 5
+            }
+        }
         ColumnLayout {
             id: panelColumn
             x: 24
-            y: 16
+            y: 14
             width: parent.width - 48
             spacing: 12
             RowLayout {
@@ -430,8 +511,12 @@ Page {
                     Picker { m: equalizerPage.m; proxy: equalizerPage.band.type; implicitWidth: 140 }
                     Caption { text: "Gain"; font.pixelSize: Look.fsCaption; Layout.leftMargin: 8 }
                     Fader {
+                        objectName: "bandGainFader"
                         proxy: equalizerPage.band.gain
                         unit: 0.1
+                        // A drag lands on half decibels, which the shortest fader can tell
+                        // apart; the arrow keys and the graph set the tenths between.
+                        snap: 0.5
                         implicitWidth: 90
                         Layout.minimumWidth: 80
                         Layout.fillWidth: true
@@ -483,8 +568,8 @@ Page {
     GridLayout {
         id: eqFooter
         objectName: "eqFooter"
-        readonly property bool oneLine: !eqStatus.visible
-                                        || eqStatus.implicitWidth + columnSpacing + legendRow.naturalWidth <= width
+        readonly property bool oneLine: (eqStatus.visible ? eqStatus.implicitWidth + columnSpacing : 0)
+                                        + legendRow.naturalWidth <= width
         columns: oneLine ? 2 : 1
         columnSpacing: 24
         rowSpacing: 6
@@ -519,7 +604,7 @@ Page {
                 Hint { text: Scene.hintFor(statusWords, eqStatus.proxy.toolTip) }
             }
         }
-        Item { visible: !eqStatus.visible; implicitHeight: 1; Layout.fillWidth: true }
+        Item { visible: !eqStatus.visible && eqFooter.oneLine; implicitHeight: 1; Layout.fillWidth: true }
         Flow {
             id: legendRow
             objectName: "legendRow"

@@ -166,7 +166,7 @@ def test_cancelled_latency_dialog_does_not_report_an_old_profile_as_saved(monkey
     )
     dialog = Mock()
     dialog.exec.return_value = 0
-    monkeypatch.setattr("mic_eq.ui.main_window.LatencyCalibrationDialog", lambda *args, **kwargs: dialog)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.latency.LatencyCalibrationDialog", lambda *args, **kwargs: dialog)
     assert MainWindow._on_latency_calibration_clicked(cast(Any, owner)) is False
     assert owner._calibration_dialog_open is False
 
@@ -185,7 +185,7 @@ def test_a_latency_dialog_that_cannot_load_tells_the_user_and_reports_nothing_sa
         raise LatencyCalibrationLoadError("The latency calibration view did not load: no details")
 
     shown: list[tuple] = []
-    monkeypatch.setattr("mic_eq.ui.main_window.LatencyCalibrationDialog", broken)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.latency.LatencyCalibrationDialog", broken)
     monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args: shown.append(args))
     assert MainWindow._on_latency_calibration_clicked(cast(Any, owner)) is False
     assert owner._calibration_dialog_open is False

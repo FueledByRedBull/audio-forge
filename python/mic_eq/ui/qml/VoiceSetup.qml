@@ -151,8 +151,7 @@ Rectangle {
             Accessible.description: numberField.spec.tip
             Tip {
                 text: numberField.spec.tip
-                delay: 500
-                visible: numberField.spec.tip !== "" && (box.hovered || box.visualFocus)
+                shown: numberField.spec.tip !== "" && (box.hovered || box.visualFocus)
             }
         }
     }
@@ -173,7 +172,6 @@ Rectangle {
         spacing: 0
 
         DialogHeader {
-
             id: header
             title: "Auto Voice Setup"
             subtitle: root.whereText
@@ -183,57 +181,24 @@ Rectangle {
             Layout.fillWidth: true
             Layout.margins: 16
             Layout.bottomMargin: 0
-            onCloseRequested: root.vm.cancel()
         }
 
-        // Where the run is: target, level, room noise, voice, review. Each step says its state
-        // in words beside a mark: done, this step or recording now, next.
-        Flow {
+        // Where the run is: target, level, room noise, voice, review.
+        StepStrip {
             objectName: "stepHeader"
-            spacing: 16
+            steps: root.vm.steps.map((name, i) => ({
+                name: name,
+                state: i < root.page.step ? "done" : i === root.page.step ? "now" : "next",
+                word: i < root.page.step ? "Done"
+                    : i > root.page.step ? "Next"
+                    : root.page.recordingNow ? "Recording now" : "This step"
+            }))
             Layout.fillWidth: true
-            Layout.margins: 16
-            Layout.bottomMargin: 0
+            Layout.leftMargin: 16
+            Layout.rightMargin: 16
+            Layout.topMargin: 12
             Accessible.role: Accessible.StaticText
             Accessible.name: root.whereText
-            Repeater {
-                model: root.vm.steps
-                delegate: Row {
-                    id: stepItem
-                    objectName: "step" + index
-                    required property int index
-                    required property string modelData
-                    readonly property string state_: index < root.page.step ? "done"
-                                                    : index === root.page.step ? "now" : "next"
-                    readonly property string word: state_ === "done" ? "Done"
-                                                   : state_ === "next" ? "Next"
-                                                   : root.page.recordingNow ? "Recording now" : "This step"
-                    spacing: 8
-                    StepMark {
-                        shape: ({ done: "check", now: "dot", next: "ring" })[stepItem.state_]
-                        color: stepItem.state_ === "done" ? Look.t.status_ok_dot
-                             : stepItem.state_ === "now" ? Look.t.accent : Look.t.text_muted
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                    Column {
-                        spacing: 0
-                        Text {
-                            text: stepItem.modelData
-                            textFormat: Text.PlainText
-                            color: stepItem.state_ === "next" ? Look.t.text_muted : Look.t.text_primary
-                            font.pixelSize: Look.fsBody
-                            font.weight: stepItem.state_ === "now" ? Font.DemiBold : Font.Normal
-                            Accessible.ignored: true
-                        }
-                        MutedText {
-                            objectName: "stepState" + stepItem.index
-                            text: stepItem.word
-                            font.pixelSize: Look.fsCaption
-                            Accessible.ignored: true
-                        }
-                    }
-                }
-            }
         }
 
         ScrollPage {
@@ -271,7 +236,9 @@ Rectangle {
             }
 
             Surface {
+                id: dynamicsCard
                 objectName: "dynamicsCard"
+                property bool showAdvanced: false
                 visible: root.page.targetShown
                 enabled: root.page.dynamicsEnabled
                 Layout.fillWidth: true
@@ -286,12 +253,23 @@ Rectangle {
                     currentIndex: root.vm.dynamicsIndex
                     onPicked: index => root.vm.pickDynamics(index)
                 }
+                Disclosure {
+                    objectName: "advancedDynamicsToggle"
+                    text: "Advanced dynamics"
+                    glyph: root.vm.expandGlyph
+                    open: dynamicsCard.showAdvanced
+                    managed: true
+                    visible: !root.vm.dynamicsCustom
+                    Layout.fillWidth: true
+                    onToggleRequested: dynamicsCard.showAdvanced = !dynamicsCard.showAdvanced
+                }
                 Repeater {
                     model: root.vm.numberFields
                     delegate: NumberField {
                         id: numberItem
                         required property var modelData
                         spec: modelData
+                        visible: dynamicsCard.showAdvanced || root.vm.dynamicsCustom
                         // The two limits belong to the Custom setting; the loudness target does not.
                         enabled: modelData.setting ? root.vm.dynamicsCustom : root.page.targetEnabled
                     }
@@ -329,14 +307,17 @@ Rectangle {
                 objectName: "voiceCard"
                 visible: root.page.voiceShown
                 Layout.fillWidth: true
-                pad: 16
+                pad: 14
+                spacing: 10
                 Accessible.role: Accessible.Grouping
                 Accessible.name: voiceTitle.text
                 Title { id: voiceTitle; text: root.page.readTitle; Accessible.ignored: true }
-                // The text grows with the passage, so no line is cut and nothing scrolls inside the page.
+                // Generous ~1.45 line height for comfortable reading aloud; never scrolls inside the page.
                 BodyText {
                     objectName: "passageText"
                     text: root.vm.passage
+                    lineHeightMode: Text.FixedHeight
+                    lineHeight: font.pixelSize * 1.45
                     Accessible.role: Accessible.StaticText
                     Accessible.name: text
                     Accessible.description: "Read-only passage to speak during Auto Voice Setup."
@@ -354,7 +335,8 @@ Rectangle {
                 objectName: "recordingCard"
                 visible: root.page.recordingShown
                 Layout.fillWidth: true
-                pad: 16
+                pad: 14
+                spacing: 10
                 Accessible.role: Accessible.Grouping
                 Accessible.name: recordingTitle.text
                 Title { id: recordingTitle; text: root.page.recordingTitle; Accessible.ignored: true }

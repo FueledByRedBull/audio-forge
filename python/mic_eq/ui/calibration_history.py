@@ -86,6 +86,8 @@ def calibration_summary(owner: Any) -> str:
         return "No saved calibration"
     for scope, label in (("full_voice_setup", "Voice setup"), ("eq_only", "Auto-EQ")):
         if (result := current_calibration(owner, scope)) is not None:
+            if scope == "full_voice_setup" and not result.verified_stages:
+                return f"{label}: applied without verification recording ({result.created_at[:10]})"
             if (
                 scope == "full_voice_setup"
                 and not calibration_verification_matches(owner, result)

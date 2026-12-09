@@ -848,8 +848,9 @@ fn output_rates_beyond_the_scratch_capacity_are_rejected_at_start() {
     for (rate, fits) in [
         (96_000, true),
         (192_000, true),
-        (352_800, false),
-        (384_000, false),
+        (384_000, true),
+        (1_536_000, false),
+        (2_000_000, false),
     ] {
         let resampler = build_sinc_resampler(48_000, rate, RESAMPLER_CHUNK_SIZE).unwrap();
         let checked =

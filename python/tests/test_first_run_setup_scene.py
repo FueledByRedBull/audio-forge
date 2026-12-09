@@ -37,6 +37,7 @@ from test_first_run_setup import (
     scene_item,
     scene_items,
     scene_text,
+    settle,
     wired_setup_dialog,
 )
 from test_quick_shell import _AccessibleScene, _wait_until
@@ -248,13 +249,18 @@ def test_a_health_reading_is_set_off_in_the_colours_of_its_state(qapp, open_setu
     chip = scene_item(dialog, "outputHealth")
     assert chip.property("text") == "Output: reading" and chip.property("tone") == state
     assert chip.property("color").name() == getattr(PALETTE, f"status_{state}_surface")
-    assert chip.childItems()[0].property("color").name() == getattr(PALETTE, f"status_{state}_text")
+    label = next(item for item in scene_items(chip) if item.property("text") == "Output: reading")
+    mark = next(item for item in scene_items(chip) if item.objectName() == "chipMark")
+    expected_text = getattr(PALETTE, f"status_{state}_text")
+    assert label.property("color").name() == expected_text
+    assert mark.property("color").name() == expected_text
+    assert mark.property("state_") == state
 
 
 @pytest.mark.parametrize(
     ("step", "page"),
     [
-        ("devices", ["contentScroll", "muteSwitch", "inputPicker", "outputPicker", "latencyButton"]),
+        ("devices", ["contentScroll", "muteSwitch", "inputPicker", "outputPicker", "refreshDevicesButton", "latencyButton"]),
         ("route", ["contentScroll", "muteSwitch", "latencyButton"]),
         ("voice", ["contentScroll", "muteSwitch", "latencyButton"]),
     ],
@@ -350,6 +356,7 @@ def _seen_while_scrolling(dialog: Any, qapp: Any) -> set[str]:
     scroll = scene_item(dialog, "contentScroll")
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     QTest.keyClick(dialog, Qt.Key.Key_Home)
+    settle(scroll)
     column = scene_item(dialog, "contentColumn")
     seen: set[str] = set()
     for _ in range(80):
@@ -361,6 +368,7 @@ def _seen_while_scrolling(dialog: Any, qapp: Any) -> set[str]:
         }
         before = scroll.property("contentY")
         QTest.keyClick(dialog, Qt.Key.Key_Down)
+        settle(scroll)
         if scroll.property("contentY") == before:
             break
     return seen
@@ -370,7 +378,9 @@ def _show_status(dialog: Any, message: str) -> None:
     """Set a warning and wait for the layout to give the rewrapped text its new height."""
     dialog.view_model.set_status(message, "warn")
     status = scene_item(dialog, "statusText")
-    assert _wait_until(lambda: status.height() == status.implicitHeight())
+    # Proportional line height makes the implicit height fractional, and the layout rounds it to whole pixels.
+    assert _wait_until(lambda: abs(status.height() - status.implicitHeight()) < 1), (
+        status.height(), status.implicitHeight())
 
 
 @pytest.mark.parametrize("step", STEPS)
@@ -390,6 +400,7 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_to_every_part_of_the_page(qap
     def press_key(key: Qt.Key) -> float:
         QTest.keyClick(dialog,key)
         qapp.processEvents()
+        settle(scroll)
         return scroll.property("contentY")
 
     _show_status(dialog, MESSAGES[0])
@@ -423,6 +434,7 @@ def test_a_control_that_takes_the_keyboard_is_scrolled_into_view(qapp, open_setu
     qapp.processEvents()
     assert not _within_page(dialog, button)
     button.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    settle(scroll)
     qapp.processEvents()
     assert _within_page(dialog, button)
 
@@ -497,6 +509,23 @@ def test_the_keyboard_goes_to_the_main_button_when_the_launching_button_is_gone(
     qapp.processEvents()
     assert not latency.isVisible()
     assert _focus_name(dialog) == "actionButton"
+
+
+@pytest.mark.parametrize("button, locked", [("backButton", "backEnabled"), ("actionButton", "actionEnabled")])
+def test_a_button_that_disables_itself_hands_the_keyboard_to_the_page(qapp, open_setup, button, locked) -> None:
+    dialog = open_setup(_owner())
+    dialog.view_model.set_page(**{locked: True})
+    scene_item(dialog, button).forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    assert _focus_name(dialog) == button
+    dialog.view_model.set_page(**{locked: False})
+    qapp.processEvents()
+    assert _focus_name(dialog) == "contentScroll"
+    # A button that locks while it is not focused moves nothing.
+    dialog.view_model.set_page(**{locked: True})
+    scene_item(dialog, "pauseButton").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    dialog.view_model.set_page(**{locked: False})
+    qapp.processEvents()
+    assert _focus_name(dialog) == "pauseButton"
 
 
 def test_the_dialog_is_never_narrower_than_its_widest_main_button(qapp, open_setup) -> None:
@@ -654,6 +683,8 @@ def test_the_level_check_refuses_while_mute_output_is_on_and_runs_once_it_is_off
     assert "Output is muted" in scene_text(dialog, "statusText")
     assert scene_item(dialog, "actionButton").isEnabled()
 
+    scene_item(dialog, "muteSwitch").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    settle(scene_item(dialog, "contentScroll"))
     press(dialog, "muteSwitch")
     assert owner.user_muted is False
     press(dialog, "actionButton")
@@ -769,7 +800,7 @@ def test_a_setup_that_cannot_load_tells_the_user_and_opens_nothing(monkeypatch, 
         raise FirstRunSetupLoadError("The setup view did not load: no details")
 
     shown: list[tuple] = []
-    monkeypatch.setattr("mic_eq.ui.main_window.FirstRunSetupDialog", broken)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.setup_dialogs.FirstRunSetupDialog", broken)
     monkeypatch.setattr("mic_eq.ui.dialogs.critical", lambda *args: shown.append(args))
     window = SimpleNamespace(
         _on_device_changed=Mock(),
@@ -817,10 +848,9 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(qapp, open_setup, monkeyp
     dialog = open_setup(_owner())
     assert scene_text(dialog, "dialogTitle") == "AudioForge Setup"
     assert scene_text(dialog, "progressText") == "0 of 3 steps completed"
-    with _AccessibleScene() as scene:
-        close = scene_item(dialog, "closeButton")
-        assert scene.name(close) == "Close" and scene.description(close) == "Esc"
-    press(dialog, "closeButton")
+    # OS-framed dialogs have no duplicate header close cross; Esc and Pause setup dismiss them.
+    assert next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "closeButton"), None) is None
+    press(dialog, "pauseButton")
     qapp.processEvents()
     assert len(rejects) == 1
     assert not dialog.isVisible() and dialog.result() == DialogCode.Rejected

@@ -1,8 +1,7 @@
 # Security policy
 
-Security fixes target the latest stable release. A release candidate remains
-prerelease software until its published qualification evidence is complete;
-older versions receive no promised backports.
+Security fixes target the latest stable release. A release candidate is
+prerelease software; older versions receive no promised backports.
 
 Report a suspected vulnerability privately: open the repository's **Security**
 tab and choose **Report a vulnerability**. Don't post details in a public issue.
@@ -15,8 +14,11 @@ problem requires an explicitly enabled external model/DLL override. Share
 privacy-safe diagnostics only; never include audio recordings, authentication
 tokens, environment files, or private device names by default.
 
-Release checks include RustSec, locked Python dependency audits, reviewed
-Semgrep findings, and exact-artifact provenance. These checks do not certify
+Release checks include RustSec (`cargo audit` on both the app and DeepFilterNet
+locks), hash-locked Python dependency audits (`pip-audit` on runtime and dev
+locks), extracted-package and MSI upgrade smoke tests, and a corresponding-source
+check that downloads each copyleft source archive hosted on the project's
+source release and compares it with its pinned SHA-256. These checks do not certify
 the absence of vulnerabilities. Native code and opted-in external DLLs run
 with the application's permissions; external overrides must come from trusted
 sources.

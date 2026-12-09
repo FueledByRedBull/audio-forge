@@ -14,6 +14,7 @@ from prune_bundle import (
     UNUSED_QT_PLUGIN_PATHS,
     is_app_local_system_ucrt,
     is_unused_ffmpeg_payload,
+    is_unused_windows_openssl_payload,
 )
 from verify_release_assets import load_asset_manifest
 
@@ -25,6 +26,8 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/PySide6/Qt6Multimedia.dll",
     # Listening comparison sends raw PCM through QAudioSink on Windows.
     "_internal/PySide6/plugins/multimedia/windowsmediaplugin.dll",
+    # Update checks reach GitHub through Qt Network over Windows' Schannel.
+    "_internal/PySide6/plugins/tls/qschannelbackend.dll",
     # The main window, the setup dialogs, Auto-EQ, Voice Setup and the listening comparison are Qt Quick scenes
     # using the Basic controls style; the shared types beside them need their qmldir.
     "_internal/mic_eq/ui/qml/ActionMenuPopup.qml",
@@ -51,6 +54,8 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/mic_eq/ui/qml/FirstRunSetup.qml",
     "_internal/mic_eq/ui/qml/FocusRing.qml",
     "_internal/mic_eq/ui/qml/GlassPanel.qml",
+    "_internal/mic_eq/ui/qml/GlideY.qml",
+    "_internal/mic_eq/ui/qml/Heading.qml",
     "_internal/mic_eq/ui/qml/HealthChip.qml",
     "_internal/mic_eq/ui/qml/HealthPage.qml",
     "_internal/mic_eq/ui/qml/HealthRow.qml",
@@ -95,6 +100,7 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/mic_eq/ui/qml/StatusMark.qml",
     "_internal/mic_eq/ui/qml/StatusText.qml",
     "_internal/mic_eq/ui/qml/StepMark.qml",
+    "_internal/mic_eq/ui/qml/StepStrip.qml",
     "_internal/mic_eq/ui/qml/Surface.qml",
     "_internal/mic_eq/ui/qml/SwitchButton.qml",
     "_internal/mic_eq/ui/qml/TextPromptWindow.qml",
@@ -221,9 +227,6 @@ def check_source_packaging() -> list[str]:
         ("AudioForge.spec", "models"),
         ("AudioForge.spec", "licenses"),
         ("AudioForge.spec", "AudioForge.ico"),
-        ("AudioForge.spec", '"ssl",'),
-        ("AudioForge.spec", '"_ssl",'),
-        ("AudioForge.spec", '"_hashlib",'),
     ]
     script_expectations = [
         ("build_exe.ps1", "$PSScriptRoot"),
@@ -240,11 +243,8 @@ def check_source_packaging() -> list[str]:
         ("build_exe.ps1", "prune_bundle.py"),
         ("build_exe.ps1", "audioforge-build.json"),
         ("python/tools/prune_bundle.py", "is_app_local_system_ucrt"),
-        ("python/tools/prune_bundle.py", "is_unused_openssl_payload"),
         ("python/tools/release_provenance.py", "build_bundle_manifest"),
         ("build_msi.ps1", "[string]$PythonPath"),
-        ("python/tools/run_semgrep.py", '"--exclude=.venv*"'),
-        ("python/tools/run_semgrep.py", '"--exclude=credentials.*"'),
     ]
     runtime_expectations = [
         (
@@ -415,22 +415,6 @@ def check_dist_bundle(
     if retired_notice.is_file():
         errors.append(f"{dist} contains the retired DirectML license notice")
 
-    openssl_payloads = sorted(
-        path.relative_to(dist).as_posix()
-        for path in dist.rglob("*")
-        if path.is_file()
-        and (
-            path.name.casefold() in {"_ssl.pyd", "_hashlib.pyd"}
-            or path.name.casefold().startswith("libssl-")
-            or path.name.casefold().startswith("libcrypto-")
-        )
-    )
-    if openssl_payloads:
-        errors.append(
-            f"{dist} contains excluded OpenSSL payload(s): "
-            + ", ".join(openssl_payloads)
-        )
-
     ffmpeg_payloads = sorted(
         path.relative_to(dist).as_posix()
         for path in dist.rglob("*")
@@ -511,6 +495,7 @@ def check_dist_bundle(
     removed_payloads = sorted(
         relative_path
         for relative_path in (
+            "_internal/PySide6/opengl32sw.dll",
             *(path.as_posix() for path in UNUSED_QT_PLUGIN_PATHS),
             *SCIPY_BUNDLE_DIRS,
         )
@@ -520,6 +505,17 @@ def check_dist_bundle(
         errors.append(
             f"{dist} contains payload removed from the bundle: "
             + ", ".join(removed_payloads)
+        )
+
+    openssl_payloads = sorted(
+        path.relative_to(dist).as_posix()
+        for path in dist.rglob("*")
+        if path.is_file() and is_unused_windows_openssl_payload(path)
+    )
+    if openssl_payloads:
+        errors.append(
+            f"{dist} contains unused Windows OpenSSL payload(s): "
+            + ", ".join(openssl_payloads)
         )
 
     errors.extend(_check_bundle_identity(dist))

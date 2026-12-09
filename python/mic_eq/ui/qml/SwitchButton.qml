@@ -19,22 +19,42 @@ ModelButton {
             y: (parent.height - height) / 2
             // On is a filled light track, off an outline: the two differ by more than color.
             color: !toggle.live ? Look.t.action_disabled : toggle.on ? Look.t.switch_on : "transparent"
-            border.width: (!toggle.live && Look.t.highContrast) || (toggle.live && !toggle.on) ? 1 : 0
-            border.color: !toggle.live ? Look.t.action_disabled_border : Look.t.control_edge
+            // Held down, the track's edge thickens: a press cue that does not move, so it stays
+            // under reduced motion.
+            border.width: toggle.live && toggle.pressed ? 2
+                          : (!toggle.live && Look.t.highContrast) || (toggle.live && !toggle.on) ? 1 : 0
+            border.color: !toggle.live ? Look.t.action_disabled_border
+                          : toggle.on ? Look.t.app_surface : Look.t.control_edge
             Behavior on color { ColorAnimation { duration: Look.t.motionSwitch } }
             Rectangle {
                 objectName: "switchKnob"
-                width: 12
+                // 0 at the off end of the track and 1 at the on end.
+                property real position: toggle.on ? 1 : 0
+                // Held down, the knob stretches away from its end of the track, as under a thumb.
+                property real stretch: toggle.pressed && toggle.live && !Look.reducedMotion ? 4 : 0
+                width: 12 + stretch
                 height: 12
                 radius: 6
                 y: 3
-                x: toggle.on ? track.width - width - 3 : 3
+                x: 3 + position * (track.width - 6 - width)
                 color: !toggle.live ? Look.t.action_disabled_text
                        : toggle.on ? Look.t.app_surface : Look.t.control_edge
-                Behavior on x {
-                    NumberAnimation {
-                        duration: Look.movement(Look.t.motionSwitch)
-                        easing.type: Easing.OutCubic
+                Behavior on position {
+                    enabled: !Look.reducedMotion
+                    SpringAnimation {
+                        spring: Look.t.springControl.spring
+                        damping: Look.t.springControl.damping
+                        mass: Look.t.springControl.mass
+                        epsilon: Look.t.springControl.epsilon
+                    }
+                }
+                Behavior on stretch {
+                    enabled: !Look.reducedMotion
+                    SpringAnimation {
+                        spring: Look.t.springControl.spring
+                        damping: Look.t.springControl.damping
+                        mass: Look.t.springControl.mass
+                        epsilon: Look.t.springControl.epsilon
                     }
                 }
                 Behavior on color { ColorAnimation { duration: Look.t.motionSwitch } }

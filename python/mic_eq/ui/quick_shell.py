@@ -507,13 +507,23 @@ class QuickBridge(QObject):
 
     @Slot()
     def _sample_levels(self) -> None:
-        """Record input and output level from what the meters already show."""
+        """Record input and output level while the Overview page is visible."""
 
         window = self._window
         meters = (window.input_meter, window.output_meter)
+        page = getattr(window, "shell_page", None)
+        overview_index = getattr(window, "OVERVIEW_PAGE_INDEX", 0)
+        if page is None:
+            on_overview = True
+        else:
+            current_index = getattr(page, "currentIndex", overview_index)
+            if callable(current_index):
+                current_index = current_index()
+            on_overview = current_index == overview_index
         live = (
             window.isVisible()
             and not window.isMinimized()
+            and on_overview
             and all(meter.measurement_available for meter in meters)
         )
         if live:
@@ -641,12 +651,14 @@ class QuickBridge(QObject):
                 "trace": False, "alert": None, "key": "gate", "title": "NOISE GATE", "name": "Noise gate", "menu": None,
                 "help": (
                     "Reduces gain when the signal falls below the threshold, so "
-                    "background noise drops out during silence. The gate uses 3 dB "
-                    "of hysteresis and a smoothed envelope to avoid chattering."
+                    "background noise drops out during silence. Range sets how much "
+                    "it attenuates (12–18 dB for gentle downward expansion, 36 dB for "
+                    "a tight gate), with hysteresis and a smoothed envelope to avoid chatter."
                 ),
                 "toggle": control("gate", "enabled"),
                 "rows": [
                     state_field("gate", "threshold_db", slider=True),
+                    state_field("gate", "range_db", slider=True),
                     state_row("gate", "toggle", "auto_threshold_enabled"),
                     gate_text("threshold_status"),
                     {
@@ -830,6 +842,7 @@ class QuickBridge(QObject):
             "testSound": action("test_sound_button"),
             "autoEq": action("auto_eq_button"),
             "voiceSetup": action("auto_voice_setup_button"),
+            "compactWindow": ActionControl(w.compact_window_action, self),
         }
         preset_actions = [ActionControl(item, self) for item in w.builtin_presets_menu.actions()]
         commands = window_commands(
@@ -883,6 +896,12 @@ class QuickBridge(QObject):
                 ),
             },
             "presets": presets,
+            "monitor": {
+                "toggle": ActionControl(w.monitor_toggle_action, self, name="Listen to myself"),
+                "device": w.monitor_choice,
+                "volume": w.monitor_volume_state,
+                "status": w.monitor_status_text,
+            },
             "palette": palette,
             "eq": {
                 "trace": False, "alert": None, "title": "EQUALIZER",
@@ -1061,6 +1080,54 @@ def _renderer_ready(window: QQuickWindow) -> bool:
     return target is not None and target.pixelSize().isValid()
 
 
+class _RendererWatch(QObject):
+    """Watches a QQuickWindow for first-frame readiness or silent renderer failure."""
+
+    def __init__(self, parent: QObject, window) -> None:
+        super().__init__(parent)
+        self._window = window
+        self._shown = 0
+        self._done = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(RENDERER_CHECK_MS)
+        self._timer.timeout.connect(self._on_tick)
+        window.frameSwapped.connect(self._on_frame_swapped, Qt.ConnectionType.QueuedConnection)
+        self._timer.start()
+
+    def _mark_ready(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._timer.stop()
+        try:
+            self._window.frameSwapped.disconnect(self._on_frame_swapped)
+        except (RuntimeError, TypeError):
+            pass
+        on_ready = getattr(self._window, "_on_renderer_ready", None)
+        if callable(on_ready):
+            on_ready()
+
+    @Slot()
+    def _on_frame_swapped(self) -> None:
+        if not self._done and _renderer_ready(self._window):
+            self._mark_ready()
+
+    @Slot()
+    def _on_tick(self) -> None:
+        if self._done:
+            return
+        if _renderer_ready(self._window):
+            self._mark_ready()
+        elif not self._window.isVisible() or self._window.isMinimized():
+            self._shown = 0
+        else:
+            self._shown += 1
+            if self._shown >= RENDERER_CHECKS:
+                self._done = True
+                self._timer.stop()
+                _renderer_missing(self._window)
+
+
 def _watch_for_renderer(window, bridge: QuickBridge) -> None:
     """Catch a graphics start that failed silently.
 
@@ -1071,24 +1138,7 @@ def _watch_for_renderer(window, bridge: QuickBridge) -> None:
 
     if os.environ.get("AUDIOFORGE_SMOKE_TEST"):
         return
-    timer = QTimer(bridge)
-    timer.setInterval(RENDERER_CHECK_MS)
-    shown = 0
-
-    def check() -> None:
-        nonlocal shown
-        if _renderer_ready(window):
-            timer.stop()
-        elif not window.isVisible() or window.isMinimized():
-            shown = 0
-        else:
-            shown += 1
-            if shown >= RENDERER_CHECKS:
-                timer.stop()
-                _renderer_missing(window)
-
-    timer.timeout.connect(check)
-    timer.start()
+    _RendererWatch(bridge, window)
 
 
 def _renderer_missing(window) -> None:

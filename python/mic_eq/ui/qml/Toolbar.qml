@@ -52,7 +52,13 @@ Rectangle {
     color: "transparent"
     TextMetrics { id: clipMetrics; text: "CLIP"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
     TextMetrics { id: outMetrics; text: "OUT"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
-    TextMetrics { id: valueMetrics; text: "no signal"; font.pixelSize: Look.fsCaption }
+    // Tracked as the reading is drawn, or its last letters are cut.
+    TextMetrics {
+        id: valueMetrics
+        text: "no signal"
+        font.pixelSize: Look.fsCaption
+        font.letterSpacing: Look.tracking(Look.fsCaption)
+    }
     // A dark rim just outside the pane, so its edge holds against the ground.
     Rectangle {
         x: island.x - 1
@@ -283,8 +289,21 @@ Rectangle {
             implicitHeight: 34
             Accessible.name: proxy.text
             background: Rectangle {
+                id: transportBack
+                // Pressed sinks the face; where motion is reduced it darkens instead.
+                readonly property bool tinted: transport.pressed && Look.reducedMotion
                 radius: Look.t.radiusToolbarControl
-                scale: transport.pressed ? 0.98 : 1
+                scale: transport.pressed && !Look.reducedMotion ? Look.t.pressScale : 1
+                Behavior on scale {
+                    enabled: !Look.reducedMotion
+                    SpringAnimation {
+                        objectName: "transportPressSpring"
+                        spring: Look.t.springPress.spring
+                        damping: Look.t.springPress.damping
+                        mass: Look.t.springPress.mass
+                        epsilon: Look.t.springPress.epsilon
+                    }
+                }
                 color: transport.hcDisabled ? Look.t.action_disabled_surface : "transparent"
                 border.color: transport.hcDisabled ? Look.t.action_disabled_border : "transparent"
                 Gradient {
@@ -298,7 +317,24 @@ Rectangle {
                     anchors.fill: parent
                     radius: parent.radius
                     color: Look.t.transport_hover
-                    visible: transport.hovered
+                    visible: transport.hovered && !transportBack.tinted
+                }
+                Rectangle {
+                    objectName: "transportPressTint"
+                    anchors.fill: parent
+                    radius: parent.radius
+                    color: Look.t.transport_pressed
+                    visible: transportBack.tinted
+                }
+                Rectangle {
+                    objectName: "transportHcPressOutline"
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    radius: Math.max(0, parent.radius - 2)
+                    color: "transparent"
+                    border.width: 2
+                    border.color: toolbar.running ? Look.t.text_on_stop : Look.t.text_on_accent
+                    visible: transport.pressed && !transport.hcDisabled && Look.t.highContrast
                 }
                 FocusRing { control: transport }
             }

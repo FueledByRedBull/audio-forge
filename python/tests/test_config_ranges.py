@@ -32,6 +32,7 @@ from mic_eq.config_parts.validation import noise_model_ids, validation_ranges
 PINNED_NUMERIC_RANGES = {
     "gate": {
         "threshold_db": (-80.0, -10.0),
+        "range_db": (6.0, 36.0),
         "attack_ms": (0.1, 100.0),
         "release_ms": (10.0, 1000.0),
         "gate_mode": (0, 2),

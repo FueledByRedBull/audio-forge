@@ -189,6 +189,13 @@ pub(super) fn py_gate(
         )?,
         sample_rate,
     );
+    gate.set_range_db(py_dict_f64_in(
+        settings,
+        "gate_range_db",
+        defaults::GATE_RANGE_DEFAULT_DB,
+        crate::config_ranges::GATE_RANGE_MIN_DB,
+        crate::config_ranges::GATE_RANGE_MAX_DB,
+    )?);
     gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(
         sample_rate as u32,
         vad_threshold,
@@ -2297,10 +2304,16 @@ impl PyAudioProcessor {
         self.processor.get_vad_probability()
     }
 
-    /// Check whether VAD backend is available (model/runtime loaded)
+    /// Check whether a fresh VAD probability result is available to the realtime gate
     #[cfg(feature = "vad")]
     fn is_vad_available(&self) -> bool {
         self.processor.is_vad_available()
+    }
+
+    /// Check whether the VAD backend is loaded and healthy
+    #[cfg(feature = "vad")]
+    fn is_vad_backend_available(&self) -> bool {
+        self.processor.is_vad_backend_available()
     }
 
     /// Enable/disable auto-threshold mode (automatically adjusts gate threshold based on noise floor)
@@ -2500,9 +2513,14 @@ impl PyAudioProcessor {
                     "unknown gate mode {gate_mode}; use 0, 1, or 2"
                 ))
             })?;
+            let range_db = match settings.get_item("range_db")? {
+                Some(value) => value.extract()?,
+                None => defaults::GATE_RANGE_DEFAULT_DB,
+            };
             let requested = GateControlState {
                 enabled: py_required(settings, "enabled")?.extract()?,
                 threshold_db: py_required(settings, "threshold_db")?.extract()?,
+                range_db,
                 attack_ms: py_required(settings, "attack_ms")?.extract()?,
                 release_ms: py_required(settings, "release_ms")?.extract()?,
                 #[cfg(feature = "vad")]
@@ -2885,6 +2903,10 @@ impl PyAudioProcessor {
                 "dsp_scheduling_degraded",
                 self.processor.is_dsp_scheduling_degraded() || deepfilter_worker_degraded(),
             )?;
+            diagnostics.set_item(
+                "dsp_timer_period_active",
+                self.processor.is_dsp_timer_period_active(),
+            )?;
             diagnostics.set_item("auto_makeup_error", self.processor.get_auto_makeup_error())?;
             #[cfg(feature = "vad")]
             diagnostics.set_item("vad_worker_error", self.processor.get_vad_worker_error())?;
@@ -3015,6 +3037,14 @@ impl PyAudioProcessor {
             diagnostics.set_item(
                 "output_callback_error_count",
                 self.processor.get_output_callback_error_count(),
+            )?;
+            diagnostics.set_item(
+                "monitor_callback_error_count",
+                self.processor.get_monitor_callback_error_count(),
+            )?;
+            diagnostics.set_item(
+                "monitor_dropped_samples",
+                self.processor.get_monitor_dropped_samples(),
             )?;
             diagnostics.set_item(
                 "rt_buffer_overflow_count",
@@ -3371,6 +3401,62 @@ impl PyAudioProcessor {
 
     fn cancel_output_probe(&self) {
         self.processor.cancel_output_probe();
+    }
+
+    // === HEADPHONE MONITORING ("Listen to myself") ===
+
+    #[pyo3(signature = (device_name=None, device_name_ordinal=0, device_endpoint_id=None))]
+    fn start_monitoring(
+        &self,
+        py: Python<'_>,
+        device_name: Option<String>,
+        device_name_ordinal: u32,
+        device_endpoint_id: Option<String>,
+    ) -> PyResult<String> {
+        py.detach(|| {
+            crate::catch_panic(|| {
+                self.processor
+                    .start_monitoring(
+                        device_name.as_deref(),
+                        device_name_ordinal,
+                        device_endpoint_id.as_deref(),
+                    )
+                    .map_err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>)
+            })
+        })
+    }
+
+    fn stop_monitoring(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            crate::catch_panic(|| {
+                self.processor.stop_monitoring();
+                Ok(())
+            })
+        })
+    }
+
+    fn is_monitoring(&self) -> bool {
+        self.processor.is_monitoring()
+    }
+
+    fn set_monitor_gain(&self, gain: f32) {
+        self.processor.set_monitor_gain(gain);
+    }
+
+    fn get_monitor_gain(&self) -> f32 {
+        self.processor.get_monitor_gain()
+    }
+
+    fn monitor_error(&self) -> Option<String> {
+        self.processor.monitor_error()
+    }
+
+    fn get_monitor_callback_error_count(&self) -> u64 {
+        self.processor.get_monitor_callback_error_count()
+    }
+
+    fn get_monitor_dropped_samples(&self) -> u64 {
+        self.processor.get_monitor_dropped_samples()
     }
 }
 

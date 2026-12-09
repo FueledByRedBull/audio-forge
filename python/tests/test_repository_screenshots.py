@@ -12,6 +12,7 @@ from PySide6.QtQuick import QQuickWindow
 
 from mic_eq.config_parts import app_config, presets
 from mic_eq.ui import main_window
+from mic_eq.ui.main_window_parts import presets as window_presets
 from mic_eq.ui.shell_state import ChoiceState
 from tools.capture_repository_screenshots import (
     SANITIZED_INPUT_DEVICES,
@@ -28,10 +29,10 @@ def test_capture_never_reports_the_users_presets_refused_for_age() -> None:
     old = presets.get_presets_dir() / "old.json"
     old.parent.mkdir(parents=True, exist_ok=True)
     old.write_text(json.dumps({"name": "Old Warm", "version": "1.11.0"}), encoding="utf-8")
-    assert main_window.find_presets_refused_for_age()
+    assert window_presets.find_presets_refused_for_age()
 
     with _install_sanitized_sources():
-        assert main_window.find_presets_refused_for_age() == []
+        assert window_presets.find_presets_refused_for_age() == []
 
 
 def test_the_test_window_never_reports_presets_refused_for_age(isolated_main_window) -> None:
@@ -39,7 +40,7 @@ def test_the_test_window_never_reports_presets_refused_for_age(isolated_main_win
     old.parent.mkdir(parents=True, exist_ok=True)
     old.write_text(json.dumps({"name": "Old Warm", "version": "1.11.0"}), encoding="utf-8")
 
-    assert main_window.find_presets_refused_for_age() == []
+    assert window_presets.find_presets_refused_for_age() == []
 
 
 def test_screenshot_selection_rejects_stale_identifiers(qapp):
@@ -84,14 +85,14 @@ def test_capture_generates_nonempty_portable_pngs_and_report(
     tmp_path: Path,
 ) -> None:
     original_sources = {
-        name: getattr(main_window, name)
-        for name in (
-            "load_config",
-            "save_config",
-            "list_presets",
-            "find_presets_refused_for_age",
-            "list_input_devices",
-            "list_output_devices",
+        name: getattr(module, name)
+        for module, name in (
+            (main_window, "load_config"),
+            (main_window, "save_config"),
+            (window_presets, "list_presets"),
+            (window_presets, "find_presets_refused_for_age"),
+            (main_window, "list_input_devices"),
+            (main_window, "list_output_devices"),
         )
     }
     output_dir = tmp_path / "images"
@@ -100,9 +101,9 @@ def test_capture_generates_nonempty_portable_pngs_and_report(
 
     assert main_window.load_config is original_sources["load_config"]
     assert main_window.save_config is original_sources["save_config"]
-    assert main_window.list_presets is original_sources["list_presets"]
+    assert window_presets.list_presets is original_sources["list_presets"]
     assert (
-        main_window.find_presets_refused_for_age
+        window_presets.find_presets_refused_for_age
         is original_sources["find_presets_refused_for_age"]
     )
     assert main_window.list_input_devices is original_sources["list_input_devices"]

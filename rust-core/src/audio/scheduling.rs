@@ -1,6 +1,6 @@
 //! Calling-thread MMCSS registration for the Windows DSP worker.
 
-use std::{ffi::c_void, io, marker::PhantomData, ptr::NonNull, rc::Rc};
+use std::{ffi::c_void, io, marker::PhantomData, ptr::NonNull, rc::Rc, sync::Mutex};
 
 #[link(name = "Avrt")]
 unsafe extern "system" {
@@ -8,10 +8,138 @@ unsafe extern "system" {
     fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
 }
 
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn SetProcessInformation(
+        hProcess: *mut c_void,
+        ProcessInformationClass: i32,
+        ProcessInformation: *const c_void,
+        ProcessInformationSize: u32,
+    ) -> i32;
+}
+
+const TIMERR_NOERROR: u32 = 0;
+const PROCESS_POWER_THROTTLING_CLASS: i32 = 4;
+const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+// Serialize the reference count together with `SetProcessInformation` so
+// concurrent 1->0 and 0->1 transitions can never apply process-wide timer
+// throttling policies out of order.
+static TIMER_THROTTLE_OPT_OUT_REFCOUNT: Mutex<usize> = Mutex::new(0);
+
+/// Configure Windows 11's process-wide background timer-resolution throttling.
+/// Passing `disable_throttling = true` opts out so minimized / tray-hidden
+/// audio threads keep honoring 1 ms sleeps; `false` restores the OS default
+/// once the last active `HighResTimer` drops.
+fn configure_timer_resolution_throttling(disable_throttling: bool) {
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: if disable_throttling {
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        } else {
+            0
+        },
+        state_mask: 0,
+    };
+    // Windows 10 rejects the timer-resolution flag with ERROR_INVALID_PARAMETER
+    // and never throttles timer resolution there, so a failure is not a fault.
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle valid for this process,
+    // and `state` matches the Win32 `PROCESS_POWER_THROTTLING_STATE` layout.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING_CLASS,
+            (&state as *const ProcessPowerThrottlingState).cast(),
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        )
+    };
+}
+
+/// Scoped 1 ms Windows multimedia timer resolution so background/tray-hidden
+/// audio worker sleeps remain accurate even when Windows 11 throttles idle apps.
+/// Reference-counts the process-wide `ProcessPowerThrottling` opt-out so the OS
+/// default power policy is restored when all audio threads stop.
+pub(crate) struct HighResTimer {
+    /// The period `timeBeginPeriod` accepted; `None` when it refused.
+    period_ms: Option<u32>,
+}
+
+impl HighResTimer {
+    pub(crate) fn enter() -> Self {
+        Self::enter_period(1)
+    }
+
+    fn enter_period(period_ms: u32) -> Self {
+        {
+            let mut count = TIMER_THROTTLE_OPT_OUT_REFCOUNT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *count == 0 {
+                configure_timer_resolution_throttling(true);
+            }
+            *count += 1;
+        }
+        // SAFETY: `timeBeginPeriod` takes a plain integer millisecond value and
+        // pairs with `timeEndPeriod` in Drop when it returns TIMERR_NOERROR.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let active = unsafe { timeBeginPeriod(period_ms) } == TIMERR_NOERROR;
+        #[cfg(test)]
+        if active {
+            tests::record_timer_begin();
+        }
+        Self {
+            period_ms: active.then_some(period_ms),
+        }
+    }
+
+    /// Whether the requested timer period took effect.
+    pub(crate) fn is_active(&self) -> bool {
+        self.period_ms.is_some()
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(period_ms) = self.period_ms.take() {
+            // SAFETY: Paired with the successful `timeBeginPeriod` in `enter_period`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let ended = unsafe { timeEndPeriod(period_ms) } == TIMERR_NOERROR;
+            #[cfg(test)]
+            tests::record_timer_end(ended);
+            #[cfg(not(test))]
+            let _ = ended;
+        }
+        let mut count = TIMER_THROTTLE_OPT_OUT_REFCOUNT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            configure_timer_resolution_throttling(false);
+        }
+    }
+}
+
 const PRO_AUDIO_TASK: [u16; 10] = [80, 114, 111, 32, 65, 117, 100, 105, 111, 0];
 
 pub(crate) struct ProAudioThread {
     handle: Option<NonNull<c_void>>,
+    timer: HighResTimer,
     // MMCSS must be reverted by the registering thread, including during unwind.
     _same_thread: PhantomData<Rc<()>>,
 }
@@ -33,10 +161,17 @@ impl ProAudioThread {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let handle = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index) };
         let handle = NonNull::new(handle).ok_or_else(io::Error::last_os_error)?;
+        let timer = HighResTimer::enter();
         Ok(Self {
             handle: Some(handle),
+            timer,
             _same_thread: PhantomData,
         })
+    }
+
+    /// Whether the 1 ms timer period this registration requested took effect.
+    pub(crate) fn timer_active(&self) -> bool {
+        self.timer.is_active()
     }
 
     pub(crate) fn finish(mut self) -> io::Result<()> {
@@ -81,6 +216,21 @@ mod tests {
 
     thread_local! {
         static REVERT: Cell<(usize, bool, u32)> = const { Cell::new((0, false, 0)) };
+        static TIMER_PAIRS: Cell<(usize, usize, bool)> = const { Cell::new((0, 0, true)) };
+    }
+
+    pub(super) fn record_timer_begin() {
+        TIMER_PAIRS.with(|pairs| {
+            let (begins, ends, ok) = pairs.get();
+            pairs.set((begins + 1, ends, ok));
+        });
+    }
+
+    pub(super) fn record_timer_end(success: bool) {
+        TIMER_PAIRS.with(|pairs| {
+            let (begins, ends, ok) = pairs.get();
+            pairs.set((begins, ends + 1, ok && success));
+        });
     }
 
     pub(super) fn record_revert(success: bool) {
@@ -130,6 +280,40 @@ mod tests {
             })
             .is_err());
             assert_eq!(REVERT.get(), (1, true, thread_id));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn high_res_timer_pairs_begin_and_end_on_normal_drop_and_unwind() {
+        std::thread::spawn(|| {
+            {
+                let _timer = HighResTimer::enter();
+            }
+            assert_eq!(TIMER_PAIRS.get(), (1, 1, true));
+            assert!(std::panic::catch_unwind(|| {
+                let _timer = HighResTimer::enter();
+                panic!("exercise timer drop on unwind");
+            })
+            .is_err());
+            assert_eq!(TIMER_PAIRS.get(), (2, 2, true));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn high_res_timer_reports_a_refused_period_as_inactive() {
+        std::thread::spawn(|| {
+            let accepted = HighResTimer::enter();
+            assert!(accepted.is_active());
+            drop(accepted);
+            // winmm refuses a 0 ms period with TIMERR_NOCANDO.
+            let refused = HighResTimer::enter_period(0);
+            assert!(!refused.is_active());
+            drop(refused);
+            assert_eq!(TIMER_PAIRS.get(), (1, 1, true));
         })
         .join()
         .unwrap();

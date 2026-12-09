@@ -13,7 +13,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtQml import QQmlProperty
 from PySide6.QtQuick import QQuickView
 
-from .quick_scene import QML_DIR, load_scene
+from .quick_scene import QML_DIR, load_scene, quick_theme
 from .quick_shell import register_qml_types
 from .shell_state import ActionControl
 
@@ -52,7 +52,7 @@ class CompactWindow(QQuickView):
         self.close_action.triggered.connect(self.close)
         self.close_control = ActionControl(self.close_action, self)
         reason = load_scene(
-            self, QML_DIR / "CompactWindow.qml", bridge.model["theme"], {"ui": bridge, "host": self},
+            self, QML_DIR / "CompactWindow.qml", quick_theme(), {"ui": bridge, "host": self},
             name="Compact window content",
         )
         if reason is not None:

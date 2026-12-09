@@ -19,6 +19,7 @@ from mic_eq.ui.desktop_integration import (
     shortcut_from_key,
 )
 from mic_eq.ui.main_window import DEFAULT_MUTE_HOTKEY, HOLD_MUTE_REASON, HOLD_NEEDS_PORTAL, MainWindow
+from mic_eq.ui.tray import TrayIcon
 
 CTRL = Qt.KeyboardModifier.ControlModifier.value
 ALT = Qt.KeyboardModifier.AltModifier.value
@@ -29,16 +30,32 @@ META = Qt.KeyboardModifier.MetaModifier.value
 # --- settings -------------------------------------------------------------------------------
 
 
-def test_the_new_settings_default_off_and_round_trip_without_a_schema_change():
-    old = AppConfig.from_dict({"schema_version": 2, "mute_hotkey": "Ctrl+Alt+M"})
-    assert old.mute_hotkey_mode == "toggle" and old.start_audio_on_open is False
+def test_the_new_settings_default_and_round_trip():
+    old = AppConfig.from_dict({"schema_version": 3, "mute_hotkey": "Ctrl+Alt+M"})
+    assert old.mute_hotkey_mode == "toggle" and old.start_audio_on_open is True
+    assert old.monitor_device_identity is None and old.monitor_volume == pytest.approx(0.8)
+
+    explicit_off = AppConfig.from_dict({"schema_version": 3, "start_audio_on_open": False})
+    assert explicit_off.start_audio_on_open is False
 
     old.mute_hotkey_mode = "hold"
-    old.start_audio_on_open = True
+    old.start_audio_on_open = False
+    old.monitor_device_identity = DeviceIdentity(
+        name="Headphones", endpoint_id="render-hp", direction="output"
+    )
+    old.monitor_volume = 0.65
     saved = old.to_dict()
-    assert saved["schema_version"] == 2
+    assert saved["schema_version"] == 3
     again = AppConfig.from_dict(saved)
-    assert again.mute_hotkey_mode == "hold" and again.start_audio_on_open is True
+    assert again.mute_hotkey_mode == "hold" and again.start_audio_on_open is False
+    assert again.monitor_device_identity == old.monitor_device_identity
+    assert again.monitor_volume == pytest.approx(0.65)
+
+
+def test_corrupt_monitor_volume_clamps_or_falls_back():
+    assert AppConfig.from_dict({"monitor_volume": 1.8}).monitor_volume == pytest.approx(1.0)
+    assert AppConfig.from_dict({"monitor_volume": -0.5}).monitor_volume == pytest.approx(0.0)
+    assert AppConfig.from_dict({"monitor_volume": "loud"}).monitor_volume == pytest.approx(0.8)
 
 
 @pytest.mark.parametrize("mode", ["Hold", "push", 1, None, ["hold"]])
@@ -217,7 +234,7 @@ class _Hotkey:
 @pytest.fixture
 def hotkey_window(isolated_main_window, monkeypatch):
     _Hotkey.made, _Hotkey.refused = [], set()
-    monkeypatch.setattr(main_window, "GlobalMuteHotkey", _Hotkey)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey", _Hotkey)
     saves: list[tuple[str, str]] = []
     monkeypatch.setattr(
         main_window, "save_config",
@@ -442,8 +459,8 @@ def open_window(qapp, monkeypatch):
     )
     monkeypatch.setattr(main_window, "load_config", lambda: config)
     monkeypatch.setattr(main_window, "save_config", lambda _config: True)
-    monkeypatch.setattr(main_window, "list_presets", lambda: [])
-    monkeypatch.setattr(main_window.login_startup, "registration_state", lambda _: "configured")
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
+    monkeypatch.setattr("mic_eq.ui.login_startup.registration_state", lambda _: "configured")
     monkeypatch.setattr(main_window, "list_input_devices", lambda: devices["input"])
     monkeypatch.setattr(main_window, "list_output_devices", lambda: devices["output"])
     windows: list[MainWindow] = []
@@ -511,7 +528,7 @@ def test_the_smoke_test_never_starts_audio(open_window, qapp, monkeypatch):
 def test_a_login_launch_starts_once_through_its_own_path(open_window, qapp):
     build, _config, _devices = open_window
     window = build(login=True)
-    tray = main_window.TrayIcon(window.icon(), window, [])
+    tray = TrayIcon(window.icon(), window, [])
     window._tray_icon = tray
     tray.show()
     window.begin_login_startup()
@@ -556,3 +573,162 @@ def test_the_route_preset_is_applied_before_the_start_and_a_failed_one_stops_it(
     qapp.processEvents()
     window.processor.start.assert_not_called()
     assert window.status_message.text == "Audio not started: saved route preset could not be restored"
+
+
+def test_listen_to_myself_picks_headphones_toggles_live_and_isolates_errors(open_window, qapp):
+    build, config, devices = open_window
+    devices["output"] = [
+        _endpoint("CABLE Input (VB-Audio Virtual Cable)", "render-A"),
+        _endpoint("Headphones (USB Audio)", "render-hp"),
+    ]
+    config.last_output_device_identity = DeviceIdentity(
+        name="CABLE Input (VB-Audio Virtual Cable)", endpoint_id="render-A", direction="output"
+    )
+    window = build()
+    qapp.processEvents()
+
+    # Auto-picks non-virtual headphones different from the primary virtual cable.
+    assert "Headphones (USB Audio)" in window.monitor_choice.currentText()
+    assert window.monitor_toggle_action.isChecked() is False
+
+    # Wire mock native monitoring hooks onto the test processor.
+    monitor_error_box: list[str | None] = [None]
+    window.processor.start_monitoring = Mock(return_value="Headphones (USB Audio)")
+    window.processor.stop_monitoring = Mock()
+    window.processor.set_monitor_gain = Mock()
+    window.processor.monitor_error = Mock(side_effect=lambda: monitor_error_box[0])
+    window._sync_processing_controls()
+    assert window.monitor_toggle_action.isEnabled() is True
+
+    # Toggling ON opens monitoring on the selected headphones with saved volume.
+    window.monitor_toggle_action.setChecked(True)
+    window.processor.start_monitoring.assert_called_once_with(
+        device_name="Headphones (USB Audio)",
+        device_name_ordinal=0,
+        device_endpoint_id="render-hp",
+    )
+    assert window.monitor_toggle_action.text() == "Listening"
+    assert "Listening on Headphones (USB Audio)" in window.monitor_status_text.text
+
+    # Volume slider updates live gain and persists on release.
+    window.monitor_volume_state.setValue(60.0)
+    assert config.monitor_volume == pytest.approx(0.6)
+    window.processor.set_monitor_gain.assert_called_with(pytest.approx(0.6))
+
+    # Headphone unplug error stops monitoring cleanly without stopping primary audio.
+    monitor_error_box[0] = "device unplugged"
+    window._poll_monitor_health()
+    window.processor.stop_monitoring.assert_called_once()
+    assert window.monitor_toggle_action.isChecked() is False
+    assert "device unplugged" in window.monitor_status_text.text
+    assert window.processor.is_running() is True
+
+    # Turning ON when stopped is disabled cleanly.
+    window.processor.stop()
+    window._sync_processing_controls()
+    assert window.monitor_toggle_action.isEnabled() is False
+
+
+def test_listen_to_myself_reconciles_rejected_switch_and_automatic_recovery(open_window, qapp):
+    build, config, devices = open_window
+    devices["output"] = [
+        _endpoint("CABLE Input (VB-Audio Virtual Cable)", "render-A"),
+        _endpoint("Headphones (USB Audio)", "render-hp"),
+    ]
+    config.last_output_device_identity = DeviceIdentity(
+        name="CABLE Input (VB-Audio Virtual Cable)", endpoint_id="render-A", direction="output"
+    )
+    window = build()
+    qapp.processEvents()
+
+    monitoring = [False]
+
+    def _start_mon(**kwargs):
+        if kwargs.get("device_endpoint_id") == "render-A":
+            raise RuntimeError("Choose headphones different from your primary Output device")
+        monitoring[0] = True
+        return kwargs["device_name"]
+
+    def _stop_mon():
+        monitoring[0] = False
+
+    window.processor.start_monitoring = Mock(side_effect=_start_mon)
+    window.processor.stop_monitoring = Mock(side_effect=_stop_mon)
+    window.processor.is_monitoring = Mock(side_effect=lambda: monitoring[0])
+    window.processor.set_monitor_gain = Mock()
+    window.processor.monitor_error = Mock(return_value=None)
+    window._sync_processing_controls()
+
+    # Start monitoring on headphones.
+    window.monitor_toggle_action.setChecked(True)
+    assert monitoring[0] is True
+
+    # Simulate an automatic recovery tearing down the native monitor stream while
+    # primary audio stays running: reconciliation re-arms live monitoring.
+    monitoring[0] = False
+    window._reconcile_live_monitoring()
+    assert monitoring[0] is True
+    assert window.monitor_toggle_action.isChecked() is True
+    assert window.processor.start_monitoring.call_count == 2
+
+    # Switching to the primary virtual cable is rejected and MUST stop the prior
+    # native monitor stream so UI and audio never diverge.
+    cable_index = next(
+        i
+        for i in range(window.monitor_choice.count())
+        if "CABLE Input" in window.monitor_choice.itemText(i)
+    )
+    window.monitor_choice.setCurrentIndex(cable_index)
+    assert monitoring[0] is False
+    window.processor.stop_monitoring.assert_called_once()
+    assert window.monitor_toggle_action.isChecked() is False
+
+
+def _monitoring_window(open_window, qapp):
+    build, _config, devices = open_window
+    devices["output"] = [
+        _endpoint("CABLE Input (VB-Audio Virtual Cable)", "render-A"),
+        _endpoint("Headphones (USB Audio)", "render-hp"),
+    ]
+    window = build()
+    qapp.processEvents()
+    return window
+
+
+def test_a_failed_headphone_volume_change_is_logged_and_shown(open_window, qapp, caplog):
+    window = _monitoring_window(open_window, qapp)
+    window.processor.set_monitor_gain = Mock(side_effect=RuntimeError("stream gone"))
+
+    window.monitor_volume_state.setValue(40.0)
+
+    assert window.status_message.text == "Could not change the headphone volume."
+    assert any(
+        record.levelname == "WARNING" and "monitor gain" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("still_open", [True, False])
+def test_a_failed_stop_shows_the_engines_real_monitor_state(open_window, qapp, caplog, still_open):
+    window = _monitoring_window(open_window, qapp)
+    window.processor.start_monitoring = Mock(return_value="Headphones (USB Audio)")
+    window.processor.set_monitor_gain = Mock()
+    window.processor.monitor_error = Mock(return_value=None)
+    window.processor.stop_monitoring = Mock(side_effect=RuntimeError("stream busy"))
+    window.processor.is_monitoring = Mock(return_value=True)
+    window._sync_processing_controls()
+    window.monitor_toggle_action.setChecked(True)
+    assert window.monitor_toggle_action.text() == "Listening"
+    window.processor.is_monitoring.return_value = still_open
+
+    window.monitor_toggle_action.setChecked(False)
+
+    assert window.status_message.text == "Could not stop headphone monitoring."
+    assert any(
+        record.levelname == "WARNING" and "monitor stream" in record.getMessage() for record in caplog.records
+    )
+    assert window.monitor_toggle_action.isChecked() is still_open
+    if still_open:
+        assert window.monitor_toggle_action.text() == "Listening"
+        assert "still on" in window.monitor_status_text.text
+    else:
+        assert window.monitor_toggle_action.text() == "Listen to myself"

@@ -239,6 +239,15 @@ def cut_short_texts(dialog: Any) -> list[tuple[str, str]]:
     ]
 
 
+def settle(scroll: Any) -> None:
+    """Wait for a scroll the page made from code to glide to its place."""
+    for _ in range(100):
+        if not scroll.property("gliding"):
+            return
+        QTest.qWait(20)
+    raise AssertionError("the page never stopped gliding")
+
+
 def press(dialog: Any, name: str) -> None:
     """Click the middle of a scene item, as a mouse does.
 
@@ -246,6 +255,9 @@ def press(dialog: Any, name: str) -> None:
     to rest, as a person clicks what they see.
     """
     item = scene_item(dialog, name)
+    scroll = next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "contentScroll"), None)
+    if scroll is not None:
+        settle(scroll)
 
     def middle():
         return item.mapToScene(item.boundingRect().center()).toPoint()
@@ -1043,6 +1055,89 @@ def test_onboarding_route_check_stops_for_user_mute(qapp, save_config_ok) -> Non
         dialog._run_current_step()
         assert owner.start_calls == 0
         assert "Output is muted" in scene_text(dialog, "statusText")
+    finally:
+        dialog.close()
+        owner.deleteLater()
+        qapp.processEvents()
+
+
+def test_refresh_devices_guards_running_audio_errors_and_missing_device(
+    qapp, save_config_ok, monkeypatch
+) -> None:
+    class Owner(QWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = AppConfig()
+            self.user_muted = False
+            self.running = True
+            self.refresh_errors: list[str] = []
+            self.next_inputs: list[tuple[str, DeviceIdentity]] = []
+            self.input_choice = ChoiceState(self)
+            self.input_choice.addItem(
+                "Mic A", DeviceIdentity(name="Mic A", endpoint_id="in-a", direction="input")
+            )
+            self.output_choice = ChoiceState(self)
+            self.output_choice.addItem(
+                "Speakers",
+                DeviceIdentity(name="Speakers", endpoint_id="out-spk", direction="output"),
+            )
+            self.processor = SimpleNamespace(is_running=lambda: self.running)
+            self.engine_session = SimpleNamespace(view=SimpleNamespace(user_muted=False))
+
+        @property
+        def _last_device_refresh_errors(self):
+            return self.refresh_errors
+
+        def _refresh_devices(self):
+            if self.next_inputs:
+                self.input_choice.clear()
+                for label, ident in self.next_inputs:
+                    self.input_choice.addItem(label, ident)
+                self.input_choice.setCurrentIndex(0)
+
+    monkeypatch.setattr("mic_eq.ui.first_run_setup_dialog.sys.platform", "win32")
+    owner = Owner()
+    dialog = wired_setup_dialog(owner)
+    try:
+        # Speaker warning is visible on Windows when destination is not a virtual cable.
+        assert scene_item(dialog, "vbCableBanner").isVisible() is True
+        assert "Step 2 may cause mic-to-speaker feedback" in scene_text(dialog, "speakerWarningText")
+
+        # Running audio refuses device refresh honestly.
+        dialog._refresh_device_choices()
+        assert "Stop audio before refreshing" in scene_text(dialog, "statusText")
+
+        # Listing failure is reported instead of claiming success.
+        owner.running = False
+
+        # Step 2 (route) keeps the warning visible with step-specific copy; Step 3 hides it.
+        dialog._step_index = 1
+        dialog._render_step()
+        assert "Testing now may cause mic-to-speaker feedback" in scene_text(dialog, "speakerWarningText")
+        dialog._step_index = 2
+        dialog._render_step()
+        assert scene_text(dialog, "speakerWarningText") == ""
+        dialog._step_index = 0
+        dialog._render_step()
+
+        owner.refresh_errors = ["input devices (boom)"]
+        dialog._refresh_device_choices()
+        assert "Could not list input devices" in scene_text(dialog, "statusText")
+
+        # Name-based fallback after endpoint ID change is explicitly surfaced.
+        owner.refresh_errors = []
+        owner.next_inputs = [
+            ("Mic A", DeviceIdentity(name="Mic A", endpoint_id="in-a-replugged", direction="input")),
+        ]
+        dialog._refresh_device_choices()
+        assert "reconnected by device name" in scene_text(dialog, "statusText")
+
+        # Unplugging the previously selected mic warns the user instead of silently switching.
+        owner.next_inputs = [
+            ("Mic B", DeviceIdentity(name="Mic B", endpoint_id="in-b", direction="input")),
+        ]
+        dialog._refresh_device_choices()
+        assert "no longer uniquely available" in scene_text(dialog, "statusText")
     finally:
         dialog.close()
         owner.deleteLater()

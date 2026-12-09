@@ -111,28 +111,38 @@ pub(super) struct ShortCallbackQueue {
     pub(super) low_period: QueueTier,
 }
 
-/// The short queue exists only on Windows with no resampler on either side.
+/// The short queue is enabled on Windows whenever callback periods are short;
+/// with the 256-sample (5.3 ms) resampler chunk size, resampled endpoints can
+/// use the standard short-callback tier (15 ms center) but stay out of the
+/// ultra-tight low-period tier (8 ms center).
 pub(super) fn short_queue_for(
     is_windows: bool,
     input_resampled: bool,
     output_resampled: bool,
     output_sample_rate: u32,
 ) -> Option<ShortCallbackQueue> {
-    (is_windows && !input_resampled && !output_resampled).then(|| ShortCallbackQueue {
-        standard: QueueTier::at(
-            output_sample_rate,
-            OUTPUT_SHORT_CALLBACK_MAX_MS,
-            OUTPUT_SHORT_TARGET_LOW_MS,
-            OUTPUT_SHORT_TARGET_HIGH_MS,
-            OUTPUT_SHORT_HARD_BACKLOG_MS,
-        ),
-        low_period: QueueTier::at(
+    let resampled = input_resampled || output_resampled;
+    is_windows.then(|| {
+        let mut low_period = QueueTier::at(
             output_sample_rate,
             OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS,
             OUTPUT_LOW_PERIOD_TARGET_LOW_MS,
             OUTPUT_LOW_PERIOD_TARGET_HIGH_MS,
             OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS,
-        ),
+        );
+        if resampled {
+            low_period.max_callback_frames = 0;
+        }
+        ShortCallbackQueue {
+            standard: QueueTier::at(
+                output_sample_rate,
+                OUTPUT_SHORT_CALLBACK_MAX_MS,
+                OUTPUT_SHORT_TARGET_LOW_MS,
+                OUTPUT_SHORT_TARGET_HIGH_MS,
+                OUTPUT_SHORT_HARD_BACKLOG_MS,
+            ),
+            low_period,
+        }
     })
 }
 
@@ -223,6 +233,7 @@ impl<
 
         let mut write_slice = write_source;
         if !clean_path {
+            self.drift_retimer.raw_trim_active = false;
             write_slice = Self::apply_drift_retime(
                 write_source,
                 (fill, capacity),
@@ -240,13 +251,31 @@ impl<
                 &self.counters,
             );
         } else {
-            self.drift_retimer.reset();
+            // Even in RawMonitor, trim runaway clock-drift backlog with hysteresis
+            // so latency cannot grow unboundedly or oscillate at the hard ceiling.
+            if fill >= self.limits.output_hard_backlog_samples {
+                self.drift_retimer.raw_trim_active = true;
+            } else if fill <= self.limits.output_target_center_samples {
+                self.drift_retimer.raw_trim_active = false;
+            }
+            if self.drift_retimer.raw_trim_active {
+                write_slice = Self::apply_drift_retime(
+                    write_source,
+                    (fill, capacity),
+                    self.drift_error_ema,
+                    self.output_queue_control_scratch,
+                    self.drift_retimer,
+                    &self.counters,
+                    self.limits,
+                );
+            } else {
+                self.drift_retimer.reset();
+            }
         }
 
-        Self::sanitize_and_limit(
+        let (_limiting, output_ceiling) = Self::sanitize_and_limit_samples(
             write_slice,
             self.output_safety_scratch,
-            self.true_peak_detector,
             self.true_peak_limiter,
             self.limiter_enabled,
             self.output_ceiling_linear,
@@ -257,7 +286,7 @@ impl<
             &mut self.output_fade_remaining,
             self.limits.discontinuity_fade_samples,
         );
-        Self::write_to_output_queue(
+        let written = Self::write_to_output_queue(
             self.output_safety_scratch.as_slice(),
             free,
             self.output_producer,
@@ -265,7 +294,18 @@ impl<
             self.limits.discontinuity_fade_samples,
             &self.counters,
         );
-        Self::update_output_fill(self.output_producer, &self.counters);
+        if written > 0 {
+            // Measure true peak on the exact delivered slice (after final fade
+            // and any short-write trim) unconditionally so telemetry never
+            // silently degrades to sample peak and FIR history stays warm.
+            Self::record_true_peak(
+                self.true_peak_detector,
+                &self.output_safety_scratch.as_slice()[..written],
+                output_ceiling,
+                &self.counters,
+            );
+        }
+        Self::update_output_fill(self.output_producer, written, &self.counters);
         true
     }
 
@@ -291,8 +331,16 @@ impl<
         } else {
             (*drift_error_ema / negative_zone).clamp(-1.0, 0.0)
         };
-        let mut queue_speed_ratio = (1.0 + normalized_error * OUTPUT_DRIFT_MAX_RATIO_ADJUST)
-            .clamp(OUTPUT_DRIFT_MAX_EXPANSION_RATIO, limits.max_catchup_ratio);
+        // Ramp positive backlog smoothly toward `max_catchup_ratio` so startup
+        // or glitch surplus drains in ~1 s instead of staying capped at 0.8%.
+        let ratio_delta = if normalized_error > 0.0 {
+            let max_pos_delta = (limits.max_catchup_ratio - 1.0).max(OUTPUT_DRIFT_MAX_RATIO_ADJUST);
+            normalized_error * max_pos_delta
+        } else {
+            normalized_error * OUTPUT_DRIFT_MAX_RATIO_ADJUST
+        };
+        let mut queue_speed_ratio =
+            (1.0 + ratio_delta).clamp(OUTPUT_DRIFT_MAX_EXPANSION_RATIO, limits.max_catchup_ratio);
         if fill >= limits.output_hard_backlog_samples {
             queue_speed_ratio = limits.max_emergency_catchup_ratio;
         }
@@ -347,15 +395,14 @@ impl<
         discontinuity_fade_scratch.as_slice()
     }
 
-    pub(super) fn sanitize_and_limit<'b>(
+    pub(super) fn sanitize_and_limit_samples(
         write_slice: &[f32],
-        output_safety_scratch: &'b mut FixedAudioBuffer<f32, OUTPUT_SAFETY_CAPACITY>,
-        true_peak_detector: &mut TruePeakDetector,
+        output_safety_scratch: &mut FixedAudioBuffer<f32, OUTPUT_SAFETY_CAPACITY>,
         true_peak_limiter: &mut TruePeakLimiter,
         limiter_enabled: &AtomicBool,
         output_ceiling_linear: &Cell<f32>,
         counters: &OutputWriteCounters<'_>,
-    ) -> &'b [f32] {
+    ) -> (bool, f32) {
         output_safety_scratch.clear();
         let safety_written = output_safety_scratch.extend_from_slice(write_slice);
         if safety_written < write_slice.len() {
@@ -393,13 +440,7 @@ impl<
             counters.output_clip_event_count,
             counters.output_clip_peak_db,
         );
-        Self::record_true_peak(
-            true_peak_detector,
-            output_safety_scratch.as_slice(),
-            output_ceiling,
-            counters,
-        );
-        output_safety_scratch.as_slice()
+        (limiting, output_ceiling)
     }
 
     fn record_true_peak(
@@ -450,7 +491,7 @@ impl<
         output_fade_remaining: &mut usize,
         discontinuity_fade_samples: usize,
         counters: &OutputWriteCounters<'_>,
-    ) {
+    ) -> usize {
         let mut pending_slice = pending_slice;
         if pending_slice.len() > free {
             let dropped = pending_slice.len() - free;
@@ -465,7 +506,7 @@ impl<
         }
 
         if pending_slice.is_empty() {
-            return;
+            return 0;
         }
 
         let written = output_producer.write(pending_slice);
@@ -499,15 +540,23 @@ impl<
                 .fetch_add(1, Ordering::Relaxed);
             *output_fade_remaining = discontinuity_fade_samples;
         }
+        written
     }
 
-    fn update_output_fill(output_producer: &AudioProducer, counters: &OutputWriteCounters<'_>) {
+    /// Publish display-only mean sawtooth fill (never read by drift control,
+    /// which reads live `capacity - free_len` directly).
+    fn update_output_fill(
+        output_producer: &AudioProducer,
+        written: usize,
+        counters: &OutputWriteCounters<'_>,
+    ) {
         let new_fill = output_producer
             .capacity()
             .saturating_sub(output_producer.free_len());
+        let mean_fill = new_fill.saturating_sub(written / 2);
         counters
             .output_buffer_len
-            .store(new_fill as u32, Ordering::Relaxed);
+            .store(mean_fill as u32, Ordering::Relaxed);
     }
 
     fn record_fixed_buffer_overflow(counters: &OutputWriteCounters<'_>) {

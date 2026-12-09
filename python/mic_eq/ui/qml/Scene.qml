@@ -12,8 +12,10 @@ QtObject {
     property ActionMenuPopup menu: null
     // True while a pointer button is down anywhere in the scene.
     property bool pressing: false
-    // When the last tooltip closed; the next one opens at once if it follows closely.
+    // When the last tooltip closed, and whichever declarative Tip is currently visible;
+    // the next one opens at once if it follows within 600 ms or hands off directly from an open tip.
     property double tipClosedAt: 0
+    property Tip openTip: null
 
     // A tip asked for by a click or key opens at once and goes away by itself.
     function showTip(item, text, asked) {

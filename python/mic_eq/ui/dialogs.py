@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from .components import Glyph
-from .quick_scene import QML_DIR, add_import_paths, centre_over, quick_theme
+from .quick_scene import QML_DIR, add_import_paths, centre_over, quick_theme, track_theme
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +127,7 @@ def _create(source: str, properties: dict) -> QWindow:
         add_import_paths(_engine)
         _components.clear()
     _engine.rootContext().setContextProperty("theme", quick_theme())
+    track_theme(_engine.rootContext())
     component = _components.get(source)
     if component is None:
         component = QQmlComponent(_engine, QUrl.fromLocalFile(str(QML_DIR / source)))

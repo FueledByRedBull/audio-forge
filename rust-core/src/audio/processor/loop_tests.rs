@@ -11,7 +11,7 @@ use super::stress_harness::{OfflineLoop, OfflineLoopConfig};
 use super::supervisor::{
     Supervisor, CALLBACK_STALL_MS, CHECK_INTERVAL_MS, CONSECUTIVE_STALL_CHECKS, STARTUP_GRACE_MS,
 };
-use super::{AudioProcessor, OUTPUT_PRIME_MS};
+use super::{AudioProcessor, OUTPUT_STARTUP_PRIME_MS};
 use crate::audio::rt::{store_rt_error, RtErrorCode};
 use crate::dsp::eq::{EqBandConfig, EqFilterType, NUM_BANDS};
 use crate::dsp::noise_suppressor::{
@@ -112,7 +112,7 @@ fn steady_state_tone_flows_through_the_whole_chain() {
     assert!(out.iter().any(|s| s.abs() > 1.0e-4), "the output is silent");
     // The output queue starts with the priming silence; drift control may trim
     // or stretch the stream by a sample here and there, never by a block.
-    let expected = blocks * BLOCK + duration_samples(48_000, OUTPUT_PRIME_MS);
+    let expected = blocks * BLOCK + duration_samples(48_000, OUTPUT_STARTUP_PRIME_MS);
     assert!(
         out.len().abs_diff(expected) < BLOCK,
         "{} samples out for {expected} expected",
@@ -214,6 +214,132 @@ fn bypass_and_raw_monitor_skip_the_chain_and_switch_back() {
         assert!(peak(&out) <= 1.0);
     }
     assert_eq!(processor.get_rt_error_code(), RtErrorCode::None as u32);
+}
+
+#[cfg(feature = "vad")]
+#[test]
+fn threshold_only_gate_skips_vad_enqueue_while_preserving_backend_availability() {
+    let processor = AudioProcessor::new();
+    plain_chain(&processor);
+    let mut gate = GateControlState::new();
+    gate.enabled = true;
+    gate.gate_mode = crate::dsp::GateMode::ThresholdOnly;
+    processor.apply_gate_settings(&gate);
+    let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+
+    // Simulate a healthy initialized VAD worker backend.
+    processor.shared.vad.result().invalidate(true);
+    let mut tone = Tone::new(440.0, 0.2);
+    let _ = feed(&mut offline, &mut tone, 5, BLOCK);
+
+    assert!(
+        processor.is_vad_backend_available(),
+        "ThresholdOnly mode must preserve VAD backend health for the UI"
+    );
+    assert!(
+        !processor.is_vad_available(),
+        "ThresholdOnly mode does not publish fresh VAD results while paused"
+    );
+    assert!(
+        !processor
+            .shared
+            .vad
+            .inference_needed
+            .load(Ordering::Acquire),
+        "ThresholdOnly mode signals the VAD worker to back off idle polling"
+    );
+
+    // Switching to VadAssisted signals resume_reset with exact resume_source_pos
+    // (not source_discontinuity), immediately rejects any pre-pause snapshot,
+    // and keeps backend health true during warm-up.
+    let before_disc = processor
+        .shared
+        .vad
+        .source_discontinuity
+        .load(Ordering::Acquire);
+    let before_resume = processor.shared.vad.resume_reset.load(Ordering::Acquire);
+    // Seed a fresh pre-pause snapshot under the old generation before resuming.
+    assert!(processor.shared.vad.result().publish_vad_inference_result(
+        super::vad_worker::pack_vad_generation(before_disc, before_resume),
+        0.95,
+        0,
+        crate::audio::clock::now_micros(),
+        true,
+    ));
+    gate.gate_mode = crate::dsp::GateMode::VadAssisted;
+    processor.apply_gate_settings(&gate);
+    let _ = feed(&mut offline, &mut tone, 2, BLOCK);
+    assert_eq!(
+        processor
+            .shared
+            .vad
+            .source_discontinuity
+            .load(Ordering::Acquire),
+        before_disc,
+        "resuming VAD must not flush the first post-resume block via source_discontinuity"
+    );
+    assert_eq!(
+        processor.shared.vad.resume_reset.load(Ordering::Acquire),
+        before_resume + 1
+    );
+    assert!(
+        !processor.is_vad_available(),
+        "pre-pause VAD snapshot must be rejected immediately upon resume before the worker publishes"
+    );
+    assert!(
+        processor
+            .shared
+            .vad
+            .inference_needed
+            .load(Ordering::Acquire),
+        "VadAssisted mode resumes active worker polling"
+    );
+    assert!(
+        processor.is_vad_backend_available(),
+        "backend health must stay true while warming up after resume"
+    );
+
+    // Bypass and RawMonitor also pause VAD inference and trigger a clean resume
+    // when returning to Normal mode.
+    processor.set_bypass(true);
+    let _ = feed(&mut offline, &mut tone, 2, BLOCK);
+    assert!(
+        !processor
+            .shared
+            .vad
+            .inference_needed
+            .load(Ordering::Acquire),
+        "Bypass must pause VAD inference"
+    );
+    processor.set_bypass(false);
+    processor.set_raw_monitor_enabled(true);
+    let _ = feed(&mut offline, &mut tone, 2, BLOCK);
+    assert!(
+        !processor
+            .shared
+            .vad
+            .inference_needed
+            .load(Ordering::Acquire),
+        "RawMonitor must pause VAD inference"
+    );
+    let resume_before_normal = processor.shared.vad.resume_reset.load(Ordering::Acquire);
+    processor.set_raw_monitor_enabled(false);
+    let _ = feed(&mut offline, &mut tone, 2, BLOCK);
+    assert!(processor
+        .shared
+        .vad
+        .inference_needed
+        .load(Ordering::Acquire));
+    assert_eq!(
+        processor.shared.vad.resume_reset.load(Ordering::Acquire),
+        resume_before_normal + 1
+    );
+
+    // If the backend itself becomes unavailable, report false.
+    processor.shared.vad.result().invalidate(false);
+    let _ = feed(&mut offline, &mut tone, 2, BLOCK);
+    assert!(!processor.is_vad_backend_available());
+    assert!(!processor.is_vad_available());
 }
 
 #[test]
@@ -496,7 +622,7 @@ fn a_capture_gap_is_counted_and_the_loop_keeps_running() {
     );
     offline.drain_output();
 
-    // A backlog above 250 ms is cut down to 100 ms.
+    // A backlog above 250 ms is cut down to 20 ms.
     let before = shared.input.backlog_dropped_samples.load(Ordering::Relaxed);
     assert_eq!(offline.push_input(&tone.block(20_000)), 20_000);
     offline.run_until_idle();
@@ -506,7 +632,7 @@ fn a_capture_gap_is_counted_and_the_loop_keeps_running() {
     );
     assert_eq!(
         shared.input.backlog_dropped_samples.load(Ordering::Relaxed) - before,
-        20_000 - 4_800
+        20_000 - 960
     );
 
     // Normal input flows again without further recoveries.
@@ -1202,7 +1328,7 @@ mod worker_engine {
         let fake = Fake::new();
         let (_processor, mut offline) = loop_with_worker(&fake);
         let mut tone = Tone::new(440.0, 0.2);
-        let primed = duration_samples(48_000, OUTPUT_PRIME_MS);
+        let primed = duration_samples(48_000, OUTPUT_STARTUP_PRIME_MS);
         let mut total = feed(&mut offline, &mut tone, 1, BLOCK).len();
 
         // No more input: only the idle passes can bring the frame out.

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
+from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QAccessible, QColor, QKeyEvent
 from PySide6.QtQml import QQmlEngine, QQmlExpression
 from PySide6.QtTest import QSignalSpy, QTest
@@ -395,7 +395,14 @@ def test_a_click_selects_a_row_and_a_click_on_the_selected_row_runs_it(quick_win
     view = window
     first = _delegates(window)[0]
     centre = first.mapToScene(first.boundingRect().center()).toPoint()
-    QTest.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+    # The row darkens as the pointer goes down, before the release selects it.
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+    qapp.processEvents()
+    theme = window.quick_bridge.model["theme"]
+    assert palette.current == 1
+    assert first.property("color") == QColor(theme["control_pressed"])
+    assert QColor(theme["control_pressed"]) != QColor(theme["control_hover"])
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
     qapp.processEvents()
     assert palette.shown and palette.current == 0
     assert window.limiter_state.get_settings()["enabled"] is before
@@ -567,6 +574,20 @@ def _duration(window, animation: str) -> int:
     return int(value)
 
 
+def _wait_for(condition, limit_ms: int) -> int:
+    """Process events until ``condition`` holds; how long it took, failing after ``limit_ms``."""
+    timer = QElapsedTimer()
+    timer.start()
+    while not condition():
+        assert timer.elapsed() < limit_ms
+        QTest.qWait(5)
+    return timer.elapsed()
+
+
+# Long enough for the panel spring to come to rest, with room for a loaded machine.
+SPRING_SETTLE_MS = 1500
+
+
 @pytest.mark.parametrize("motion", ["reduced", "full"])
 def test_under_reduced_motion_the_palette_only_fades(request, monkeypatch, qapp, motion) -> None:
     monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "1" if motion == "reduced" else "0")
@@ -576,15 +597,140 @@ def test_under_reduced_motion_the_palette_only_fades(request, monkeypatch, qapp,
     overlay = _scene(window, "commandPalette")
     palette = _palette(window)
     palette.show_palette()
-    assert _duration(window, "move") == (0 if motion == "reduced" else theme["motionPanelOpen"])
+    # Under reduced motion the panel is in place before any frame runs; otherwise it springs there.
+    assert overlay.property("progress") == (1 if motion == "reduced" else 0)
     assert _duration(window, "fade") == theme["motionCrossfade"] > 0
-    QTest.qWait(max(theme["motionPanelOpen"], theme["motionCrossfade"]) + 100)
-    assert overlay.property("progress") == 1 and overlay.property("opacity") == 1
+    _wait_for(lambda: overlay.property("progress") == 1 and overlay.property("opacity") == 1, SPRING_SETTLE_MS)
     palette.close()
-    assert _duration(window, "move") == (0 if motion == "reduced" else theme["motionPanelClose"])
-    assert _duration(window, "fade") == theme["motionCrossfade"]
-    QTest.qWait(max(theme["motionPanelClose"], theme["motionCrossfade"]) + 100)
-    assert overlay.property("progress") == 0 and not overlay.property("visible")
+    assert overlay.property("progress") == (0 if motion == "reduced" else 1)
+    assert _duration(window, "fadeOut") == theme["motionCrossfade"]
+    _wait_for(lambda: overlay.property("progress") == 0 and not overlay.property("visible"), SPRING_SETTLE_MS)
+
+
+def test_the_palette_drops_in_on_the_panel_spring(monkeypatch, request, qapp) -> None:
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0")
+    window = request.getfixturevalue("quick_window")
+    theme = window.quick_bridge.model["theme"]
+    inside = _scene(window, "paletteGlass")
+    for name in ("spring", "damping", "mass", "epsilon"):
+        value, undefined = QQmlExpression(QQmlEngine.contextForObject(inside), inside, f"move.{name}").evaluate()
+        assert not undefined and value == pytest.approx(theme["springPanel"][name]), name
+
+
+def test_a_closed_palette_lets_go_of_the_input_once_it_has_faded(monkeypatch, request, qapp) -> None:
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0")
+    window = request.getfixturevalue("quick_window")
+    _show(window, qapp)
+    theme = window.quick_bridge.model["theme"]
+    overlay = _scene(window, "commandPalette")
+    palette = _palette(window)
+    palette.show_palette()
+    _wait_for(lambda: overlay.property("opened"), SPRING_SETTLE_MS)
+    palette.close()
+    # The modal popup is gone as soon as its fade is, not held while the panel's rise runs on.
+    took = _wait_for(lambda: not overlay.property("visible"), SPRING_SETTLE_MS)
+    assert took <= theme["motionCrossfade"] + 150
+    assert overlay.property("progress") > 0
+    # A click right away reaches the scene: the mute button under where the scrim lay mutes.
+    mute_proxy = window.quick_bridge.model["top"]["mute"]
+    mute_item = next(
+        item for item in _items(window.rootObject()) if item.property("proxy") is mute_proxy and item.isVisible()
+    )
+    before = window.user_mute_checkbox_action.isChecked()
+    QTest.mouseClick(
+        window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, _scene_rect(mute_item).center().toPoint()
+    )
+    qapp.processEvents()
+    assert window.user_mute_checkbox_action.isChecked() is not before
+
+
+def test_a_quick_reopen_or_close_turns_the_palette_back_from_where_it_is(monkeypatch, request, qapp) -> None:
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0")
+    window = request.getfixturevalue("quick_window")
+    _show(window, qapp)
+    overlay = _scene(window, "commandPalette")
+    palette = _palette(window)
+    # Caught mid-fade; a loaded machine can skip a short fade in one frame, so try again then.
+    for _ in range(10):
+        palette.show_palette()
+        # The spring waits for a full 16 ms tick, so it can start a frame after the fade.
+        _wait_for(lambda: overlay.property("opacity") > 0 and overlay.property("progress") > 0, 1000)
+        if overlay.property("opacity") < 1:
+            break
+        palette.close()
+        _wait_for(lambda: not overlay.property("visible"), SPRING_SETTLE_MS)
+    opacity, progress = overlay.property("opacity"), overlay.property("progress")
+    assert 0 < opacity < 1
+    assert 0 < progress < 1
+    # Closed halfway in: the exit starts from where the panel is, with no frame run yet (a
+    # `from` would have set its first value here), and the drop turns back without a jump.
+    palette.close()
+    assert overlay.property("opacity") == pytest.approx(opacity, abs=0.02)
+    assert overlay.property("progress") == pytest.approx(progress, abs=0.02)
+    assert overlay.property("visible")
+    # Opened again before it is gone: the exit is called off and the fade turns back up from there.
+    palette.show_palette()
+    assert overlay.property("visible") and palette.shown
+    assert overlay.property("opacity") == pytest.approx(opacity, abs=0.02)
+    _wait_for(lambda: overlay.property("opened") and overlay.property("opacity") == 1, SPRING_SETTLE_MS)
+    _wait_for(lambda: overlay.property("progress") == 1, SPRING_SETTLE_MS)
+    assert window.activeFocusItem().objectName() == "paletteSearch"
+
+
+def test_every_open_fades_in_from_clear(monkeypatch, request, qapp) -> None:
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0")
+    window = request.getfixturevalue("quick_window")
+    _show(window, qapp)
+    overlay = _scene(window, "commandPalette")
+    for _ in range(2):
+        seen: list[float] = []
+        conn = overlay.opacityChanged.connect(lambda: seen.append(overlay.property("opacity")))
+        try:
+            _press(window, Qt.Key.Key_K, qapp, Qt.KeyboardModifier.ControlModifier)
+            assert overlay.property("visible")
+            assert (0 in seen) or overlay.property("opacity") == 0
+        finally:
+            overlay.opacityChanged.disconnect(conn)
+        _wait_for(lambda: overlay.property("opened") and overlay.property("opacity") == 1, SPRING_SETTLE_MS)
+        _press(window, Qt.Key.Key_Escape, qapp)
+        _wait_for(lambda: not overlay.property("visible"), SPRING_SETTLE_MS)
+
+
+def _scrims(window) -> list:
+    return [item for item in _items(window.contentItem()) if item.objectName() == "paletteScrim"]
+
+
+@pytest.mark.parametrize("transparency", ["on", "reduced"])
+def test_only_the_palette_dims_the_scene_behind_it(monkeypatch, request, qapp, transparency) -> None:
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0")
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_TRANSPARENCY", "1" if transparency == "reduced" else "0")
+    window = request.getfixturevalue("quick_window")
+    _show(window, qapp)
+    theme = window.quick_bridge.model["theme"]
+    overlay = _scene(window, "commandPalette")
+    # The inspector lies beside live content and dims nothing.
+    window.quick_bridge.model["inspector"].show("gate")
+    QTest.qWait(theme["motionPanelOpen"] + 100)
+    assert _scrims(window) == []
+    window.quick_bridge.model["inspector"].close()
+    _palette(window).show_palette()
+    qapp.processEvents()
+    (scrim,) = _scrims(window)
+    assert scrim.isVisible() and _scene_rect(scrim).contains(_scene_rect(_scene(window, "mainPane")))
+    expected = theme["scrim_solid" if transparency == "reduced" else "scrim"]
+    assert scrim.property("color") == QColor(expected)
+    # It eases in rather than appearing at full strength, and stays a light dim.
+    assert scrim.property("opacity") < 1
+    _wait_for(lambda: scrim.property("opacity") == 1, SPRING_SETTLE_MS)
+    assert 0 < QColor(expected).alphaF() <= 0.5
+    _palette(window).close()
+    # The scrim clears on the palette's own curve: the dim never leaves before the panel does.
+    while overlay.property("visible"):
+        assert scrim.property("opacity") >= overlay.property("opacity") - 0.1
+        QTest.qWait(5)
+    _wait_for(lambda: not overlay.property("visible"), SPRING_SETTLE_MS)
+    qapp.processEvents()
+    assert [item for item in _scrims(window) if item.isVisible()] == []
 
 
 def test_command_palette_popup_is_modal_and_dismisses_on_outside_click(quick_window, qapp) -> None:
@@ -709,3 +855,30 @@ def test_every_text_on_a_hovered_row_reads_on_its_fill_in_each_theme(themed_wind
         # The dark look keeps the usual text colours on a hovered row.
         assert colours[row["title"]] == palette.text_primary
         assert colours[row["detail"]] == palette.text_muted
+
+
+def test_pressing_the_selected_palette_row_darkens_it_and_shows_hc_press_outline(themed_window, qapp) -> None:
+    from PySide6.QtCore import QPoint
+
+    window, palette, system = themed_window, themed_window.system_palette, themed_window.system_colors
+    _show(window, qapp)
+    palette_model = _palette(window)
+    palette_model.show_palette()
+    QTest.qWait(400)
+    number = next(i for i, row in enumerate(palette_model.rows) if row["enabled"])
+    palette_model.select(number)
+    qapp.processEvents()
+    selected = next(d for d in _delegates(window) if d.property("index") == number)
+    assert palette_model.current == number
+    centre = selected.parentItem().mapToScene(QPointF(selected.x() + 40, selected.y() + selected.height() / 2)).toPoint()
+    QTest.mouseMove(window, centre)
+    QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=centre)
+    qapp.processEvents()
+    try:
+        assert QColor(selected.property("color")).name().lower() == palette.control_pressed.lower()
+        outline = selected.findChild(QObject, "hcPressOutline")
+        assert outline is not None
+        assert outline.isVisible() is bool(system)
+    finally:
+        QTest.mouseMove(window, QPoint(2, 2))
+        QTest.mouseRelease(window, Qt.MouseButton.LeftButton, pos=QPoint(2, 2))

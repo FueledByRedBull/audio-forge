@@ -4,16 +4,17 @@ AudioForge uses dynamically linked Qt 6.11.1, PySide6-Essentials 6.11.1,
 PySide6-Addons 6.11.1 and shiboken6 6.11.1 under their open-source terms.
 
 This collection preserves a superset of notices from the binding and Qt base,
-declarative (QML and Qt Quick), image-format and multimedia source modules. Alternative licenses and notices
+declarative (QML and Qt Quick), image-format, multimedia, SVG and Wayland source modules. Alternative licenses and notices
 for unshipped features may appear. The package inventory identifies the actual
 bundled components. This collection does not identify every listed component
 as shipped, or apply a dependency's license to AudioForge's original MIT source.
 
 The LGPL libraries may be modified and replaced with interface-compatible
-versions, including for debugging modifications. See THIRD_PARTY_NOTICES.md
-and SOURCE_DISTRIBUTION.md for source and replacement instructions.
+versions, including for debugging modifications. The section "Replacing the
+LGPL libraries" in THIRD_PARTY_NOTICES.md explains how, and its section
+"Corresponding source" says where the source archives below are hosted.
 
-Verified source archives:
+Source archives (upstream URL and SHA-256):
 
 qtbase-everywhere-src-6.11.1.tar.xz
 URL: https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtbase-everywhere-src-6.11.1.tar.xz
@@ -30,6 +31,14 @@ SHA-256: b2bf6c6845ac175ed7f819145483ba4676f617aaa6a5012c8efee63c8bbac413
 qtmultimedia-everywhere-src-6.11.1.tar.xz
 URL: https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtmultimedia-everywhere-src-6.11.1.tar.xz
 SHA-256: 390f8e52ddee3aca5c4de7eead900c84c4fa61ff6d1f0ebea9c7543365c09b0a
+
+qtsvg-everywhere-src-6.11.1.tar.xz
+URL: https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtsvg-everywhere-src-6.11.1.tar.xz
+SHA-256: 7f3cf02f4824bf03c2c5859ea6db173bf1482a1daf24e6cdf7bc78cfa26a8a94
+
+qtwayland-everywhere-src-6.11.1.tar.xz
+URL: https://download.qt.io/official_releases/qt/6.11/6.11.1/submodules/qtwayland-everywhere-src-6.11.1.tar.xz
+SHA-256: 95788aa502f75441d4edf65932b235f76523084e13dbbb7b9ee2d207b32bd9b3
 
 pyside-setup-everywhere-src-6.11.1.tar.xz
 URL: https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.11.1-src/pyside-setup-everywhere-src-6.11.1.tar.xz
@@ -790,6 +799,8 @@ qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/GFDL-
 qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/LICENSES/GFDL-1.3-no-invariants-only.txt
 qtimageformats-everywhere-src-6.11.1.tar.xz: qtimageformats-everywhere-src-6.11.1/LICENSES/GFDL-1.3-no-invariants-only.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/GFDL-1.3-no-invariants-only.txt
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/LICENSES/GFDL-1.3-no-invariants-only.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/GFDL-1.3-no-invariants-only.txt
 pyside-setup-everywhere-src-6.11.1.tar.xz: pyside-setup-everywhere-src-6.11.1/LICENSES/GFDL-1.3-no-invariants-only.txt
 ==============================================================================
 
@@ -2849,6 +2860,34 @@ qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/src/corelib/ke
 
 
 ==============================================================================
+Upstream text SHA-256: 2938203381b77068cad8bf0f21e4f3fb44e1376a197e123f24da6fd1b83400e4
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/src/3rdparty/protocol/ivi/qt_attribution.json
+==============================================================================
+[
+    {
+        "Id": "wayland-ivi-extension-protocol",
+        "Name": "Wayland IVI Extension Protocol",
+        "QDocModule": "qtwaylandcompositor",
+        "QtUsage": "Used in the Qt Wayland Compositor, and the Qt Wayland platform plugin.",
+        "Files": "ivi-controller.xml ivi-application.xml",
+
+        "Description": "\"Wayland IVI Extension\" is forked from IVI Layer Management to define a common set of APIs by wayland style protocol and provide reference implementation which can be loaded on Weston.",
+        "Homepage": "https://at.projects.genivi.org/wiki/display/WIE/Wayland+IVI+Extension+Home",
+        "Version": "1.9.1",
+        "DownloadLocation": "https://github.com/GENIVI/wayland-ivi-extension/releases/tag/1.9.1",
+        "PURL": [
+            "pkg:github/GENIVI/wayland-ivi-extension@$<VERSION>"
+        ],
+        "Comment": "no relevant CPE found",
+        "LicenseId": "MIT",
+        "License": "MIT License",
+        "LicenseFile": "MIT.txt",
+        "Copyright": "Copyright (C) 2013 DENSO CORPORATION\nCopyright (c) 2013 BMW Car IT GmbH"
+    }
+]
+
+
+==============================================================================
 Upstream text SHA-256: 2a2ed42fa9aa531ee9086f96e27ff12f83ec48111b83111a036c664dc93ef5a5
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/src/3rdparty/tlsf/qt_attribution.json
 ==============================================================================
@@ -3528,6 +3567,35 @@ necessary.  Here is a sample; alter the names:
 
 
 ==============================================================================
+Upstream text SHA-256: 3a946598a9f674d44df764279ca0b85b5d6faba08f3bc75d8e0fcf6cd729a9bd
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/LICENSES/HPND-sell-variant.txt
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/src/svg/LICENSE.XSVG.txt
+==============================================================================
+Copyright  2002 USC/Information Sciences Institute
+
+Permission to use, copy, modify, distribute, and sell this software
+and its documentation for any purpose is hereby granted without
+fee, provided that the above copyright notice appear in all copies
+and that both that copyright notice and this permission notice
+appear in supporting documentation, and that the name of
+Information Sciences Institute not be used in advertising or
+publicity pertaining to distribution of the software without
+specific, written prior permission.  Information Sciences Institute
+makes no representations about the suitability of this software for
+any purpose.  It is provided "as is" without express or implied
+warranty.
+
+INFORMATION SCIENCES INSTITUTE DISCLAIMS ALL WARRANTIES WITH REGARD
+TO THIS SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS, IN NO EVENT SHALL INFORMATION SCIENCES
+INSTITUTE BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA
+OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+
+==============================================================================
 Upstream text SHA-256: 3abd6471b9a9a08d65ce771143f8e278bb4c1aeb10c1c2d476935a6b049653f5
 qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/BSL-1.0.txt
 ==============================================================================
@@ -4080,6 +4148,7 @@ Upstream text SHA-256: 40678d338ce53cd93f8b22b281a2ecbcaa3ee65ce60b25ffb0c462b05
 qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/Qt-GPL-exception-1.0.txt
 qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/LICENSES/Qt-GPL-exception-1.0.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/Qt-GPL-exception-1.0.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/Qt-GPL-exception-1.0.txt
 pyside-setup-everywhere-src-6.11.1.tar.xz: pyside-setup-everywhere-src-6.11.1/LICENSES/Qt-GPL-exception-1.0.txt
 ==============================================================================
 The Qt Company GPL Exception 1.0
@@ -6807,6 +6876,8 @@ qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/
 qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/GPL-2.0-or-later.txt
 qtimageformats-everywhere-src-6.11.1.tar.xz: qtimageformats-everywhere-src-6.11.1/LICENSES/GPL-2.0-only.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/GPL-2.0-only.txt
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/LICENSES/GPL-2.0-only.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/GPL-2.0-only.txt
 pyside-setup-everywhere-src-6.11.1.tar.xz: pyside-setup-everywhere-src-6.11.1/LICENSES/GPL-2.0-only.txt
 ==============================================================================
                     GNU GENERAL PUBLIC LICENSE
@@ -7461,6 +7532,8 @@ qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/GPL-3
 qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/LICENSES/GPL-3.0-only.txt
 qtimageformats-everywhere-src-6.11.1.tar.xz: qtimageformats-everywhere-src-6.11.1/LICENSES/GPL-3.0-only.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/GPL-3.0-only.txt
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/LICENSES/GPL-3.0-only.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/GPL-3.0-only.txt
 pyside-setup-everywhere-src-6.11.1.tar.xz: pyside-setup-everywhere-src-6.11.1/LICENSES/GPL-3.0-only.txt
 ==============================================================================
                     GNU GENERAL PUBLIC LICENSE
@@ -8906,6 +8979,8 @@ qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/Licen
 qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/LICENSES/LicenseRef-Qt-Commercial.txt
 qtimageformats-everywhere-src-6.11.1.tar.xz: qtimageformats-everywhere-src-6.11.1/LICENSES/LicenseRef-Qt-Commercial.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/LicenseRef-Qt-Commercial.txt
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/LICENSES/LicenseRef-Qt-Commercial.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/LicenseRef-Qt-Commercial.txt
 pyside-setup-everywhere-src-6.11.1.tar.xz: pyside-setup-everywhere-src-6.11.1/LICENSES/LicenseRef-Qt-Commercial.txt
 ==============================================================================
 Licensees holding valid commercial Qt licenses may use this software in
@@ -9318,6 +9393,8 @@ qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/BSD-3
 qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/LICENSES/BSD-3-Clause.txt
 qtimageformats-everywhere-src-6.11.1.tar.xz: qtimageformats-everywhere-src-6.11.1/LICENSES/BSD-3-Clause.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/BSD-3-Clause.txt
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/LICENSES/BSD-3-Clause.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/BSD-3-Clause.txt
 ==============================================================================
 Copyright (c) <year> <owner>.
 
@@ -10988,6 +11065,26 @@ qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/sr
 
 
 ==============================================================================
+Upstream text SHA-256: c1b0472511c791561b89ee0d11c11d78a85fbdf5df5ad94c1a4653e192367759
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/src/svg/qt_attribution.json
+==============================================================================
+{
+    "Id": "xsvg",
+    "Name": "XSVG",
+    "QDocModule": "qtsvg",
+    "QtUsage": "Used in the Qt SVG library.",
+    "Files": "qsvghandler.cpp",
+
+    "Description": "Some code for arc handling is derived from code from the XSVG project.",
+    "License": "Historical Permission Notice and Disclaimer - sell variant",
+    "LicenseId": "HPND-sell-variant",
+    "Comment": "No relevant PURL or CPE set, because the dependency is a single file",
+    "LicenseFile": "LICENSE.XSVG.txt",
+    "Copyright": "Copyright 2002 USC/Information Sciences Institute"
+}
+
+
+==============================================================================
 Upstream text SHA-256: c3af7f51726c7584d5e8ad74a29813d66cac6a215a9675da7cfc9a42f15c2d0a
 qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/src/3rdparty/wayland/protocols/presentation-time/qt_attribution.json
 ==============================================================================
@@ -11887,6 +11984,8 @@ Upstream text SHA-256: d040359701c01996a017d5c515678929cd1b0625e64cb86db44025fbb
 qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/MIT.txt
 qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/LICENSES/MIT.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/MIT.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/MIT.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/src/3rdparty/protocol/ivi/MIT.txt
 ==============================================================================
 
 
@@ -12229,6 +12328,8 @@ qtbase-everywhere-src-6.11.1.tar.xz: qtbase-everywhere-src-6.11.1/LICENSES/LGPL-
 qtdeclarative-everywhere-src-6.11.1.tar.xz: qtdeclarative-everywhere-src-6.11.1/LICENSES/LGPL-3.0-only.txt
 qtimageformats-everywhere-src-6.11.1.tar.xz: qtimageformats-everywhere-src-6.11.1/LICENSES/LGPL-3.0-only.txt
 qtmultimedia-everywhere-src-6.11.1.tar.xz: qtmultimedia-everywhere-src-6.11.1/LICENSES/LGPL-3.0-only.txt
+qtsvg-everywhere-src-6.11.1.tar.xz: qtsvg-everywhere-src-6.11.1/LICENSES/LGPL-3.0-only.txt
+qtwayland-everywhere-src-6.11.1.tar.xz: qtwayland-everywhere-src-6.11.1/LICENSES/LGPL-3.0-only.txt
 pyside-setup-everywhere-src-6.11.1.tar.xz: pyside-setup-everywhere-src-6.11.1/LICENSES/LGPL-3.0-only.txt
 ==============================================================================
                    GNU LESSER GENERAL PUBLIC LICENSE

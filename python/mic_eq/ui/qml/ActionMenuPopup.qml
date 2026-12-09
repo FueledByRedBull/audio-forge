@@ -49,6 +49,41 @@ Menu {
     leftPadding: 6
     rightPadding: 6
     overlap: 4
+    transformOrigin: Item.TopLeft
+    enter: Transition {
+        ParallelAnimation {
+            NumberAnimation {
+                property: "opacity"
+                from: 0
+                to: 1
+                duration: Look.t.motionCrossfade
+                easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+                property: "scale"
+                from: Look.reducedMotion ? 1 : 0.96
+                to: 1
+                duration: Look.movement(Look.t.motionCrossfade)
+                easing.type: Easing.OutCubic
+            }
+        }
+    }
+    exit: Transition {
+        ParallelAnimation {
+            NumberAnimation {
+                property: "opacity"
+                to: 0
+                duration: Math.round(Look.t.motionCrossfade * 0.75)
+                easing.type: Easing.InCubic
+            }
+            NumberAnimation {
+                property: "scale"
+                to: Look.reducedMotion ? 1 : 0.96
+                duration: Look.movement(Math.round(Look.t.motionCrossfade * 0.75))
+                easing.type: Easing.InCubic
+            }
+        }
+    }
     delegate: Entry {}
     // As wide as the widest entry, so no label or shortcut is cut off; the list itself
     // reports no width of its own.
@@ -67,12 +102,21 @@ Menu {
         color: Look.t.control_surface
         border.color: Look.t.border_strong
         radius: Look.t.radiusControl
+        Rectangle {
+            x: parent.radius
+            y: 1
+            width: parent.width - 2 * parent.radius
+            height: 1
+            color: Look.t.panel_highlight
+        }
     }
 
-    // One help line for the entry under the pointer or the keyboard.
+    // One help line for the entry under the pointer or the keyboard, with 600 ms chaining.
+    property double tipClosedAt: 0
     Tip {
         id: entryTip
         delay: 500
+        onClosed: menu.tipClosedAt = Date.now()
     }
 
     component Entry: MenuItem {
@@ -94,6 +138,7 @@ Menu {
             if (highlighted && tipText !== "") {
                 entryTip.parent = item
                 entryTip.text = tipText
+                entryTip.delay = Date.now() - menu.tipClosedAt < 600 ? 0 : 500
                 entryTip.open()
             } else if (entryTip.parent === item) {
                 entryTip.close()
@@ -139,7 +184,9 @@ Menu {
         }
         background: Rectangle {
             radius: 6
-            color: item.highlighted && item.enabled ? Look.t.control_hover : "transparent"
+            color: !item.enabled ? "transparent"
+                 : item.down ? Look.t.control_pressed
+                 : item.highlighted ? Look.t.control_hover : "transparent"
         }
     }
 

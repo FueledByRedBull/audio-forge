@@ -22,7 +22,7 @@ from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog, Raw
 from mic_eq.ui.listening_comparison_view import ListeningComparisonView
 from mic_eq.ui.quick_scene import DialogCode, open_dialogs
 from mic_eq.ui.theme import PALETTE
-from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text
+from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text, settle
 from test_listening_comparison import _settings
 from test_quick_shell import _AccessibleScene, _wait_until
 from test_raw_processed_listening import _Processor, _Window
@@ -299,12 +299,14 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(open_
     assert not _within_page(dialog, status)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     QTest.keyClick(dialog, Qt.Key.Key_Down)
+    settle(scroll)
     assert 0 < scroll.property("contentY") < scroll.height()
     QTest.keyClick(dialog, Qt.Key.Key_End)
-    qapp.processEvents()
+    settle(scroll)
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, status) and _within_page(dialog, scene_item(dialog, "mutedNotice"))
     QTest.keyClick(dialog, Qt.Key.Key_Home)
+    settle(scroll)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 
@@ -583,10 +585,9 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
     title = "Test my sound" if test_my_sound else "Before/After Listening Comparison"
     assert scene_text(dialog, "dialogTitle") == title == dialog.title()
     assert scene_text(dialog, "scopeText") == dialog.view_model.shown["scope"] != ""
-    with _AccessibleScene() as scene:
-        close = scene_item(dialog, "closeButton")
-        assert scene.name(close) == "Close" and scene.description(close) == "Esc"
-    press(dialog, "closeButton")
+    # OS-framed dialogs carry no duplicate header cross; bottom Close/Reject and Esc dismiss them.
+    assert next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "closeButton"), None) is None
+    press(dialog, "rejectButton")
     qapp.processEvents()
     assert closes == [False]
     assert not dialog.isVisible() and dialog.result() == REJECTED

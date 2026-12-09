@@ -403,4 +403,4 @@ def test_the_destructive_peak_getters_are_called_from_exactly_one_function():
 
     for path in source_root.rglob("*.py"):
         visit(ast.parse(path.read_text(encoding="utf-8")), path, "<module>")
-    assert callers == {("main_window.py", "_note_meter_peaks")}
+    assert callers == {("diagnostics.py", "_note_meter_peaks")}

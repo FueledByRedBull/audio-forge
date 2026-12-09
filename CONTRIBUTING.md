@@ -123,25 +123,19 @@ cargo test --release --locked -p mic_eq_core dsp::biquad::tests::benchmark_biqua
 ```
 
 A change to packaging, workflows, `AudioForge.spec` or `release-assets.json`
-needs `python/tools/package_smoke.py --source-only` and
-`python/tools/check_workflows.py`, then a full `package_smoke.py` run after
-building. That script never launches the app, so after a local bundle build also
-run `dist\AudioForge\AudioForge.exe --smoke-test` hidden, with a 60 second
-limit, and require exit code 0. Without that run, a startup failure shows only
-as a hidden dialog and a process that never exits. CI runs the same build and
-smoke steps (`package-check.yml`) on pushes to `master` and on pull requests that
-touch packaging inputs. Its Rust job builds `df.dll` from the pinned source and
-fails when a DeepFilter or Silero test reports that it skipped itself.
+needs `python/tools/package_smoke.py --source-only`, then a full
+`package_smoke.py` run after building. That script never launches the app, so
+after a local bundle build also run `dist\AudioForge\AudioForge.exe --smoke-test`
+hidden, with a 60 second limit, and require exit code 0. Without that run, a
+startup failure shows only as a hidden dialog and a process that never exits.
 
-`ci.yml` restores `df.dll` and its attestation from the Actions cache, keyed on
-`build_deepfilter.ps1`, `build-support/deepfilter/`, `release-assets.json` and
-`rust-toolchain.toml`, so a change to any of them rebuilds the DLL. The step after
-the restore still runs `verify_release_assets.py` on the files. Package check and
-the release workflow always build it. Closing a pull request runs
-`cache-cleanup.yml`, which deletes the caches that pull request created, and
-`weekly-checks.yml` re-runs the source, asset and advisory checks with the
-source archives and runtime assets downloaded fresh. After you edit a workflow, run `zizmor .github/workflows` as well as
-`check_workflows.py`; CI runs both.
+`ci.yml` runs lint (`ruff`, `pyright`, `pip-audit`, `cargo audit`,
+`check_versions.py`, `cargo fmt`, `cargo clippy`), Rust unit/stress tests, and
+Python `pytest` on Windows and Linux. A manual `release.yml` run on `master` builds
+the Windows `.7z`/`.msi`, Linux `.tar.gz`, `CORRESPONDING-SOURCE.json` and
+`SHA256SUMS.txt` into a draft release; pushing the annotated `v*.*.*` tag on the
+tested commit publishes that draft without rebuilding (see
+[RELEASING](RELEASING.md)). Closing a pull request runs `cache-cleanup.yml`.
 
 After a release is published, download the assets, recompute their SHA-256, and
 reconcile the README and notes in a later commit. Never move a tag.
@@ -154,7 +148,7 @@ bundled applications also follow the distribution policy in
 [licenses/THIRD_PARTY_NOTICES.md](licenses/THIRD_PARTY_NOTICES.md).
 
 Bug reports should include the version, Windows version, reproduction steps, and
-expected/actual behavior. `Settings > Help > Export Diagnostics` produces a bounded,
+expected/actual behavior. `Settings > Help > Export diagnostics` produces a bounded,
 pseudonymized report; inspect it before sharing. Do not attach microphone audio
 or unredacted logs by default.
 
@@ -184,11 +178,8 @@ and memory, and run it for 30 minutes to check stability.
 
 Swapping or adding a model is a tuning change. Put the bench report against the
 current model in the pull request, with the invariant tests green; the
-maintainer decides. State which hardware was covered and which was not. A model
-that ships also needs an entry in the explicit model list in `AudioForge.spec`,
-in `package_smoke.py`'s required files, and in the reviewed bundle paths,
-`evaluation/release-bundle-path-baseline.json` and its Linux counterpart,
-`evaluation/release-bundle-path-baseline-linux.json`.
+maintainer decides. State which hardware was covered and which was not. A model that ships also needs an entry in the explicit model list in
+`AudioForge.spec` and in `package_smoke.py`'s required files.
 
 ## Runtime assets and configuration
 
@@ -220,7 +211,7 @@ before it has filled a second of audio stays on the standard path until the app
 restarts, unless the device was removed or the Windows audio service stopped
 (`AUDCLNT_E_SERVICE_NOT_RUNNING`). A stream that ran longer and then failed is tried
 again at the next start.
-On Linux they default to 512 frames, and an out-of-range value such as 0 keeps
+On Linux they default to 480 frames, and an out-of-range value such as 0 keeps
 PipeWire's own quantum.
 
 ## Runtime checks and screenshots
@@ -228,15 +219,7 @@ PipeWire's own quantum.
 For route changes, use `python/tools/health_check.py --duration 1800` and
 `python/tools/self_test.py` through the project interpreter. Both need a real
 audio route, the native module and the ONNX Runtime, so no hosted CI job runs
-them. Collect optional route measurements with explicit endpoints:
-
-```powershell
-.\.venv\Scripts\python.exe python/tools/evaluate_hardware_validation.py `
-  --health-input "<microphone>" --health-output "<virtual output>" `
-  --correlation-input "<loopback input>" --correlation-output "<loopback output>"
-```
-
-Keep measured revisions and coverage limits with the evidence described in
+them. Keep measured revisions and coverage limits with the evidence described in
 [evaluation/README.md](evaluation/README.md).
 
 Regenerate sanitized README screenshots with

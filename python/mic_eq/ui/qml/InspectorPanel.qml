@@ -12,6 +12,8 @@ ColumnLayout {
     // A stage of `m.stages`, or the Input cleanup card.
     required property var modelData
     readonly property alias card: panel.modelData
+    // The colour of the glass this lies on; the controls fade into it at the page's edges.
+    property color surface: Look.t.app_surface
     // Where keyboard focus lands when the panel opens.
     readonly property Item first: card.toggle ? onSwitch : closeButton
     signal closeRequested(int reason)
@@ -65,6 +67,9 @@ ColumnLayout {
         rightInset: 12
         spacing: 14
         scrollName: panel.card.name + " scroll bar"
+        edgeColor: panel.surface
+        // The lines above and below already divide it from the header and the footer.
+        edgeDividers: false
         Layout.fillWidth: true
         Layout.fillHeight: true
         Layout.topMargin: 10

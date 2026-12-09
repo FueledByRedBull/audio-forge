@@ -87,8 +87,8 @@ def test_settings_rows_that_open_a_menu_show_the_current_choice(isolated_main_wi
     window: Any = isolated_main_window
     rows = {row["proxy"].text: row for card in window.shell_settings_cards for row in card["rows"]}
 
-    assert rows["Startup Preset: Last Used"]["kind"] == "menu"
-    startup = rows["Startup Preset: Last Used"]["proxy"]
+    assert rows["Startup preset: Last used"]["kind"] == "menu"
+    startup = rows["Startup preset: Last used"]["proxy"]
     seen: list[str] = []
     startup.changed.connect(lambda: seen.append(startup.text))
     window._startup_preset_menu.triggered.emit(window._startup_preset_menu.actions()[0])
@@ -156,12 +156,12 @@ def test_latency_dialog_shows_the_two_readings_that_matter_and_keeps_the_rest_be
         assert _scene_item(dialog, "totalReading").isVisible()
         assert _scene_item(dialog, "confidenceReading").isVisible()
         agreement = _scene_item(dialog, "agreementReading")
-        assert not details.isVisible() and not agreement.isVisible() and button.property("text") == "Show details"
+        assert not details.isVisible() and not agreement.isVisible() and button.property("text") == "Details" and not button.property("open")
 
         _click_scene_item(dialog, button, qapp)
-        assert details.isVisible() and agreement.isVisible() and button.property("text") == "Hide details"
+        assert details.isVisible() and agreement.isVisible() and button.property("open")
         _click_scene_item(dialog, button, qapp)
-        assert not details.isVisible() and not agreement.isVisible()
+        assert not details.isVisible() and not agreement.isVisible() and not button.property("open")
     finally:
         dialog.close()
 

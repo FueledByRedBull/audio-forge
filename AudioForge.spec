@@ -45,7 +45,6 @@ components = [
     inventory["python"],
     *inventory["python_components"],
     *inventory["rust_components"],
-    *inventory["native_components"],
 ]
 for component in components:
     for notice in component["notices"]:
@@ -127,9 +126,6 @@ a = Analysis(
         "PySide6.QtVirtualKeyboard",
         # Linux builds would ship GPL libreadline for an interactive prompt the app never shows.
         "readline",
-        "ssl",
-        "_ssl",
-        "_hashlib",
         "pytest",
         "setuptools",
         "wheel",
@@ -147,7 +143,20 @@ a = Analysis(
 
 if windows:
     # The tray's Linux-only panel watcher imports QtDBus; PyInstaller can't see that branch.
-    a.binaries = [entry for entry in a.binaries if "QtDBus" not in entry[0] and "Qt6DBus" not in entry[0]]
+    # Windows update checks use Qt Network over Schannel instead of bundled OpenSSL.
+    def _excluded_windows_binary(entry: tuple[str, str, str]) -> bool:
+        dest = entry[0]
+        name = Path(dest).name.casefold()
+        if "QtDBus" in dest or "Qt6DBus" in dest:
+            return True
+        return (
+            name.startswith(("libssl", "libcrypto")) and name.endswith(".dll")
+        ) or (
+            name.startswith(("_ssl", "_hashlib")) and name.endswith(".pyd")
+        )
+
+    a.binaries = [entry for entry in a.binaries if not _excluded_windows_binary(entry)]
+    a.pure = [entry for entry in a.pure if entry[0] != "ssl"]
 
 if not windows:
     import os

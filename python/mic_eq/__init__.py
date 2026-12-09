@@ -6,6 +6,10 @@ import os
 from pathlib import Path
 import sys
 
+# Avoid OpenBLAS reserving ~225 MB of multi-thread virtual commit buffers for
+# NumPy when AudioForge only uses small 1D analysis arrays.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _ORT_DLL_DIRECTORY_HANDLES: list[object] = []
@@ -66,7 +70,7 @@ def _configure_linux_ort_library() -> None:
     os.environ["ORT_DYLIB_PATH"] = str(root / _LINUX_ORT_LIBRARY)
 
 
-__version__ = "1.25.0"
+__version__ = "1.26.0"
 
 try:
     _configure_ort_dll_directory()

@@ -28,7 +28,9 @@ Rectangle {
     readonly property bool inspecting: m.inspector.shown
     readonly property bool docked: wide
     readonly property int inspectorGap: 12
-    readonly property real inspectorRoom: docked ? inspector.progress * inspector.travel : 0
+    // The room is made or given back at once, so the pane lays out once per open or close; only
+    // the inspector slides, by a transform.
+    readonly property real inspectorRoom: docked && inspecting ? inspector.travel : 0
     // The sidebar row that opened the inspector, where focus returns to.
     property Item inspectorOrigin: null
 
@@ -137,6 +139,29 @@ Rectangle {
         onChainRowOpened: (row, button) => root.openChainRow(row, button)
     }
 
+    // Declared before the main panel, so the pane covers it while it fades out on close.
+    Rectangle {
+        objectName: "inspectorRail"
+        anchors.right: parent.right
+        anchors.top: toolbar.bottom
+        anchors.bottom: parent.bottom
+        // Fills the rail room at once on open (avoiding bare window ground while the panel slides
+        // onto it); on close it slides out opaque behind the widened pane; under reduced motion
+        // it fades in and out with the panel.
+        width: inspector.travel
+        visible: root.docked && inspector.visible
+        opacity: Look.reducedMotion ? inspector.opacity : 1
+        transform: Translate {
+            x: root.inspecting || Look.reducedMotion ? 0 : (1 - inspector.progress) * inspector.travel
+        }
+        color: Look.t.rail_surface
+        Rectangle {
+            width: 1
+            height: parent.height
+            color: Look.t.border
+        }
+    }
+
     // The main pane's raised panel, with a cool sheen across its top. It gives way to the rail
     // of a docked inspector.
     Panel {
@@ -229,12 +254,20 @@ Rectangle {
                 ui: root.ui
                 running: root.running
                 wide: root.wide
+                topEdgeColor: Look.t.pane_top
+                bottomEdgeColor: Look.t.pane_bottom
             }
             HealthPage {
                 m: root.m
                 ui: root.ui
+                topEdgeColor: Look.t.pane_top
+                bottomEdgeColor: Look.t.pane_bottom
             }
-            SettingsPage { m: root.m }
+            SettingsPage {
+                m: root.m
+                topEdgeColor: Look.t.pane_top
+                bottomEdgeColor: Look.t.pane_bottom
+            }
             EqualizerPage {
                 m: root.m
                 ui: root.ui
@@ -250,21 +283,6 @@ Rectangle {
             Layout.leftMargin: 8
             Layout.rightMargin: 16
             tip: truncated ? text : ""
-        }
-    }
-
-    Rectangle {
-        objectName: "inspectorRail"
-        anchors.right: parent.right
-        anchors.top: toolbar.bottom
-        anchors.bottom: parent.bottom
-        width: root.inspectorRoom
-        visible: width > 0
-        color: Look.t.rail_surface
-        Rectangle {
-            width: 1
-            height: parent.height
-            color: Look.t.border
         }
     }
 

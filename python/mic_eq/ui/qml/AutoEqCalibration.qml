@@ -116,8 +116,7 @@ Rectangle {
             Accessible.description: field.tip
             Tip {
                 text: field.tip
-                delay: 500
-                visible: field.tip !== "" && (picker.hovered || picker.visualFocus)
+                shown: field.tip !== "" && (picker.hovered || picker.visualFocus)
             }
         }
     }
@@ -127,7 +126,6 @@ Rectangle {
         spacing: 0
 
         DialogHeader {
-
             id: header
             title: "Auto-EQ Voice Tone"
             subtitle: "Step " + (root.page.step + 1) + " of " + root.vm.steps.length + ": " + root.stepName
@@ -137,41 +135,22 @@ Rectangle {
             Layout.fillWidth: true
             Layout.margins: 16
             Layout.bottomMargin: 0
-            onCloseRequested: root.vm.cancel()
         }
 
         // Where the run is: set up, record, review.
-        Row {
+        StepStrip {
             objectName: "stepHeader"
-            spacing: 16
+            steps: root.vm.steps.map((name, i) => ({
+                name: name,
+                state: i < root.page.step ? "done" : i === root.page.step ? "now" : "next",
+                word: i < root.page.step ? "Done" : i === root.page.step ? "This step" : "Next"
+            }))
             Layout.fillWidth: true
-            Layout.margins: 16
-            Layout.bottomMargin: 0
+            Layout.leftMargin: 16
+            Layout.rightMargin: 16
+            Layout.topMargin: 12
             Accessible.role: Accessible.StaticText
             Accessible.name: "Step " + (root.page.step + 1) + " of " + root.vm.steps.length + ": " + root.stepName
-            Repeater {
-                model: root.vm.steps
-                delegate: Column {
-                    id: stepItem
-                    required property int index
-                    required property string modelData
-                    readonly property bool current: index === root.page.step
-                    spacing: 4
-                    Text {
-                        text: stepItem.modelData
-                        textFormat: Text.PlainText
-                        color: stepItem.current ? Look.t.text_primary : Look.t.text_muted
-                        font.pixelSize: Look.fsBody
-                        font.weight: stepItem.current ? Font.DemiBold : Font.Normal
-                        Accessible.ignored: true
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 2
-                        color: stepItem.current ? Look.t.accent : "transparent"
-                    }
-                }
-            }
         }
 
         ScrollPage {
@@ -301,8 +280,7 @@ Rectangle {
                     HoverHandler { id: warningHover; enabled: root.status.tip !== "" }
                     Tip {
                         text: root.status.tip
-                        delay: 500
-                        visible: root.status.tip !== "" && warningHover.hovered
+                        shown: root.status.tip !== "" && warningHover.hovered
                     }
                 }
             }
@@ -379,8 +357,7 @@ Rectangle {
                 onClicked: root.vm.compare()
                 Tip {
                     text: root.tipCompare
-                    delay: 500
-                    visible: compareButton.hovered || compareButton.visualFocus
+                    shown: compareButton.hovered || compareButton.visualFocus
                 }
             }
             Item { Layout.fillWidth: true }

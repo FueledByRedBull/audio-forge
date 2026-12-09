@@ -83,7 +83,6 @@ Rectangle {
         spacing: 0
 
         DialogHeader {
-
             id: header
             title: "Latency Calibration"
             subtitle: "Measure the delay of the selected microphone and output. For the best "
@@ -92,12 +91,9 @@ Rectangle {
                       + "reports. It does not reduce audio delay."
             subtitleWraps: true
             glyph: root.vm.headerGlyph
-            // The Close button below keeps the default name.
-            closeName: "headerCloseButton"
             Layout.fillWidth: true
             Layout.margins: 16
             Layout.bottomMargin: 0
-            onCloseRequested: root.vm.close()
         }
 
         ScrollPage {
@@ -123,10 +119,14 @@ Rectangle {
                     }
                 }
                 // The other readings are for checking a result; they stay out of the way until asked for.
-                PushButton {
+                Disclosure {
                     objectName: "detailsButton"
-                    text: root.vm.detailsShown ? "Hide details" : "Show details"
-                    onClicked: root.vm.toggleDetails()
+                    text: "Details"
+                    glyph: root.vm.expandGlyph
+                    open: root.vm.detailsShown
+                    managed: true
+                    Layout.fillWidth: true
+                    onToggleRequested: root.vm.toggleDetails()
                 }
                 ColumnLayout {
                     objectName: "detailsPanel"
@@ -210,7 +210,7 @@ Rectangle {
                 text: "Accept"
                 Accessible.name: "Accept latency calibration"
                 enabled: root.vm.acceptEnabled
-                look: "primary"
+                look: root.vm.acceptEnabled ? "primary" : "plain"
                 onClicked: root.vm.accept()
             }
         }

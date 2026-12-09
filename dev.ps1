@@ -57,12 +57,11 @@ function Read-PythonInfo {
 
 Push-Location $projectRoot
 try {
-    $manifest = Get-Content -LiteralPath "licenses/source-manifest.json" -Raw | ConvertFrom-Json
-    $pythonPins = @($manifest.entries | Where-Object { $_.kind -eq "cpython-source" })
-    if ($pythonPins.Count -ne 1 -or $pythonPins[0].version -notmatch '^\d+\.\d+\.\d+$') {
-        throw "The source manifest must contain one exact CPython version."
+    $pythonPin = (Get-Content -LiteralPath ".python-version" -Raw).Trim()
+    if ($pythonPin -notmatch '^(\d+\.\d+\.\d+)$') {
+        throw ".python-version must select an exact Python version."
     }
-    $pythonVersion = $pythonPins[0].version
+    $pythonVersion = $Matches[1]
     $toolchain = Get-Content -LiteralPath "rust-toolchain.toml" -Raw
     if ($toolchain -notmatch '(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {
         throw "rust-toolchain.toml must select an exact Rust version."

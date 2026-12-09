@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "mic_eq"
-version = "1.25.0"
+version = "1.26.0"
 description = "Low-latency microphone audio processor with noise suppression and equalization"
 license = "MIT"
 requires-python = ">=3.13,<3.15"
@@ -36,10 +36,8 @@ dev = [
     "pip-audit>=2.10.1",
     "pip-tools>=7.6.1",
     "pip==26.2.1",
-    "semgrep>=1.186.0",
     "PyYAML>=6.0.3",
     "scipy>=1.18.0",
-    "zizmor>=1.31.1",
 ]
 
 [project.scripts]

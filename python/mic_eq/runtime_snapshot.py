@@ -59,6 +59,10 @@ class RuntimeSnapshot:
     rt_error_name: str | None = None
     rejected_control_value_count: float | None = None
     dsp_scheduling_degraded: bool = False
+    # Windows only: the engine sends None elsewhere, which the export leaves out.
+    dsp_timer_period_active: bool | None = None
+    monitor_callback_error_count: float | None = None
+    monitor_dropped_samples: float | None = None
     recovery_suppressed: bool = False
     last_restart_reason: str | None = None
     last_stream_error: str | None = None

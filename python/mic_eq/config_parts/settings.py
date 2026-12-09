@@ -94,6 +94,7 @@ class GateSettings:
 
     enabled: bool = True
     threshold_db: float = -40.0
+    range_db: float = 36.0
     attack_ms: float = 10.0
     release_ms: float = 100.0
     gate_mode: int = 0

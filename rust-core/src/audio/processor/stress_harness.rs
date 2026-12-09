@@ -79,6 +79,8 @@ impl OfflineLoop {
         let (input_producer, input_consumer, input_dropped) =
             processor.input_ring(config.input_rate);
         let (output_producer, output_consumer) = processor.output_ring(config.output_rate);
+        let (monitor_producer, _monitor_consumer) =
+            AudioRingBuffer::new((config.output_rate as usize / 2).max(4096)).split();
         let (input_resampler, output_resampler) = processor
             .build_resamplers(config.input_rate, config.output_rate)
             .expect("the offline loop's rates are supported");
@@ -102,6 +104,7 @@ impl OfflineLoop {
             input: input_consumer,
             input_dropped,
             output: output_producer,
+            monitor: monitor_producer,
             recording: recording_producer,
             input_spectrum: input_spectrum_queue,
             #[cfg(feature = "vad")]

@@ -27,7 +27,7 @@ from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.ui.voice_setup_flow import VoiceSetupFlow
 from mic_eq.ui.voice_setup_view import DYNAMICS, DYNAMICS_KEYS, VoiceSetupView
 from test_auto_eq_candidate_lifecycle import _Owner
-from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text
+from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text, settle
 from test_quick_shell import _AccessibleScene, spoken_announcements
 from test_setup_level_check_flow import HOT, _Session
 
@@ -305,7 +305,14 @@ def test_tab_visits_the_page_and_its_fields_then_the_buttons_left_to_right(open_
 def test_the_custom_limits_are_left_out_of_the_tab_order_until_custom_is_chosen(open_dialog) -> None:
     dialog = open_dialog(everything=True)
     walk = [name.removesuffix("Input") for name in _tab_walk(dialog)]
-    assert walk == ["contentScroll", "curvePicker", "dynamicsPicker", "lufsNumber", *BUTTONS]
+    # Raw LUFS/dB inputs stay tucked behind the Advanced dynamics toggle by default.
+    assert walk == ["contentScroll", "curvePicker", "dynamicsPicker", "advancedDynamicsToggle", *BUTTONS]
+    dialog2 = open_dialog(everything=True)
+    scene_item(dialog2, "dynamicsCard").setProperty("showAdvanced", True)
+    expanded = [name.removesuffix("Input") for name in _tab_walk(dialog2)]
+    assert expanded == [
+        "contentScroll", "curvePicker", "dynamicsPicker", "advancedDynamicsToggle", "lufsNumber", *BUTTONS,
+    ]
 
 
 def test_enter_presses_the_focused_button_and_escape_closes_the_dialog(open_dialog, qapp) -> None:
@@ -553,12 +560,14 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_message(open_dial
     assert not _within_page(dialog, hint)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     QTest.keyClick(dialog, Qt.Key.Key_Down)
+    settle(scroll)
     assert 0 < scroll.property("contentY") < scroll.height()
     QTest.keyClick(dialog, Qt.Key.Key_End)
-    qapp.processEvents()
+    settle(scroll)
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, hint)
     QTest.keyClick(dialog, Qt.Key.Key_Home)
+    settle(scroll)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 
@@ -749,10 +758,9 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
 
     dialog = open_dialog()
     assert scene_text(dialog, "dialogTitle") == "Auto Voice Setup"
-    with _AccessibleScene() as scene:
-        close = scene_item(dialog, "closeButton")
-        assert scene.name(close) == "Close" and scene.description(close) == "Esc"
-    press(dialog, "closeButton")
+    # OS-framed dialogs carry no duplicate header cross; bottom Cancel and Esc dismiss them.
+    assert next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "closeButton"), None) is None
+    press(dialog, "cancelButton")
     qapp.processEvents()
     assert (len(clicks), closes) == (1, [False])
     assert not dialog.isVisible() and dialog.result() == REJECTED
@@ -979,3 +987,28 @@ def test_a_view_destroyed_with_an_announcement_pending_says_nothing_and_raises_n
     delete(source)
     qapp.processEvents()
     assert spoken == [] and errors == []
+
+
+def test_review_chips_carry_a_distinct_non_colour_mark_for_every_tone(open_dialog, qapp) -> None:
+    dialog = open_dialog()
+    view = dialog.flow.view_model
+    view.set_page(recordingShown=True, reviewShown=True, summaryShown=True)
+    expected_shape = {
+        "ok": "checkShape",
+        "warn": "warnShape",
+        "bad": "badShape",
+        "info": "infoShape",
+        "idle": "idleShape",
+    }
+    all_shapes = set(expected_shape.values())
+    for tone, shape_name in expected_shape.items():
+        view.set_chip("overall", f"Overall state: {tone}", state=tone)
+        qapp.processEvents()
+        chip = scene_item(dialog, "overallChip")
+        mark = next(item for item in scene_items(chip) if item.objectName() == "chipMark")
+        assert mark.isVisible()
+        visible_shapes = {
+            item.objectName() for item in scene_items(mark)
+            if item.objectName() in all_shapes and item.isVisible()
+        }
+        assert visible_shapes == {shape_name}, tone

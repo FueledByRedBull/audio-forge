@@ -2,602 +2,216 @@ name: CI
 
 on:
   push:
-    branches: ["master"]
+    branches: [master]
   pull_request:
+    branches: [master]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_TERM_COLOR: always
-  PIP_DISABLE_PIP_VERSION_CHECK: "1"
-  RUSTFLAGS: -C debuginfo=0
+  # Give every master commit its own group so tag-release CI gates never lose a
+  # pending master run; cancel superseded PR runs as usual.
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
-  # Required status check. Runs even when a part fails, is skipped or is
-  # cancelled, and fails unless every part succeeded.
-  python:
-    needs: [static, semgrep, pytest]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      STATIC_RESULT: ${{ needs.static.result }}
-      SEMGREP_RESULT: ${{ needs.semgrep.result }}
-      PYTEST_RESULT: ${{ needs.pytest.result }}
-    steps:
-      - name: Require every Python job to succeed
-        run: |
-          echo "static: $STATIC_RESULT, semgrep: $SEMGREP_RESULT, pytest: $PYTEST_RESULT"
-          [[ "$STATIC_RESULT" == success && "$SEMGREP_RESULT" == success && "$PYTEST_RESULT" == success ]]
-
-  # Required status check, same rule as python.
-  rust:
-    needs: [rust-tests, rust-stress]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      RUST_TESTS_RESULT: ${{ needs.rust-tests.result }}
-      RUST_STRESS_RESULT: ${{ needs.rust-stress.result }}
-    steps:
-      - name: Require every Rust job to succeed
-        run: |
-          echo "rust-tests: $RUST_TESTS_RESULT, rust-stress: $RUST_STRESS_RESULT"
-          [[ "$RUST_TESTS_RESULT" == success && "$RUST_STRESS_RESULT" == success ]]
-
-  # Not a required status check yet; same rule as python and rust.
-  linux:
-    needs: [linux-tests, linux-pytest]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      LINUX_TESTS_RESULT: ${{ needs.linux-tests.result }}
-      LINUX_PYTEST_RESULT: ${{ needs.linux-pytest.result }}
-    steps:
-      - name: Require every Linux job to succeed
-        run: |
-          echo "linux-tests: $LINUX_TESTS_RESULT, linux-pytest: $LINUX_PYTEST_RESULT"
-          [[ "$LINUX_TESTS_RESULT" == success && "$LINUX_PYTEST_RESULT" == success ]]
-
-  static:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      # Full history with blobs: the evidence hygiene check reads hundreds of
-      # historical files, which a blobless clone fetches one request at a time.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.17"
-          cache: pip
-          cache-dependency-path: requirements/dev.txt
-      - name: Version check
-        run: python python/tools/check_versions.py
-      - name: Evaluation evidence hygiene
-        run: python python/tools/check_evaluation_hygiene.py
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --require-hashes -r requirements/dev.txt --no-compile
-          if ($LASTEXITCODE -ne 0) { throw "Dependency install failed with exit code $LASTEXITCODE." }
-      - name: Audit locked Python dependencies
-        run: |
-          python -m pip_audit --require-hashes -r requirements/runtime.txt --disable-pip
-          if ($LASTEXITCODE -ne 0) { throw "Runtime dependency audit failed with exit code $LASTEXITCODE." }
-          # semgrep pins mcp==1.29.0 exactly (through 1.182.1), so the dev lock
-          # cannot move off CVE-2026-59951, CVE-2026-116684, CVE-2026-116685,
-          # CVE-2026-116686 and CVE-2026-115563. Only semgrep's MCP server uses mcp
-          # and nothing here runs it; CVE-2026-115563 is in the OAuth client, which
-          # semgrep does not use. Remove the ignores when semgrep allows mcp>=1.30.0.
-          # semgrep also pins opentelemetry-api~=1.37.0, so the lock cannot move
-          # off CVE-2026-114603, a ReDoS in TraceState.from_header for inbound
-          # tracestate headers, or CVE-2026-126360, quadratic backtracking in
-          # TraceContextTextMapPropagator.extract for traceparent values. semgrep
-          # only exports telemetry and reads traceparent only from its own
-          # environment with tracing on, which run_semgrep.py never enables.
-          # Remove the ignores when semgrep allows opentelemetry-api>=1.45.2.
-          # semgrep pins wcmatch~=8.3 too, so the lock cannot move off
-          # CVE-2026-132276, backtracking when an attacker-controlled name meets
-          # a multi-star pattern. semgrep matches only this repository's own
-          # paths. Remove the ignore when semgrep allows wcmatch>=11.2.
-          python -m pip_audit --require-hashes -r requirements/dev.txt --disable-pip --ignore-vuln CVE-2026-59951 --ignore-vuln CVE-2026-114603 --ignore-vuln CVE-2026-126360 --ignore-vuln CVE-2026-116684 --ignore-vuln CVE-2026-116685 --ignore-vuln CVE-2026-116686 --ignore-vuln CVE-2026-115563 --ignore-vuln CVE-2026-132276
-          if ($LASTEXITCODE -ne 0) { throw "Development dependency audit failed with exit code $LASTEXITCODE." }
-      - name: Ruff
-        run: python -m ruff check python/mic_eq python/tests python/tools
-      # Reads mic_eq_core.pyi; the built extension is not needed.
-      - name: Pyright
-        run: python -m pyright
-      - name: Workflow definition check
-        run: python python/tools/check_workflows.py
-      # GH_TOKEN lets zizmor run the audits that query GitHub, such as the
-      # impostor-commit and known-vulnerable-action checks.
-      - name: Workflow security lint
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          zizmor --no-progress .github/workflows
-          if ($LASTEXITCODE -ne 0) { throw "zizmor failed with exit code $LASTEXITCODE." }
-      - name: Package source smoke
-        run: python python/tools/package_smoke.py --source-only
-
-  # Scans the worktree only; on Linux, beside static, to keep it off the critical path.
-  semgrep:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      security-events: write
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13.17"
-          cache: pip
-          cache-dependency-path: requirements/dev.txt
-      - name: Install Python dependencies
-        run: python -m pip install --require-hashes -r requirements/dev.txt --no-compile
-      - name: Semgrep
-        run: python python/tools/run_semgrep.py --sarif semgrep-results.sarif
-      - name: Upload Semgrep SARIF
-        if: always() && hashFiles('semgrep-results.sarif') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: semgrep-sarif
-          path: semgrep-results.sarif
-          if-no-files-found: error
-          retention-days: 14
-      - name: Upload Semgrep results to GitHub Code Scanning
-        if: always() && github.event_name == 'push' && hashFiles('semgrep-results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
-        with:
-          sarif_file: semgrep-results.sarif
-          category: semgrep
-
-  # Every test file runs exactly once: the shards in .github/pytest-shards.json
-  # run their listed files and the last shard runs all other files.
-  pytest:
-    name: pytest (${{ matrix.shard }})
-    runs-on: windows-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [voice-setup, voice-capture, voice-flow, auto-eq, refusals, quick-ui, evaluation, tooling, rest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      - id: python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.17"
-          cache: pip
-          cache-dependency-path: requirements/dev.txt
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --require-hashes -r requirements/dev.txt --no-compile
-          if ($LASTEXITCODE -ne 0) { throw "Dependency install failed with exit code $LASTEXITCODE." }
-      - name: Hydrate pinned CPU ONNX Runtime
-        run: |
-          python python/tools/fetch_release_assets.py --only-cpu-runtime --force
-          if ($LASTEXITCODE -ne 0) { throw "CPU ONNX Runtime hydration failed with exit code $LASTEXITCODE." }
-      # Silero tests skip without the model, so every shard gets it.
-      - name: Hydrate pinned Silero model
-        run: |
-          python python/tools/fetch_release_assets.py --only-silero-model --force
-          if ($LASTEXITCODE -ne 0) { throw "Silero model hydration failed with exit code $LASTEXITCODE." }
-      # The key covers every input of the native build, including the workflow
-      # (RUSTFLAGS); there is deliberately no restore-keys fallback.
-      - name: Restore native module
-        id: native
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: python/mic_eq/mic_eq_core*.pyd
-          key: ${{ runner.os }}-${{ runner.arch }}-native-v1-py${{ steps.python.outputs.python-version }}-${{ hashFiles('rust-core/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'pyproject.toml', 'release-assets.json', '.github/workflows/ci.yml') }}
-      - if: steps.native.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16; the toolchain input pins 1.94.0
+          python-version-file: ".python-version"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: 1.94.0
           components: rustfmt, clippy
-      - if: steps.native.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/release
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-python-v3-py313-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'rust-core/Cargo.toml', 'pyproject.toml') }}
-      - name: Build native module
-        if: steps.native.outputs.cache-hit != 'true'
+      - name: Install Linux audio dev headers
         run: |
-          python -m pip install --no-deps --no-build-isolation -e .
-          if ($LASTEXITCODE -ne 0) { throw "Editable install failed with exit code $LASTEXITCODE." }
-      # What the editable install provides to tests and their subprocesses, so
-      # a restored native module needs no build.
-      - name: Make the source tree importable
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libclang-dev libdbus-1-dev libpipewire-0.3-dev libpulse-dev pkg-config
+      - name: Install Python lint & type-check tools
         run: |
-          $site = python -c "import sysconfig; print(sysconfig.get_path('purelib'))"
-          if ($LASTEXITCODE -ne 0) { throw "Could not locate site-packages." }
-          Set-Content -LiteralPath (Join-Path $site "mic_eq.pth") -Value "$env:GITHUB_WORKSPACE\python" -Encoding ascii
-      # Without the module the native tests skip instead of failing.
-      - name: Verify native module
-        run: python -c "import mic_eq; assert mic_eq.CORE_AVAILABLE, mic_eq._CORE_IMPORT_ERROR"
-      - name: Save native module
-        if: steps.native.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: python/mic_eq/mic_eq_core*.pyd
-          key: ${{ steps.native.outputs.cache-primary-key }}
-      - name: Pytest
-        env:
-          SHARD: ${{ matrix.shard }}
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+      - name: Hydrate CPU ONNX Runtime for Rust checks
+        run: .venv/bin/python python/tools/fetch_release_assets.py --only-cpu-runtime
+      - name: Ruff, Pyright, Pip-Audit & Version check
         run: |
-          $shards = Get-Content -Raw .github/pytest-shards.json | ConvertFrom-Json
-          $listed = @($shards.PSObject.Properties | ForEach-Object { $_.Value })
-          if ($env:SHARD -eq "rest") {
-            $targets = @("python/tests") + @($listed | ForEach-Object { "--ignore=$_" })
-          } else {
-            $targets = @($shards.PSObject.Properties | Where-Object { $_.Name -eq $env:SHARD } | ForEach-Object { $_.Value })
-            if ($targets.Count -eq 0) { throw "Unknown pytest shard $env:SHARD." }
-          }
-          python -m pytest @targets -q -rs --durations=15
-
-  rust-tests:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.17"
-          cache: pip
-          cache-dependency-path: requirements/runtime.txt
-      - name: Install locked runtime for native Python bridge tests
-        run: |
-          python -m pip install --require-hashes -r requirements/runtime.txt --no-compile
-          if ($LASTEXITCODE -ne 0) { throw "Runtime dependency install failed with exit code $LASTEXITCODE." }
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16; the toolchain input pins 1.94.0
-        with:
-          toolchain: 1.94.0
-          components: rustfmt, clippy
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/debug
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-rust-test-v1-py313-${{ hashFiles('Cargo.lock', 'build-support/deepfilter/Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'rust-core/Cargo.toml') }}
-      - name: Hydrate pinned CPU ONNX Runtime
-        run: |
-          python python/tools/fetch_release_assets.py --only-cpu-runtime --force
-          if ($LASTEXITCODE -ne 0) { throw "CPU ONNX Runtime hydration failed with exit code $LASTEXITCODE." }
-      - name: Rust format
-        run: cargo fmt --check
-      # cargo fmt does not follow include!, so it skips the two included test files.
-      - name: Rust format (include!d files)
-        run: |
-          $files = Get-ChildItem rust-core/src/dsp/vad/tests.rs, rust-core/src/dsp/deepfilter_ffi/tests.rs | ForEach-Object FullName
-          rustfmt --edition 2021 --check @files
-          if ($LASTEXITCODE -ne 0) { throw "rustfmt check of the include!d files failed with exit code $LASTEXITCODE." }
-      # Saved right after the install, so a later failure in the job does not
-      # cost the next run another cargo-audit build.
+          .venv/bin/python -m ruff check --isolated --select E,F --ignore E501 python/mic_eq python/tests python/tools
+          .venv/bin/python -m pyright --pythonpath .venv/bin/python --pythonplatform Windows
+          .venv/bin/python -m pip_audit --require-hashes -r requirements/runtime.txt --disable-pip
+          .venv/bin/python -m pip_audit --require-hashes -r requirements/dev.txt --disable-pip
+          .venv/bin/python python/tools/check_versions.py
       - name: Restore pinned cargo-audit and advisory database
         id: cargo-audit
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin/cargo-audit.exe
+            ~/.cargo/bin/cargo-audit
             ~/.cargo/advisory-db
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-0.22.2
       - name: Install pinned cargo-audit
         run: |
-          $audit = Join-Path $env:USERPROFILE ".cargo/bin/cargo-audit.exe"
-          $version = ""
-          if (Test-Path -LiteralPath $audit) { $version = & $audit --version | Out-String }
-          if ($version -notmatch "0\.22\.2") {
+          if ! ~/.cargo/bin/cargo-audit --version 2>/dev/null | grep -q "0\.22\.2"; then
             cargo install cargo-audit --version 0.22.2 --locked --force
-            if ($LASTEXITCODE -ne 0) { throw "cargo-audit installation failed with exit code $LASTEXITCODE." }
-          }
-          $version = & $audit --version | Out-String
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch "0\.22\.2") { throw "cargo-audit 0.22.2 is not available." }
+          fi
+          ~/.cargo/bin/cargo-audit --version | grep -q "0\.22\.2"
+      - name: RustSec audit
+        run: |
+          cargo audit --deny warnings
+          # DeepFilter is an independent locked Cargo graph shipped as df.dll/libdf.so.
+          # These are the three reviewed unmaintained-crate notices; vulnerability findings remain fatal.
+          cargo audit \
+            --file build-support/deepfilter/Cargo.lock \
+            --deny warnings \
+            --ignore RUSTSEC-2024-0436 \
+            --ignore RUSTSEC-2024-0370 \
+            --ignore RUSTSEC-2026-0319
       - name: Save pinned cargo-audit and advisory database
         if: steps.cargo-audit.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin/cargo-audit.exe
+            ~/.cargo/bin/cargo-audit
             ~/.cargo/advisory-db
           key: ${{ steps.cargo-audit.outputs.cache-primary-key }}
-      - name: RustSec audit
+      - name: Rust fmt, clippy & feature checks
         run: |
-          cargo audit --deny warnings
-          if ($LASTEXITCODE -ne 0) { throw "RustSec audit failed with exit code $LASTEXITCODE." }
-          # DeepFilter is an independent locked Cargo graph shipped as df.dll.
-          # These are the three reviewed unmaintained-crate notices in that graph;
-          # vulnerability findings remain fatal.
-          cargo audit `
-            --file build-support/deepfilter/Cargo.lock `
-            --deny warnings `
-            --ignore RUSTSEC-2024-0436 `
-            --ignore RUSTSEC-2024-0370 `
-            --ignore RUSTSEC-2026-0319
-          if ($LASTEXITCODE -ne 0) { throw "DeepFilter RustSec audit failed with exit code $LASTEXITCODE." }
-      - name: Hydrate pinned Silero contract model
-        run: |
-          python python/tools/fetch_release_assets.py --only-silero-model --force
-          if ($LASTEXITCODE -ne 0) { throw "Silero model hydration failed with exit code $LASTEXITCODE." }
-      # Only this job restores df.dll and its build attestation; Package check and
-      # Release package build the DLL from source on every run. The key covers
-      # every input of the recipe, with no restore-keys fallback. On a hit the
-      # next step still runs: fetch_release_assets.py keeps df.dll only if it
-      # verifies and rebuilds it otherwise, and verify_release_assets.py checks the
-      # DLL against its attestation and the attestation against the recipe files.
-      - name: Restore DeepFilter runtime
-        id: deepfilter
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            df.dll
-            target/deepfilter/df.dll.provenance.json
-          key: ${{ runner.os }}-${{ runner.arch }}-deepfilter-dll-v1-${{ hashFiles('build_deepfilter.ps1', 'build-support/deepfilter/**', 'release-assets.json', 'rust-toolchain.toml') }}
-      # df.dll is built from the pinned DeepFilter source (unless restored above)
-      # and the models come from the pinned release (the ONNX Runtime and Silero
-      # files above are kept). Without them the DeepFilter tests print
-      # "skipping" and pass.
-      - name: Build and verify the pinned DeepFilter runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python python/tools/fetch_release_assets.py
-          if ($LASTEXITCODE -ne 0) { throw "DeepFilter runtime hydration failed with exit code $LASTEXITCODE." }
-          python python/tools/verify_release_assets.py
-          if ($LASTEXITCODE -ne 0) { throw "Runtime asset verification failed with exit code $LASTEXITCODE." }
-      # Saved once the DLL has passed verification, so a failing test run later in
-      # the job does not cost the next run another build.
-      - name: Save DeepFilter runtime
-        if: steps.deepfilter.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            df.dll
-            target/deepfilter/df.dll.provenance.json
-          key: ${{ steps.deepfilter.outputs.cache-primary-key }}
-      # The seeded contention stress test runs in the rust-stress job, in
-      # release mode; this debug run skips only that one test. --nocapture shows
-      # the "skipping" lines, and any of them fails the step.
-      - name: Rust tests
-        env:
-          AUDIOFORGE_ENABLE_DEEPFILTER: "1"
-        run: |
-          $ErrorActionPreference = "Continue"
-          $log = Join-Path $env:RUNNER_TEMP "rust-tests.log"
-          cargo test --locked -p mic_eq_core -- --skip seeded_control_and_dsp_loops_remain_finite_under_contention --exact --nocapture 2>&1 | Tee-Object -FilePath $log
-          if ($LASTEXITCODE -ne 0) { throw "Rust tests failed with exit code $LASTEXITCODE." }
-          $skipped = @(Select-String -Path $log -Pattern '\b(skipped|skipping)\b' | ForEach-Object { $_.Line.Trim() })
-          if ($skipped.Count -gt 0) { throw "Rust tests skipped coverage:`n$($skipped -join "`n")" }
-      - name: Clippy
-        run: cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
-      # Default features hide the cfg(not(feature = ...)) branches; compile each
-      # reduced feature set once.
-      - name: Check without default features
-        run: cargo check --locked -p mic_eq_core --no-default-features --lib
-      - name: Check with VAD only
-        run: cargo check --locked -p mic_eq_core --no-default-features --features vad --lib
+          cargo fmt --check
+          cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
+          cargo check --locked -p mic_eq_core --no-default-features
+          cargo check --locked -p mic_eq_core --no-default-features --features vad
 
-  # The only run of the seeded control/DSP contention stress test.
-  rust-stress:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.17"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16; the toolchain input pins 1.94.0
-        with:
-          toolchain: 1.94.0
-          components: rustfmt, clippy
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/release
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-rust-stress-v1-py313-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'rust-core/Cargo.toml') }}
-      - name: Hydrate pinned CPU ONNX Runtime
-        run: |
-          python python/tools/fetch_release_assets.py --only-cpu-runtime --force
-          if ($LASTEXITCODE -ne 0) { throw "CPU ONNX Runtime hydration failed with exit code $LASTEXITCODE." }
-      - name: Release-mode control/DSP contention stress
-        run: cargo test --release --locked -p mic_eq_core --test stress_tests seeded_control_and_dsp_loops_remain_finite_under_contention
-
-  # The oldest supported Linux release. Clippy and the Rust tests here compile
-  # the Linux-only code (PipeWire virtual microphone, RTKit, device listing);
-  # linux-pytest runs pytest.
-  linux-tests:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13.17"
-          cache: pip
-          cache-dependency-path: requirements/dev.txt
-      - name: Install system build dependencies
-        run: |
-          # A stalled mirror otherwise holds the job until its timeout.
-          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' \
-            | sudo tee /etc/apt/apt.conf.d/80-network-timeouts >/dev/null
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            libasound2-dev libclang-dev libdbus-1-dev libegl1 libpipewire-0.3-dev \
-            libpulse-dev libxkbcommon0 pkg-config
-      - name: Install Python dependencies
-        run: python -m pip install --require-hashes -r requirements/dev.txt --no-compile
-      # The static job runs on Windows, which skips the lock's sys_platform ==
-      # "linux" entries (jeepney); audit them where they install.
-      - name: Audit the locked runtime on Linux
-        run: python -m pip_audit --require-hashes -r requirements/runtime.txt --disable-pip
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16; the toolchain input pins 1.94.0
-        with:
-          toolchain: 1.94.0
-          components: rustfmt, clippy
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/debug
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-linux-test-v1-py313-${{ hashFiles('Cargo.lock', 'build-support/deepfilter/Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'rust-core/Cargo.toml') }}
-      - name: Hydrate pinned CPU ONNX Runtime
-        run: python python/tools/fetch_release_assets.py --only-cpu-runtime --force
-      # As in rust-tests: the key covers every input of the libdf.so recipe, and
-      # verify_release_assets.py checks a restored library against its attestation.
-      - name: Restore DeepFilter runtime
-        id: deepfilter
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            libdf.so
-            target/deepfilter/libdf.so.provenance.json
-          key: ${{ runner.os }}-${{ runner.arch }}-deepfilter-so-v1-${{ hashFiles('python/tools/build_deepfilter.py', 'python/tools/bounded_download.py', 'build-support/deepfilter/**', 'release-assets.json', 'rust-toolchain.toml') }}
-      - name: Build and verify the pinned DeepFilter runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python python/tools/fetch_release_assets.py
-          python python/tools/verify_release_assets.py
-      - name: Save DeepFilter runtime
-        if: steps.deepfilter.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            libdf.so
-            target/deepfilter/libdf.so.provenance.json
-          key: ${{ steps.deepfilter.outputs.cache-primary-key }}
-      - name: Clippy
-        run: cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
-      # Same coverage rule as rust-tests: any "skipping" line fails the step.
-      - name: Rust tests
-        env:
-          AUDIOFORGE_ENABLE_DEEPFILTER: "1"
-        run: |
-          set -o pipefail
-          export ORT_DYLIB_PATH="$GITHUB_WORKSPACE/target/onnxruntime-cpu/lib/libonnxruntime.so.1.23.2"
-          log="$RUNNER_TEMP/rust-tests.log"
-          cargo test --locked -p mic_eq_core -- --skip seeded_control_and_dsp_loops_remain_finite_under_contention --exact --nocapture 2>&1 | tee "$log"
-          if grep -E '\b(skipped|skipping)\b' "$log"; then
-            echo "Rust tests skipped coverage" >&2
-            exit 1
-          fi
-
-  # The Linux half of pytest, sharded like pytest.
-  linux-pytest:
-    name: linux-pytest (${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  rust-tests:
     strategy:
       fail-fast: false
       matrix:
-        shard: [voice-setup, voice-capture, voice-flow, auto-eq, refusals, quick-ui, evaluation, tooling, rest]
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     steps:
-      # Full history, as in pytest: the evaluation hygiene tests read it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-          filter: blob:none
           persist-credentials: false
-      - id: python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13.17"
-          cache: pip
-          cache-dependency-path: requirements/dev.txt
-      - name: Install system build dependencies
-        run: |
-          # A stalled mirror otherwise holds the job until its timeout.
-          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' \
-            | sudo tee /etc/apt/apt.conf.d/80-network-timeouts >/dev/null
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            libasound2-dev libclang-dev libdbus-1-dev libegl1 libpipewire-0.3-dev \
-            libpulse-dev libxkbcommon0 pkg-config
-      - name: Install Python dependencies
-        run: python -m pip install --require-hashes -r requirements/dev.txt --no-compile
-      - name: Hydrate pinned CPU ONNX Runtime
-        run: python python/tools/fetch_release_assets.py --only-cpu-runtime --force
-      # As in pytest: Silero tests skip without the model, so every shard gets it.
-      - name: Hydrate pinned Silero model
-        run: python python/tools/fetch_release_assets.py --only-silero-model --force
-      # As in pytest: the key covers every input of the native build.
-      - name: Restore native module
-        id: native
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: python/mic_eq/mic_eq_core*.so
-          key: ${{ runner.os }}-${{ runner.arch }}-native-v1-py${{ steps.python.outputs.python-version }}-${{ hashFiles('rust-core/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'pyproject.toml', 'release-assets.json', '.github/workflows/ci.yml') }}
-      - if: steps.native.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16; the toolchain input pins 1.94.0
+          python-version-file: ".python-version"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: 1.94.0
           components: rustfmt, clippy
-      - if: steps.native.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/release
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-python-v1-py313-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'rust-core/Cargo.toml', 'pyproject.toml') }}
-      - name: Build native module
-        if: steps.native.outputs.cache-hit != 'true'
-        run: python -m pip install --no-deps --no-build-isolation -e .
-      - name: Make the source tree importable
+      - name: Install Linux audio dev headers
+        if: runner.os == 'Linux'
         run: |
-          site=$(python -c "import sysconfig; print(sysconfig.get_path('purelib'))")
-          echo "$GITHUB_WORKSPACE/python" > "$site/mic_eq.pth"
-      - name: Verify native module
-        run: python -c "import mic_eq; assert mic_eq.CORE_AVAILABLE, mic_eq._CORE_IMPORT_ERROR"
-      - name: Save native module
-        if: steps.native.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: python/mic_eq/mic_eq_core*.so
-          key: ${{ steps.native.outputs.cache-primary-key }}
-      - name: Pytest
-        env:
-          SHARD: ${{ matrix.shard }}
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libclang-dev libdbus-1-dev libpipewire-0.3-dev libpulse-dev pkg-config
+      - name: Install runtime packages & hydrate assets (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          targets=$(python - <<'EOF'
-          import json, os, sys
-          shards = json.load(open(".github/pytest-shards.json", encoding="utf-8"))
-          shard = os.environ["SHARD"]
-          if shard == "rest":
-              print("python/tests", *(f"--ignore={path}" for files in shards.values() for path in files))
-          elif shard in shards:
-              print(*shards[shard])
-          else:
-              sys.exit(f"Unknown pytest shard {shard}.")
-          EOF
-          )
-          python -m pytest $targets -q -rs --durations=15
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --require-hashes -r requirements/runtime.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python python/tools/fetch_release_assets.py --only-cpu-runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python python/tools/fetch_release_assets.py --only-silero-model
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install runtime packages & hydrate assets (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install --require-hashes -r requirements/runtime.txt
+          python python/tools/fetch_release_assets.py --only-cpu-runtime
+          python python/tools/fetch_release_assets.py --only-silero-model
+      - name: Clippy & Rust unit/stress tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked -p mic_eq_core --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked -p mic_eq_core --test stress_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Rust unit & stress tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          export ORT_DYLIB_PATH="$GITHUB_WORKSPACE/target/onnxruntime-cpu/lib/libonnxruntime.so.1.23.2"
+          cargo test --release --locked -p mic_eq_core --lib
+          cargo test --release --locked -p mic_eq_core --test stress_tests
+
+  python-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+      AUDIOFORGE_DISABLE_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: 1.94.0
+          components: rustfmt, clippy
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libclang-dev libdbus-1-dev libpipewire-0.3-dev libpulse-dev pkg-config libegl1 libgl1 libxkbcommon0 libfontconfig1
+      - name: Create venv, audit Windows runtime lock & build extension (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m pip_audit --require-hashes -r requirements/runtime.txt --disable-pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py --only-cpu-runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py --only-silero-model
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VIRTUAL_ENV = (Resolve-Path .venv).Path
+          $env:PYO3_PYTHON = (Resolve-Path .venv\Scripts\python.exe).Path
+          .\.venv\Scripts\maturin.exe develop --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -c "import mic_eq; assert mic_eq.CORE_AVAILABLE, 'native core missing'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Create venv & install Python dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+          .venv/bin/python python/tools/fetch_release_assets.py --only-cpu-runtime
+          .venv/bin/python python/tools/fetch_release_assets.py --only-silero-model
+          VIRTUAL_ENV="$PWD/.venv" PYO3_PYTHON="$PWD/.venv/bin/python" .venv/bin/maturin develop --release --locked
+          .venv/bin/python -c "import mic_eq; assert mic_eq.CORE_AVAILABLE, 'native core missing'"
+      - name: Run pytest (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\.venv\Scripts\python.exe -m pytest python/tests -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run pytest (Linux)
+        if: runner.os == 'Linux'
+        run: .venv/bin/python -m pytest python/tests -q

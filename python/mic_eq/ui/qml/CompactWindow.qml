@@ -24,6 +24,9 @@ Rectangle {
     TextMetrics { id: clipMetrics; text: "CLIP"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
     TextMetrics { id: outMetrics; text: "OUT"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
 
+    // When the last tooltip closed; the next one opens at once if it follows closely (matches Scene.qml).
+    property double tipClosedAt: 0
+
     // One shared tooltip, kept inside this small window.
     Tip {
         id: tip
@@ -31,6 +34,7 @@ Rectangle {
         delay: 500
         margins: 8
         width: Math.min(implicitWidth, root.width - 2 * margins)
+        onClosed: root.tipClosedAt = Date.now()
     }
 
     function showTip(item, text) {
@@ -38,6 +42,7 @@ Rectangle {
             return
         tip.parent = item
         tip.text = text
+        tip.delay = Date.now() - root.tipClosedAt < 600 ? 0 : 500
         tip.open()
     }
 

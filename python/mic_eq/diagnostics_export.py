@@ -66,6 +66,7 @@ _PROCESSING_FIELDS = {
         {
             "enabled",
             "threshold_db",
+            "range_db",
             "attack_ms",
             "release_ms",
             "gate_mode",
@@ -164,6 +165,8 @@ _RUNTIME_NUMBERS = frozenset(
         "input_stereo_correlation",
         "jitter_dropped_samples",
         "lock_contention_count",
+        "monitor_callback_error_count",
+        "monitor_dropped_samples",
         "output_callback_error_count",
         "output_clip_event_count",
         "output_clip_peak_db",
@@ -214,6 +217,7 @@ _RUNTIME_BOOLS = frozenset(
     {
         "default_source_watch_failed",
         "dsp_scheduling_degraded",
+        "dsp_timer_period_active",
         "gate_auto_relax_active",
         "input_cleanup_hum_detected",
         "input_cleanup_rumble_detected",

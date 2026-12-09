@@ -13,14 +13,16 @@ use super::resampling::{build_sinc_resampler, duration_samples};
 use super::VAD_WORKER_MAX_BUFFER_SAMPLES;
 use super::{
     AudioProcessor, DSP_THREAD_READY_TIMEOUT_MS, MAX_OUTPUT_PROBE_SECONDS, MAX_RECORDING_SECONDS,
-    OUTPUT_PRIME_MS, RESAMPLER_CHUNK_SIZE, RT_OUTPUT_SCRATCH_CAPACITY, RT_PROCESS_BUFFER_CAPACITY,
+    OUTPUT_STARTUP_PRIME_MS, RESAMPLER_CHUNK_SIZE, RT_OUTPUT_SCRATCH_CAPACITY,
+    RT_PROCESS_BUFFER_CAPACITY,
 };
 use crate::audio::buffer::{AudioConsumer, AudioProducer, AudioRingBuffer};
 use crate::audio::clock::now_micros;
 use crate::audio::input::{AudioInput, InputStreamOptions};
+use crate::audio::monitor::{MonitorStream, ReclaimableConsumer};
 use crate::audio::output::{AudioOutput, OutputFailure, OutputProbeControl, OutputUnderruns};
 #[cfg(windows)]
-use crate::audio::scheduling::ProAudioThread;
+use crate::audio::scheduling::{HighResTimer, ProAudioThread};
 use crate::dsp::noise_suppressor::{
     new_realtime_noise_suppression_engine as new_noise_suppression_engine,
     ControlledNoiseSuppressionEngine as NoiseSuppressionEngine,
@@ -38,6 +40,7 @@ use std::time::Duration;
 pub(super) struct Streams {
     input: Option<AudioInput>,
     output: Option<AudioOutput>,
+    monitor: Option<MonitorStream>,
     /// The DSP thread.
     pub(super) process_thread: Option<std::thread::JoinHandle<()>>,
     /// Watchdog for callback-based recovery detection.
@@ -296,6 +299,7 @@ impl AudioProcessor {
 
         let (input_resampler, output_resampler) =
             self.build_resamplers(input_sample_rate_for_thread, output_sample_rate_for_thread)?;
+        let monitor_producer = self.reset_monitor_tap(output_sample_rate_for_thread);
 
         #[cfg(feature = "vad")]
         let (vad_queue, vad_worker_consumer) =
@@ -320,6 +324,7 @@ impl AudioProcessor {
             input: input.ring,
             input_dropped: input.dropped,
             output: output.producer,
+            monitor: monitor_producer,
             recording: recording_producer,
             input_spectrum: input_spectrum_queue,
             #[cfg(feature = "vad")]
@@ -374,6 +379,15 @@ impl AudioProcessor {
         if let Ok(mut consumer_guard) = self.shared.recording.consumer.lock() {
             *consumer_guard = None;
         }
+        {
+            let mut monitor_consumer = self
+                .shared
+                .monitor
+                .consumer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *monitor_consumer = None;
+        }
 
         let recording_rb = AudioRingBuffer::new(self.sample_rate as usize * MAX_RECORDING_SECONDS);
         let (recording_producer, recording_consumer) = recording_rb.split();
@@ -382,6 +396,240 @@ impl AudioProcessor {
             *consumer_guard = Some(recording_consumer);
         }
         recording_producer
+    }
+
+    /// Create a fresh monitor ring for the run and park its consumer until
+    /// live headphone monitoring is enabled.
+    fn reset_monitor_tap(&self, output_sample_rate: u32) -> AudioProducer {
+        self.shared.monitor.enabled.store(false, Ordering::Release);
+        self.shared.monitor.failed.store(false, Ordering::Release);
+        self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared.monitor.error_count.store(0, Ordering::Relaxed);
+        self.shared
+            .monitor
+            .dropped_samples
+            .store(0, Ordering::Relaxed);
+        self.shared
+            .monitor
+            .flush_epoch
+            .fetch_add(1, Ordering::Release);
+        let capacity = (output_sample_rate as usize / 2).max(4096);
+        let (producer, consumer) = AudioRingBuffer::new(capacity).split();
+        let mut slot = self
+            .shared
+            .monitor
+            .consumer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(consumer);
+        producer
+    }
+
+    fn matches_primary_output(
+        primary_endpoint_id: Option<&str>,
+        primary_name: Option<&str>,
+        primary_ordinal: u32,
+        candidate_endpoint_id: Option<&str>,
+        candidate_name: Option<&str>,
+        candidate_ordinal: u32,
+    ) -> bool {
+        if let (Some(primary_id), Some(cand_id)) = (primary_endpoint_id, candidate_endpoint_id) {
+            #[cfg(windows)]
+            if primary_id.eq_ignore_ascii_case(cand_id) {
+                return true;
+            }
+            #[cfg(not(windows))]
+            if primary_id == cand_id {
+                return true;
+            }
+        }
+        candidate_name.is_some()
+            && primary_name == candidate_name
+            && primary_ordinal == candidate_ordinal
+            && (primary_endpoint_id.is_none() || candidate_endpoint_id.is_none())
+    }
+
+    /// Start live headphone monitoring ("Listen to myself") on a secondary output
+    /// device while audio processing is running.
+    pub fn start_monitoring(
+        &self,
+        device_name: Option<&str>,
+        name_ordinal: u32,
+        endpoint_id: Option<&str>,
+    ) -> Result<String, String> {
+        let mut streams = self.lock_streams();
+        if !self.shared.stream.running.load(Ordering::SeqCst) {
+            return Err("Start audio processing before enabling headphone monitoring".to_string());
+        }
+
+        // Snapshot primary output identity to refuse routing monitoring onto the
+        // same endpoint (prevents double-feeding Discord / VB-CABLE).
+        let (primary_endpoint_id, primary_name, primary_ordinal) = {
+            let devices = self.lock_devices();
+            (
+                devices
+                    .output_stream
+                    .as_ref()
+                    .and_then(|s| s.endpoint_id.clone()),
+                devices.output_name.clone(),
+                devices.output_name_ordinal,
+            )
+        };
+        if Self::matches_primary_output(
+            primary_endpoint_id.as_deref(),
+            primary_name.as_deref(),
+            primary_ordinal,
+            endpoint_id,
+            device_name,
+            name_ordinal,
+        ) {
+            return Err(
+                "Choose headphones or speakers different from your primary Output device"
+                    .to_string(),
+            );
+        }
+
+        // Resolve the actual CPAL endpoint before tearing down or opening so
+        // system-default (`None`) or alternate endpoint ID spellings cannot
+        // silently resolve onto the active primary output.
+        let setup = MonitorStream::resolve_setup(device_name, name_ordinal, endpoint_id)
+            .map_err(|err| format!("Failed to start headphone monitoring: {err}"))?;
+        let resolved_ordinal = if device_name.is_some() {
+            name_ordinal
+        } else {
+            0
+        };
+        if Self::matches_primary_output(
+            primary_endpoint_id.as_deref(),
+            primary_name.as_deref(),
+            primary_ordinal,
+            setup.device_info.endpoint_id.as_deref(),
+            Some(setup.device_info.name.as_str()),
+            resolved_ordinal,
+        ) {
+            return Err(
+                "Choose headphones or speakers different from your primary Output device"
+                    .to_string(),
+            );
+        }
+
+        // Stop any prior monitor stream first so its Drop returns the ring consumer.
+        self.shared.monitor.enabled.store(false, Ordering::Release);
+        if let Some(prev) = streams.monitor.take() {
+            prev.pause();
+            drop(prev);
+        }
+
+        let mut consumer = {
+            let mut slot = self
+                .shared
+                .monitor
+                .consumer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.take()
+                .ok_or_else(|| "Monitor ring consumer is unavailable".to_string())?
+        };
+        // Drain any stale samples before opening the new headphone stream.
+        let mut drain_buf = [0.0_f32; 1024];
+        while consumer.read(&mut drain_buf) > 0 {}
+
+        let source_rate = self
+            .shared
+            .output
+            .sample_rate
+            .load(Ordering::Relaxed)
+            .max(1);
+        self.shared.monitor.failed.store(false, Ordering::Release);
+        self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared.monitor.error_count.store(0, Ordering::Relaxed);
+        self.shared
+            .monitor
+            .dropped_samples
+            .store(0, Ordering::Relaxed);
+        self.shared
+            .monitor
+            .flush_epoch
+            .fetch_add(1, Ordering::Release);
+        self.shared.monitor.enabled.store(true, Ordering::Release);
+
+        let reclaimable =
+            ReclaimableConsumer::new(consumer, Arc::clone(&self.shared.monitor.consumer));
+        match MonitorStream::open_resolved(
+            setup,
+            source_rate,
+            reclaimable,
+            Arc::clone(&self.shared.monitor.gain),
+            Arc::clone(&self.shared.recording.active),
+            Arc::clone(&self.shared.output.muted),
+            Arc::clone(&self.shared.monitor.enabled),
+            Arc::clone(&self.shared.monitor.flush_epoch),
+            Arc::clone(&self.shared.monitor.failed),
+            Arc::clone(&self.shared.monitor.error_code),
+            Arc::clone(&self.shared.monitor.error_count),
+        ) {
+            Ok(stream) => {
+                let opened_name = stream.device_info().name.clone();
+                streams.monitor = Some(stream);
+                Ok(opened_name)
+            }
+            Err(err) => {
+                self.shared.monitor.enabled.store(false, Ordering::Release);
+                Err(format!("Failed to start headphone monitoring: {err}"))
+            }
+        }
+    }
+
+    /// Stop live headphone monitoring without interrupting primary audio processing.
+    pub fn stop_monitoring(&self) {
+        let mut streams = self.lock_streams();
+        self.shared.monitor.enabled.store(false, Ordering::Release);
+        if let Some(monitor) = streams.monitor.take() {
+            monitor.pause();
+            drop(monitor);
+        }
+        self.shared.monitor.failed.store(false, Ordering::Release);
+        self.shared.monitor.error_code.store(0, Ordering::Release);
+        self.shared
+            .monitor
+            .flush_epoch
+            .fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether live headphone monitoring is currently active.
+    pub fn is_monitoring(&self) -> bool {
+        self.shared.stream.running.load(Ordering::Acquire)
+            && self.shared.monitor.enabled.load(Ordering::Acquire)
+            && !self.shared.monitor.failed.load(Ordering::Acquire)
+    }
+
+    /// Set headphone monitor volume (`0.0..=1.0`); non-finite values are ignored.
+    pub fn set_monitor_gain(&self, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
+        self.shared
+            .monitor
+            .gain
+            .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Current headphone monitor volume (`0.0..=1.0`).
+    pub fn get_monitor_gain(&self) -> f32 {
+        f32::from_bits(self.shared.monitor.gain.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    /// Last monitor stream error if the headphone stream failed.
+    pub fn monitor_error(&self) -> Option<String> {
+        if !self.shared.monitor.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let code = self.shared.monitor.error_code.load(Ordering::Acquire);
+        Some(
+            crate::audio::monitor::monitor_error_message(code)
+                .unwrap_or("Headphone audio stream failed")
+                .to_string(),
+        )
     }
 
     /// Open the capture stream (not yet started) and the ring it feeds.
@@ -522,6 +770,19 @@ impl AudioProcessor {
         output
             .device_buffer_failure_code
             .store(device_buffer.failure_code, Ordering::Relaxed);
+        output
+            .pipewire_backend
+            .store(stream.is_pipewire(), Ordering::Relaxed);
+        // Seed `sustained_callback_frames` only when WASAPI `IAudioClient3`
+        // explicitly negotiated a low-period stream; standard `cpal` streams
+        // measure actual callback sizes so 20 ms Bluetooth/USB drivers don't
+        // start in an undersized short queue.
+        let low_period = stream.low_period_frames();
+        if low_period > 0 {
+            output
+                .sustained_callback_frames
+                .store(low_period, Ordering::Relaxed);
+        }
         Ok(OpenedOutput {
             stream,
             producer: output_producer,
@@ -553,7 +814,7 @@ impl AudioProcessor {
             .store(sample_rate, Ordering::Relaxed);
         let output_rb = AudioRingBuffer::new(sample_rate as usize * 2);
         let (mut output_producer, output_consumer) = output_rb.split();
-        let output_prime_samples = duration_samples(sample_rate, OUTPUT_PRIME_MS);
+        let output_prime_samples = duration_samples(sample_rate, OUTPUT_STARTUP_PRIME_MS);
         let silence = vec![0.0f32; output_prime_samples];
         output_producer.write(&silence);
         self.shared
@@ -642,11 +903,31 @@ impl AudioProcessor {
             let dsp_loop = DspLoop::new(setup);
             // Register only after every worker buffer and DSP state is initialized.
             // A missing or disabled MMCSS "Pro Audio" task only costs scheduling
-            // priority, so it degrades to normal priority and is reported.
+            // priority, so it degrades to normal priority and is reported; keep a
+            // standalone HighResTimer fallback only when MMCSS registration failed
+            // (since `ProAudioThread` already owns one).
             #[cfg(windows)]
             let scheduling = tolerate_scheduling_failure(
                 ProAudioThread::enter(),
                 &shared.dsp.scheduling_degraded,
+            );
+            #[cfg(windows)]
+            let fallback_high_res_timer = if scheduling.is_none() {
+                Some(HighResTimer::enter())
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            shared.dsp.timer_period_active.store(
+                scheduling.as_ref().map_or_else(
+                    || {
+                        fallback_high_res_timer
+                            .as_ref()
+                            .is_some_and(HighResTimer::is_active)
+                    },
+                    ProAudioThread::timer_active,
+                ),
+                Ordering::Relaxed,
             );
             // RTKit has the same degrade-and-report rule, and its answer is
             // awaited here, before the streams start, for a bounded time.
@@ -673,6 +954,11 @@ impl AudioProcessor {
     pub(super) fn stop_locked(&self, streams: &mut Streams) {
         self.shared.stream.stop_epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.stream.running.store(false, Ordering::SeqCst);
+        self.shared.monitor.enabled.store(false, Ordering::Release);
+        if let Some(monitor) = streams.monitor.take() {
+            monitor.pause();
+            drop(monitor);
+        }
         self.shared.output.reset_probe();
         self.shared
             .input
@@ -692,6 +978,7 @@ impl AudioProcessor {
         output
             .device_buffer_failure_code
             .store(0, Ordering::Relaxed);
+        output.pipewire_backend.store(false, Ordering::Relaxed);
         if let Ok(mut producer) = self.shared.output.probe_producer.lock() {
             *producer = None;
         }
@@ -753,6 +1040,15 @@ impl AudioProcessor {
             .store(false, Ordering::Relaxed);
         if let Ok(mut consumer_guard) = self.shared.recording.consumer.lock() {
             *consumer_guard = None;
+        }
+        {
+            let mut monitor_consumer = self
+                .shared
+                .monitor
+                .consumer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *monitor_consumer = None;
         }
         if let Ok(mut tx) = self.shared.suppressor.pending_tx.lock() {
             *tx = None;
@@ -925,5 +1221,89 @@ mod startup_tests",
                 < startup.find("output.start()").unwrap()
         );
         assert!(startup.find("output.start()").unwrap() < startup.find("input.start()").unwrap());
+    }
+
+    #[test]
+    fn monitor_guards_stopped_state_same_endpoint_gain_and_errors() {
+        let processor = AudioProcessor::new();
+        assert!(!processor.is_monitoring());
+        assert!((processor.get_monitor_gain() - 0.8).abs() < 1e-6);
+
+        // Refuses to start monitoring while audio processing is stopped.
+        let stopped_err = processor
+            .start_monitoring(Some("Headphones"), 0, Some("ep-hp"))
+            .unwrap_err();
+        assert!(stopped_err.contains("Start audio processing"));
+
+        // Gain clamps cleanly and ignores NaN.
+        processor.set_monitor_gain(1.5);
+        assert_eq!(processor.get_monitor_gain(), 1.0);
+        processor.set_monitor_gain(-0.2);
+        assert_eq!(processor.get_monitor_gain(), 0.0);
+        processor.set_monitor_gain(f32::NAN);
+        assert_eq!(processor.get_monitor_gain(), 0.0);
+        processor.set_monitor_gain(0.65);
+        assert!((processor.get_monitor_gain() - 0.65).abs() < 1e-6);
+
+        // Refuses monitoring onto the active primary output endpoint.
+        processor
+            .shared
+            .stream
+            .running
+            .store(true, Ordering::SeqCst);
+        {
+            let mut devices = processor.lock_devices();
+            devices.output_name = Some("CABLE Input".to_string());
+            devices.output_stream = Some(OpenStream {
+                endpoint_id: Some("ep-cable".to_string()),
+                sample_rate: 48_000,
+            });
+        }
+        let same_ep_err = processor
+            .start_monitoring(Some("CABLE Input"), 0, Some("ep-cable"))
+            .unwrap_err();
+        assert!(same_ep_err.contains("different from your primary Output"));
+
+        // Resolved identity matching also catches case-variant WASAPI IDs and
+        // name-only matches when endpoint IDs are absent.
+        assert!(AudioProcessor::matches_primary_output(
+            Some("ep-cable"),
+            Some("CABLE Input"),
+            0,
+            Some("ep-cable"),
+            Some("Other Alias"),
+            0,
+        ));
+        assert!(!AudioProcessor::matches_primary_output(
+            Some("ep-cable"),
+            Some("CABLE Input"),
+            0,
+            Some("ep-headphones"),
+            Some("Headphones"),
+            0,
+        ));
+
+        // Failure state surfaces cleanly via atomic error code and clears on
+        // stop_monitoring without requesting a primary-stream restart.
+        processor.shared.monitor.error_code.store(
+            crate::audio::monitor::MONITOR_ERR_DEVICE_UNAVAILABLE,
+            Ordering::Release,
+        );
+        processor
+            .shared
+            .monitor
+            .failed
+            .store(true, Ordering::Release);
+        assert_eq!(
+            processor.monitor_error().as_deref(),
+            Some("Headphone device disconnected or became unavailable")
+        );
+        assert!(!processor
+            .shared
+            .stream
+            .restart_requested
+            .load(Ordering::Acquire));
+        processor.stop_monitoring();
+        assert_eq!(processor.monitor_error(), None);
     }
 }

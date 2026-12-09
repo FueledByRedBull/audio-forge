@@ -963,4 +963,50 @@ mod tests {
             "{error}"
         );
     }
+
+    #[test]
+    fn verify_library_loadable_cached_rejects_corrupt_binary_and_rechecks_on_change() {
+        let dir = temp_test_dir("corrupt-df-lib");
+        #[cfg(target_os = "windows")]
+        let lib_path = dir.join("df.dll");
+        #[cfg(target_os = "linux")]
+        let lib_path = dir.join("libdf.so");
+        #[cfg(target_os = "macos")]
+        let lib_path = dir.join("libdf.dylib");
+
+        let count_before = VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        fs::write(&lib_path, b"not a valid shared library").unwrap();
+        assert!(!verify_library_loadable_cached(&lib_path));
+        let count_after_first =
+            VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count_after_first, count_before + 1, "first check must probe");
+
+        // Cached negative result stays false on repeat calls without re-probing.
+        assert!(!verify_library_loadable_cached(&lib_path));
+        assert_eq!(
+            VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            count_after_first,
+            "unchanged file must hit cache without re-probing"
+        );
+
+        // Mutate file length and verify the cache key invalidates and re-probes.
+        let before_meta = fs::metadata(&lib_path).unwrap();
+        fs::write(
+            &lib_path,
+            b"still not a valid shared library, but different length and mtime",
+        )
+        .unwrap();
+        let after_meta = fs::metadata(&lib_path).unwrap();
+        assert_ne!(before_meta.len(), after_meta.len());
+        assert!(!verify_library_loadable_cached(&lib_path));
+        assert_eq!(
+            VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            count_after_first + 1,
+            "mutated file must invalidate cache and trigger a fresh probe"
+        );
+
+        // Removing the file fails immediately on metadata lookup without stale cache hit.
+        fs::remove_file(&lib_path).unwrap();
+        assert!(!verify_library_loadable_cached(&lib_path));
+    }
 }

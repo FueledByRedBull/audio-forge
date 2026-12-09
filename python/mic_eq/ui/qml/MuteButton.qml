@@ -22,12 +22,24 @@ ModelButton {
     TextMetrics { id: muteMetrics; text: muteLabel.text; font.pixelSize: Look.fsBody; font.weight: Font.DemiBold }
     background: Rectangle {
         radius: mute.raised ? Look.t.radiusToolbarControl : Look.t.radiusControl
-        color: mute.hcDisabled ? Look.t.action_disabled_surface
+        // The fade belongs to `fill`; a press shows at once, over whatever it has reached.
+        property color fill: mute.hcDisabled ? Look.t.action_disabled_surface
              : mute.on ? Look.t.mute_fill : mute.hovered ? Look.t.control_hover : Look.t.control_surface
-        gradient: mute.raised && !mute.on && !mute.hovered && !mute.hcDisabled ? Look.raisedFill : null
+        color: mute.pressed && !mute.hcDisabled ? Look.t.control_pressed : fill
+        gradient: mute.raised && !mute.on && !mute.hovered && !mute.pressed && !mute.hcDisabled ? Look.raisedFill : null
         border.color: mute.hcDisabled ? Look.t.action_disabled_border
                     : mute.on ? Look.t.mute_edge : Look.t.control_edge
-        Behavior on color { ColorAnimation { duration: Look.t.motionRow } }
+        Behavior on fill { ColorAnimation { duration: Look.t.motionRow } }
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: Look.t.hover_text
+            visible: mute.pressed && !mute.hcDisabled && Look.t.highContrast
+        }
         FocusRing { control: mute }
     }
     contentItem: Text {
@@ -35,6 +47,7 @@ ModelButton {
         text: "Mute"
         textFormat: Text.PlainText
         color: mute.hcDisabled ? Look.t.action_disabled_text
+             : mute.pressed ? Look.t.hover_text
              : mute.on ? Look.t.mute_text : mute.hovered ? Look.t.hover_text : Look.t.text_primary
         font.pixelSize: Look.fsBody
         font.weight: mute.on ? Font.DemiBold : Font.Normal

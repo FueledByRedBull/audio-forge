@@ -36,7 +36,7 @@ ComboBox {
         text: picker.prompting ? picker.prompt : picker.displayText
         textFormat: Text.PlainText
         color: picker.hcDisabled ? Look.t.action_disabled_text
-             : picker.hovered || picker.down ? Look.t.hover_text
+             : picker.hovered || picker.down || picker.pressed ? Look.t.hover_text
              : picker.prompting ? Look.t.text_muted
              : picker.alert ? Look.t.status_warn_text : Look.t.text_primary
         font.pixelSize: Look.fsBody
@@ -53,17 +53,28 @@ ComboBox {
         font.family: Look.t.iconFont
         font.pixelSize: Look.fsCaption
         color: picker.hcDisabled ? Look.t.action_disabled_text
-             : picker.hovered || picker.down ? Look.t.hover_text : Look.t.text_muted
+             : picker.hovered || picker.down || picker.pressed ? Look.t.hover_text : Look.t.text_muted
     }
     background: Rectangle {
         radius: picker.raised ? Look.t.radiusToolbarControl : Look.t.radiusControl
         color: picker.hcDisabled ? Look.t.action_disabled_surface
+             : picker.pressed ? Look.t.control_pressed
              : picker.hovered || picker.down ? Look.t.control_hover : Look.t.control_surface
-        gradient: picker.raised && !picker.hovered && !picker.down && !picker.hcDisabled ? Look.raisedFill : null
+        gradient: picker.raised && !picker.hovered && !picker.down && !picker.pressed && !picker.hcDisabled ? Look.raisedFill : null
         border.width: picker.alert ? 2 : 1
         border.color: picker.hcDisabled ? Look.t.action_disabled_border
                     : picker.prompting ? Look.t.status_warn_border
                     : picker.alert ? Look.t.status_warn_text : Look.t.control_edge
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: Look.t.hover_text
+            visible: picker.pressed && !picker.hcDisabled && Look.t.highContrast
+        }
         FocusRing { control: picker }
         Row {
             id: lead
@@ -77,7 +88,8 @@ ComboBox {
                 textFormat: Text.PlainText
                 font.family: Look.t.iconFont
                 font.pixelSize: picker.raised ? Look.fsLead : Look.fsBody
-                color: picker.hcDisabled ? Look.t.action_disabled_text : Look.t.text_muted
+                color: picker.hcDisabled ? Look.t.action_disabled_text
+                     : (picker.hovered || picker.down || picker.pressed) && Look.t.highContrast ? Look.t.hover_text : Look.t.text_muted
             }
             Text {
                 visible: picker.key !== ""
@@ -85,7 +97,8 @@ ComboBox {
                 text: picker.key
                 textFormat: Text.PlainText
                 font.pixelSize: Look.fsBody
-                color: picker.hcDisabled ? Look.t.action_disabled_text : Look.t.text_muted
+                color: picker.hcDisabled ? Look.t.action_disabled_text
+                     : (picker.hovered || picker.down || picker.pressed) && Look.t.highContrast ? Look.t.hover_text : Look.t.text_muted
             }
         }
     }
@@ -106,7 +119,8 @@ ComboBox {
         }
         background: Rectangle {
             radius: 4
-            color: option.highlighted ? Look.t.control_hover : "transparent"
+            color: option.down ? Look.t.control_pressed
+                 : option.highlighted ? Look.t.control_hover : "transparent"
         }
     }
     popup: Popup {
@@ -117,6 +131,27 @@ ComboBox {
         topMargin: 6
         bottomMargin: 6
         implicitHeight: Math.min(contentItem.implicitHeight + 8, 320, picker.windowHeight - 12)
+        transformOrigin: Item.TopLeft
+        enter: Transition {
+            ParallelAnimation {
+                NumberAnimation {
+                    property: "opacity"
+                    from: 0
+                    to: 1
+                    duration: Look.t.motionCrossfade
+                    easing.type: Easing.OutCubic
+                }
+                NumberAnimation {
+                    property: "scale"
+                    from: Look.reducedMotion ? 1 : 0.96
+                    to: 1
+                    duration: Look.movement(Look.t.motionCrossfade)
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+        // Dismiss briskly on selection so keyboard focus and Enter handling return to the dialog at once.
+        exit: null
         contentItem: ListView {
             clip: true
             implicitHeight: contentHeight
@@ -138,6 +173,13 @@ ComboBox {
             color: Look.t.control_surface
             border.color: Look.t.border_strong
             radius: Look.t.radiusControl
+            Rectangle {
+                x: parent.radius
+                y: 1
+                width: parent.width - 2 * parent.radius
+                height: 1
+                color: Look.t.panel_highlight
+            }
         }
     }
 }

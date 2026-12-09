@@ -2,10 +2,11 @@
 import QtQuick
 
 Text {
-    // The shared model, for the glyph.
-    required property var m
-    visible: Look.hasIcons
-    text: m.glyphs.expand
+    // Either the shared model or an explicit expand glyph (for dialog scenes).
+    property var m: null
+    property string glyph: ""
+    visible: Look.hasIcons && text !== ""
+    text: glyph !== "" ? glyph : (m ? m.glyphs.expand : "")
     textFormat: Text.PlainText
     font.family: Look.t.iconFont
     font.pixelSize: Look.fsCaption

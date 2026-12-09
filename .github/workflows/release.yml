@@ -1,0 +1,523 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # A dispatch builds, smoke-tests and verifies the bundle; on master it also
+  # leaves those exact files in a draft release for the hands-on test. Pushing
+  # the annotated tag later publishes that draft without rebuilding anything.
+  build-windows:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: 1.94.0
+          components: rustfmt, clippy
+      - name: Create venv & install hash-locked build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Hydrate runtime assets (includes DeepFilterNet source build)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build, smoke-test & pack Windows portable bundle and MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = .\.venv\Scripts\python.exe -c "import sys, tomllib; sys.path.insert(0, 'python/tools'); from release_version import parse_version; print(parse_version(tomllib.load(open('pyproject.toml','rb'))['project']['version']).tag)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build_exe.ps1 -PythonPath .\.venv\Scripts\python.exe -Clean
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = "dist\AudioForge-$tag-win64-ultra.7z"
+          7z a -t7z -mx=9 $archive ".\dist\AudioForge"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Smoke-test the extracted portable archive (exact bytes users download).
+          $extractRoot = Join-Path $env:RUNNER_TEMP ("AudioForge-portable-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
+          7z x -y "-o$extractRoot" $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $extractedBundle = Join-Path $extractRoot "AudioForge"
+          .\.venv\Scripts\python.exe python/tools/package_smoke.py --dist $extractedBundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:AUDIOFORGE_DISABLE_UPDATE_CHECK = "1"
+          $exe = (Resolve-Path (Join-Path $extractedBundle "AudioForge.exe")).Path
+          $proc = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -WorkingDirectory (Split-Path $exe) -WindowStyle Hidden -PassThru
+          $proc | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
+          $proc.Refresh()
+          if (-not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "Windows EXE smoke test timed out after 60 seconds."
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "Windows EXE smoke test failed with exit code $($proc.ExitCode)."
+          }
+
+          # Build an uncompressed 0.0.0 baseline MSI to exercise in-place upgrade,
+          # downgrade refusal, stale-file cleanup, and clean install/uninstall.
+          $upgradeBaselineRoot = Join-Path $env:RUNNER_TEMP ("AudioForge-msi-baseline-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $upgradeBaselineRoot | Out-Null
+          Copy-Item -LiteralPath ".\dist\AudioForge" -Destination $upgradeBaselineRoot -Recurse
+          $upgradeBaselinePayload = Join-Path $upgradeBaselineRoot "AudioForge"
+          @{ schema_version = 1; version = "0.0.0" } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $upgradeBaselinePayload "_internal\audioforge-build.json") -Encoding utf8
+          Set-Content -LiteralPath (Join-Path $upgradeBaselinePayload "_internal\msi-upgrade-baseline-only.marker") -Value "baseline" -Encoding utf8
+          $upgradeBaseline = Join-Path $env:RUNNER_TEMP "AudioForge-upgrade-baseline.msi"
+          .\build_msi.ps1 -PythonPath .\.venv\Scripts\python.exe -Payload $upgradeBaselinePayload -Version "0.0.0" -Output $upgradeBaseline -CompressionLevel none -AcceptWixEula
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\build_msi.ps1 -PythonPath .\.venv\Scripts\python.exe -AcceptWixEula
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe python/tools/msi_smoke.py --msi "dist\AudioForge-$tag-win64.msi" --payload "dist\AudioForge" --install-uninstall --upgrade-from $upgradeBaseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          if-no-files-found: error
+          path: |
+            dist/AudioForge-v*-win64-ultra.7z
+            dist/AudioForge-v*-win64.msi
+
+  build-linux:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
+        with:
+          toolchain: 1.94.0
+          components: rustfmt, clippy
+      - name: Install Linux build & XCB runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            appstream desktop-file-utils libasound2-dev libbrotli1 libclang-dev \
+            libdbus-1-dev libegl1 libpipewire-0.3-dev libpulse-dev libx11-xcb1 \
+            libxcb-cursor0 libxcb-glx0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-render0 libxcb-shape0 \
+            libxcb-shm0 libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xkb1 \
+            libxkbcommon-x11-0 libxkbcommon0 patchelf pkg-config
+      - name: Create venv & install hash-locked build tools
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+      - name: Hydrate assets, build, smoke-test & pack Linux tarball
+        run: |
+          .venv/bin/python python/tools/fetch_release_assets.py
+          ./build_linux.sh
+          .venv/bin/python python/tools/linux_package.py --bundle dist/AudioForge
+          TARBALL=$(ls dist/AudioForge-v*-linux-x86_64.tar.gz | head -n 1)
+          if [ ! -f "$TARBALL" ]; then
+            echo "Expected Linux release tarball was not produced" >&2
+            exit 1
+          fi
+          TMPDIR=$(mktemp -d)
+          tar -xzf "$TARBALL" -C "$TMPDIR"
+          EXTRACTED=$(find "$TMPDIR" -maxdepth 3 -name AudioForge -type f | head -n 1)
+          if [ -z "$EXTRACTED" ] || [ ! -x "$EXTRACTED" ]; then
+            echo "Extracted Linux AudioForge executable not found in $TARBALL" >&2
+            exit 1
+          fi
+          QT_QPA_PLATFORM=offscreen AUDIOFORGE_DISABLE_UPDATE_CHECK=1 timeout 60 "$EXTRACTED" --smoke-test
+          rm -rf "$TMPDIR"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-release
+          if-no-files-found: error
+          path: dist/AudioForge-v*-linux-x86_64.tar.gz
+
+  verify-release:
+    needs: [build-windows, build-linux]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Downloads every hosted copyleft source archive to check its SHA-256.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Verify exact artifact set, corresponding-source manifest & SHA-256 checksums
+        run: |
+          set -euo pipefail
+          TAG=$(python -c "import sys, tomllib; sys.path.insert(0, 'python/tools'); from release_version import parse_version; print(parse_version(tomllib.load(open('pyproject.toml','rb'))['project']['version']).tag)")
+          python python/tools/license_inventory.py --write-corresponding-source release-artifacts/CORRESPONDING-SOURCE.json --verify-source-urls --verify-source-hashes
+          cd release-artifacts
+          EXPECTED=(
+            "AudioForge-${TAG}-win64-ultra.7z"
+            "AudioForge-${TAG}-win64.msi"
+            "AudioForge-${TAG}-linux-x86_64.tar.gz"
+            "CORRESPONDING-SOURCE.json"
+          )
+          for file in "${EXPECTED[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "Missing expected release artifact: $file" >&2
+              exit 1
+            fi
+          done
+          ACTUAL_COUNT=$(find . -mindepth 1 | wc -l)
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED[@]}" ]; then
+            echo "Unexpected extra files or directories in release-artifacts (expected ${#EXPECTED[@]}, found $ACTUAL_COUNT)" >&2
+            find . -mindepth 1 >&2
+            exit 1
+          fi
+          sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-release-bundle
+          if-no-files-found: error
+          path: release-artifacts/*
+
+  create-draft:
+    needs: [verify-release]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    # Shared with publish-draft so a draft is never replaced while a tag push
+    # is checking or publishing it.
+    concurrency:
+      group: release-draft
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - name: Verify CI passed on this commit
+        run: |
+          set -euo pipefail
+          SUCCESS_COUNT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push --branch master --commit "$GITHUB_SHA" --status completed --json conclusion --jq '[.[] | select(.conclusion == "success")] | length')
+          if [ "${SUCCESS_COUNT:-0}" -lt 1 ]; then
+            echo "Refusing to draft: no successful master push CI workflow run found for commit $GITHUB_SHA" >&2
+            exit 1
+          fi
+      - name: Read the release tag from pyproject.toml
+        id: tag
+        run: |
+          set -euo pipefail
+          TAG=$(python -c "import sys, tomllib; sys.path.insert(0, 'python/tools'); from release_version import parse_version; print(parse_version(tomllib.load(open('pyproject.toml','rb'))['project']['version']).tag)")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Refuse a spent version
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG_REFS=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq --arg ref "refs/tags/$TAG" '[.[] | select(.ref == $ref)] | length')
+          if [ "$TAG_REFS" -ne 0 ]; then
+            echo "Refusing to draft: tag $TAG already exists. Released tags are never moved; bump the version." >&2
+            exit 1
+          fi
+          PUBLISHED_COUNT=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$TAG" '[(add // [])[] | select(.tag_name == $tag and .draft != true)] | length')
+          if [ "$PUBLISHED_COUNT" -ne 0 ]; then
+            echo "Refusing to draft: a published release for $TAG already exists" >&2
+            exit 1
+          fi
+      - name: Require the checked-in release notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES="release-notes/release-notes-${TAG}.md"
+          if [ ! -s "$NOTES" ]; then
+            echo "Refusing to draft: $NOTES is missing or empty" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-release-bundle
+          path: release-artifacts
+      - name: Create the draft release and read it back
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES="release-notes/release-notes-${TAG}.md"
+          EXPECTED=(
+            "AudioForge-${TAG}-win64-ultra.7z"
+            "AudioForge-${TAG}-win64.msi"
+            "AudioForge-${TAG}-linux-x86_64.tar.gz"
+            "CORRESPONDING-SOURCE.json"
+            "SHA256SUMS.txt"
+          )
+          RELEASE_FILES=()
+          for name in "${EXPECTED[@]}"; do
+            if [ ! -f "release-artifacts/$name" ]; then
+              echo "Missing verified release file: $name" >&2
+              exit 1
+            fi
+            RELEASE_FILES+=("release-artifacts/$name")
+          done
+          ACTUAL_COUNT=$(find release-artifacts -mindepth 1 | wc -l)
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED[@]}" ]; then
+            echo "Unexpected files in the verified bundle (expected ${#EXPECTED[@]}, found $ACTUAL_COUNT)" >&2
+            exit 1
+          fi
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+
+          # An older draft goes only now, once its replacement is known to be complete.
+          STALE_DRAFT_IDS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg tag "$TAG" '(add // [])[] | select(.tag_name == $tag and .draft == true) | .id')
+          for id in $STALE_DRAFT_IDS; do
+            echo "Deleting stale draft release $id for $TAG"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done
+
+          EXTRA_ARGS=()
+          if [[ "$TAG" == *-rc.* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "$TAG" "${RELEASE_FILES[@]}" --draft --target "$GITHUB_SHA" --title "AudioForge $TAG" --notes-file "$NOTES" "${EXTRA_ARGS[@]}"
+
+          TAG_REFS=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" | jq --arg ref "refs/tags/$TAG" '[.[] | select(.ref == $ref)] | length')
+          if [ "$TAG_REFS" -ne 0 ]; then
+            echo "Creating the draft created tag $TAG; the draft must leave the tag to the owner's annotated tag" >&2
+            exit 1
+          fi
+          RELEASES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$TAG" '[(add // [])[] | select(.tag_name == $tag)]')
+          RELEASE_COUNT=$(jq 'length' <<<"$RELEASES")
+          if [ "$RELEASE_COUNT" -ne 1 ]; then
+            echo "Expected exactly one release for $TAG after drafting, found $RELEASE_COUNT" >&2
+            exit 1
+          fi
+          DRAFT=$(jq '.[0]' <<<"$RELEASES")
+          DRAFT_STATE=$(jq -r '.draft' <<<"$DRAFT")
+          if [ "$DRAFT_STATE" != "true" ]; then
+            echo "The release for $TAG is not a draft" >&2
+            exit 1
+          fi
+          DRAFT_TARGET=$(jq -r '.target_commitish' <<<"$DRAFT")
+          if [ "$DRAFT_TARGET" != "$GITHUB_SHA" ]; then
+            echo "Draft target $DRAFT_TARGET does not match $GITHUB_SHA" >&2
+            exit 1
+          fi
+          ACTUAL_ASSETS=$(jq -r '.assets[] | "\(.name) \(.state)"' <<<"$DRAFT" | sort)
+          EXPECTED_ASSETS=$(printf '%s uploaded\n' "${EXPECTED[@]}" | sort)
+          if [ "$ACTUAL_ASSETS" != "$EXPECTED_ASSETS" ]; then
+            echo "Draft assets do not match the verified bundle:" >&2
+            echo "$ACTUAL_ASSETS" >&2
+            exit 1
+          fi
+
+          DRAFT_URL=$(jq -r '.html_url' <<<"$DRAFT")
+          DRAFT_ID=$(jq -r '.id' <<<"$DRAFT")
+          SUMS_SHA256=$(sha256sum release-artifacts/SHA256SUMS.txt | awk '{print $1}')
+          {
+            echo "## Draft release $TAG"
+            echo
+            echo "- Draft: $DRAFT_URL"
+            echo "- Release id: $DRAFT_ID"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Line for the tag message, which ties the tag to these files: \`SHA256SUMS-SHA256: $SUMS_SHA256\`"
+            echo
+            echo "SHA-256 of the files to test:"
+            echo
+            echo '```'
+            cat release-artifacts/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-draft:
+    # Publishes the draft the owner tested. It never builds: the bytes that
+    # ship are the bytes in the draft.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: release-draft
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Verify the tag is annotated and read the commit it points at
+        id: tag
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'
+          if ! [[ "$TAG" =~ $TAG_PATTERN ]]; then
+            echo "Refusing to publish: $TAG is not a release tag" >&2
+            exit 1
+          fi
+          REF=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")
+          REF_NAME=$(jq -r '.ref' <<<"$REF")
+          REF_TYPE=$(jq -r '.object.type' <<<"$REF")
+          if [ "$REF_NAME" != "refs/tags/$TAG" ] || [ "$REF_TYPE" != "tag" ]; then
+            echo "Refusing to publish: $TAG is not an annotated tag (ref object type: $REF_TYPE)" >&2
+            exit 1
+          fi
+          TAG_OBJECT=$(jq -r '.object.sha' <<<"$REF")
+          ANNOTATED=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT")
+          TAG_NAME=$(jq -r '.tag' <<<"$ANNOTATED")
+          TARGET_TYPE=$(jq -r '.object.type' <<<"$ANNOTATED")
+          TARGET_SHA=$(jq -r '.object.sha' <<<"$ANNOTATED")
+          COMMIT_PATTERN='^[0-9a-f]{40}$'
+          if [ "$TAG_NAME" != "$TAG" ] || [ "$TARGET_TYPE" != "commit" ] || ! [[ "$TARGET_SHA" =~ $COMMIT_PATTERN ]]; then
+            echo "Refusing to publish: annotated tag $TAG_NAME points at $TARGET_TYPE $TARGET_SHA, not a commit" >&2
+            exit 1
+          fi
+          # Every later check uses the commit read from the tag object, so
+          # none of them depends on what the push event reports as its SHA.
+          echo "commit=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          # The tag message names the SHA256SUMS.txt of the files that were
+          # tested, so a draft rebuilt or edited after the test is refused.
+          SUMS_LINES=$(jq -r '.message' <<<"$ANNOTATED" | tr -d '\r' | sed -n 's/^SHA256SUMS-SHA256: \([0-9a-f]\{64\}\)$/\1/p')
+          SUMS_PATTERN='^[0-9a-f]{64}$'
+          if ! [[ "$SUMS_LINES" =~ $SUMS_PATTERN ]]; then
+            echo "Refusing to publish: the message of tag $TAG must hold exactly one 'SHA256SUMS-SHA256: <digest>' line naming the tested files" >&2
+            exit 1
+          fi
+          echo "sums_sha256=$SUMS_LINES" >> "$GITHUB_OUTPUT"
+      - name: Find the single draft release for this tag
+        id: draft
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          RELEASES=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg tag "$TAG" '[(add // [])[] | select(.tag_name == $tag)]')
+          PUBLISHED_COUNT=$(jq '[.[] | select(.draft != true)] | length' <<<"$RELEASES")
+          if [ "$PUBLISHED_COUNT" -ne 0 ]; then
+            echo "Refusing to publish: a published release for $TAG already exists" >&2
+            exit 1
+          fi
+          DRAFT_COUNT=$(jq '[.[] | select(.draft == true)] | length' <<<"$RELEASES")
+          if [ "$DRAFT_COUNT" -ne 1 ]; then
+            echo "Refusing to publish: expected exactly one draft release for $TAG, found $DRAFT_COUNT" >&2
+            exit 1
+          fi
+          RELEASE_ID=$(jq -r '.[] | select(.draft == true) | .id' <<<"$RELEASES")
+          if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
+            echo "Refusing to publish: unexpected draft release id $RELEASE_ID" >&2
+            exit 1
+          fi
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+      - name: Verify the draft was made from the tagged commit
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
+          TAG_COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          DRAFT=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          DRAFT_STATE=$(jq -r '.draft' <<<"$DRAFT")
+          DRAFT_TAG=$(jq -r '.tag_name' <<<"$DRAFT")
+          DRAFT_TARGET=$(jq -r '.target_commitish' <<<"$DRAFT")
+          if [ "$DRAFT_STATE" != "true" ] || [ "$DRAFT_TAG" != "$TAG" ] || [ "$DRAFT_TARGET" != "$TAG_COMMIT" ]; then
+            echo "Refusing to publish: draft $RELEASE_ID (draft=$DRAFT_STATE, tag=$DRAFT_TAG) targets $DRAFT_TARGET, not $TAG_COMMIT" >&2
+            exit 1
+          fi
+      - name: Verify CI passed on the tagged commit
+        env:
+          TAG_COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          SUCCESS_COUNT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push --branch master --commit "$TAG_COMMIT" --status completed --json conclusion --jq '[.[] | select(.conclusion == "success")] | length')
+          if [ "${SUCCESS_COUNT:-0}" -lt 1 ]; then
+            echo "Refusing to publish: no successful master push CI workflow run found for commit $TAG_COMMIT" >&2
+            exit 1
+          fi
+      - name: Download the draft's files and verify checksums
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
+          TESTED_SUMS_SHA256: ${{ steps.tag.outputs.sums_sha256 }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          EXPECTED=(
+            "AudioForge-${TAG}-win64-ultra.7z"
+            "AudioForge-${TAG}-win64.msi"
+            "AudioForge-${TAG}-linux-x86_64.tar.gz"
+            "CORRESPONDING-SOURCE.json"
+            "SHA256SUMS.txt"
+          )
+          ASSETS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" | jq -s 'add // []')
+          ACTUAL_ASSETS=$(jq -r '.[] | "\(.name) \(.state)"' <<<"$ASSETS" | sort)
+          EXPECTED_ASSETS=$(printf '%s uploaded\n' "${EXPECTED[@]}" | sort)
+          if [ "$ACTUAL_ASSETS" != "$EXPECTED_ASSETS" ]; then
+            echo "Refusing to publish: draft assets are not exactly the five release files:" >&2
+            echo "$ACTUAL_ASSETS" >&2
+            exit 1
+          fi
+          mkdir release-assets
+          for name in "${EXPECTED[@]}"; do
+            ASSET_ID=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' <<<"$ASSETS")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "release-assets/$name"
+          done
+          cd release-assets
+          DRAFT_SUMS_SHA256=$(sha256sum SHA256SUMS.txt | awk '{print $1}')
+          if [ "$DRAFT_SUMS_SHA256" != "$TESTED_SUMS_SHA256" ]; then
+            echo "Refusing to publish: the draft's SHA256SUMS.txt ($DRAFT_SUMS_SHA256) is not the one the tag message names ($TESTED_SUMS_SHA256); these are not the tested files" >&2
+            exit 1
+          fi
+          LISTED=$(awk '{print $2}' SHA256SUMS.txt | sort)
+          EXPECTED_LISTED=$(printf '%s\n' "${EXPECTED[@]}" | grep -vx 'SHA256SUMS.txt' | sort)
+          if [ "$LISTED" != "$EXPECTED_LISTED" ]; then
+            echo "Refusing to publish: SHA256SUMS.txt does not list exactly the four release files" >&2
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish the verified draft
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          if [[ "$TAG" == *-rc.* ]]; then
+            RELEASE=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -F prerelease=true -f make_latest=false)
+          else
+            RELEASE=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -F prerelease=false -f make_latest=true)
+          fi
+          PUBLISHED_STATE=$(jq -r '.draft' <<<"$RELEASE")
+          if [ "$PUBLISHED_STATE" != "false" ]; then
+            echo "Publishing release $RELEASE_ID did not take effect" >&2
+            exit 1
+          fi
+          RELEASE_URL=$(jq -r '.html_url' <<<"$RELEASE")
+          echo "Published $RELEASE_URL" >> "$GITHUB_STEP_SUMMARY"

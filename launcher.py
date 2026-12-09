@@ -7,6 +7,10 @@ import logging
 import sys
 from pathlib import Path
 
+# Avoid OpenBLAS reserving ~225 MB of multi-thread virtual commit buffers for
+# NumPy when AudioForge only uses small 1D analysis arrays.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 
 def _configure_frozen_runtime():
     """Configure frozen-runtime paths and DLL search directories before imports."""

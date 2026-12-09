@@ -30,7 +30,10 @@ from .validation import _coerce_config_bool, _coerce_window_geometry
 
 logger = logging.getLogger(__name__)
 
-CONFIG_SCHEMA_VERSION = 2
+CONFIG_SCHEMA_VERSION = 3
+# The oldest stamp this build still reads; 2 (1.24.0 and 1.25.0) lacks the
+# monitor and update-check fields, which then take their defaults.
+MIN_CONFIG_SCHEMA_VERSION = 2
 _last_blocked_save_reason: str | None = None
 
 INPUT_CHANNEL_MODES = frozenset(
@@ -212,7 +215,11 @@ class AppConfig:
     confirm_quit_when_live: bool = True
     mute_hotkey: str = ""
     mute_hotkey_mode: str = "toggle"
-    start_audio_on_open: bool = False
+    start_audio_on_open: bool = True
+    monitor_device_identity: DeviceIdentity | None = None
+    monitor_volume: float = 0.8
+    check_for_updates_enabled: bool = True
+    last_update_check_utc: str = ""
     calibration_results: list[CalibrationResult] = field(default_factory=list)
     first_run_setup_state: str = "not_started"
     first_run_setup_step: str = "devices"
@@ -275,6 +282,14 @@ class AppConfig:
             "mute_hotkey": self.mute_hotkey,
             "mute_hotkey_mode": self.mute_hotkey_mode,
             "start_audio_on_open": self.start_audio_on_open,
+            "monitor_device_identity": (
+                self.monitor_device_identity.to_dict()
+                if self.monitor_device_identity is not None
+                else None
+            ),
+            "monitor_volume": self.monitor_volume,
+            "check_for_updates_enabled": self.check_for_updates_enabled,
+            "last_update_check_utc": self.last_update_check_utc,
             "calibration_results": [result.to_dict() for result in self.calibration_results[-16:]],
             "first_run_setup_state": self.first_run_setup_state,
             "first_run_setup_step": self.first_run_setup_step,
@@ -286,7 +301,7 @@ class AppConfig:
         if not isinstance(data, dict):
             return cls()
 
-        _check_config_version(data)
+        schema_version = _check_config_version(data)
 
         input_identity = coerce_device_identity(data.get("last_input_device_identity"))
         if input_identity is None:
@@ -295,6 +310,11 @@ class AppConfig:
         output_identity = coerce_device_identity(data.get("last_output_device_identity"))
         if output_identity is None:
             output_identity = coerce_device_identity(data.get("last_output_device"))
+
+        monitor_identity = coerce_device_identity(data.get("monitor_device_identity"))
+        # Schema 2 builds started audio on open only when the user turned it on.
+        raw_start_on_open = data.get("start_audio_on_open", schema_version >= 3)
+        start_audio_on_open = raw_start_on_open if isinstance(raw_start_on_open, bool) else False
 
         raw_profiles = data.get("latency_calibration_profiles", {}) or {}
         parsed_profiles: dict[str, LatencyCalibrationProfile] = {}
@@ -436,7 +456,13 @@ class AppConfig:
             mute_hotkey_mode=(
                 data["mute_hotkey_mode"] if data.get("mute_hotkey_mode") in MUTE_HOTKEY_MODES else "toggle"
             ),
-            start_audio_on_open=_coerce_config_bool(data.get("start_audio_on_open", False), False),
+            start_audio_on_open=start_audio_on_open,
+            monitor_device_identity=monitor_identity,
+            monitor_volume=_coerce_float(data.get("monitor_volume"), 0.8, 0.0, 1.0),
+            check_for_updates_enabled=_coerce_config_bool(
+                data.get("check_for_updates_enabled", True), True
+            ),
+            last_update_check_utc=str(data.get("last_update_check_utc", "") or "")[:40],
             calibration_results=parse_calibration_results(data.get("calibration_results")),
             first_run_setup_state=(
                 str(data.get("first_run_setup_state"))
@@ -459,20 +485,20 @@ def _config_schema_is_older(data: object) -> bool:
     return (
         isinstance(version, int)
         and not isinstance(version, bool)
-        and version < CONFIG_SCHEMA_VERSION
+        and version < MIN_CONFIG_SCHEMA_VERSION
     )
 
 
 def _older_schema_error() -> PresetValidationError:
     return PresetValidationError(
-        f"Configuration was saved before settings schema {CONFIG_SCHEMA_VERSION}, "
+        f"Configuration was saved before settings schema {MIN_CONFIG_SCHEMA_VERSION}, "
         f"which this version no longer converts. Run AudioForge "
         f"{LAST_CONVERTING_VERSION} once to convert it."
     )
 
 
-def _check_config_version(data: dict) -> None:
-    """Refuse a config stamped with a schema this build cannot read as written."""
+def _check_config_version(data: dict) -> int:
+    """Return the config's schema, refusing one this build cannot read as written."""
     raw_version = data.get("schema_version", CONFIG_SCHEMA_VERSION)
     if isinstance(raw_version, bool) or not isinstance(raw_version, int):
         raise PresetValidationError("Configuration schema_version must be an integer")
@@ -482,8 +508,9 @@ def _check_config_version(data: dict) -> None:
         raise PresetValidationError(
             "Configuration was written by a newer AudioForge build"
         )
-    if raw_version < CONFIG_SCHEMA_VERSION:
+    if raw_version < MIN_CONFIG_SCHEMA_VERSION:
         raise _older_schema_error()
+    return raw_version
 
 
 def save_config(config: AppConfig) -> bool:
@@ -645,6 +672,7 @@ def _preserve_invalid_config(filepath: Path) -> bool:
 __all__ = [
     "AppConfig",
     "CONFIG_SCHEMA_VERSION",
+    "MIN_CONFIG_SCHEMA_VERSION",
     "DevicePresetBinding",
     "InputDevicePreference",
     "build_input_device_preference_key",

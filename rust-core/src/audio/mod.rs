@@ -66,10 +66,11 @@ macro_rules! dispatch_sample_format {
 
 const MIN_FIXED_BUFFER_FRAMES: u32 = 16;
 const MAX_FIXED_BUFFER_FRAMES: u32 = 8192;
-/// What the streams ask for when no variable says otherwise. PipeWire's default
-/// quantum of 1024 costs about 32 ms more latency end to end on Linux.
+/// What the streams ask for when no variable says otherwise. 480 frames (10 ms
+/// at 48 kHz) matches RNNoise and DeepFilterNet's 480-sample frame size 1:1,
+/// avoiding the 512/480 beat-pattern buffering delay and 1024-quantum overhead.
 const DEFAULT_FIXED_BUFFER_FRAMES: Option<u32> = if cfg!(target_os = "linux") {
-    Some(512)
+    Some(480)
 } else {
     None
 };
@@ -221,6 +222,7 @@ pub mod buffer;
 pub mod clock;
 pub mod device;
 pub mod input;
+pub(crate) mod monitor;
 pub mod output;
 pub mod processor;
 pub(crate) mod realtime;

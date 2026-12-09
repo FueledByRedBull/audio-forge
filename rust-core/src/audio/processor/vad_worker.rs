@@ -71,6 +71,12 @@ impl VadResultSnapshot {
 }
 
 #[cfg(feature = "vad")]
+#[inline]
+pub(super) fn pack_vad_generation(discontinuity: u64, resume_reset: u64) -> u64 {
+    (discontinuity << 32) | (resume_reset & 0xFFFF_FFFF)
+}
+
+#[cfg(feature = "vad")]
 pub(super) struct VadResultAtomics<'a> {
     pub(super) sequence: &'a AtomicU64,
     pub(super) result_generation: &'a AtomicU64,
@@ -79,10 +85,19 @@ pub(super) struct VadResultAtomics<'a> {
     pub(super) last_update_us: &'a AtomicU64,
     pub(super) source_sample_end: &'a AtomicU64,
     pub(super) source_discontinuity: &'a AtomicU64,
+    pub(super) resume_reset: &'a AtomicU64,
 }
 
 #[cfg(feature = "vad")]
 impl VadResultAtomics<'_> {
+    #[inline]
+    fn current_generation(&self) -> u64 {
+        pack_vad_generation(
+            self.source_discontinuity.load(Ordering::Acquire),
+            self.resume_reset.load(Ordering::Acquire),
+        )
+    }
+
     // Odd sequence first, then a release fence so no result store can move above it.
     #[inline]
     fn begin_write(&self) {
@@ -92,7 +107,7 @@ impl VadResultAtomics<'_> {
 
     #[inline]
     pub(super) fn invalidate(&self, backend_available: bool) {
-        let generation = self.source_discontinuity.load(Ordering::Acquire);
+        let generation = self.current_generation();
         self.begin_write();
         self.probability.store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.last_update_us.store(0, Ordering::Relaxed);
@@ -112,12 +127,12 @@ impl VadResultAtomics<'_> {
         last_update_us: u64,
         backend_available: bool,
     ) -> bool {
-        if self.source_discontinuity.load(Ordering::Acquire) != expected_generation {
+        if self.current_generation() != expected_generation {
             return false;
         }
 
         self.begin_write();
-        if self.source_discontinuity.load(Ordering::Acquire) != expected_generation {
+        if self.current_generation() != expected_generation {
             self.sequence.fetch_add(1, Ordering::Release);
             return false;
         }
@@ -151,7 +166,7 @@ impl VadResultAtomics<'_> {
                 continue;
             }
 
-            let generation_before = self.source_discontinuity.load(Ordering::Acquire);
+            let generation_before = self.current_generation();
             let snapshot = VadResultSnapshot {
                 probability: f32::from_bits(self.probability.load(Ordering::Acquire)),
                 backend_available: self.backend_available.load(Ordering::Acquire),
@@ -159,10 +174,10 @@ impl VadResultAtomics<'_> {
                 source_sample_end: self.source_sample_end.load(Ordering::Acquire),
                 generation: self.result_generation.load(Ordering::Acquire),
             };
-            let generation_after = self.source_discontinuity.load(Ordering::Acquire);
+            let generation_after = self.current_generation();
             std::sync::atomic::fence(Ordering::Acquire);
             let sequence_after = self.sequence.load(Ordering::Acquire);
-            let generation_final = self.source_discontinuity.load(Ordering::Acquire);
+            let generation_final = self.current_generation();
             if sequence_before == sequence_after
                 && (sequence_after & 1) == 0
                 && generation_before == generation_after
@@ -174,6 +189,173 @@ impl VadResultAtomics<'_> {
             std::hint::spin_loop();
         }
         None
+    }
+}
+
+/// Pure consumer-side state machine for VAD ring discontinuities and intentional
+/// pause/resume boundaries. Ensures pre-pause samples strictly before
+/// `resume_source_pos` are completely drained across loop iterations while every
+/// post-resume sample is retained for the freshly reset model.
+#[cfg(feature = "vad")]
+pub(super) struct VadResumeTracker {
+    pub(super) source_samples_read: u64,
+    pub(super) vad_source_base: u64,
+    pub(super) observed_discontinuity: u64,
+    pub(super) observed_resume_reset: u64,
+    pub(super) pending_resume_target: Option<u64>,
+}
+
+#[cfg(feature = "vad")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreReadAction {
+    /// No pending discontinuity or incomplete resume drain; proceed to read audio.
+    Ready,
+    /// Overflow reset happened (returns number of flushed samples).
+    OverflowReset(u64),
+    /// Resume boundary is still pending because not all pre-pause samples have
+    /// been drained yet; caller should wait rather than feed pre-pause samples.
+    PendingResumeDrain,
+}
+
+#[cfg(feature = "vad")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PostReadAction {
+    /// `local` contains valid contiguous audio ready for inference.
+    Process { reset_model: bool },
+    /// Discard `local` and loop again (overflow or all read samples were pre-pause).
+    DiscardAndContinue { reset_model: bool },
+}
+
+#[cfg(feature = "vad")]
+impl VadResumeTracker {
+    pub(super) fn new(initial_discontinuity: u64, initial_resume_reset: u64) -> Self {
+        Self {
+            source_samples_read: 0,
+            vad_source_base: 0,
+            observed_discontinuity: initial_discontinuity,
+            observed_resume_reset: initial_resume_reset,
+            pending_resume_target: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn expected_generation(&self) -> u64 {
+        pack_vad_generation(self.observed_discontinuity, self.observed_resume_reset)
+    }
+
+    /// Reconcile ring overflow and pause/resume boundaries before reading a new
+    /// audio chunk. Calls `on_reset` whenever the model state must be cleared.
+    pub(super) fn reconcile_before_read<F>(
+        &mut self,
+        consumer: &mut AudioConsumer,
+        local: &mut Vec<f32>,
+        current_discontinuity: u64,
+        current_resume_reset: u64,
+        resume_source_pos: u64,
+        mut on_reset: F,
+    ) -> PreReadAction
+    where
+        F: FnMut(),
+    {
+        if current_discontinuity != self.observed_discontinuity {
+            self.observed_discontinuity = current_discontinuity;
+            self.observed_resume_reset = current_resume_reset;
+            self.pending_resume_target = None;
+            local.clear();
+            let mut flushed_samples = 0_u64;
+            for _ in 0..8 {
+                let available_samples = consumer.len();
+                if available_samples == 0 {
+                    break;
+                }
+                let to_read = available_samples.min(VAD_WORKER_MAX_BUFFER_SAMPLES);
+                local.resize(to_read, 0.0);
+                let read = consumer.read(local);
+                local.clear();
+                if read == 0 {
+                    break;
+                }
+                flushed_samples = flushed_samples.saturating_add(read as u64);
+                self.source_samples_read = self.source_samples_read.saturating_add(read as u64);
+            }
+            on_reset();
+            self.vad_source_base = self.source_samples_read;
+            return PreReadAction::OverflowReset(flushed_samples);
+        }
+
+        if current_resume_reset != self.observed_resume_reset {
+            self.observed_resume_reset = current_resume_reset;
+            self.pending_resume_target = Some(resume_source_pos);
+            on_reset();
+        }
+
+        if let Some(target_pos) = self.pending_resume_target {
+            local.clear();
+            while self.source_samples_read < target_pos {
+                let remaining = (target_pos - self.source_samples_read) as usize;
+                let available_samples = consumer.len();
+                if available_samples == 0 {
+                    break;
+                }
+                let to_read = remaining
+                    .min(available_samples)
+                    .min(VAD_WORKER_MAX_BUFFER_SAMPLES);
+                local.resize(to_read, 0.0);
+                let read = consumer.read(local);
+                local.clear();
+                if read == 0 {
+                    break;
+                }
+                self.source_samples_read = self.source_samples_read.saturating_add(read as u64);
+            }
+            self.vad_source_base = self.source_samples_read;
+            if self.source_samples_read >= target_pos {
+                self.pending_resume_target = None;
+            } else {
+                return PreReadAction::PendingResumeDrain;
+            }
+        }
+
+        PreReadAction::Ready
+    }
+
+    /// Reconcile a marker that changed while `local` was being read from the ring.
+    pub(super) fn reconcile_after_read(
+        &mut self,
+        read_start: u64,
+        local: &mut Vec<f32>,
+        post_discontinuity: u64,
+        post_resume_reset: u64,
+        resume_source_pos: u64,
+    ) -> PostReadAction {
+        if post_discontinuity != self.observed_discontinuity {
+            local.clear();
+            return PostReadAction::DiscardAndContinue { reset_model: false };
+        }
+        if post_resume_reset != self.observed_resume_reset {
+            self.observed_resume_reset = post_resume_reset;
+            if resume_source_pos <= read_start {
+                self.vad_source_base = read_start;
+                self.pending_resume_target = None;
+                return PostReadAction::Process { reset_model: true };
+            } else if resume_source_pos < self.source_samples_read {
+                let drop_count = (resume_source_pos - read_start) as usize;
+                local.drain(..drop_count);
+                self.vad_source_base = resume_source_pos;
+                self.pending_resume_target = None;
+                return PostReadAction::Process { reset_model: true };
+            } else {
+                local.clear();
+                self.vad_source_base = self.source_samples_read;
+                self.pending_resume_target = if resume_source_pos > self.source_samples_read {
+                    Some(resume_source_pos)
+                } else {
+                    None
+                };
+                return PostReadAction::DiscardAndContinue { reset_model: true };
+            }
+        }
+        PostReadAction::Process { reset_model: false }
     }
 }
 
@@ -239,6 +421,7 @@ impl VadShared {
             last_update_us: &self.last_update_us,
             source_sample_end: &self.source_sample_end,
             source_discontinuity: &self.source_discontinuity,
+            resume_reset: &self.resume_reset,
         }
     }
 }
@@ -258,6 +441,10 @@ impl AudioProcessor {
             .vad
             .worker_running
             .store(true, Ordering::Release);
+        self.shared
+            .vad
+            .inference_needed
+            .store(true, Ordering::Release);
         let shared = Arc::clone(&self.shared);
         publish_vad_worker_error(&shared.vad.worker_error, None);
         let sample_rate = self.sample_rate;
@@ -269,61 +456,56 @@ impl AudioProcessor {
             .unwrap_or_else(GateControlState::new)
             .vad_threshold;
 
-        streams.vad_worker_thread = Some(std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let result = shared.vad.result();
             let mut worker_consumer = vad_consumer;
             let mut vad: Option<SileroVAD> = None;
-            let mut source_samples_read = 0_u64;
-            let mut vad_source_base = 0_u64;
-            let mut observed_discontinuity =
-                shared.vad.source_discontinuity.load(Ordering::Acquire);
+            let mut tracker = VadResumeTracker::new(
+                shared.vad.source_discontinuity.load(Ordering::Acquire),
+                shared.vad.resume_reset.load(Ordering::Acquire),
+            );
             let mut retry = VadRetryBackoff::default();
             let mut local = Vec::with_capacity(VAD_WORKER_MAX_BUFFER_SAMPLES);
             while shared.vad.worker_running.load(Ordering::Acquire) {
                 let current_discontinuity = shared.vad.source_discontinuity.load(Ordering::Acquire);
-                if current_discontinuity != observed_discontinuity {
-                    observed_discontinuity = current_discontinuity;
-                    // A dropped ring block means the next samples are not
-                    // contiguous with the model's recurrent state. The marker is
-                    // published before the drop; discard all queued samples
-                    // before resetting so none can bridge the gap.
-                    local.clear();
-                    let mut flushed_samples = 0_u64;
-                    // Bound the drain so a producer that is still overrunning the
-                    // queue cannot starve the worker forever. Any samples left in
-                    // the queue are consumed by the freshly reset model.
-                    for _ in 0..8 {
-                        let available_samples = worker_consumer.len();
-                        if available_samples == 0 {
-                            break;
+                let current_resume_reset = shared.vad.resume_reset.load(Ordering::Acquire);
+                let current_resume_pos = shared.vad.resume_source_pos.load(Ordering::Acquire);
+                let pre_action = tracker.reconcile_before_read(
+                    &mut worker_consumer,
+                    &mut local,
+                    current_discontinuity,
+                    current_resume_reset,
+                    current_resume_pos,
+                    || {
+                        if let Some(worker_vad) = vad.as_mut() {
+                            worker_vad.reset();
                         }
-                        let to_read = available_samples.min(VAD_WORKER_MAX_BUFFER_SAMPLES);
-                        local.resize(to_read, 0.0);
-                        let read = worker_consumer.read(&mut local);
-                        local.clear();
-                        if read == 0 {
-                            break;
+                        result.invalidate(vad.is_some());
+                    },
+                );
+                match pre_action {
+                    PreReadAction::OverflowReset(flushed_samples) => {
+                        #[cfg(test)]
+                        {
+                            VAD_WORKER_DISCONTINUITY_RESETS.fetch_add(1, Ordering::Release);
+                            VAD_WORKER_DISCONTINUITY_FLUSHED_SAMPLES
+                                .fetch_add(flushed_samples, Ordering::Release);
                         }
-                        flushed_samples = flushed_samples.saturating_add(read as u64);
-                        source_samples_read = source_samples_read.saturating_add(read as u64);
+                        #[cfg(not(test))]
+                        let _ = flushed_samples;
                     }
-                    if let Some(worker_vad) = vad.as_mut() {
-                        worker_vad.reset();
+                    PreReadAction::PendingResumeDrain => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
                     }
-                    vad_source_base = source_samples_read;
-                    result.invalidate(vad.is_some());
-                    #[cfg(test)]
-                    VAD_WORKER_DISCONTINUITY_RESETS.fetch_add(1, Ordering::Release);
-                    #[cfg(test)]
-                    VAD_WORKER_DISCONTINUITY_FLUSHED_SAMPLES
-                        .fetch_add(flushed_samples, Ordering::Release);
+                    PreReadAction::Ready => {}
                 }
                 if vad.is_none() {
                     match SileroVAD::new(sample_rate, threshold) {
                         Ok(candidate) => {
                             #[cfg(test)]
                             VAD_WORKER_MODEL_INITS.fetch_add(1, Ordering::Release);
-                            vad_source_base = source_samples_read;
+                            tracker.vad_source_base = tracker.source_samples_read;
                             vad = Some(candidate);
                             publish_vad_worker_error(&shared.vad.worker_error, None);
                             result.invalidate(true);
@@ -341,22 +523,47 @@ impl AudioProcessor {
                 }
 
                 local.clear();
+                let read_start = tracker.source_samples_read;
                 let available_samples = worker_consumer.len();
                 if available_samples > 0 {
                     let to_read = available_samples.min(VAD_WORKER_MAX_BUFFER_SAMPLES);
                     local.resize(to_read, 0.0);
                     let read = worker_consumer.read(&mut local);
                     local.truncate(read);
-                    source_samples_read = source_samples_read.saturating_add(read as u64);
+                    tracker.source_samples_read =
+                        tracker.source_samples_read.saturating_add(read as u64);
                 }
 
                 // A marker may have been published while the consumer read the
-                // queue. Do not run inference on that read; the next iteration
-                // drains the queue and resets the model before accepting data.
-                if shared.vad.source_discontinuity.load(Ordering::Acquire) != observed_discontinuity
-                {
-                    local.clear();
-                    continue;
+                // queue. On ring overflow discard the read; on resume trim only
+                // samples before `resume_source_pos` and keep post-resume audio.
+                let post_disc = shared.vad.source_discontinuity.load(Ordering::Acquire);
+                let post_resume = shared.vad.resume_reset.load(Ordering::Acquire);
+                let post_resume_pos = shared.vad.resume_source_pos.load(Ordering::Acquire);
+                match tracker.reconcile_after_read(
+                    read_start,
+                    &mut local,
+                    post_disc,
+                    post_resume,
+                    post_resume_pos,
+                ) {
+                    PostReadAction::DiscardAndContinue { reset_model } => {
+                        if reset_model {
+                            if let Some(worker_vad) = vad.as_mut() {
+                                worker_vad.reset();
+                            }
+                            result.invalidate(vad.is_some());
+                        }
+                        continue;
+                    }
+                    PostReadAction::Process { reset_model } => {
+                        if reset_model {
+                            if let Some(worker_vad) = vad.as_mut() {
+                                worker_vad.reset();
+                            }
+                            result.invalidate(vad.is_some());
+                        }
+                    }
                 }
 
                 if !local.is_empty() {
@@ -395,9 +602,9 @@ impl AudioProcessor {
                                 .expect("VAD backend initialized")
                                 .processed_input_samples();
                             if !result.publish_vad_inference_result(
-                                observed_discontinuity,
+                                tracker.expected_generation(),
                                 prob,
-                                vad_source_base.saturating_add(processed_samples),
+                                tracker.vad_source_base.saturating_add(processed_samples),
                                 now_micros(),
                                 true,
                             ) {
@@ -419,11 +626,56 @@ impl AudioProcessor {
                         }
                     }
                     local.clear();
-                } else {
+                } else if shared.vad.inference_needed.load(Ordering::Acquire) {
                     std::thread::sleep(std::time::Duration::from_millis(5));
+                } else {
+                    // Park while VAD inference is paused; control-thread mode
+                    // transitions call `wake_vad_worker()` (setting `inference_needed`
+                    // before unparking), and `stop_vad_worker()` unparks on shutdown.
+                    // The 250 ms timeout acts only as a safety backstop.
+                    shared.vad.worker_parked.store(true, Ordering::Release);
+                    let wake_immediately = !shared.vad.worker_running.load(Ordering::Acquire)
+                        || shared.vad.inference_needed.load(Ordering::Acquire)
+                        || !worker_consumer.is_empty()
+                        || shared.vad.source_discontinuity.load(Ordering::Acquire)
+                            != tracker.observed_discontinuity
+                        || shared.vad.resume_reset.load(Ordering::Acquire)
+                            != tracker.observed_resume_reset;
+                    if !wake_immediately {
+                        const PAUSED_PARK_TIMEOUT_MS: u64 = 250;
+                        std::thread::park_timeout(std::time::Duration::from_millis(
+                            PAUSED_PARK_TIMEOUT_MS,
+                        ));
+                    }
+                    shared.vad.worker_parked.store(false, Ordering::Relaxed);
                 }
             }
-        }));
+        });
+        if let Ok(mut slot) = self.shared.vad.worker_thread.lock() {
+            *slot = Some(handle.thread().clone());
+        }
+        streams.vad_worker_thread = Some(handle);
+    }
+
+    /// Unpark a paused VAD worker from the control thread when a mode or stage
+    /// setting change may require VAD inference again. Sets `inference_needed`
+    /// first and unparks unconditionally so the worker never re-parks before
+    /// the next RT block arrives (and `Thread::unpark` token prevents lost wakes).
+    #[cfg(feature = "vad")]
+    pub(super) fn wake_vad_worker(&self) {
+        self.shared
+            .vad
+            .inference_needed
+            .store(true, Ordering::Release);
+        self.shared
+            .vad
+            .worker_parked
+            .store(false, Ordering::Release);
+        if let Ok(slot) = self.shared.vad.worker_thread.lock() {
+            if let Some(thread) = slot.as_ref() {
+                thread.unpark();
+            }
+        }
     }
 
     /// Why the VAD backend is unavailable (missing or corrupt model, unsupported
@@ -444,9 +696,17 @@ impl AudioProcessor {
             .vad
             .worker_running
             .store(false, Ordering::Release);
+        if let Ok(mut slot) = self.shared.vad.worker_thread.lock() {
+            *slot = None;
+        }
         if let Some(handle) = streams.vad_worker_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
+        self.shared
+            .vad
+            .worker_parked
+            .store(false, Ordering::Relaxed);
         self.shared.vad.available.store(false, Ordering::Release);
         let result = self.shared.vad.result();
         result.invalidate(false);

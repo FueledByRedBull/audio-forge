@@ -302,6 +302,12 @@ class Preset:
                     "threshold_db",
                     "gate",
                 ),
+                range_db=validate_range(
+                    gate_data.get("range_db", gate_defaults.range_db),
+                    *gate_ranges["range_db"],
+                    "range_db",
+                    "gate",
+                ),
                 attack_ms=validate_range(
                     gate_data.get("attack_ms", gate_defaults.attack_ms),
                     *gate_ranges["attack_ms"],

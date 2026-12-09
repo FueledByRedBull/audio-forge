@@ -10,6 +10,8 @@ Item {
     property bool dim: false
     // A narrow window leaves the icon tiles out, so names stay whole.
     property bool wide: false
+    // A short window trims the row padding so the full chain stays visible.
+    property bool compact: false
     property var toggle: null
     // How hard the stage works, 0 to 1, drawn as a bar after the state line when metered.
     property real activity: 0
@@ -17,12 +19,13 @@ Item {
     // The row's icon as path data.
     property string icon: ""
     readonly property bool tiled: icon !== "" && wide
-    readonly property real textLeft: tiled ? 54 : 12
+    readonly property int tileSize: compact ? 28 : 32
+    readonly property real textLeft: tiled ? 12 + tileSize + 10 : 12
     readonly property real textRight: !!toggle ? 54 : 12
     // The row's button, where focus goes back to when what it opened closes.
     readonly property alias button: navButton
     signal opened()
-    implicitHeight: 52
+    implicitHeight: Math.max(compact ? 42 : 52, textColumn.implicitHeight + (compact ? 4 : 10))
     KeyButton {
         id: navButton
         readonly property bool current: nav.current
@@ -33,15 +36,18 @@ Item {
         Accessible.description: nav.detail
         Accessible.selectable: true
         Accessible.selected: nav.current
-        // Hover fills the row; keyboard focus only draws the ring.
+        // Hover fills the row, and a press fills it at once, the selected row too; keyboard focus
+        // only draws the ring.
         background: Rectangle {
-            radius: 14
-            color: navButton.hovered && !navButton.current ? Look.t.control_hover : "transparent"
-            Behavior on color { ColorAnimation { duration: Look.t.motionRow } }
+            radius: nav.compact ? 11 : 14
+            // The fade belongs to `fill`, so a press shows without waiting for it.
+            property color fill: navButton.hovered && !navButton.current ? Look.t.control_hover : "transparent"
+            color: navButton.pressed ? Look.t.control_pressed : fill
+            Behavior on fill { ColorAnimation { duration: Look.t.motionRow } }
             // The selected row lights from its left end.
             Rectangle {
                 anchors.fill: parent
-                radius: 14
+                radius: parent.radius
                 opacity: navButton.current ? 1 : 0
                 border.color: Look.t.accent_edge
                 gradient: Gradient {
@@ -52,6 +58,16 @@ Item {
                 Behavior on opacity { NumberAnimation { duration: Look.t.motionRow } }
             }
             // The selected fill is the focus colour under a contrast theme: ring it in the text on it.
+            Rectangle {
+                objectName: "hcPressOutline"
+                anchors.fill: parent
+                anchors.margins: 2
+                radius: Math.max(0, parent.radius - 2)
+                color: "transparent"
+                border.width: 2
+                border.color: Look.t.hover_text
+                visible: navButton.pressed && Look.t.highContrast
+            }
             FocusRing {
                 control: navButton
                 outset: -2
@@ -62,9 +78,9 @@ Item {
             Rectangle {
                 visible: nav.tiled
                 x: 12
-                width: 32
-                height: 32
-                radius: 10
+                width: nav.tileSize
+                height: nav.tileSize
+                radius: nav.compact ? 8 : 10
                 anchors.verticalCenter: parent.verticalCenter
                 // Off, the tile keeps only its edge.
                 border.color: navButton.current ? Look.t.accent_tile_edge : Look.t.tile_edge
@@ -86,6 +102,7 @@ Item {
                 }
             }
             Column {
+                id: textColumn
                 x: nav.textLeft
                 width: parent.width - nav.textLeft - nav.textRight
                 anchors.verticalCenter: parent.verticalCenter
@@ -94,7 +111,7 @@ Item {
                     width: parent.width
                     text: nav.name
                     textFormat: Text.PlainText
-                    color: nav.current && Look.t.highContrast ? Look.t.hover_text
+                    color: (nav.current || navButton.pressed) && Look.t.highContrast ? Look.t.hover_text
                          : nav.dim ? Look.t.text_dim : Look.t.text_primary
                     font.pixelSize: Look.fsBody
                     font.weight: Font.DemiBold
@@ -110,7 +127,8 @@ Item {
                         width: Math.min(implicitWidth, parent.width - (activityBar.visible ? activityBar.width + 8 : 0))
                         text: nav.detail
                         textFormat: Text.PlainText
-                        color: nav.current ? Look.t.accent_soft : nav.dim ? Look.t.text_dim : Look.t.text_muted
+                        color: (nav.current || navButton.pressed) && Look.t.highContrast ? Look.t.hover_text
+                             : nav.current ? Look.t.accent_soft : nav.dim ? Look.t.text_dim : Look.t.text_muted
                         font.pixelSize: Look.fsCaption
                         elide: Text.ElideRight
                     }

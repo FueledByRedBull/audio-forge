@@ -21,11 +21,16 @@ from mic_eq.ui import theme, widget_style
 from mic_eq.ui.quick_scene import QML_DIR, quick_theme
 from mic_eq.ui.widget_style import application_stylesheet, themed_menu
 from mic_eq.ui.theme import (
+    EASE_PANEL_CLOSE,
+    EASE_PANEL_OPEN,
     MENU_HOVER_WHITE,
     MOTION,
     PALETTE,
     REDUCED_MOTION_FADE_MS,
     RESERVED_FOR_LATER,
+    SPRING_CONTROL,
+    SPRING_PANEL,
+    SPRING_TICK_S,
     SemanticPalette,
     TYPE_FLOOR_PX,
     TYPE_SCALE_PX,
@@ -104,7 +109,61 @@ def test_scenes_get_the_motion_durations(qapp, monkeypatch) -> None:
     assert (theme["motionSwitch"], theme["motionRow"]) == (120, 120)
     assert (theme["motionPanelOpen"], theme["motionPanelClose"]) == (300, 200)
     assert theme["easePanelOpen"] == [0.16, 1.0, 0.3, 1.0, 1.0, 1.0]
-    assert theme["easePanelClose"][-2:] == [1.0, 1.0]
+    # The closing curve is the opening one played backwards: each point reflected through the centre.
+    x1, y1, x2, y2 = EASE_PANEL_OPEN
+    assert EASE_PANEL_CLOSE == pytest.approx((1 - x2, 1 - y2, 1 - x1, 1 - y1))
+    assert theme["easePanelClose"] == [*EASE_PANEL_CLOSE, 1.0, 1.0]
+    assert theme["springPanel"] == SPRING_PANEL.qt() and theme["springControl"] == SPRING_CONTROL.qt()
+
+
+def _qt_spring_steps(params: dict[str, float], ticks: int) -> list[float]:
+    """A move from 0 to 1 as Qt's SpringAnimation takes it, one value per 16 ms tick."""
+    value, velocity, values = 0.0, 0.0, []
+    for _ in range(ticks):
+        velocity += (params["spring"] * (1 - value) - params["damping"] * velocity) / params["mass"]
+        value += velocity * SPRING_TICK_S
+        values.append(value)
+    return values
+
+
+@pytest.mark.parametrize("spring", [SPRING_PANEL, SPRING_CONTROL], ids=["panel", "control"])
+def test_the_springs_are_critically_damped_at_their_response(spring) -> None:
+    import math
+
+    params = spring.qt()
+    assert 0.3 <= spring.response <= 0.4
+    # Qt takes damping only up to 1, and its mass as given.
+    assert 0 < params["damping"] <= 1 and params["mass"] == 1.0
+    # Each tick maps (offset, velocity) by [[1 - h k, h (1 - d)], [-k, 1 - d]]; a double root of
+    # that map is critical damping, and the root is the continuous spring's decay per tick.
+    h, k, d = SPRING_TICK_S, params["spring"], params["damping"]
+    trace, det = 2 - h * k - d, 1 - d
+    assert trace * trace - 4 * det == pytest.approx(0, abs=1e-12)
+    assert trace / 2 == pytest.approx(math.exp(-2 * math.pi * h / spring.response))
+    steps = _qt_spring_steps(params, 100)
+    # It heads straight for the target and never passes it.
+    assert steps == sorted(steps) and max(steps) <= 1
+    # Most of the move is done within the response, as Apple's response means.
+    assert steps[int(spring.response / h) - 1] > 0.95
+
+
+def test_springs_are_off_under_reduced_motion() -> None:
+    springs = [
+        (path.name, match.group(0))
+        for path in _QML_FILES
+        for match in re.finditer(r"Behavior on \w+ \{[^{}]*SpringAnimation \{[^{}]*\}\s*\}", path.read_text(encoding="utf-8"))
+    ]
+    assert {name for name, _ in springs} >= {"Inspector.qml", "CommandPalette.qml", "SwitchButton.qml"}
+    for name, block in springs:
+        assert "enabled: !Look.reducedMotion" in block, name
+        assert re.search(r"spring: Look\.t\.spring\w+\.spring\b", block), name
+        assert re.search(r"damping: Look\.t\.spring\w+\.damping\b", block), name
+        assert re.search(r"epsilon: Look\.t\.spring\w+\.epsilon\b", block), name
+    # Every spring is one of those, so none runs under reduced motion.
+    assert [
+        path.name for path in _QML_FILES
+        if path.read_text(encoding="utf-8").count("SpringAnimation") != sum(n == path.name for n, _ in springs)
+    ] == []
 
 
 def test_reduced_motion_swaps_every_duration_for_a_short_fade(qapp, monkeypatch) -> None:
@@ -381,6 +440,18 @@ def test_a_switch_that_is_on_differs_from_one_that_is_off_by_more_than_hue() -> 
     assert build_palette(SYSTEM_COLORS).switch_on == SYSTEM_COLORS["window_text"]
 
 
+def test_the_palette_scrim_is_a_light_dim_and_clear_under_a_contrast_theme() -> None:
+    plain, solid = QColor(SemanticPalette().scrim), QColor(SemanticPalette().scrim_solid)
+    # Black over the scene, never past half; denser when transparency effects are off.
+    assert (plain.red(), plain.green(), plain.blue()) == (solid.red(), solid.green(), solid.blue()) == (0, 0, 0)
+    assert 0 < plain.alphaF() < solid.alphaF() <= 0.5
+    # The palette's text lies on its own opaque glass, so the dim never touches its contrast.
+    glass = (QML_DIR / "GlassPanel.qml").read_text(encoding="utf-8")
+    assert "color: Look.t.app_surface" in glass
+    contrast = build_palette(SYSTEM_COLORS)
+    assert QColor(contrast.scrim).alpha() == QColor(contrast.scrim_solid).alpha() == 0
+
+
 # Properties that move something; an animation on one takes 0 ms under reduced motion.
 _MOVING = {"x", "y", "z", "scale", "rotation", "width", "height", "progress", "contentX", "contentY", "position"}
 _QML_FILES = sorted(QML_DIR.glob("*.qml"))
@@ -442,8 +513,9 @@ def test_moving_animations_go_through_movement() -> None:
                 # hiding the bar.
                 assert "running: bar.busy && bar.visible && !Look.reducedMotion" in source, path.name
     assert [item for item in moving if "Look.movement(" not in item[2]] == []
-    # The inspector slide, the switch knob, the chevron, the fader handle and the ribbon are found.
-    assert {target for _, target, _ in moving} >= {"x", "scale", "rotation", "progress"}
+    # The chevron, the fader handle and the ribbon are found; the panels and the switch knob move
+    # on springs (test_springs_are_off_under_reduced_motion).
+    assert {target for _, target, _ in moving} >= {"x", "scale", "rotation"}
 
 
 def test_no_scene_reads_the_retired_motion_key() -> None:

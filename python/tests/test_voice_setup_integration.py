@@ -42,7 +42,7 @@ def real_main_window(qapp, monkeypatch, tmp_path):
     from mic_eq.ui import main_window
 
     monkeypatch.setattr(shared, "_config_base_dir", lambda: tmp_path)
-    monkeypatch.setattr(main_window, "list_presets", lambda: [])
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
     monkeypatch.setattr(main_window, "list_input_devices", lambda: [])
     monkeypatch.setattr(main_window, "list_output_devices", lambda: [])
     assert main_window.load_config is app_config.load_config

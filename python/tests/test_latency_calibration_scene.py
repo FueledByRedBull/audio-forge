@@ -16,6 +16,7 @@ from PySide6.QtTest import QTest
 from mic_eq.ui.latency_calibration_dialog import LatencyCalibrationDialog, LatencyCalibrationLoadError
 from mic_eq.ui.latency_calibration_view import NO_READINGS, LatencyCalibrationView
 from mic_eq.ui.quick_scene import DialogCode, open_dialogs
+from test_first_run_setup import settle
 from test_quick_shell import _AccessibleScene, spoken_announcements
 from capture_helpers import wired_latency_dialog
 
@@ -202,10 +203,14 @@ def test_the_view_model_reports_changes_once_and_forwards_its_commands(qapp) -> 
 
 def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(dialog, qapp) -> None:
     made = dialog()
-    _resize(made, 460, 360)
+    scroll, status = _item(made, "contentScroll"), _item(made, "statusText")
+    _resize(made, 460, int(made.height() - scroll.height() + 200))
     qapp.processEvents()
     qapp.processEvents()
-    scroll, status =_item(made, "contentScroll"), _item(made, "statusText")
+    # Re-read chrome after width wrap so the viewport sits below statusText on every font metric.
+    _resize(made, 460, int(made.height() - scroll.height() + 200))
+    qapp.processEvents()
+    qapp.processEvents()
     assert scroll.property("contentHeight") > scroll.height() and not _within_page(made, status)
 
     for _ in range(3):
@@ -217,6 +222,7 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_status_line(dialo
     def press(key: Qt.Key) -> float:
         QTest.keyClick(made, key)
         qapp.processEvents()
+        settle(scroll)
         return scroll.property("contentY")
 
     line = press(Qt.Key.Key_Down)
@@ -255,7 +261,7 @@ def test_a_details_button_that_takes_the_keyboard_is_scrolled_into_view(dialog, 
     qapp.processEvents()
     assert not _within_page(made, button)
     button.forceActiveFocus(Qt.FocusReason.TabFocusReason)
-    qapp.processEvents()
+    settle(scroll)
     assert _within_page(made, button)
 
 
@@ -351,11 +357,11 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(dialog, qapp, monkeypatch
     made = dialog()
     assert _item(made, "dialogTitle").property("text") == "Latency Calibration"
     assert _item(made, "dialogSubtitle").property("text").startswith("Measure the delay of the selected microphone")
+    # OS-framed dialogs carry no duplicate header cross; Close button and Esc dismiss the dialog.
+    assert _items_named(made, "headerCloseButton") == []
     with _AccessibleScene() as scene:
-        cross = _item(made, "headerCloseButton")
-        assert scene.name(cross) == "Close" and scene.description(cross) == "Esc"
         assert scene.name(_item(made, "closeButton")) == "Close latency calibration"
-    item = _item(made, "headerCloseButton")
+    item = _item(made, "closeButton")
     centre = item.mapToScene(item.boundingRect().center()).toPoint()
     QTest.mouseClick(made, Qt.MouseButton.LeftButton, pos=centre)
     qapp.processEvents()

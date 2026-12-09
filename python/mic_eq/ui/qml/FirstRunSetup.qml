@@ -108,10 +108,10 @@ Rectangle {
             Layout.fillWidth: true
             Layout.margins: 16
             Layout.bottomMargin: 0
-            onCloseRequested: root.vm.pause()
         }
 
         ScrollPage {
+            id: scrollPage
             label: "Audio setup page"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -125,45 +125,13 @@ Rectangle {
             }
 
             // The steps from first to last, each with a mark and the word for its state.
-            ColumnLayout {
+            StepStrip {
                 objectName: "stepRail"
-                spacing: 8
+                vertical: true
+                itemPrefix: "railStep"
+                statePrefix: "railState"
+                steps: root.page.steps
                 Layout.fillWidth: true
-                Repeater {
-                    model: root.page.steps
-                    delegate: RowLayout {
-                        id: railStep
-                        required property int index
-                        required property var modelData
-                        readonly property string state_: modelData.state
-                        objectName: "railStep" + index
-                        spacing: 10
-                        Layout.fillWidth: true
-                        Accessible.role: Accessible.StaticText
-                        Accessible.name: modelData.name + ": " + modelData.word
-                        StepMark {
-                            shape: ({ current: "dot", completed: "check", skipped: "dash" })[railStep.state_] ?? "ring"
-                            color: railStep.state_ === "current" ? Look.t.accent
-                                 : railStep.state_ === "completed" ? Look.t.status_ok_dot : Look.t.text_muted
-                        }
-                        Text {
-                            text: railStep.modelData.name
-                            textFormat: Text.PlainText
-                            color: railStep.state_ === "current" ? Look.t.text_primary : Look.t.text_muted
-                            font.pixelSize: Look.fsBody
-                            font.weight: railStep.state_ === "current" ? Font.DemiBold : Font.Normal
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
-                            Accessible.ignored: true
-                        }
-                        MutedText {
-                            objectName: "railState" + railStep.index
-                            text: railStep.modelData.word
-                            font.pixelSize: Look.fsCaption
-                            Accessible.ignored: true
-                        }
-                    }
-                }
             }
 
             BodyText {
@@ -252,8 +220,7 @@ Rectangle {
                 Accessible.description: root.vm.muteTip
                 Tip {
                     text: root.vm.muteTip
-                    delay: 500
-                    visible: mute.hovered || mute.visualFocus
+                    shown: mute.hovered || mute.visualFocus
                 }
             }
 
@@ -284,7 +251,43 @@ Rectangle {
                         onPicked: index => root.vm.pickOutput(index)
                         Layout.fillWidth: true
                     }
+                    RowLayout {
+                        spacing: 8
+                        Layout.fillWidth: true
+                        PushButton {
+                            objectName: "refreshDevicesButton"
+                            text: "Refresh devices"
+                            onClicked: root.vm.refreshDevices()
+                        }
+                        PushButton {
+                            objectName: "vbCableButton"
+                            visible: root.page.vbCableMissing
+                            text: "Get VB-CABLE (free)"
+                            look: "soft"
+                            onClicked: root.vm.openVbCable()
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    BodyText {
+                        objectName: "vbCableBanner"
+                        visible: root.page.vbCableMissing
+                        text: "No virtual cable found. For Discord, OBS, Zoom or Teams on Windows, install VB-CABLE, click Refresh devices, pick CABLE Input here, and choose CABLE Output in your app."
+                        color: Look.t.status_warn_text
+                        font.pixelSize: Look.fsCaption
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
                 }
+            }
+
+            BodyText {
+                objectName: "speakerWarningText"
+                visible: root.page.speakerWarning !== ""
+                text: root.page.speakerWarning
+                color: Look.t.status_warn_text
+                font.pixelSize: Look.fsCaption
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
             }
 
             PushButton {
@@ -320,11 +323,14 @@ Rectangle {
                 text: "Pause setup"
                 onClicked: root.vm.pause()
             }
+            // Back on the second step lands on the first, where there is no way back; the
+            // button would keep a keyboard it can no longer use, so the page takes it.
             PushButton {
                 objectName: "backButton"
                 text: "Back"
                 enabled: root.page.backEnabled
                 onClicked: root.vm.back()
+                onActiveFocusChanged: if (!activeFocus && !enabled) scrollPage.focusPage()
             }
             PushButton {
                 objectName: "skipButton"
@@ -338,6 +344,8 @@ Rectangle {
                 enabled: root.page.actionEnabled
                 look: "primary"
                 onClicked: root.vm.act()
+                // Locked while the route is checked; Enter on the page presses it again after.
+                onActiveFocusChanged: if (!activeFocus && !enabled) scrollPage.focusPage()
             }
         }
     }

@@ -92,15 +92,16 @@ Page {
                     }
                 }
             }
-            StatusText {
+            Heading {
                 id: headline
                 objectName: "overviewHeadline"
                 text: overviewPage.ov.headline
                 color: overviewPage.ov.callersAffected ? Look.t.callers_affected_text : Look.t.text_primary
                 font.pixelSize: Look.fsDisplay
-                font.weight: Font.DemiBold
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
                 onTextChanged: settle.restart()
                 NumberAnimation on opacity {
                     id: settle
@@ -529,13 +530,13 @@ Page {
         }
         Surface {
             objectName: "eqPreviewCard"
-            pad: 14
+            pad: 10
             spacing: 0
             Layout.fillWidth: true
             EQGraphPreview {
                 objectName: "eqPreview"
                 graph: overviewPage.m.eq.curve
-                implicitHeight: overviewPage.wide ? 150 : 130
+                implicitHeight: overviewPage.wide ? 120 : 110
                 Layout.fillWidth: true
                 Accessible.role: Accessible.Graphic
                 Accessible.name: "Equalizer preview"
@@ -547,6 +548,63 @@ Page {
     ColumnLayout {
         spacing: 8
         Layout.fillWidth: true
+        RowLayout {
+            objectName: "monitorCard"
+            spacing: 10
+            Layout.fillWidth: true
+            Btn {
+                id: listenButton
+                objectName: "listenToMyselfButton"
+                proxy: overviewPage.m.monitor.toggle
+                look: overviewPage.m.monitor.toggle.checked ? "primary" : "plain"
+                // Mirror the model's check state on AbstractButton so assistive tech hears toggle state.
+                checkable: true
+                checked: overviewPage.m.monitor.toggle.checked
+                onCheckedChanged: if (checked !== overviewPage.m.monitor.toggle.checked) {
+                    checked = Qt.binding(() => overviewPage.m.monitor.toggle.checked)
+                }
+                // A button that stays pressed toggles, so assistive technology can switch it as a toggle too.
+                Accessible.onToggleAction: click()
+            }
+            Picker {
+                objectName: "monitorDevicePicker"
+                m: overviewPage.m
+                proxy: overviewPage.m.monitor.device
+                glyph: Look.hasIcons ? overviewPage.m.glyphs.speaker : ""
+                Layout.fillWidth: true
+                Layout.minimumWidth: 150
+                Layout.maximumWidth: 320
+            }
+            Caption {
+                text: "Vol"
+                Layout.leftMargin: 4
+            }
+            Fader {
+                objectName: "monitorVolumeFader"
+                proxy: overviewPage.m.monitor.volume
+                // A drag lands on whole percents. The handle travels the width less its own
+                // 16 and the slider's padding, so the minimum keeps a pixel per percent.
+                snap: 1
+                Layout.fillWidth: true
+                Layout.preferredWidth: 150
+                Layout.minimumWidth: 100 + 16 + leftPadding + rightPadding
+                Layout.maximumWidth: 200
+            }
+            Caption {
+                objectName: "monitorVolumeValue"
+                text: Math.round(overviewPage.m.monitor.volume.value) + "%"
+                Layout.preferredWidth: 36
+            }
+        }
+        StatusText {
+            objectName: "monitorStatusText"
+            visible: text !== ""
+            text: overviewPage.m.monitor.status.text
+            color: overviewPage.m.monitor.status.state === "warn" ? Look.t.status_warn_text : Look.t.text_muted
+            font.pixelSize: Look.fsCaption
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
+        }
         Flow {
             spacing: 12
             Layout.fillWidth: true
@@ -557,6 +615,10 @@ Page {
             }
             Btn { proxy: overviewPage.m.presets.testSound }
             Btn { proxy: overviewPage.m.presets.autoEq }
+            Btn {
+                objectName: "compactWindowButton"
+                proxy: overviewPage.m.presets.compactWindow
+            }
         }
         StatusText {
             objectName: "setupLine"

@@ -71,6 +71,8 @@ def own_microphone_diagnostics() -> dict[str, object]:
 def find_identity_index(
     identities: list[DeviceIdentity | None],
     identity: DeviceIdentity | None,
+    *,
+    allow_name_fallback: bool = False,
 ) -> int:
     """Resolve a persisted identity without guessing among duplicate names."""
     if identity is None:
@@ -90,10 +92,9 @@ def find_identity_index(
         ]
         if len(endpoint_matches) == 1:
             return endpoint_matches[0]
-        # An endpoint-backed identity is authoritative. Falling through to a
-        # friendly-name match could select replacement hardware and apply the
-        # old endpoint's latency/preset state to the wrong route.
-        return -1
+        if not allow_name_fallback or not identity.name.strip():
+            # An endpoint-backed identity is authoritative for route-bound state.
+            return -1
 
     normalized_name = " ".join(identity.name.casefold().split())
     name_matches = [
@@ -185,6 +186,12 @@ def default_device_index(identities: list[DeviceIdentity | None]) -> int:
     return 0 if identities else -1
 
 
+def is_virtual_cable_name(name: str) -> bool:
+    """Return True when an output device name looks like a virtual audio cable."""
+    name_lower = name.lower()
+    return any(marker in name_lower for marker in VIRTUAL_OUTPUT_MARKERS)
+
+
 def preferred_output_index(identities: list[DeviceIdentity | None]) -> int:
     """Prefer AudioForge's own virtual mic, then virtual routing outputs, then
     the default, then the first item."""
@@ -194,8 +201,7 @@ def preferred_output_index(identities: list[DeviceIdentity | None]) -> int:
     for index, item in enumerate(identities):
         if not isinstance(item, DeviceIdentity):
             continue
-        name_lower = item.name.lower()
-        if any(marker in name_lower for marker in VIRTUAL_OUTPUT_MARKERS):
+        if is_virtual_cable_name(item.name):
             return index
     return default_device_index(identities)
 
@@ -207,6 +213,7 @@ __all__ = [
     "default_device_index",
     "find_identity_index",
     "identity_is_persistable",
+    "is_virtual_cable_name",
     "note_own_microphone_refusal",
     "own_microphone_diagnostics",
     "preferred_output_index",

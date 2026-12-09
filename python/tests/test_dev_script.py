@@ -25,10 +25,7 @@ def dev_project(tmp_path):
     project = tmp_path / "project with spaces"
     project.mkdir()
     shutil.copy2(REPO / "dev.ps1", project / "dev.ps1")
-    (project / "licenses").mkdir()
-    (project / "licenses/source-manifest.json").write_text(json.dumps({
-        "entries": [{"kind": "cpython-source", "version": ".".join(map(str, sys.version_info[:3]))}],
-    }))
+    (project / ".python-version").write_text(".".join(map(str, sys.version_info[:3])) + "\n")
     (project / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.94.0"\n')
     (project / "requirements").mkdir()
     (project / "requirements/dev.txt").write_text("# The fake uv command never installs anything.\n")
@@ -252,8 +249,7 @@ def test_run_enables_deepfilter_only_after_asset_verification(dev_project):
 
 
 def test_wrong_python_pin_fails_before_environment_creation(dev_project):
-    manifest = dev_project["project"] / "licenses/source-manifest.json"
-    manifest.write_text('{"entries":[{"kind":"cpython-source","version":"3.0.0"}]}')
+    (dev_project["project"] / ".python-version").write_text("3.0.0\n")
     result = run_dev(dev_project, "bootstrap")
     assert result.returncode == 1
     assert "Use existing CPython 3.0.0 x64" in result.stderr

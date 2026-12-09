@@ -23,7 +23,18 @@ ModelButton {
     Hint { text: setting.p.toolTip !== setting.p.text ? setting.p.toolTip : "" }
     background: Rectangle {
         radius: Look.t.radiusControl
-        color: setting.hovered && setting.enabled ? Look.t.control_surface_alt : "transparent"
+        color: setting.pressed && setting.enabled ? Look.t.control_pressed
+             : setting.hovered && setting.enabled ? Look.t.control_surface_alt : "transparent"
+        Rectangle {
+            objectName: "hcPressOutline"
+            anchors.fill: parent
+            anchors.margins: 2
+            radius: Math.max(0, parent.radius - 2)
+            color: "transparent"
+            border.width: 2
+            border.color: Look.t.hover_text
+            visible: setting.pressed && setting.enabled && Look.t.highContrast
+        }
         FocusRing { control: setting; outset: 0 }
     }
     contentItem: RowLayout {
@@ -31,7 +42,8 @@ ModelButton {
         Text {
             textFormat: Text.PlainText
             text: setting.p.text
-            color: setting.enabled ? Look.t.text_primary : Look.t.action_disabled_text
+            color: !setting.enabled ? Look.t.action_disabled_text
+                 : setting.pressed && Look.t.highContrast ? Look.t.hover_text : Look.t.text_primary
             font.pixelSize: Look.fsBody
             elide: Text.ElideRight
             leftPadding: 10
@@ -50,6 +62,7 @@ ModelButton {
         Chevron {
             m: setting.m
             visible: !setting.isSwitch && setting.enabled && Look.hasIcons
+            color: setting.pressed && Look.t.highContrast ? Look.t.hover_text : Look.t.text_muted
             text: setting.row.kind === "menu" ? setting.m.glyphs.expand : setting.m.glyphs.next
             Layout.rightMargin: 14
         }

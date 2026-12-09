@@ -238,7 +238,7 @@ def test_save_preset_file_handles_collision_and_errors(
     save_mock = Mock(side_effect=save_results)
     question = Mock(return_value=overwrite_reply)
     critical = Mock()
-    monkeypatch.setattr(main_window, "save_preset", save_mock)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.save_preset", save_mock)
     monkeypatch.setattr(main_window.dialogs, "question", question)
     monkeypatch.setattr(main_window.dialogs, "critical", critical)
     window.configuration.note_edit()
@@ -1662,7 +1662,7 @@ def test_a_dropped_noise_selection_warns_once_and_says_what_to_do(window):
     assert _poll_dropped_selections(window, processor, 0) == ""
     assert _poll_dropped_selections(window, processor, 1) == NOISE_SELECTION_DROPPED_WARNING
     for expected in ("could not be applied", "previous one is still running",
-                     "Choose it again", "Help > Export Diagnostics"):
+                     "Choose it again", "Help > Export diagnostics"):
         assert expected in NOISE_SELECTION_DROPPED_WARNING
 
     # The same count is not a new drop: nothing comes back once the message has gone.

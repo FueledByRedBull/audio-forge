@@ -364,15 +364,17 @@ def test_a_calibration_dialog_pauses_the_engines_recovery_while_it_is_open(
     window, engine = engine_window
     monkeypatch.setattr(window, "_latency_profile_key", lambda: "route")
     monkeypatch.setattr(window, "_current_latency_profile", lambda: None)
-    for name in ("LatencyCalibrationDialog", "CalibrationDialog", "VoiceSetupDialog"):
-        monkeypatch.setattr(main_window, name, lambda *_args, **_kwargs: Mock())
+    for target in (
+        "latency.LatencyCalibrationDialog", "setup_dialogs.CalibrationDialog", "setup_dialogs.VoiceSetupDialog"
+    ):
+        monkeypatch.setattr(f"mic_eq.ui.main_window_parts.{target}", lambda *_args, **_kwargs: Mock())
     during: list[bool] = []
 
     def exec_dialog(_dialog) -> int:
         during.append(engine.is_recovery_suppressed())
         return 0
 
-    monkeypatch.setattr(main_window, "_exec_and_release", exec_dialog)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.setup_dialogs._exec_and_release", exec_dialog)
     engine.set_recovery_suppressed(before)
 
     getattr(window, open_dialog)()

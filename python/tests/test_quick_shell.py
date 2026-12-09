@@ -641,6 +641,94 @@ def test_scene_controls_drive_the_shared_state(quick_window, qapp) -> None:
     assert band_gain() > 3
 
 
+def test_dragging_the_headphone_volume_lands_on_every_whole_percent(quick_window, qapp) -> None:
+    view = quick_window
+    page = _scene_item(view, "overviewPage")
+    fader = _scene_item(view, "monitorVolumeFader")
+
+    def travel() -> float:
+        return fader.property("availableWidth") - fader.property("handle").width()
+
+    # The narrowest window gives the handle the least travel: still a pixel per percent.
+    view.resize(view.minimumWidth(), 900)
+    QTest.qWait(50)
+    assert travel() >= 100
+
+    view.resize(1400, 900)
+    QTest.qWait(50)
+    _reveal(page, fader)
+    start = fader.mapToScene(QPointF(0, fader.height() / 2)).toPoint()
+    seen = set()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+    for x in range(int(fader.width()) + 1):
+        QTest.mouseMove(view, start + QPoint(x, 0))
+        seen.add(view.monitor_volume_state.value)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(int(fader.width()), 0))
+    assert seen == {float(percent) for percent in range(101)}
+
+
+def test_dragging_a_band_gain_lands_on_every_half_decibel_and_the_keys_set_the_tenths(quick_window, qapp) -> None:
+    view = quick_window
+
+    def band_gain() -> float:
+        return view.eq_state.get_eq_settings().bands[0].gain_db
+
+    view.shell_page.setIndex(view.EQUALIZER_PAGE_INDEX)
+    view.resize(1400, 900)
+    QTest.qWait(50)
+    fader = _scene_item(view, "bandGainFader")
+    start = fader.mapToScene(QPointF(0, fader.height() / 2)).toPoint()
+    seen = set()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+    for x in range(int(fader.width()) + 1):
+        QTest.mouseMove(view, start + QPoint(x, 0))
+        seen.add(band_gain())
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(int(fader.width()), 0))
+    assert seen == {half / 2 for half in range(-24, 25)}
+
+    fader.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(view, Qt.Key.Key_Left)
+    assert band_gain() == pytest.approx(11.9)
+
+
+def test_the_sidebar_marks_the_health_and_settings_pages_while_they_are_shown(quick_window, qapp) -> None:
+    view = quick_window
+    ground = _scene_item(view, "healthCurrentGround")
+    settings = _scene_item(view, "settingsButton")
+
+    def marked() -> tuple[bool, bool]:
+        qapp.processEvents()
+        return ground.isVisible(), settings.property("current")
+
+    assert marked() == (False, False)
+    view.shell_page.setIndex(view.HEALTH_PAGE_INDEX)
+    assert marked() == (True, False)
+    view.shell_page.setIndex(view.SETTINGS_PAGE_INDEX)
+    assert marked() == (False, True)
+    # The chosen button wears the ground a hovered one does, without the pointer.
+    assert not settings.property("hovered")
+    assert settings.property("background").property("color") == QColor(PALETTE.control_hover)
+    view.shell_page.setIndex(0)
+    assert marked() == (False, False)
+
+
+def test_the_health_mark_is_drawn_again_in_a_new_theme(quick_window, qapp, monkeypatch) -> None:
+    from mic_eq.ui.quick_scene import refresh_theme
+
+    view = quick_window
+    mark = next(
+        item for item in _items(_scene_item(view, "healthChip")) if "StateMark" in item.metaObject().className()
+    )
+    meta = mark.metaObject()
+    QTest.qWait(50)
+    paints = QSignalSpy(mark, meta.method(meta.indexOfSignal("painted()")))
+    # Whichever way the desktop has it, the other way is a new theme.
+    reduced = view.quick_bridge.model["theme"]["reducedMotion"]
+    monkeypatch.setenv("AUDIOFORGE_REDUCED_MOTION", "0" if reduced else "1")
+    assert refresh_theme()
+    assert _wait_until(lambda: paints.count() > 0)
+
+
 def _graph_item(item):
     for child in item.childItems():
         if isinstance(child, EQGraphItem):
@@ -1111,7 +1199,7 @@ def test_the_export_names_the_quick_view_and_the_graphics_backend_qt_chose(quick
 def _load_config_without_devices(monkeypatch) -> None:
     monkeypatch.setattr("mic_eq.ui.main_window.load_config", AppConfig)
     monkeypatch.setattr("mic_eq.ui.main_window.save_config", lambda _config: True)
-    monkeypatch.setattr("mic_eq.ui.main_window.list_presets", lambda: [])
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_input_devices", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_output_devices", lambda: [])
 
@@ -1174,7 +1262,7 @@ def test_the_undo_age_refreshes_once_a_second_and_only_while_the_window_shows(qu
 def test_settings_rows_tell_switches_menus_and_actions_apart(quick_window) -> None:
     cards = quick_window.quick_bridge.model["settings"]["cards"]
     kinds = {row["proxy"].text: row["kind"] for card in cards for row in card["rows"]}
-    assert kinds["Startup Preset: Last Used"] == "menu"
+    assert kinds["Startup preset: Last used"] == "menu"
     assert kinds["Run Guided Setup"] == "action"
     assert kinds["Keep running in tray when window is closed"] == "toggle"
 
@@ -1205,7 +1293,7 @@ def test_settings_switch_follows_an_action_the_window_corrects_silently(
     """A refused global shortcut unchecks its action with signals blocked."""
 
     monkeypatch.setattr(
-        "mic_eq.ui.main_window.GlobalMuteHotkey.register", lambda _self: (False, "in use")
+        "mic_eq.ui.main_window_parts.mute_hotkey.GlobalMuteHotkey.register", lambda _self: (False, "in use")
     )
     action = quick_window._mute_hotkey_action
     row = _settings_row(quick_window, "Enable global mute shortcut")
@@ -1273,8 +1361,7 @@ def test_keyboard_focus_scrolls_its_control_into_view(quick_window, qapp) -> Non
         page = page.parentItem()
     assert page is not None and page.property("contentY") == 0
     toggle.forceActiveFocus()
-    qapp.processEvents()
-    assert page.property("contentY") > 0
+    assert _wait_until(lambda: page.property("contentY") > 0)
 
 
 def _items(root):
@@ -1422,7 +1509,7 @@ def test_save_entrypoints_capture_only_accepted_pending_settings(
     window = quick_window
     written = _queue_limiter_ceiling(window, reject=reject)
     window.configuration.mark_saved(window.configuration.current, tmp_path / "owned.json")
-    monkeypatch.setattr("mic_eq.ui.main_window.get_presets_dir", lambda: tmp_path)
+    monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.get_presets_dir", lambda: tmp_path)
     monkeypatch.setattr("mic_eq.ui.dialogs.get_text", lambda *_args, **_kwargs: "Saved sound")
     monkeypatch.setattr("mic_eq.ui.dialogs.question", lambda *_args, **_kwargs: "Yes")
     saved: list[float] = []
@@ -2927,3 +3014,207 @@ def test_the_level_trace_tells_output_from_input_by_more_than_colour(qapp) -> No
     assert '["Input", Look.t.text_muted, false], ["Output", Look.t.accent, true]' in legend
     assert f"width: key.modelData[2] ? {dash:g} : {2 * dash + gap:g}" in legend
     assert "model: key.modelData[2] ? 2 : 1" in legend
+
+
+def test_inspector_sliders_snap_to_control_steps_while_preserving_typed_values(quick_window, qapp) -> None:
+    view = quick_window
+    view.resize(1400, 900)
+    QTest.qWait(50)
+
+    # Every inspector slider sits on its own step grid from minimum to maximum.
+    for stage in view.quick_bridge.model["stages"]:
+        for row in stage["rows"] + stage["advanced"]:
+            if row["kind"] != "field":
+                continue
+            proxy = row["proxy"]
+            step = float(proxy.property("step"))
+            minimum = float(proxy.property("minimum"))
+            maximum = float(proxy.property("maximum"))
+            assert step > 0, row["label"]
+            assert round(minimum / step) == pytest.approx(minimum / step, abs=1e-6), row["label"]
+            assert round((maximum - minimum) / step) == pytest.approx((maximum - minimum) / step, abs=1e-6), row["label"]
+
+    view.quick_bridge.model["inspector"].show("gate")
+    inspector = _scene_item(view, "inspector")
+    deadline = time.monotonic() + 2.0
+    while float(inspector.property("progress")) < 0.999 and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert float(inspector.property("progress")) >= 0.999
+    threshold_fader = next(
+        item for item in _items(inspector)
+        if item.metaObject().className().startswith("Fader")
+        and item.property("proxy") is not None
+        and item.property("proxy").property("name") == "Gate manual threshold"
+    )
+    assert threshold_fader.property("snap") == pytest.approx(1.0)
+
+    start = threshold_fader.mapToScene(QPointF(2, threshold_fader.height() / 2)).toPoint()
+    seen: set[float] = set()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+    for x in range(0, int(threshold_fader.width()) - 2, 7):
+        QTest.mouseMove(view, start + QPoint(x, 0))
+        seen.add(float(view.gate_state.get_settings()["threshold_db"]))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=start + QPoint(int(threshold_fader.width()) - 4, 0))
+    assert len(seen) > 10
+    assert all(val.is_integer() for val in seen)
+
+    # Typing an exact fractional value in the box is not overwritten by the fader,
+    # and clicking the stationary thumb leaves that fractional value untouched.
+    threshold_fader.property("proxy").setText("-42.37")
+    qapp.processEvents()
+    assert float(view.gate_state.get_settings()["threshold_db"]) == pytest.approx(-42.37)
+
+    handle = threshold_fader.property("handle")
+    thumb_center = handle.mapToScene(QPointF(handle.width() / 2, handle.height() / 2)).toPoint()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=thumb_center)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=thumb_center)
+    qapp.processEvents()
+    assert float(view.gate_state.get_settings()["threshold_db"]) == pytest.approx(-42.37)
+
+    # Stationary clicks (and 1 px jitter) anywhere across the 16 px thumb — including near its edges —
+    # still preserve -42.37.
+    for press_offset in (-7, -5, 0, 2, 5, 7):
+        press_pos = thumb_center + QPoint(press_offset, 0)
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=press_pos)
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=press_pos)
+        qapp.processEvents()
+        assert float(view.gate_state.get_settings()["threshold_db"]) == pytest.approx(-42.37), press_offset
+
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=press_pos)
+        QTest.mouseMove(view, press_pos + QPoint(1, 0))
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=press_pos + QPoint(1, 0))
+        qapp.processEvents()
+        assert float(view.gate_state.get_settings()["threshold_db"]) == pytest.approx(-42.37), press_offset
+
+    # Stationary touchscreen tap 7 px left of thumb centre also preserves -42.37.
+    touch_device = QTest.createTouchDevice()
+    touch_tap = thumb_center + QPoint(-7, 0)
+    QTest.touchEvent(view, touch_device).press(0, touch_tap)
+    QTest.touchEvent(view, touch_device).release(0, touch_tap)
+    qapp.processEvents()
+    assert float(view.gate_state.get_settings()["threshold_db"]) == pytest.approx(-42.37)
+
+    # A single short drag (7 px) starting from a resting endpoint (-80 dB) is committed, not discarded.
+    threshold_fader.property("proxy").setText("-80.0")
+    qapp.processEvents()
+    endpoint_thumb = handle.mapToScene(QPointF(handle.width() / 2, handle.height() / 2)).toPoint()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=endpoint_thumb)
+    QTest.mouseMove(view, endpoint_thumb + QPoint(7, 0))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=endpoint_thumb + QPoint(7, 0))
+    qapp.processEvents()
+    short_drag_val = float(view.gate_state.get_settings()["threshold_db"])
+    assert short_drag_val > -80.0
+    assert short_drag_val.is_integer()
+
+    # At rest, faders still expose their accessible step size to UI Automation RangeValue.
+    with _AccessibleScene():
+        for fader_item, expected_step in (
+            (threshold_fader, 1.0),
+            (_scene_item(view, "monitorVolumeFader"), 1.0),
+        ):
+            iface = QAccessible.queryAccessibleInterface(fader_item)
+            assert iface is not None
+            value_iface = iface.valueInterface()
+            assert value_iface is not None
+            assert float(value_iface.minimumStepSize()) == pytest.approx(expected_step)
+
+    # A deliberate click on the track away from the thumb snaps cleanly to a whole dB.
+    threshold_fader.property("proxy").setText("-42.37")
+    qapp.processEvents()
+    track_click = threshold_fader.mapToScene(QPointF(threshold_fader.width() * 0.2, threshold_fader.height() / 2)).toPoint()
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=track_click)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=track_click)
+    qapp.processEvents()
+    track_val = float(view.gate_state.get_settings()["threshold_db"])
+    assert track_val != pytest.approx(-42.37)
+    assert track_val.is_integer()
+
+    # Seed a fractional value before dragging the gate level meter bar to confirm it snaps to a new integer dB.
+    threshold_fader.property("proxy").setText("-42.37")
+    qapp.processEvents()
+    grab = next(item for item in _items(inspector) if item.objectName() == "gateThresholdGrab")
+    bar_start = grab.mapToScene(QPointF(0, grab.height() / 2)).toPoint()
+    target_x = int(grab.width() * 0.25)
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=bar_start + QPoint(target_x, 0))
+    QTest.mouseMove(view, bar_start + QPoint(target_x + 4, 0))
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=bar_start + QPoint(target_x + 4, 0))
+    qapp.processEvents()
+    bar_val = float(view.gate_state.get_settings()["threshold_db"])
+    assert bar_val != pytest.approx(-42.37)
+    assert bar_val.is_integer()
+
+
+def test_listen_to_myself_is_plain_when_off_and_does_not_compete_with_voice_setup(quick_window, qapp, monkeypatch) -> None:
+    view = quick_window
+    qapp.processEvents()
+    listen = _scene_item(view, "listenToMyselfButton")
+    setup = _scene_item(view, "voiceSetupButton")
+    assert view.quick_bridge.model["overview"].recommendSetup is True
+    assert setup.property("look") == "soft"
+    assert not view.monitor_toggle_action.isChecked()
+    assert listen.property("look") == "plain"
+
+    toggles: list[bool] = []
+    monkeypatch.setattr(view, "_start_live_monitoring", lambda: toggles.append(True))
+    monkeypatch.setattr(view, "_stop_live_monitoring", lambda: toggles.append(False))
+    view.monitor_toggle_action.setEnabled(True)
+    qapp.processEvents()
+
+    with _AccessibleScene():
+        iface = QAccessible.queryAccessibleInterface(listen)
+        assert iface is not None
+        actions = iface.actionInterface()
+        assert actions is not None
+        assert iface.state().checkable
+        assert not iface.state().checked
+
+        # Screen readers invoke Toggle on checkable buttons; both directions must route through the action.
+        actions.doAction(actions.toggleAction())
+        qapp.processEvents()
+        assert toggles == [True]
+        assert view.monitor_toggle_action.isChecked()
+        assert listen.property("look") == "primary"
+        assert iface.state().checked
+
+        actions.doAction(actions.toggleAction())
+        qapp.processEvents()
+        assert toggles == [True, False]
+        assert not view.monitor_toggle_action.isChecked()
+        assert listen.property("look") == "plain"
+        assert not iface.state().checked
+
+
+def test_equalizer_page_distinguishes_the_auto_eq_view_from_the_run_action(quick_window, qapp) -> None:
+    view = quick_window
+    view.shell_page.setIndex(view.EQUALIZER_PAGE_INDEX)
+    qapp.processEvents()
+    eq_page = _scene_item(view, "equalizerPage")
+    layer_tab = next(item for item in _items(eq_page) if item.objectName() == "eqShow_auto_eq")
+    run_button = _scene_item(view, "runAutoEqButton")
+    assert layer_tab.property("text") == "Auto-EQ"
+    assert run_button.property("text") == "Run Auto-EQ"
+    assert layer_tab.property("text") != run_button.property("text")
+    with _AccessibleScene():
+        gain_iface = QAccessible.queryAccessibleInterface(_scene_item(view, "bandGainFader"))
+        assert gain_iface is not None and gain_iface.valueInterface() is not None
+        assert float(gain_iface.valueInterface().minimumStepSize()) == pytest.approx(0.5)
+
+
+def test_settings_rows_use_sentence_case_consistently(quick_window) -> None:
+    cards = quick_window.quick_bridge.model["settings"]["cards"]
+    allowed_caps = {"AudioForge", "Guided", "Setup"}
+    for card in cards:
+        for row in card["rows"]:
+            if row["kind"] == "hotkey":
+                continue
+            label = str(row["proxy"].text).split(":", 1)[0].strip()
+            if not label:
+                continue
+            words = label.split()
+            for word in words[1:]:
+                clean = word.strip("().")
+                if not clean or "+" in clean:
+                    continue
+                if clean in allowed_caps:
+                    continue
+                assert clean == clean.lower(), f"unexpected Title Case word {word!r} in Settings row {label!r}"

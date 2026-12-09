@@ -12,6 +12,7 @@ ScrollArea {
     scrollName: "Page scroll bar"
     // The page's ground behind its content; it stays put while the content scrolls.
     property color ground: "transparent"
+    maskEdges: Qt.colorEqual(ground, "transparent")
     // The height the page keeps from its content: the room above the column and below it.
     readonly property int verticalOverhead: 24
     contentHeight: column.implicitHeight + verticalOverhead

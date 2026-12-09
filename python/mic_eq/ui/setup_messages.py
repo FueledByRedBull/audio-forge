@@ -167,6 +167,8 @@ _REASON_RULES: tuple[tuple[str, str], ...] = (
     (r"repeatability and .+ DSP constraints passed",
      "The second recording sounded like the first and the new settings passed every check."),
     # What the Auto-EQ engine already says plainly.
+    (r"Recording too unclear: (?P<hints>.+)\. Please try again\.",
+     "Setup could not find a steady voice in this recording: {hints}. Record again closer to the microphone and read the whole passage."),
     (r"Recording too unclear\. Please try again\.",
      "Setup could not find a steady voice in this recording, because too few clear speech sounds stood out from the noise. Record again closer to the microphone and read the whole passage."),
     (r"The microphone level is too high for a safe result\. ?(?P<rest>.*)",

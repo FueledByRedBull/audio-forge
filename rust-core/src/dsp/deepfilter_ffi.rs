@@ -819,7 +819,146 @@ pub struct DeepFilterProcessor {
     successful_inference_frames: u64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct VerifiedModelCacheEntry {
+    model: DeepFilterModel,
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    ok: bool,
+}
+
+fn verify_model_identity_cached(model: DeepFilterModel, path: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<Vec<VerifiedModelCacheEntry>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(entries) = cache.lock() {
+        if let Some(entry) = entries.iter().find(|entry| {
+            entry.model == model
+                && entry.path == path
+                && entry.len == len
+                && entry.modified == modified
+        }) {
+            return entry.ok;
+        }
+    }
+    let ok = identity::verify(path, &model.identity()).is_ok();
+    if let Ok(mut entries) = cache.lock() {
+        entries.retain(|entry| !(entry.model == model && entry.path == path));
+        entries.push(VerifiedModelCacheEntry {
+            model,
+            path: path.to_path_buf(),
+            len,
+            modified,
+            ok,
+        });
+    }
+    ok
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VerifiedLibraryCacheEntry {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    ok: bool,
+}
+
+#[cfg(test)]
+static VERIFY_LIBRARY_PROBE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Probe that a candidate DeepFilter shared library actually loads and exports
+/// the required C ABI symbols, without instantiating any ONNX model. Results
+/// are cached by canonical path + file metadata so repeated UI listing queries
+/// stay fast.
+fn verify_library_loadable_cached(path: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<Vec<VerifiedLibraryCacheEntry>>> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(entries) = cache.lock() {
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.path == path && entry.len == len && entry.modified == modified)
+        {
+            return entry.ok;
+        }
+    }
+    #[cfg(test)]
+    VERIFY_LIBRARY_PROBE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `path` comes only from `trusted_library_candidates` (bootstrap
+    // app-owned paths, opted-in external path, or compile-time dev root).
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let ok = unsafe { DeepFilterLib::load_symbols_from_path(path).is_ok() };
+    if let Ok(mut entries) = cache.lock() {
+        entries.retain(|entry| entry.path != path);
+        entries.push(VerifiedLibraryCacheEntry {
+            path: path.to_path_buf(),
+            len,
+            modified,
+            ok,
+        });
+    }
+    ok
+}
+
 impl DeepFilterProcessor {
+    /// Lightweight availability check for UI model listing: verifies that a
+    /// trusted DeepFilter library candidate loads with the required C ABI
+    /// symbols and the requested model archive exists on disk (and passes
+    /// identity verification for bundled models) without invoking `df_create`
+    /// or loading ~44 MB of ONNX graphs into RAM. Verified metadata is cached
+    /// so repeated UI queries do not re-load libraries or re-hash archives.
+    pub fn is_model_available(model: DeepFilterModel) -> bool {
+        if !crate::dsp::noise_suppressor::deepfilter_experimental_enabled() {
+            return false;
+        }
+        let app_paths = configured_app_owned_paths();
+        let allow_external = external_deepfilter_paths_allowed();
+        let external_library = env::var_os("DEEPFILTER_LIB_PATH").map(PathBuf::from);
+        #[cfg(target_os = "windows")]
+        let lib_name = "df.dll";
+        #[cfg(target_os = "linux")]
+        let lib_name = "libdf.so";
+        #[cfg(target_os = "macos")]
+        let lib_name = "libdf.dylib";
+
+        let lib_candidates = DeepFilterLib::trusted_library_candidates(
+            lib_name,
+            &app_paths,
+            allow_external,
+            external_library.as_deref(),
+        );
+        if !lib_candidates
+            .iter()
+            .any(|path| verify_library_loadable_cached(path))
+        {
+            return false;
+        }
+        let external_model = env::var_os("DEEPFILTER_MODEL_PATH").map(PathBuf::from);
+        let Some(model_path) =
+            find_model_path(model, &app_paths, allow_external, external_model.as_deref())
+        else {
+            return false;
+        };
+        let chosen_externally = allow_external
+            && external_model.as_deref().is_some_and(|external| {
+                model_path == external || model_path == external.join(model.filename())
+            });
+        if chosen_externally {
+            return true;
+        }
+        verify_model_identity_cached(model, &model_path)
+    }
+
     pub fn new(strength: Arc<AtomicU32>, model: DeepFilterModel) -> Self {
         Self::new_with_config(strength, model, DeepFilterRuntimeConfig::default())
     }
@@ -1333,6 +1472,9 @@ impl NoiseSuppressor for DeepFilterProcessor {
     }
 
     fn reported_latency_samples(&self) -> usize {
+        if !self.has_backend() {
+            return 0;
+        }
         match self.link.as_ref() {
             // A frame at the worker is back within `WORKER_TRANSIT_SAMPLES`, the
             // same at every moment; only the frames it is late with are counted

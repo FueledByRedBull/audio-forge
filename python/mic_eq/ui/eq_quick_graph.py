@@ -21,7 +21,9 @@ class EQGraphPreview(QQuickPaintedItem):
         super().__init__(parent)
         self._graph: EQGraphModel | None = None
         self._show = "total"
+        self._dirty = False
         self.setAntialiasing(True)
+        self.visibleChanged.connect(self._on_visible_changed)
 
     def _get_graph(self) -> QObject | None:
         return self._graph
@@ -32,17 +34,21 @@ class EQGraphPreview(QQuickPaintedItem):
         if value is not None and not isinstance(value, EQGraphModel):
             raise TypeError("EQGraphItem.graph must be an EQGraphModel")
         if self._graph is not None:
-            for signal in (self._graph.changed, self._graph.hoverChanged, self._graph.spectrumChanged):
+            for signal, slot in (
+                (self._graph.changed, self._update_graph),
+                (self._graph.hoverChanged, self._update_graph),
+                (self._graph.spectrumChanged, self._repaint_only),
+            ):
                 try:
-                    signal.disconnect(self._update_graph)
+                    signal.disconnect(slot)
                 except (RuntimeError, TypeError):
                     pass
         self._graph = value
         if self._graph is not None:
             self._graph.changed.connect(self._update_graph)
             self._graph.hoverChanged.connect(self._update_graph)
-            # The analyser moves no handle: a repaint, with no handle recompute.
-            self._graph.spectrumChanged.connect(self._update_graph)
+            # The analyser moves no handle: repaint only while visible, with no handle recompute.
+            self._graph.spectrumChanged.connect(self._repaint_only)
         self.graphChanged.emit()
         self.update()
 
@@ -62,9 +68,27 @@ class EQGraphPreview(QQuickPaintedItem):
     # Which layers the graph draws: "total", "tone" or "auto_eq".
     show = Property(str, _get_show, _set_show, notify=showChanged)
 
+    @Slot()
+    def _on_visible_changed(self) -> None:
+        if self.isVisible() and self._dirty:
+            self._dirty = False
+            self.update()
+
     @Slot()  # Register before QML adds properties to the metaobject.
     def _update_graph(self) -> None:
-        self.update()
+        if self.isVisible():
+            self._dirty = False
+            self.update()
+        else:
+            self._dirty = True
+
+    @Slot()
+    def _repaint_only(self) -> None:
+        if self.isVisible():
+            self._dirty = False
+            self.update()
+        else:
+            self._dirty = True
 
     def paint(self, painter: QPainter) -> None:
         if self._graph is not None:
@@ -84,18 +108,47 @@ class EQGraphItem(EQGraphPreview):
     HANDLES = True
     # A handle may have moved: the bands, the selection or the item's size changed.
     handlesChanged = Signal()
+    grabbedChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._grabbed = False
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
         self.setAcceptHoverEvents(True)
         for signal in (self.graphChanged, self.widthChanged, self.heightChanged):
             signal.connect(self.handlesChanged)
+        self.showChanged.connect(self._sync_pointer)
 
     @Slot()
     def _update_graph(self) -> None:
-        self.update()
+        super()._update_graph()
+        self._sync_pointer()
         self.handlesChanged.emit()
+
+    @Slot()
+    def _sync_pointer(self) -> None:
+        """The open hand over a handle, the closed one while it is held; the plain arrow elsewhere.
+
+        The Auto-EQ view has no handles to reach for.
+        """
+        graph = self._graph
+        held = graph is not None and graph.pressed_band_index is not None
+        over = graph is not None and graph.hovered_band_index is not None
+        if held:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif over and self._edits_bands():
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+        if held != self._grabbed:
+            self._grabbed = held
+            self.grabbedChanged.emit()
+
+    def _get_grabbed(self) -> bool:
+        return self._grabbed
+
+    # Whether the pointer holds a handle, from the press on; what follows a handle must not lag it.
+    grabbed = Property(bool, _get_grabbed, notify=grabbedChanged)
 
     @Slot(int, result=float)
     def handleX(self, band: int) -> float:

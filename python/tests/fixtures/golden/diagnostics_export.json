@@ -192,6 +192,7 @@
       "enabled": true,
       "gate_margin_db": 10.0,
       "gate_mode": 0,
+      "range_db": 36.0,
       "release_ms": 100.0,
       "threshold_db": -40.0,
       "vad_hold_time_ms": 200.0,

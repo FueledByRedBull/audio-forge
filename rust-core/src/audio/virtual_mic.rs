@@ -36,15 +36,18 @@ const LOOPBACK_ARGS: &str = r#"{
     node.description = "AudioForge Mic"
     audio.rate = 48000
     audio.position = [ MONO ]
+    node.latency = "480/48000"
     capture.props = {
         node.name = "audioforge_mic_input"
         node.description = "AudioForge Mic Input"
         media.class = "Audio/Sink"
+        node.latency = "480/48000"
     }
     playback.props = {
         node.name = "audioforge_mic"
         node.description = "AudioForge Mic"
         media.class = "Audio/Source"
+        node.latency = "480/48000"
     }
 }"#;
 

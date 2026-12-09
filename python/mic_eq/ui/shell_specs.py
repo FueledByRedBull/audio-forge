@@ -28,11 +28,11 @@ LATENCY_TIP = (
 )
 LATENCY_LOWER_BOUND_NOTE = (
     "\n\nThis is a lower bound: it counts AudioForge and the output device's buffer, not the "
-    "audio route after it. In Settings, Measure Route Latency gives the full delay."
+    "audio route after it. In Settings, Measure route latency gives the full delay."
 )
 LATENCY_LOWER_BOUND_NOTE_NO_BUFFER = (
     "\n\nThis is a lower bound: it counts AudioForge only, not the output device's buffer "
-    "(it could not be read) or the audio route after it. In Settings, Measure Route Latency "
+    "(it could not be read) or the audio route after it. In Settings, Measure route latency "
     "gives the full delay."
 )
 
@@ -204,7 +204,7 @@ ACTION_SPECS = {
         "result of the current settings. Output is muted while you listen.",
     ),
     "auto_eq_button": _ActionSpec(
-        "Auto-EQ",
+        "Run Auto-EQ",
         "Record a short passage and set the EQ toward a tone preset\n"
         "Choose a tone preset, read a short passage, then review the result. "
         "Your live output is muted while it records.",

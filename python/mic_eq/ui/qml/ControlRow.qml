@@ -33,7 +33,12 @@ RowLayout {
         RowLayout {
             spacing: 12
             opacity: line.p.enabled || Look.t.highContrast ? 1 : 0.45
-            Fader { proxy: line.p; Layout.fillWidth: true }
+            Fader {
+                proxy: line.p
+                // Each control carries its own drag step; the box beside it stays freely typable.
+                snap: line.p && line.p.step > 0 ? line.p.step : 0
+                Layout.fillWidth: true
+            }
             ValueBox { m: line.m; proxy: line.p; display: line.row.display }
         }
     }
@@ -90,18 +95,44 @@ RowLayout {
                 Accessible.name: line.p.name
                 Accessible.description: line.p.accessibleText
                 MouseArea {
+                    id: gateGrab
+                    objectName: "gateThresholdGrab"
                     readonly property var threshold: line.row.threshold
+                    // How far the threshold line is along the bar, in pixels.
+                    readonly property real markerX: width * Math.max(0, Math.min(1,
+                        (threshold.value - line.p.minimumDb) / (line.p.maximumDb - line.p.minimumDb)))
+                    // Where the pointer took hold of the line, from the line; 0 for a press that jumped.
+                    property real grabOffset: 0
                     function follow(x: real) {
                         const share = Math.max(0, Math.min(1, x / width))
-                        threshold.setValue(line.p.minimumDb + share * (line.p.maximumDb - line.p.minimumDb))
+                        const raw = line.p.minimumDb + share * (line.p.maximumDb - line.p.minimumDb)
+                        const step = threshold.step
+                        const snapped = step > 0 ? Math.round(raw / step) * step : raw
+                        threshold.setValue(Math.max(threshold.minimum, Math.min(threshold.maximum, snapped)))
                     }
                     anchors.fill: parent
                     enabled: threshold.enabled
                     cursorShape: enabled ? Qt.SizeHorCursor : Qt.ArrowCursor
-                    onPressed: mouse => follow(mouse.x)
-                    onPositionChanged: mouse => { if (pressed) follow(mouse.x) }
+                    // A press on the line takes hold of it where it is; a press elsewhere puts it there.
+                    onPressed: mouse => {
+                        const offset = mouse.x - markerX
+                        grabOffset = Math.abs(offset) <= 10 ? offset : 0
+                        if (grabOffset === 0 && offset !== 0) follow(mouse.x)
+                    }
+                    onPositionChanged: mouse => { if (pressed) follow(mouse.x - grabOffset) }
                     onReleased: threshold.released()
                     onCanceled: threshold.released()
+                }
+                // The line, lit while it is held.
+                Rectangle {
+                    objectName: "gateThresholdHandle"
+                    visible: gateGrab.enabled && gateGrab.pressed
+                    x: gateGrab.markerX - width / 2
+                    width: 4
+                    height: parent.height
+                    radius: 2
+                    color: Look.t.accent
+                    Accessible.ignored: true
                 }
             }
             Text {

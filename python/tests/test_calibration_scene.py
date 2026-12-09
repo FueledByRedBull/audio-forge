@@ -24,7 +24,7 @@ from mic_eq.ui.quick_scene import DialogCode
 from mic_eq.ui.theme import PALETTE, contrast_ratio, flatten
 from test_auto_eq_candidate_lifecycle import _Owner
 from test_setup_level_check_flow import HOT, _Session
-from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text
+from test_first_run_setup import at_scene_minimum, choose, cut_short_texts, press, scene_item, scene_items, scene_text, settle
 from test_quick_shell import _AccessibleScene, spoken_announcements
 
 REJECTED = int(DialogCode.Rejected)
@@ -388,12 +388,14 @@ def test_the_keyboard_alone_scrolls_a_small_dialog_down_to_its_message(open_dial
     assert not _within_page(dialog, hint)
     scroll.forceActiveFocus(Qt.FocusReason.TabFocusReason)
     QTest.keyClick(dialog, Qt.Key.Key_Down)
+    settle(scroll)
     assert 0 < scroll.property("contentY") < scroll.height()
     QTest.keyClick(dialog, Qt.Key.Key_End)
-    qapp.processEvents()
+    settle(scroll)
     assert scroll.property("contentY") == scroll.property("contentHeight") - scroll.height()
     assert _within_page(dialog, hint)
     QTest.keyClick(dialog, Qt.Key.Key_Home)
+    settle(scroll)
     assert scroll.property("contentY") == 0
     assert scene_item(dialog, "scrollFocusRing").isVisible()
 
@@ -593,10 +595,9 @@ def test_dialog_header_esc_and_close_cancel_the_dialog(open_dialog, qapp, monkey
     dialog = open_dialog()
     assert scene_text(dialog, "dialogTitle") == "Auto-EQ Voice Tone"
     assert scene_text(dialog, "dialogSubtitle") == "Step 1 of 3: " + dialog.view_model.steps[0]
-    with _AccessibleScene() as scene:
-        close = scene_item(dialog, "closeButton")
-        assert scene.name(close) == "Close" and scene.description(close) == "Esc"
-    press(dialog, "closeButton")
+    # OS-framed dialogs rely on native titlebar close, Esc, and the bottom Cancel button (no duplicate header cross).
+    assert next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "closeButton"), None) is None
+    press(dialog, "cancelButton")
     qapp.processEvents()
     assert (len(clicks), closes) == (1, [False])
     assert not dialog.isVisible() and dialog.result() == REJECTED

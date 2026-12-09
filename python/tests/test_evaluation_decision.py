@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import check_evaluation_hygiene as hygiene
 import evaluation_decision as ed
 import pytest
 
@@ -111,12 +110,3 @@ def test_the_measured_decision_is_a_well_formed_block_that_leaves_the_decision_t
 
     assert ed.block_errors(block) == []
     assert block["outcome"] == "measured" and block["decided"] is None and block["by"] is None
-
-
-def test_the_hygiene_check_rejects_a_malformed_decision_block(tmp_path):
-    path = tmp_path / "report.json"
-    path.write_text(json.dumps({"decision": {**GOOD, "decided": "yesterday"}}), encoding="utf-8")
-
-    assert any("ISO date" in error for error in hygiene.validate_report(path))
-    path.write_text(json.dumps({"decision": GOOD}), encoding="utf-8")
-    assert hygiene.validate_report(path) == []

@@ -159,6 +159,25 @@ def test_the_smoke_test_never_relaunches(spawned, monkeypatch) -> None:
     assert spawned == [] and window._interface_snapshot()["view"] == "quick"
 
 
+def test_start_audio_on_open_waits_for_renderer_so_software_relaunch_runs(spawned, monkeypatch) -> None:
+    window = _window()
+    window.config.start_audio_on_open = True
+    window.config.first_run_setup_state = "completed"
+    monkeypatch.setattr(window, "_saved_route_refusal", lambda: "")
+    monkeypatch.setattr(window, "_saved_route_absence", lambda **_kw: "")
+    monkeypatch.setattr(window, "_select_saved_route", lambda **_kw: "")
+    started: list[str] = []
+    monkeypatch.setattr(window.engine_session, "request_start", started.append)
+
+    window.show()
+    QTest.qWait(SETTLE_MS)
+
+    # Normal auto-start stayed deferred until renderer readiness, allowing the
+    # watchdog to relaunch in software rendering without starting live audio first.
+    assert started == []
+    assert len(spawned) == 1
+
+
 def _run_until_settled(qapp, window: MainWindow) -> tuple[int, dict]:
     """Run the real event loop; a copy that is still up after SETTLE_MS exits with SURVIVED."""
 

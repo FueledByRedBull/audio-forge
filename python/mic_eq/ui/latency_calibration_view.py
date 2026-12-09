@@ -62,6 +62,7 @@ class LatencyCalibrationView(QObject):
     acceptEnabled = Property(bool, lambda self: self._accept_enabled, notify=acceptEnabledChanged)
     meter = Property(QObject, lambda self: self.level_meter, constant=True)
     headerGlyph = Property(str, lambda self: Glyph.HEALTH, constant=True)
+    expandGlyph = Property(str, lambda self: Glyph.EXPAND, constant=True)
 
     def set_readings(self, readings: dict[str, str]) -> None:
         if readings != self._readings:

@@ -1196,6 +1196,14 @@ def test_painted_eq_text_meets_the_type_floor(qapp):
     assert all(size >= 12 for _text, size in others), others
 
 
+def test_a_short_graph_numbers_only_the_level_lines_that_have_the_room(qapp):
+    levels = {"-12", "-6", "0 dB", "+6", "+12"}
+    model = model_with(TONE)
+    # The Overview preview: its lines stand closer than a line of text is tall.
+    assert {text for text, _size in painted_texts(model, height=110)} & levels == {"-12", "0 dB", "+12"}
+    assert {text for text, _size in painted_texts(model)} & levels == levels
+
+
 def test_region_names_are_sentence_case_and_carry_their_hint_when_wide(qapp):
     regions = EQGraphGeometry.REGIONS
     names = [name for name, _low, _high, _hint in regions]

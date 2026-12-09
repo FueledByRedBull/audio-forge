@@ -75,7 +75,7 @@ cpal = { version = "=0.18.2", features = ["pipewire", "pulseaudio", "realtime-db
 pipewire = "=0.10.1"
 # Realtime scheduling for the DSP thread through RTKit, as unprivileged desktop users get it.
 # The version cpal's realtime-dbus feature links, so the graph holds one copy.
-audio_thread_priority = { version = "=0.35.1", default-features = false, features = ["with_dbus"] }
+audio_thread_priority = { version = "=0.38.0", default-features = false, features = ["with_dbus"] }
 # The RLIMIT_RTTIME the DSP thread's busy guard follows; pipewire already enables this feature.
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 # Ignoring SIGXCPU before the first realtime promotion (audio/processor/dsp_loop.rs).

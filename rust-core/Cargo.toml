@@ -32,7 +32,7 @@ numpy = "0.29"
 ringbuf = "0.5.2"
 
 # Dynamic library loading (for DeepFilterNet FFI)
-libloading = { version = "0.8", optional = true }
+libloading = { version = "0.9", optional = true }
 
 # Audio thread optimization
 no_denormals = "0.3"

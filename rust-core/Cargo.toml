@@ -63,7 +63,7 @@ cpal = "=0.17.3"
 # Windows uses MMCSS (audio/scheduling.rs) and Linux RTKit; thread-priority covers other targets.
 [target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
 cpal = "=0.18.2"
-thread-priority = "1.0"
+thread-priority = "3.1"
 
 # Linux loads ONNX Runtime at runtime from the path the Python package exports in
 # ORT_DYLIB_PATH, so the extension carries no build-machine library path.

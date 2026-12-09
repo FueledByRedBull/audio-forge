@@ -200,3 +200,8 @@ def test_release_workflow_has_no_generated_notes_and_no_expression_in_scripts() 
                 assert step["with"]["persist-credentials"] is False
             if "pip install" in step.get("run", ""):
                 assert "--require-hashes" in step["run"]
+            if "fetch_release_assets.py" in step.get("run", ""):
+                env = {**(job.get("env") or {}), **(step.get("env") or {})}
+                assert "GH_TOKEN" in env, (
+                    f"{job_name}/{step.get('name')} runs fetch_release_assets.py without GH_TOKEN"
+                )

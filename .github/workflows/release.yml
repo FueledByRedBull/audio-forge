@@ -38,6 +38,8 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Hydrate runtime assets (includes DeepFilterNet source build)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -132,9 +134,12 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
-      - name: Hydrate assets, build, smoke-test & pack Linux tarball
+      - name: Hydrate runtime assets (includes DeepFilterNet source build)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .venv/bin/python python/tools/fetch_release_assets.py
+      - name: Build, smoke-test & pack Linux tarball
         run: |
-          .venv/bin/python python/tools/fetch_release_assets.py
           ./build_linux.sh
           .venv/bin/python python/tools/linux_package.py --bundle dist/AudioForge
           TARBALL=$(ls dist/AudioForge-v*-linux-x86_64.tar.gz | head -n 1)

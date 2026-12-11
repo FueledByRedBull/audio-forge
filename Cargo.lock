@@ -759,7 +759,7 @@ dependencies = [
  "ringbuf",
  "rubato",
  "rustix",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "thread-priority",
 ]
 

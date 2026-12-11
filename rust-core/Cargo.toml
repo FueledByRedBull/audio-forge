@@ -38,7 +38,7 @@ libloading = { version = "0.8", optional = true }
 no_denormals = "0.3"
 
 # Utilities
-thiserror = "1.0"
+thiserror = "2.0"
 
 # EBU R128 loudness measurement (for auto makeup gain)
 ebur128 = "0.1.3"

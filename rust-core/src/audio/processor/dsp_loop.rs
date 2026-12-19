@@ -1,14 +1,14 @@
 //! The DSP thread: pulls capture audio from the input ring, runs it through
-//! gate -> suppressor -> de-esser -> EQ -> compressor -> limiter and queues the
-//! result for the output stream. Setup (`DspLoop::new`) allocates everything;
-//! the per-block code between the `RT_REGION` markers never does.
+//! gate -> suppressor -> de-esser -> EQ -> compressor -> warmth -> limiter and
+//! queues the result for the output stream. Setup (`DspLoop::new`) allocates
+//! everything; the per-block code between the `RT_REGION` markers never does.
 
 use super::control::{
     apply_compressor_control, apply_deesser_control, apply_eq_control, apply_gate_control,
     apply_limiter_control, apply_suppressor_control, apply_true_peak_limiter_control,
-    release_ms_to_tenth_ms, sync_compressor_limiter_ceiling, AtomicLimiterControlState,
-    CompressorControlState, DeesserControlState, EqControlSnapshot, GateControlState,
-    LimiterControlState, SuppressorControlState,
+    apply_warmth_control, release_ms_to_tenth_ms, sync_compressor_limiter_ceiling,
+    AtomicLimiterControlState, CompressorControlState, DeesserControlState, EqControlSnapshot,
+    GateControlState, LimiterControlState, SuppressorControlState, WarmthControlState,
 };
 use super::diagnostics::{update_backend_status_rt, StreamRecoveryState};
 use super::downstream_stages::{
@@ -61,6 +61,7 @@ use crate::dsp::vad::VadAutoGate;
 use crate::dsp::AutoMakeupActivityInput;
 use crate::dsp::{
     Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakDetector, TruePeakLimiter,
+    WarmthProcessor,
 };
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
@@ -582,12 +583,13 @@ struct LevelMeters {
     coeff: f32,
 }
 
-/// De-esser, both EQ layers, compressor and the sample limiter.
+/// De-esser, both EQ layers, compressor, warmth and the sample limiter.
 struct DownstreamChain {
     deesser: DeEsser,
     correction_eq: ParametricEQ,
     tone_eq: ParametricEQ,
     compressor: Compressor,
+    warmth: WarmthProcessor,
     limiter: Limiter,
     /// Converts the VAD result's source clock to microseconds.
     #[cfg(feature = "vad")]
@@ -737,6 +739,7 @@ impl DspLoop {
         let mut tone_eq = ParametricEQ::new(sample_rate_hz);
         let mut compressor = Compressor::default_voice(sample_rate_hz);
         let mut deesser = DeEsser::new(sample_rate_hz);
+        let mut warmth = WarmthProcessor::new(sample_rate_hz);
         let mut limiter = Limiter::default_settings(sample_rate_hz);
         let mut suppressor_engine = suppressor;
         let output_ceiling_linear = Cell::new(10.0_f32.powf(limiter.ceiling_db() as f32 / 20.0));
@@ -787,6 +790,18 @@ impl DspLoop {
         );
         apply_deesser_control(&mut deesser, &deesser_snapshot);
         deesser.finish_enable_transition();
+        let warmth_snapshot = startup_control(
+            shared.warmth.rt_control.snapshot(),
+            WarmthControlState::new,
+            &shared.warmth.dirty,
+            &shared.dsp.lock_contention_count,
+        );
+        warmth.set_parameters_immediate(
+            warmth_snapshot.enabled,
+            warmth_snapshot.drive_db,
+            warmth_snapshot.character,
+            warmth_snapshot.mix,
+        );
         let limiter_snapshot = startup_control(
             shared.limiter.rt_control.snapshot(),
             LimiterControlState::new,
@@ -932,6 +947,7 @@ impl DspLoop {
                 correction_eq,
                 tone_eq,
                 compressor,
+                warmth,
                 limiter,
                 #[cfg(feature = "vad")]
                 sample_rate,
@@ -1593,6 +1609,7 @@ impl Pipeline {
         self.chain.tone_eq.reset();
         self.chain.compressor.reset();
         self.chain.deesser.reset();
+        self.chain.warmth.reset();
         self.chain.limiter.reset();
         self.suppressor.engine.soft_reset();
         self.suppressor.starvation.restart();
@@ -2113,6 +2130,7 @@ impl Pipeline {
     /// Restart everything that depends on contiguous input after a gap.
     fn reset_after_input_gap(&mut self, shared: &Shared) {
         self.gate.reset_signal_state();
+        self.chain.warmth.reset();
         self.suppressor.engine.soft_reset();
         self.suppressor.output.clear();
         shared.suppressor.buffer_len.store(0, Ordering::Relaxed);
@@ -2322,7 +2340,7 @@ impl LevelMeters {
 
 // RT_REGION_START: dsp_downstream_chain
 impl DownstreamChain {
-    /// De-esser, EQ layers, compressor and limiter, in place. Pending control
+    /// De-esser, EQ layers, compressor, warmth, and limiter, in place. Pending control
     /// changes are applied first; a non-finite result is contained and the
     /// stateful stages are cleared.
     fn process(
@@ -2352,6 +2370,13 @@ impl DownstreamChain {
             &shared.dsp.lock_contention_count,
         ) {
             apply_compressor_control(&mut self.compressor, &control);
+        }
+        if let Some(control) = take_dirty(
+            &shared.warmth.dirty,
+            || shared.warmth.rt_control.snapshot(),
+            &shared.dsp.lock_contention_count,
+        ) {
+            apply_warmth_control(&mut self.warmth, &control);
         }
 
         // The de-esser and compressor own their enable ramps; keep processing
@@ -2439,6 +2464,7 @@ impl DownstreamChain {
                 correction_eq: &mut self.correction_eq,
                 tone_eq: &mut self.tone_eq,
                 compressor: &mut self.compressor,
+                warmth: &mut self.warmth,
                 limiter: &mut self.limiter,
             },
             DownstreamStageConfig {
@@ -2575,6 +2601,7 @@ impl DownstreamChain {
             self.correction_eq.reset();
             self.tone_eq.reset();
             self.compressor.reset_detector_state();
+            self.warmth.reset();
         }
     }
 }

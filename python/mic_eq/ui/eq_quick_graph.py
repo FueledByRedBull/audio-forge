@@ -38,6 +38,7 @@ class EQGraphPreview(QQuickPaintedItem):
                 (self._graph.changed, self._update_graph),
                 (self._graph.hoverChanged, self._update_graph),
                 (self._graph.spectrumChanged, self._repaint_only),
+                (self._graph.dynamicChanged, self._repaint_only),
             ):
                 try:
                     signal.disconnect(slot)
@@ -47,8 +48,9 @@ class EQGraphPreview(QQuickPaintedItem):
         if self._graph is not None:
             self._graph.changed.connect(self._update_graph)
             self._graph.hoverChanged.connect(self._update_graph)
-            # The analyser moves no handle: repaint only while visible, with no handle recompute.
+            # The analyser and live dynamic offsets move no handle: repaint only while visible.
             self._graph.spectrumChanged.connect(self._repaint_only)
+            self._graph.dynamicChanged.connect(self._repaint_only)
         self.graphChanged.emit()
         self.update()
 

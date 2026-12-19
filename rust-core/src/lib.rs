@@ -3,7 +3,7 @@
 //! AudioForge core - high-performance DSP for real-time audio processing
 //!
 //! Processing chain: input cleanup -> noise gate -> noise suppression ->
-//! de-esser -> 10-band EQ -> compressor -> sample/true-peak limiter -> output.
+//! de-esser -> 10-band EQ -> compressor -> warmth -> sample/true-peak limiter -> output.
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;

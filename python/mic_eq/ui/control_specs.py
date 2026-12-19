@@ -15,7 +15,7 @@ _CAREFUL_OUTPUT_CEILING_DB = float(
 CONTROL_RANGES = {
     section: ranges
     for section, ranges in validation_ranges().items()
-    if section in {"limiter", "deesser", "compressor", "gate", "rnnoise"}
+    if section in {"limiter", "deesser", "compressor", "gate", "rnnoise", "warmth"}
 }
 
 
@@ -31,6 +31,34 @@ class ControlSpec:
 
 
 CONTROL_SPECS = {
+    "warmth": {
+        "enabled": ControlSpec(
+            "Enable warmth",
+            "Adds subtle tube and console harmonics using 2x oversampled antiderivative anti-aliasing.",
+        ),
+        "drive_db": ControlSpec(
+            "Warmth drive",
+            "Input saturation drive before harmonic shaping",
+            0.5,
+            " dB",
+            decimals=1,
+            label="Drive",
+        ),
+        "character": ControlSpec(
+            "Warmth character",
+            "Blends symmetric odd harmonics (0.0) toward asymmetric tube even harmonics (1.0)",
+            0.05,
+            decimals=2,
+            label="Character",
+        ),
+        "mix": ControlSpec(
+            "Warmth mix",
+            "Phase-aligned wet/dry blend (0.0 = dry, 1.0 = full warmth)",
+            0.05,
+            decimals=2,
+            label="Mix",
+        ),
+    },
     "limiter": {
         "enabled": ControlSpec(
             "Enable limiter",

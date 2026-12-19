@@ -18,6 +18,7 @@ from mic_eq.ui.eq_state import EQState
 from mic_eq.ui.gate_state import GateState
 from mic_eq.ui.limiter_state import LimiterState
 from mic_eq.ui.noise_suppression_state import NoiseSuppressionState
+from mic_eq.ui.warmth_state import WarmthState
 from mic_eq.ui.processing_configuration import (
     ConfigurationNotApplied,
     ConfigurationRestoreFailed,
@@ -117,6 +118,7 @@ class Harness:
             noise_suppression=NoiseSuppressionState(processor),
             deesser=DeEsserState(processor),
             compressor=CompressorState(processor),
+            warmth=WarmthState(processor),
             limiter=LimiterState(processor),
         )
         self.config = config
@@ -191,6 +193,10 @@ def test_apply_writes_every_stage_under_the_configuration_mute(harness) -> None:
         adaptive_release=True, base_release_ms=75.0, auto_makeup_enabled=True, target_lufs=-16.0,
         sidechain_highpass_enabled=False,
     )
+    preset.warmth.enabled = True
+    preset.warmth.drive_db = 9.25
+    preset.warmth.character = 0.62
+    preset.warmth.mix = 0.75
     preset.limiter.ceiling_db = -1.23456
     preset.limiter.careful_output_enabled = False
 
@@ -200,7 +206,7 @@ def test_apply_writes_every_stage_under_the_configuration_mute(harness) -> None:
     )
 
     states = harness.states
-    for name in ("gate", "deesser", "compressor", "limiter"):
+    for name in ("gate", "deesser", "compressor", "warmth", "limiter"):
         assert getattr(states, name).get_settings() == pytest.approx(asdict(getattr(preset, name)))
     assert states.eq.get_eq_settings().to_dict() == preset.eq.to_dict()
     calibration = harness.states.compressor.get_settings(include_calibration=True)

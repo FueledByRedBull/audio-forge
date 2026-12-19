@@ -33,6 +33,9 @@ class ChainInputs:
     eq_bands: int = 10
     compressor_enabled: bool = True
     compressor_reduction_db: float | None = None
+    warmth_enabled: bool = False
+    warmth_drive_db: float = 6.0
+    warmth_mix: float = 0.5
     limiter_enabled: bool = True
     limiter_reduction_db: float | None = None
 
@@ -75,5 +78,9 @@ def describe_chain(inputs: ChainInputs) -> dict[str, ChainLine]:
         "deesser": _reduction(inputs.deesser_enabled, inputs.running, inputs.deesser_reduction_db),
         "eq": ChainLine(bands if inputs.eq_enabled else "Off"),
         "compressor": _reduction(inputs.compressor_enabled, inputs.running, inputs.compressor_reduction_db),
+        "warmth": ChainLine(
+            f"{_number(inputs.warmth_drive_db)} dB {DOT} {round(inputs.warmth_mix * 100)}%"
+            if inputs.warmth_enabled else "Off"
+        ),
         "limiter": _reduction(inputs.limiter_enabled, inputs.running, inputs.limiter_reduction_db),
     }

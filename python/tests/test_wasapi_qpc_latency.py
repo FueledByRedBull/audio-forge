@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -13,13 +14,15 @@ from PySide6.QtGui import QWindow
 
 from mic_eq.analysis.latency_calibration import result_to_profile
 from mic_eq.analysis.wasapi_qpc_latency import (
+    DEVICE_IN_USE_MESSAGE,
     INSUFFICIENT_EVENTS_MESSAGE,
     QpcStream,
+    _ComError,
     analyze_qpc_streams,
     find_paired_virtual_cable_capture_endpoint,
     qpc_analysis_to_result,
 )
-from mic_eq.config import LatencyCalibrationProfile
+from mic_eq.config import DeviceIdentity, LatencyCalibrationProfile
 from mic_eq.runtime_snapshot import RuntimeSnapshot
 from mic_eq.ui import latency_calibration_dialog as latency_ui
 from mic_eq.ui.health import HealthMemory, HealthReadings, runtime_health
@@ -388,3 +391,487 @@ def test_health_latency_tooltip_reports_input_latency_and_exclusive_mode() -> No
     fallback_tip = fallback_report.chips["latency_label"].tip or ""
     assert "Input device latency: 21.0 ms." in fallback_tip
     assert "shared mode" in fallback_tip.lower()
+
+
+@pytest.mark.parametrize("hr", [0x8889000A, -2004287478])
+def test_com_error_translates_device_in_use_hresult(hr: int) -> None:
+    err = _ComError("IAudioClient::Initialize", hr)
+    assert str(err) == DEVICE_IN_USE_MESSAGE
+    assert "0x" not in str(err)
+    assert "exclusive mode" in str(err).lower()
+    assert err.hr == hr
+
+
+def test_com_error_preserves_other_hresults() -> None:
+    err = _ComError("IAudioClient::Initialize", -2004287474)
+    assert "0x8889000E" in str(err)
+    assert "IAudioClient::Initialize" in str(err)
+
+
+def _make_exclusive_owner(*, running: bool = True, exclusive: bool = True):
+    mic = DeviceIdentity(name="Mic", endpoint_id="mic-id", direction="input")
+    out = DeviceIdentity(name="Cable", endpoint_id="out-id", direction="output")
+    events: list[str] = []
+    state = {"running": running, "exclusive": exclusive}
+
+    class FakeExclusiveProcessor:
+        def is_running(self) -> bool:
+            return state["running"]
+
+        def is_input_exclusive_mode(self) -> bool:
+            return state["exclusive"]
+
+        def set_input_exclusive_mode(self, enabled: bool) -> None:
+            state["exclusive"] = bool(enabled)
+            events.append(f"exclusive:{enabled}")
+
+        def start(self, *_args: Any, **_kwargs: Any) -> str:
+            events.append(f"start(exclusive={state['exclusive']})")
+            state["running"] = True
+            return "started"
+
+        def stop(self) -> None:
+            events.append("stop")
+            state["running"] = False
+
+        def sample_rate(self) -> int:
+            return 48_000
+
+        def output_sample_rate(self) -> int:
+            return 48_000
+
+        def get_engine_latency_ms(self) -> float:
+            return 20.0
+
+        def get_runtime_diagnostics(self) -> dict[str, Any]:
+            return {}
+
+        def is_limiter_enabled(self) -> bool:
+            return True
+
+        def is_rnnoise_enabled(self) -> bool:
+            return True
+
+        def get_noise_model(self) -> str:
+            return "rnnoise"
+
+        def is_recovery_suppressed(self) -> bool:
+            return False
+
+        def set_recovery_suppressed(self, _value: bool) -> None:
+            pass
+
+        def cancel_output_probe(self) -> None:
+            pass
+
+        def get_active_input_device(self) -> str:
+            return mic.name
+
+        def get_active_input_device_endpoint_id(self) -> str:
+            return mic.endpoint_id or ""
+
+        def get_active_input_device_name_ordinal(self) -> int:
+            return 0
+
+        def get_active_output_device(self) -> str:
+            return out.name
+
+        def get_active_output_device_endpoint_id(self) -> str:
+            return out.endpoint_id or ""
+
+        def get_active_output_device_name_ordinal(self) -> int:
+            return 0
+
+    owner: Any = QWindow()
+    processor = FakeExclusiveProcessor()
+    owner.processor = processor
+    owner.config = SimpleNamespace(input_exclusive_mode=exclusive)
+    owner.engine_session = fake_session(processor, route=(mic, out))
+    owner._current_device_route_key = lambda: "route"
+    owner._current_capture_format_context = lambda: (48_000, 1, 48_000, 2)
+    owner._calibration_context_key = lambda: "ctx"
+    owner._on_latency_calibration_saved = Mock(return_value=True)
+    return owner, processor, events, state
+
+
+def test_live_route_temporarily_disables_exclusive_mode_and_restores_after_worker_finishes(
+    qapp, monkeypatch
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_measure(**kwargs):
+        entered.set()
+        release.wait(5.0)
+        analysis = {
+            "success": True,
+            "total_latency_ms": 72.0,
+            "agreement_ms": 0.2,
+            "confidence": 0.92,
+            "repetition_count": 5,
+            "route_kind": "live_qpc_loopback",
+            "message": "ok",
+        }
+        return analysis, qpc_analysis_to_result(analysis, engine_latency_ms=20.0)
+
+    monkeypatch.setattr(latency_ui, "measure_live_route_qpc", fake_measure)
+    owner, _processor, events, state = _make_exclusive_owner(running=True, exclusive=True)
+    dialog = wired_latency_dialog(owner)
+    dialog.show()
+    qapp.processEvents()
+    try:
+        dialog._on_live_route_clicked()
+        assert entered.wait(5.0)
+
+        # Saved config stays untouched, and exclusive mode is NOT restored while worker holds Stream A.
+        assert owner.config.input_exclusive_mode is True
+        assert state["exclusive"] is False
+        assert events == ["exclusive:False", "stop", "start(exclusive=False)"]
+
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while dialog.worker is not None and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+
+        assert state["exclusive"] is True
+        assert state["running"] is True
+        assert owner.config.input_exclusive_mode is True
+        assert events == [
+            "exclusive:False",
+            "stop",
+            "start(exclusive=False)",
+            "exclusive:True",
+            "stop",
+            "start(exclusive=True)",
+        ]
+
+        # Restoring exclusive mode with identical format context must NOT mark calibration stale.
+        dialog._on_accept_clicked()
+        owner._on_latency_calibration_saved.assert_called_once()
+        assert "stale" not in dialog.view_model.status_text.lower()
+    finally:
+        release.set()
+        dialog.close()
+        owner.deleteLater()
+        qapp.processEvents()
+
+
+def test_live_route_shared_mode_switch_failure_restores_exclusive_flag(qapp) -> None:
+    owner, processor, events, state = _make_exclusive_owner(running=True, exclusive=True)
+
+    def fail_start(*_args: Any, **_kwargs: Any) -> str:
+        events.append("start_fail")
+        raise RuntimeError("device busy")
+
+    processor.start = fail_start  # type: ignore[method-assign]
+    dialog = wired_latency_dialog(owner)
+    try:
+        dialog._on_live_route_clicked()
+        assert dialog.worker is None
+        assert state["exclusive"] is True
+        assert dialog._temporarily_disabled_exclusive is False
+        assert dialog._restore_exclusive_restart_needed is False
+        assert owner.config.input_exclusive_mode is True
+        assert "shared mode" in dialog.view_model.status_text.lower()
+        assert events[0] == "exclusive:False"
+        assert events[-1] == "exclusive:True"
+    finally:
+        dialog.close()
+        owner.deleteLater()
+        qapp.processEvents()
+
+
+def test_live_route_stopped_exclusive_processor_restores_flag_without_restart(
+    qapp, monkeypatch
+) -> None:
+    def fake_measure(**_kwargs):
+        analysis = {
+            "success": True,
+            "total_latency_ms": 60.0,
+            "agreement_ms": 0.2,
+            "confidence": 0.9,
+            "repetition_count": 4,
+            "route_kind": "live_qpc_loopback",
+            "message": "ok",
+        }
+        return analysis, qpc_analysis_to_result(analysis, engine_latency_ms=20.0)
+
+    monkeypatch.setattr(latency_ui, "measure_live_route_qpc", fake_measure)
+    owner, _processor, events, state = _make_exclusive_owner(running=False, exclusive=True)
+    dialog = wired_latency_dialog(owner)
+    dialog.show()
+    qapp.processEvents()
+    try:
+        dialog._on_live_route_clicked()
+        deadline = time.monotonic() + 5.0
+        while dialog.worker is not None and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+
+        assert state["exclusive"] is True
+        assert owner.config.input_exclusive_mode is True
+        assert events == [
+            "exclusive:False",
+            "start(exclusive=False)",
+            "exclusive:True",
+        ]
+    finally:
+        dialog.close()
+        owner.deleteLater()
+        qapp.processEvents()
+
+
+def test_live_route_exclusive_restore_failure_logs_warning_without_crashing(
+    qapp, monkeypatch, caplog
+) -> None:
+    def fake_measure(**_kwargs):
+        analysis = {
+            "success": True,
+            "total_latency_ms": 64.0,
+            "agreement_ms": 0.2,
+            "confidence": 0.9,
+            "repetition_count": 4,
+            "route_kind": "live_qpc_loopback",
+            "message": "ok",
+        }
+        return analysis, qpc_analysis_to_result(analysis, engine_latency_ms=20.0)
+
+    monkeypatch.setattr(latency_ui, "measure_live_route_qpc", fake_measure)
+    owner, processor, _events, state = _make_exclusive_owner(running=True, exclusive=True)
+    original_start = processor.start
+
+    def fail_on_exclusive_restore(*args: Any, **kwargs: Any) -> str:
+        if state["exclusive"]:
+            raise RuntimeError("exclusive denied")
+        return original_start(*args, **kwargs)
+
+    processor.start = fail_on_exclusive_restore  # type: ignore[method-assign]
+    dialog = wired_latency_dialog(owner)
+    dialog.show()
+    qapp.processEvents()
+    try:
+        with caplog.at_level("WARNING"):
+            dialog._on_live_route_clicked()
+            deadline = time.monotonic() + 5.0
+            while dialog.worker is not None and time.monotonic() < deadline:
+                qapp.processEvents()
+                time.sleep(0.01)
+            qapp.processEvents()
+
+        assert state["exclusive"] is True
+        assert dialog._temporarily_disabled_exclusive is False
+        assert "exclusive mode" in caplog.text.lower()
+    finally:
+        dialog.close()
+        owner.deleteLater()
+        qapp.processEvents()
+
+
+def test_live_route_borrow_failure_restores_exclusive_mode_immediately(qapp, monkeypatch) -> None:
+    owner, _processor, events, state = _make_exclusive_owner(running=True, exclusive=True)
+    owner.engine_session.borrow = Mock(side_effect=latency_ui.AudioUnavailable("no device"))
+    monkeypatch.setattr(latency_ui.dialogs, "critical", Mock())
+    dialog = wired_latency_dialog(owner)
+    try:
+        dialog._on_live_route_clicked()
+        assert state["exclusive"] is True
+        assert dialog._temporarily_disabled_exclusive is False
+        assert events == [
+            "exclusive:False",
+            "stop",
+            "start(exclusive=False)",
+            "exclusive:True",
+            "stop",
+            "start(exclusive=True)",
+        ]
+    finally:
+        dialog.close()
+        owner.deleteLater()
+        qapp.processEvents()
+
+
+def test_live_route_route_mismatch_does_not_disable_exclusive_mode(qapp) -> None:
+    from mic_eq.ui.shell_state import ChoiceState
+
+    owner, _processor, events, state = _make_exclusive_owner(running=True, exclusive=True)
+    owner.input_choice = ChoiceState(owner)
+    owner.output_choice = ChoiceState(owner)
+    owner.input_choice.addItem(
+        "Other Mic",
+        DeviceIdentity(name="Other Mic", endpoint_id="other-mic", direction="input"),
+    )
+    owner.output_choice.addItem(
+        "Cable",
+        DeviceIdentity(name="Cable", endpoint_id="out-id", direction="output"),
+    )
+    owner.engine_session = fake_session(owner.processor, owner=owner)
+    dialog = wired_latency_dialog(owner)
+    try:
+        dialog._on_live_route_clicked()
+        assert state["exclusive"] is True
+        assert events == []
+        assert "selected route" in dialog.view_model.status_text.lower()
+    finally:
+        dialog.close()
+        owner.deleteLater()
+        qapp.processEvents()
+
+
+def _make_per_event_stream_pair(
+    event_specs: list[tuple[float, float, list[tuple[float, float]]]],
+    *,
+    rate: int = 48_000,
+    duration_s: float = 6.0,
+    noise_sigma: float = 0.0005,
+    seed: int = 4321,
+) -> tuple[QpcStream, QpcStream]:
+    """Build a QPC stream pair with per-event delays and optional echoes.
+
+    Each entry in ``event_specs`` is ``(t_a_s, primary_delay_ms, echoes)`` where
+    ``echoes`` is a list of ``(extra_delay_ms, amplitude_ratio)``.
+    """
+    rng = np.random.default_rng(seed)
+    n = int(round(duration_s * rate))
+    sig_a = rng.normal(0.0, noise_sigma, n).astype(np.float32)
+    sig_b = rng.normal(0.0, noise_sigma, n).astype(np.float32)
+
+    burst_s = 0.032
+    burst_len = int(round(burst_s * rate))
+    t_local = np.arange(burst_len, dtype=np.float64) / rate
+    env = np.hanning(burst_len)
+
+    for idx, (t_sec, delay_ms, echoes) in enumerate(event_specs):
+        am = 0.55 + 0.45 * np.sin(2.0 * np.pi * (95.0 + 17.0 * idx) * t_local)
+        carrier = np.sin(2.0 * np.pi * 620.0 * t_local) + 0.5 * rng.standard_normal(burst_len)
+        burst = (0.35 * carrier * env * am).astype(np.float32)
+
+        start_a = int(round(t_sec * rate))
+        if start_a + burst_len <= n:
+            sig_a[start_a : start_a + burst_len] += burst
+
+        start_b = int(round((t_sec + delay_ms / 1000.0) * rate))
+        if 0 <= start_b and start_b + burst_len <= n:
+            sig_b[start_b : start_b + burst_len] += burst
+
+        for echo_offset_ms, echo_amp in echoes:
+            echo_start = int(round((t_sec + (delay_ms + echo_offset_ms) / 1000.0) * rate))
+            if 0 <= echo_start and echo_start + burst_len <= n:
+                sig_b[echo_start : echo_start + burst_len] += (burst * echo_amp).astype(np.float32)
+
+    pkts = np.arange(0, n, 480, dtype=np.int64)
+    times = pkts.astype(np.float64) / rate
+    return (
+        QpcStream("a", rate, sig_a, pkts, times),
+        QpcStream("b", rate, sig_b, pkts, times),
+    )
+
+
+def test_analyze_qpc_streams_rejects_outlier_clap_delay() -> None:
+    stream_a, stream_b = _make_per_event_stream_pair(
+        [
+            (0.6, 45.0, []),
+            (1.4, 45.2, []),
+            (2.2, 44.8, []),
+            (3.0, 45.1, []),
+            (3.8, 130.0, []),
+        ]
+    )
+    analysis = analyze_qpc_streams(stream_a, stream_b)
+
+    assert analysis["success"] is True
+    assert analysis["repetition_count"] == 4
+    assert analysis["total_latency_ms"] == pytest.approx(45.0, abs=0.5)
+    assert analysis["agreement_ms"] < 0.5
+    rejected = [ev for ev in analysis["events"] if not ev["accepted"]]
+    assert len(rejected) == 1
+    assert "outlier" in str(rejected[0]["reject_reason"]).lower()
+
+
+def test_analyze_qpc_streams_rejects_ambiguous_echo_peaks() -> None:
+    # Equal-strength echo 60 ms after direct path creates sidelobe >= 0.70 with tiny margin.
+    stream_a, stream_b = _make_per_event_stream_pair(
+        [
+            (0.6, 45.0, [(60.0, 0.99)]),
+            (1.4, 45.0, [(60.0, 0.99)]),
+            (2.2, 45.0, [(60.0, 0.99)]),
+        ]
+    )
+    analysis = analyze_qpc_streams(stream_a, stream_b)
+
+    assert analysis["success"] is False
+    assert analysis["ambiguity_score"] == 0.0
+    assert len(analysis["events"]) == 3
+    for ev in analysis["events"]:
+        assert ev["accepted"] is False
+        assert ev["sidelobe_ncc"] >= 0.70
+        assert ev["peak_margin"] < 0.08
+        assert "ambiguous" in str(ev["reject_reason"]).lower()
+
+
+def test_qpc_analysis_to_result_forwards_clamped_ambiguity_score() -> None:
+    analysis = {
+        "success": True,
+        "total_latency_ms": 80.0,
+        "agreement_ms": 0.5,
+        "confidence": 0.88,
+        "ambiguity_score": 0.62,
+        "repetition_count": 4,
+        "route_kind": "live_qpc_loopback",
+        "message": "ok",
+    }
+    result = qpc_analysis_to_result(analysis, engine_latency_ms=20.0)
+    assert result.ambiguity_score == pytest.approx(0.62)
+
+    over = qpc_analysis_to_result({**analysis, "ambiguity_score": 1.5}, engine_latency_ms=20.0)
+    assert over.ambiguity_score == 1.0
+
+    under = qpc_analysis_to_result({**analysis, "ambiguity_score": -0.2}, engine_latency_ms=20.0)
+    assert under.ambiguity_score == 0.0
+
+
+def test_composite_confidence_penalizes_jitter_fewer_events_and_sidelobes() -> None:
+    clean_a, clean_b = _make_per_event_stream_pair(
+        [(0.6, 50.0, []), (1.4, 50.0, []), (2.2, 50.0, []), (3.0, 50.0, [])]
+    )
+    clean = analyze_qpc_streams(clean_a, clean_b)
+    assert clean["success"] is True
+
+    few_a, few_b = _make_per_event_stream_pair(
+        [(0.6, 50.0, []), (1.4, 50.0, [])]
+    )
+    few = analyze_qpc_streams(few_a, few_b)
+    assert few["success"] is True
+
+    jitter_a, jitter_b = _make_per_event_stream_pair(
+        [(0.6, 40.0, []), (1.4, 46.0, []), (2.2, 54.0, []), (3.0, 60.0, [])]
+    )
+    jitter = analyze_qpc_streams(jitter_a, jitter_b)
+    assert jitter["success"] is True
+
+    echo_a, echo_b = _make_per_event_stream_pair(
+        [(0.6, 50.0, []), (1.4, 50.0, []), (2.2, 50.0, []), (3.0, 50.0, [])],
+        seed=5555,
+    )
+    # Place a distorted secondary echo (sidelobe NCC ~0.75-0.88, margin >= 0.08)
+    # so the events are accepted with elevated ambiguity_score > 0.5.
+    rng = np.random.default_rng(7777)
+    echo_rate = echo_b.rate
+    echo_offset = int(round(0.060 * echo_rate))
+    echo_len = int(round(0.032 * echo_rate))
+    for t_sec in (0.6, 1.4, 2.2, 3.0):
+        src = int(round((t_sec + 0.050) * echo_rate))
+        dst = src + echo_offset
+        clean_burst = echo_b.samples[src : src + echo_len]
+        distortion = (0.12 * rng.standard_normal(echo_len)).astype(np.float32)
+        echo_b.samples[dst : dst + echo_len] += 0.55 * clean_burst + distortion
+    echo = analyze_qpc_streams(echo_a, echo_b)
+    assert echo["success"] is True
+    assert echo["ambiguity_score"] > 0.5
+
+    assert clean["confidence"] > 0.90
+    assert few["confidence"] < clean["confidence"]
+    assert jitter["confidence"] < clean["confidence"]
+    assert echo["confidence"] < clean["confidence"]

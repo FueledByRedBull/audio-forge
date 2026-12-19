@@ -809,6 +809,80 @@ class EQSettings:
         self._replace_values("q", values)
 
 
+def _apply_dynamic_mud_proposal(
+    tone: Sequence[EQBandSettings],
+    proposal: Mapping[str, Any] | None,
+) -> tuple[EQBandSettings, ...]:
+    """Apply an optional conservative dynamic mud band if the tone layer is unedited there."""
+    bands = tuple(tone)
+    if not isinstance(proposal, Mapping) or proposal.get("enabled") is not True:
+        return bands
+    if any(band.dynamic_enabled for band in bands):
+        return bands
+    raw_index = proposal.get("band_index", 1)
+    if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+        return bands
+    if not 0 <= raw_index < len(bands):
+        return bands
+    target = bands[raw_index]
+    if target.filter_type != "bell" or abs(target.gain_db) >= 0.25:
+        return bands
+    try:
+        freq_lo, freq_hi = _EQ_BOUNDS["frequency_hz"]
+        q_lo, q_hi = _EQ_BOUNDS["q"]
+        thr_lo, thr_hi = EQ_DYNAMIC_BOUNDS["dynamic_threshold_db"]
+        rng_lo, rng_hi = EQ_DYNAMIC_BOUNDS["dynamic_range_db"]
+        atk_lo, atk_hi = EQ_DYNAMIC_BOUNDS["dynamic_attack_ms"]
+        rel_lo, rel_hi = EQ_DYNAMIC_BOUNDS["dynamic_release_ms"]
+        updated = replace(
+            target,
+            frequency_hz=_finite_float(
+                proposal["frequency_hz"],
+                name="dynamic_mud.frequency_hz",
+                low=freq_lo,
+                high=freq_hi,
+            ),
+            q=_finite_float(
+                proposal["q"],
+                name="dynamic_mud.q",
+                low=q_lo,
+                high=q_hi,
+            ),
+            bandwidth_mode="q",
+            bandwidth_octaves=None,
+            enabled=True,
+            gain_db=0.0,
+            dynamic_enabled=True,
+            dynamic_threshold_db=_finite_float(
+                proposal["threshold_db"],
+                name="dynamic_mud.threshold_db",
+                low=thr_lo,
+                high=thr_hi,
+            ),
+            dynamic_range_db=_finite_float(
+                proposal["range_db"],
+                name="dynamic_mud.range_db",
+                low=rng_lo,
+                high=rng_hi,
+            ),
+            dynamic_attack_ms=_finite_float(
+                proposal["attack_ms"],
+                name="dynamic_mud.attack_ms",
+                low=atk_lo,
+                high=atk_hi,
+            ),
+            dynamic_release_ms=_finite_float(
+                proposal["release_ms"],
+                name="dynamic_mud.release_ms",
+                low=rel_lo,
+                high=rel_hi,
+            ),
+        )
+    except (KeyError, TypeError, ValueError):
+        return bands
+    return bands[:raw_index] + (updated,) + bands[raw_index + 1 :]
+
+
 def build_eq_candidate_settings(
     current: EQSettings,
     frequencies: Sequence[object],
@@ -817,11 +891,15 @@ def build_eq_candidate_settings(
     *,
     layer: str = "correction",
     enabled: bool = True,
+    dynamic_mud_proposal: Mapping[str, Any] | None = None,
 ) -> EQSettings:
     """Convert legacy Auto-EQ arrays using the live panel's layer semantics."""
     candidate = _legacy_bands(frequencies, gains, qs)
     if layer == "correction":
-        tone = current.tone_bands or current.bands
+        tone = _apply_dynamic_mud_proposal(
+            current.tone_bands or current.bands,
+            dynamic_mud_proposal,
+        )
         return EQSettings(
             enabled=enabled,
             bands=tone,
@@ -884,6 +962,16 @@ class CompressorSettings:
 
 
 @dataclass
+class WarmthSettings:
+    """2x oversampled ADAA1 harmonic warmth settings."""
+
+    enabled: bool = False
+    drive_db: float = 6.0
+    character: float = 0.35
+    mix: float = 0.5
+
+
+@dataclass
 class LimiterSettings:
     """Hard limiter settings."""
 
@@ -915,6 +1003,7 @@ SUPPORTED_LATENCY_COMPENSATION_BASES = frozenset(
         "measured_live_qpc_route",
     }
 )
+SUPPORTED_LATENCY_CAPTURE_MODES = ("shared", "exclusive")
 
 
 @dataclass
@@ -938,9 +1027,13 @@ class LatencyCalibrationProfile:
     total_latency_ms: float = 0.0
     engine_config_signature: str = ""
     capture_format_context: tuple[int | None, ...] | None = None
+    capture_mode: str | None = None
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if self.capture_mode is None:
+            data.pop("capture_mode", None)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "LatencyCalibrationProfile":
@@ -1047,6 +1140,15 @@ class LatencyCalibrationProfile:
                     )
                 )
             capture_format_context = tuple(parsed_capture_format)
+        raw_capture_mode = data.get("capture_mode")
+        capture_mode: str | None = None
+        if raw_capture_mode is not None:
+            if (
+                not isinstance(raw_capture_mode, str)
+                or raw_capture_mode not in SUPPORTED_LATENCY_CAPTURE_MODES
+            ):
+                raise ValueError("latency profile capture_mode is unsupported")
+            capture_mode = raw_capture_mode
         return cls(
             measured_round_trip_ms=measured_route,
             estimated_one_way_ms=finite_latency("estimated_one_way_ms"),
@@ -1075,6 +1177,7 @@ class LatencyCalibrationProfile:
             total_latency_ms=total_latency,
             engine_config_signature=signature,
             capture_format_context=capture_format_context,
+            capture_mode=capture_mode,
         )
 
 
@@ -1101,4 +1204,5 @@ __all__ = [
     "LimiterSettings",
     "RNNoiseSettings",
     "TargetCurve",
+    "WarmthSettings",
 ]

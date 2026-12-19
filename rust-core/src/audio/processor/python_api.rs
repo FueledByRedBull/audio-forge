@@ -1643,6 +1643,36 @@ pub fn simulate_auto_eq_chain(
             )?);
         }
 
+        let warmth_enabled =
+            py_dict_bool(settings, "warmth_enabled", defaults::WARMTH_ENABLED_DEFAULT)?;
+        let warmth_drive_db = py_dict_f64_in(
+            settings,
+            "warmth_drive_db",
+            defaults::WARMTH_DRIVE_DEFAULT_DB,
+            defaults::WARMTH_DRIVE_MIN_DB,
+            defaults::WARMTH_DRIVE_MAX_DB,
+        )?;
+        let warmth_character = py_dict_f64_in(
+            settings,
+            "warmth_character",
+            defaults::WARMTH_CHARACTER_DEFAULT,
+            defaults::WARMTH_CHARACTER_MIN,
+            defaults::WARMTH_CHARACTER_MAX,
+        )?;
+        let warmth_mix = py_dict_f64_in(
+            settings,
+            "warmth_mix",
+            defaults::WARMTH_MIX_DEFAULT,
+            defaults::WARMTH_MIX_MIN,
+            defaults::WARMTH_MIX_MAX,
+        )?;
+        processor.warmth_mut().set_parameters_immediate(
+            warmth_enabled && full_processing,
+            warmth_drive_db,
+            warmth_character,
+            warmth_mix,
+        );
+
         let limiter_enabled = py_dict_bool(
             settings,
             "limiter_enabled",
@@ -2749,6 +2779,57 @@ impl PyAudioProcessor {
     /// Get compressor current makeup gain
     fn get_compressor_current_makeup_gain(&self) -> f64 {
         self.processor.get_compressor_current_makeup_gain()
+    }
+
+    // === Warmth ===
+
+    fn set_warmth_enabled(&self, enabled: bool) {
+        self.processor.set_warmth_enabled(enabled);
+    }
+
+    fn is_warmth_enabled(&self) -> bool {
+        self.processor.is_warmth_enabled()
+    }
+
+    fn set_warmth_drive_db(&self, drive_db: f64) {
+        self.processor.set_warmth_drive_db(drive_db);
+    }
+
+    fn get_warmth_drive_db(&self) -> f64 {
+        self.processor.get_warmth_drive_db()
+    }
+
+    fn set_warmth_character(&self, character: f64) {
+        self.processor.set_warmth_character(character);
+    }
+
+    fn get_warmth_character(&self) -> f64 {
+        self.processor.get_warmth_character()
+    }
+
+    fn set_warmth_mix(&self, mix: f64) {
+        self.processor.set_warmth_mix(mix);
+    }
+
+    fn get_warmth_mix(&self) -> f64 {
+        self.processor.get_warmth_mix()
+    }
+
+    /// Apply a complete warmth configuration as one atomic update.
+    ///
+    /// `settings` needs the warmth state keys: enabled, drive_db, character,
+    /// and mix. Values are clamped like the single setters; the DSP thread
+    /// never sees a partly applied combination.
+    fn apply_warmth_settings(&self, settings: &Bound<'_, pyo3::types::PyDict>) -> PyResult<()> {
+        crate::catch_panic(|| {
+            let enabled: bool = py_required(settings, "enabled")?.extract()?;
+            let drive_db: f64 = py_required(settings, "drive_db")?.extract()?;
+            let character: f64 = py_required(settings, "character")?.extract()?;
+            let mix: f64 = py_required(settings, "mix")?.extract()?;
+            self.processor
+                .apply_warmth_settings(enabled, drive_db, character, mix);
+            Ok(())
+        })
     }
 
     // === Limiter ===

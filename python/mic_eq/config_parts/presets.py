@@ -18,6 +18,7 @@ from .settings import (
     GateSettings,
     LimiterSettings,
     RNNoiseSettings,
+    WarmthSettings,
 )
 from .shared import (
     LAST_CONVERTING_VERSION,
@@ -45,6 +46,7 @@ _PRESET_SETTING_SECTIONS = (
     "rnnoise",
     "deesser",
     "compressor",
+    "warmth",
     "limiter",
 )
 _PROVENANCE_EXPLICIT = "explicit"
@@ -61,6 +63,7 @@ _STAGE_SETTINGS = {
     "rnnoise": RNNoiseSettings,
     "deesser": DeEsserSettings,
     "compressor": CompressorSettings,
+    "warmth": WarmthSettings,
     "limiter": LimiterSettings,
 }
 # Fields added in a backward-compatible way that older presets may omit.
@@ -154,6 +157,7 @@ class Preset:
     rnnoise: RNNoiseSettings = field(default_factory=RNNoiseSettings)
     deesser: DeEsserSettings = field(default_factory=DeEsserSettings)
     compressor: CompressorSettings = field(default_factory=CompressorSettings)
+    warmth: WarmthSettings = field(default_factory=WarmthSettings)
     limiter: LimiterSettings = field(default_factory=LimiterSettings)
     bypass: bool = False
     value_provenance: dict[str, str] = field(default_factory=dict)
@@ -168,6 +172,7 @@ class Preset:
             "rnnoise": asdict(self.rnnoise),
             "deesser": asdict(self.deesser),
             "compressor": asdict(self.compressor),
+            "warmth": asdict(self.warmth),
             "limiter": asdict(self.limiter),
             "bypass": self.bypass,
         }
@@ -217,7 +222,7 @@ class Preset:
             if strict_current_schema:
                 root_fields = {
                     "name", "description", "version", "gate", "eq", "rnnoise",
-                    "deesser", "compressor", "limiter", "bypass",
+                    "deesser", "compressor", "warmth", "limiter", "bypass",
                     "value_provenance",
                 }
                 unknown_root = set(data) - root_fields
@@ -226,7 +231,7 @@ class Preset:
                         "Current preset contains unknown fields: "
                         + ", ".join(sorted(str(key) for key in unknown_root))
                     )
-                required_root = root_fields - {"value_provenance"}
+                required_root = root_fields - {"value_provenance", "warmth"}
                 missing_root = required_root - set(data)
                 if missing_root:
                     raise PresetValidationError(
@@ -238,6 +243,8 @@ class Preset:
                     for section, settings_class in _STAGE_SETTINGS.items()
                 }
                 for section, expected_fields in section_fields.items():
+                    if section == "warmth" and section not in data:
+                        continue
                     values = data[section]
                     if not isinstance(values, dict):
                         raise PresetValidationError(
@@ -442,6 +449,37 @@ class Preset:
                 ),
             )
 
+            warmth_data = data.get("warmth", {})
+            if not isinstance(warmth_data, dict):
+                raise PresetValidationError("Preset section warmth must be an object")
+            warmth_defaults = WarmthSettings()
+            warmth_ranges = validation_ranges()["warmth"]
+            validated_warmth = WarmthSettings(
+                enabled=_validate_bool(
+                    warmth_data.get("enabled", warmth_defaults.enabled),
+                    "enabled",
+                    "warmth",
+                ),
+                drive_db=validate_range(
+                    warmth_data.get("drive_db", warmth_defaults.drive_db),
+                    *warmth_ranges["drive_db"],
+                    "drive_db",
+                    "warmth",
+                ),
+                character=validate_range(
+                    warmth_data.get("character", warmth_defaults.character),
+                    *warmth_ranges["character"],
+                    "character",
+                    "warmth",
+                ),
+                mix=validate_range(
+                    warmth_data.get("mix", warmth_defaults.mix),
+                    *warmth_ranges["mix"],
+                    "mix",
+                    "warmth",
+                ),
+            )
+
             lim_data = data.get("limiter", {})
             lim_defaults = LimiterSettings()
             lim_ranges = validation_ranges()["limiter"]
@@ -584,6 +622,7 @@ class Preset:
                 "rnnoise": asdict(validated_rnnoise),
                 "deesser": asdict(validated_deesser),
                 "compressor": asdict(validated_comp),
+                "warmth": asdict(validated_warmth),
                 "limiter": asdict(validated_lim),
                 "bypass": data.get("bypass", False),
             }
@@ -606,6 +645,7 @@ class Preset:
                 rnnoise=validated_rnnoise,
                 deesser=validated_deesser,
                 compressor=validated_comp,
+                warmth=validated_warmth,
                 limiter=validated_lim,
                 bypass=_validate_bool(data.get("bypass", False), "bypass", "preset"),
                 value_provenance=provenance,

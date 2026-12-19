@@ -104,10 +104,18 @@ def simulate_candidate_chain(
             eq_enabled=typed.enabled,
             eq_bands=[band.to_native() for band in typed.bands],
         )
+        if any(band.dynamic_enabled for band in typed.bands):
+            flat_settings["eq_tone_dynamic_bands"] = [
+                band.dynamic_to_native() for band in typed.bands
+            ]
         if typed.correction_bands:
             flat_settings["correction_bands"] = [
                 band.to_native() for band in typed.correction_bands
             ]
+            if any(band.dynamic_enabled for band in typed.correction_bands):
+                flat_settings["eq_correction_dynamic_bands"] = [
+                    band.dynamic_to_native() for band in typed.correction_bands
+                ]
     else:
         bands, flat_settings["eq_enabled"] = band_array_eq_inputs(eq_settings)
     native, native_failure = _native_simulate(
@@ -347,6 +355,7 @@ def apply_headroom_validation(
             result.get("band_qs", []),
             layer="correction",
             enabled=bool(result.get("enabled", True)),
+            dynamic_mud_proposal=result.get("dynamic_mud_proposal"),
         )
         return (
             simulate_candidate_chain(

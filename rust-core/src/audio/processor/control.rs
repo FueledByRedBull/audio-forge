@@ -11,7 +11,8 @@ use crate::config_ranges::{
     EQ_ENABLED_DEFAULT, GATE_ATTACK_DEFAULT_MS, GATE_ENABLED_DEFAULT, GATE_RANGE_DEFAULT_DB,
     GATE_RELEASE_DEFAULT_MS, GATE_THRESHOLD_DEFAULT_DB, LIMITER_CAREFUL_OUTPUT_DEFAULT,
     LIMITER_CEILING_DEFAULT_DB, LIMITER_ENABLED_DEFAULT, LIMITER_RELEASE_DEFAULT_MS,
-    NOISE_MODEL_DEFAULT, RNNOISE_ENABLED_DEFAULT,
+    NOISE_MODEL_DEFAULT, RNNOISE_ENABLED_DEFAULT, WARMTH_CHARACTER_DEFAULT,
+    WARMTH_DRIVE_DEFAULT_DB, WARMTH_ENABLED_DEFAULT, WARMTH_MIX_DEFAULT,
 };
 #[cfg(feature = "vad")]
 use crate::config_ranges::{
@@ -24,7 +25,9 @@ use crate::dsp::noise_suppressor::{
 };
 #[cfg(feature = "vad")]
 use crate::dsp::vad::GateMode;
-use crate::dsp::{Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakLimiter};
+use crate::dsp::{
+    Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakLimiter, WarmthProcessor,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
@@ -783,6 +786,103 @@ impl AtomicCompressorControlState {
 }
 
 #[derive(Clone)]
+pub(super) struct WarmthControlState {
+    pub(super) enabled: bool,
+    pub(super) drive_db: f64,
+    pub(super) character: f64,
+    pub(super) mix: f64,
+}
+
+impl WarmthControlState {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: WARMTH_ENABLED_DEFAULT,
+            drive_db: WARMTH_DRIVE_DEFAULT_DB,
+            character: WARMTH_CHARACTER_DEFAULT,
+            mix: WARMTH_MIX_DEFAULT,
+        }
+    }
+}
+
+pub(super) struct AtomicWarmthControlState {
+    writer: Mutex<()>,
+    pub(super) seq: AtomicU64,
+    enabled: AtomicBool,
+    drive_db_bits: AtomicU64,
+    character_bits: AtomicU64,
+    mix_bits: AtomicU64,
+}
+
+impl AtomicWarmthControlState {
+    pub(super) fn new() -> Self {
+        let state = WarmthControlState::new();
+        Self {
+            writer: Mutex::new(()),
+            seq: AtomicU64::new(0),
+            enabled: AtomicBool::new(state.enabled),
+            drive_db_bits: AtomicU64::new(state.drive_db.to_bits()),
+            character_bits: AtomicU64::new(state.character.to_bits()),
+            mix_bits: AtomicU64::new(state.mix.to_bits()),
+        }
+    }
+
+    fn update<F>(&self, apply: F)
+    where
+        F: FnOnce(&Self),
+    {
+        locked_control_update(&self.writer, &self.seq, || apply(self));
+    }
+
+    pub(super) fn snapshot(&self) -> Option<WarmthControlState> {
+        stable_control_snapshot(&self.seq, || WarmthControlState {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            drive_db: f64::from_bits(self.drive_db_bits.load(Ordering::Relaxed)),
+            character: f64::from_bits(self.character_bits.load(Ordering::Relaxed)),
+            mix: f64::from_bits(self.mix_bits.load(Ordering::Relaxed)),
+        })
+    }
+
+    pub(super) fn set_enabled(&self, enabled: bool) {
+        self.update(|state| state.enabled.store(enabled, Ordering::Relaxed));
+    }
+
+    pub(super) fn set_drive_db(&self, value: f64) {
+        self.update(|state| {
+            state
+                .drive_db_bits
+                .store(value.to_bits(), Ordering::Relaxed)
+        });
+    }
+
+    pub(super) fn set_character(&self, value: f64) {
+        self.update(|state| {
+            state
+                .character_bits
+                .store(value.to_bits(), Ordering::Relaxed)
+        });
+    }
+
+    pub(super) fn set_mix(&self, value: f64) {
+        self.update(|state| state.mix_bits.store(value.to_bits(), Ordering::Relaxed));
+    }
+
+    pub(super) fn publish(&self, control: &WarmthControlState) {
+        self.update(|state| {
+            state.enabled.store(control.enabled, Ordering::Relaxed);
+            state
+                .drive_db_bits
+                .store(control.drive_db.to_bits(), Ordering::Relaxed);
+            state
+                .character_bits
+                .store(control.character.to_bits(), Ordering::Relaxed);
+            state
+                .mix_bits
+                .store(control.mix.to_bits(), Ordering::Relaxed);
+        });
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct LimiterControlState {
     pub(super) enabled: bool,
     pub(super) ceiling_db: f64,
@@ -950,6 +1050,15 @@ pub(super) fn apply_compressor_control(
     }
     compressor.set_noise_reference_reliability(control.noise_reference_reliability);
     compressor.set_sidechain_highpass_enabled(control.sidechain_highpass_enabled);
+}
+
+pub(super) fn apply_warmth_control(warmth: &mut WarmthProcessor, control: &WarmthControlState) {
+    warmth.set_parameters(
+        control.enabled,
+        control.drive_db,
+        control.character,
+        control.mix,
+    );
 }
 
 pub(super) fn effective_limiter_ceiling_db(ceiling_db: f64, careful_output_enabled: bool) -> f64 {

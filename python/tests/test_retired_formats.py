@@ -43,10 +43,10 @@ def test_the_stamped_format_has_exactly_these_fields():
     payload = Preset().to_dict()
     assert set(payload) == {
         "name", "description", "version", "gate", "eq", "rnnoise", "deesser",
-        "compressor", "limiter", "bypass", "value_provenance",
+        "compressor", "warmth", "limiter", "bypass", "value_provenance",
     }
     assert {key: set(payload[key]) for key in payload if key in {
-        "gate", "eq", "rnnoise", "deesser", "compressor", "limiter",
+        "gate", "eq", "rnnoise", "deesser", "compressor", "warmth", "limiter",
     }} == {
         "gate": {
             "enabled", "threshold_db", "range_db", "attack_ms", "release_ms", "gate_mode",
@@ -64,6 +64,7 @@ def test_the_stamped_format_has_exactly_these_fields():
             "makeup_gain_db", "adaptive_release", "base_release_ms",
             "auto_makeup_enabled", "target_lufs", "sidechain_highpass_enabled",
         },
+        "warmth": {"enabled", "drive_db", "character", "mix"},
         "limiter": {"enabled", "ceiling_db", "release_ms", "careful_output_enabled"},
     }
     assert payload["eq"]["schema_version"] == 3
@@ -109,6 +110,7 @@ def test_the_stamped_format_accepts_exactly_these_values():
             "target_lufs": (-24.0, -12.0),
             "threshold_db": (-60.0, 0.0),
         },
+        "warmth": {"character": (0.0, 1.0), "drive_db": (0.0, 18.0), "mix": (0.0, 1.0)},
         "limiter": {"ceiling_db": (-12.0, 0.0), "release_ms": (10.0, 500.0)},
     }
 

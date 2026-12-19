@@ -32,6 +32,7 @@ RENDERED_STAGES = (
     "correction EQ",
     "tone EQ",
     "compressor",
+    "warmth",
     "limiter",
     "output safety",
 )
@@ -182,6 +183,7 @@ def _chain_settings(
     aliases = {
         "deesser": ("deesser", "deesser_settings"),
         "compressor": ("compressor", "compressor_settings"),
+        "warmth": ("warmth", "warmth_settings"),
         "limiter": ("limiter", "limiter_settings"),
     }
     for component, keys in aliases.items():
@@ -415,6 +417,7 @@ def _render_scope(
         ("noise suppression", controls["suppressor_enabled"]),
         ("deesser", controls["deesser_enabled"]),
         ("compressor", controls["compressor_enabled"]),
+        ("warmth", controls["warmth_enabled"]),
         ("limiter", controls["limiter_enabled"]),
         ("correction EQ", eq_enabled),
         ("tone EQ", eq_enabled),

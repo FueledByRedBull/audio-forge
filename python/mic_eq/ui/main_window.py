@@ -32,6 +32,7 @@ from .shell_state import (
 )
 from .noise_suppression_state import NoiseSuppressionState
 from .limiter_state import LimiterState
+from .warmth_state import WarmthState
 from .deesser_state import DeEsserState
 from .compressor_state import CompressorState
 from .gate_state import GateState
@@ -91,7 +92,7 @@ from .main_window_parts.shared import (
 from .main_window_parts.shutdown import ShutdownMixin
 from .main_window_parts.startup import StartupMixin
 from .main_window_parts.updates import UpdatesMixin
-from .main_window_parts.window_surface import WindowSurfaceMixin
+from .main_window_parts.window_surface import WindowSurface, WindowSurfaceMixin
 
 if TYPE_CHECKING:
     from .compact_window import CompactWindow
@@ -264,10 +265,10 @@ class MainWindow(
     SETTINGS_PAGE_INDEX = 2
     EQUALIZER_PAGE_INDEX = 3
     _stop_box: dialogs.MessageDialog | None = None  # the open Stop question, for a stop that happens meanwhile
-    error_screen: Any = None  # set on the instance only when Qt Quick cannot render
 
     def __init__(self, *, login_startup: bool = False):
         super().__init__()
+        self.window_surface = WindowSurface(self)
         self.setTitle("AudioForge - Microphone Audio Processor")
         # The commands whose shortcuts work anywhere in the window (the scene's Shortcuts, or
         # the error screen's actions); no menu bar holds them.
@@ -288,6 +289,7 @@ class MainWindow(
         self._failed_switch_device = ""
         stop_audio = self._stop_audio_on_worker
         self.limiter_state = LimiterState(self.processor, self, stop_audio=stop_audio)
+        self.warmth_state = WarmthState(self.processor, self, stop_audio=stop_audio)
         self.deesser_state = DeEsserState(self.processor, self, stop_audio=stop_audio)
         self.compressor_state = CompressorState(self.processor, self, stop_audio=stop_audio)
         self.gate_state = GateState(self.processor, self, stop_audio=stop_audio)
@@ -320,7 +322,8 @@ class MainWindow(
         self.configuration = ProcessingConfiguration(
             StageStates(
                 gate=self.gate_state, eq=self.eq_state, noise_suppression=self.noise_suppression_state,
-                deesser=self.deesser_state, compressor=self.compressor_state, limiter=self.limiter_state,
+                deesser=self.deesser_state, compressor=self.compressor_state,
+                warmth=self.warmth_state, limiter=self.limiter_state,
             ),
             self.config,
             host=self._configuration_host,
@@ -338,10 +341,6 @@ class MainWindow(
         self.health_monitor = HealthMonitor()
         # The latest Voice Setup or Auto-EQ outcome, kept for the diagnostics export.
         self.last_setup_result: dict | None = None
-        # Why the Qt Quick view could not run, while the error screen shows; the
-        # packaged smoke test and the diagnostics export read it.
-        self.quick_view_failure: str | None = None
-        self.quick_view_graphics_api = "not_applicable"
         self.single_instance = None  # set by the app bootstrap; the relaunch releases it
         self._problems: dict[str, str] = {}  # on the warning banner until resolved
         self._quitting = False
@@ -354,10 +353,9 @@ class MainWindow(
         self._mute_hotkey: GlobalMuteHotkey | None = None
         self._close_to_tray_action: QAction | None = None
         self._mute_hotkey_action: QAction | None = None
-        # The key the switch turns on: the saved one, or the last one chosen while it was off.
-        self._mute_hotkey_key = self.config.mute_hotkey or DEFAULT_MUTE_HOTKEY
+        # The field owns the configured/displayed hotkey key; config.mute_hotkey is "" when off.
         self.mute_hotkey_field = MuteHotkeyField(
-            self, self._mute_hotkey_key,
+            self, self.config.mute_hotkey or DEFAULT_MUTE_HOTKEY,
             on_capture=self._on_mute_hotkey_capture, on_chosen=self._choose_mute_hotkey,
         )
         # Made the first time it opens (compact_window.py); it reads the scene's own model.
@@ -372,14 +370,19 @@ class MainWindow(
         self._setup_menubar()
         self._setup_options_menu()
         self.engine_session.changed.connect(self._on_session_changed)
-        for state in (self.limiter_state, self.deesser_state, self.compressor_state, self.gate_state, self.eq_state, self.noise_suppression_state):
+        for state in (
+            self.limiter_state, self.warmth_state, self.deesser_state, self.compressor_state,
+            self.gate_state, self.eq_state, self.noise_suppression_state,
+        ):
             state.writeFailed.connect(
                 lambda message: self.status_message.showMessage(message, 7000)
             )
             state.recoveryFailed.connect(
                 lambda _message: self.engine_session.hold_mute("configuration", True)
             )
-        for state in (self.limiter_state, self.deesser_state, self.compressor_state, self.eq_state):
+        for state in (
+            self.limiter_state, self.warmth_state, self.deesser_state, self.compressor_state, self.eq_state,
+        ):
             state.set_settings({})
         try:
             self.gate_state.set_settings({})
@@ -571,6 +574,12 @@ class MainWindow(
             action.setToolTip(action_spec.tip)
             action.setEnabled(action_spec.enabled)
             action.setCheckable(action_spec.checkable)
+            if action_spec.shortcut:
+                # No menu holds this action; the window owns its shortcut even if Quick fails.
+                action.setShortcut(action_spec.shortcut)
+                # Holding the keys must not flap a live mute, as the global hotkey does not.
+                action.setAutoRepeat(False)
+                self.window_actions.append(action)
             if key == "user_mute_checkbox":
                 action.setChecked(bool(self.config.user_muted))
             setattr(self, key + "_action", action)

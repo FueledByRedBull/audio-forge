@@ -523,3 +523,109 @@ def test_calibration_context_tracks_endpoint_format_without_changing_route_key(q
     finally:
         owner.choice_host.deleteLater()
         qapp.processEvents()
+
+
+@pytest.mark.parametrize("mode", [None, "shared", "exclusive"])
+def test_profile_capture_mode_round_trip(mode: str | None) -> None:
+    profile = _profile((48_000, 1, 48_000, 2))
+    profile.capture_mode = mode
+    payload = profile.to_dict()
+    if mode is None:
+        assert "capture_mode" not in payload
+    else:
+        assert payload["capture_mode"] == mode
+    restored = LatencyCalibrationProfile.from_dict(payload)
+    assert restored.capture_mode == mode
+
+
+@pytest.mark.parametrize("invalid_mode", ["wasapi", "", 123, True])
+def test_profile_rejects_invalid_capture_mode(invalid_mode: Any) -> None:
+    payload = _profile((48_000, 1, 48_000, 2)).to_dict()
+    payload["capture_mode"] = invalid_mode
+    with pytest.raises(ValueError, match="capture_mode"):
+        LatencyCalibrationProfile.from_dict(payload)
+
+
+def test_loopback_profile_requires_matching_capture_mode_while_legacy_and_live_route_stay_usable(
+    qapp,
+) -> None:
+    input_identity, output_identity = _wasapi_route()
+    route_key = build_device_route_key(input_identity, output_identity)
+    shared_loopback = _profile((48_000, 1, 48_000, 2))
+    shared_loopback.capture_mode = "shared"
+    exclusive_loopback = _profile((48_000, 1, 48_000, 2))
+    exclusive_loopback.capture_mode = "exclusive"
+    legacy_profile = _profile((48_000, 1, 48_000, 2))
+    legacy_profile.capture_mode = None
+    live_route = LatencyCalibrationProfile(
+        measured_round_trip_ms=72.0,
+        estimated_one_way_ms=72.0,
+        applied_compensation_ms=52.0,
+        confidence=0.92,
+        route_latency_ms=52.0,
+        route_kind="live_qpc_loopback",
+        compensation_basis="measured_live_qpc_route",
+        capture_format_context=(48_000, 1, 48_000, 2),
+        capture_mode="shared",
+    )
+
+    config = SimpleNamespace(
+        use_measured_latency=True,
+        input_exclusive_mode=False,
+        latency_calibration_profiles={route_key: shared_loopback},
+    )
+    owner = _owner(input_identity, output_identity, shared_loopback, config=config)
+    try:
+        # Shared loopback matches shared mode, not exclusive mode.
+        assert MainWindow._current_latency_profile(owner) is shared_loopback
+        owner.config.input_exclusive_mode = True
+        assert MainWindow._current_latency_profile(owner) is None
+
+        # Exclusive loopback matches exclusive mode, not shared mode.
+        owner.config.latency_calibration_profiles[route_key] = exclusive_loopback
+        assert MainWindow._current_latency_profile(owner) is exclusive_loopback
+        owner.config.input_exclusive_mode = False
+        assert MainWindow._current_latency_profile(owner) is None
+
+        # Legacy profile (capture_mode=None) remains usable in both modes.
+        owner.config.latency_calibration_profiles[route_key] = legacy_profile
+        assert MainWindow._current_latency_profile(owner) is legacy_profile
+        owner.config.input_exclusive_mode = True
+        assert MainWindow._current_latency_profile(owner) is legacy_profile
+
+        # Live route measured in shared mode remains usable across Exclusive toggle.
+        owner.config.latency_calibration_profiles[route_key] = live_route
+        assert MainWindow._current_latency_profile(owner) is live_route
+        owner.config.input_exclusive_mode = False
+        assert MainWindow._current_latency_profile(owner) is live_route
+    finally:
+        _close_owner(owner, qapp)
+
+
+def test_toggling_input_exclusive_mode_refreshes_latency_compensation(qapp) -> None:
+    input_identity, output_identity = _wasapi_route()
+    shared_loopback = _profile((48_000, 1, 48_000, 2))
+    shared_loopback.capture_mode = "shared"
+    route_key = build_device_route_key(input_identity, output_identity)
+    config = SimpleNamespace(
+        use_measured_latency=True,
+        input_exclusive_mode=False,
+        latency_calibration_profiles={route_key: shared_loopback},
+    )
+    owner = _owner(input_identity, output_identity, shared_loopback, config=config)
+    readout = _latency_readout(owner)
+    owner.status_message = Mock()
+    owner._save_config_safely = Mock(return_value=True)
+    owner.engine_session = Mock()
+    try:
+        MainWindow._on_input_exclusive_mode_toggled(owner, True)
+        assert owner.config.input_exclusive_mode is True
+        owner.processor.set_latency_compensation_ms.assert_called_with(0.0)
+        readout.update.assert_called_with(data={"measured": False})
+
+        MainWindow._on_input_exclusive_mode_toggled(owner, False)
+        assert owner.config.input_exclusive_mode is False
+        owner.processor.set_latency_compensation_ms.assert_called_with(42.0)
+        readout.update.assert_called_with(data={"measured": True})
+    finally:
+        _close_owner(owner, qapp)

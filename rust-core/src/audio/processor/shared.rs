@@ -9,8 +9,9 @@
 use super::control::{
     apply_compressor_control, AtomicCompressorControlState, AtomicDeesserControlState,
     AtomicGateControlState, AtomicLimiterControlState, AtomicSuppressorControlState,
-    CompressorControlState, DeesserControlState, EqControlState, GateControlState,
-    LimiterControlState, SuppressorControlState, CAREFUL_OUTPUT_CEILING_DB,
+    AtomicWarmthControlState, CompressorControlState, DeesserControlState, EqControlState,
+    GateControlState, LimiterControlState, SuppressorControlState, WarmthControlState,
+    CAREFUL_OUTPUT_CEILING_DB,
 };
 use super::diagnostics::StreamRecoveryState;
 use super::input_spectrum::{INPUT_SPECTRUM_BIN_COUNT, INPUT_SPECTRUM_FLOOR_DB};
@@ -25,7 +26,7 @@ use crate::audio::rt::{RtCommandQueue, RtErrorCode};
 use crate::config_ranges as ranges;
 use crate::dsp::eq::NUM_BANDS;
 use crate::dsp::noise_suppressor::ControlledNoiseSuppressionEngine as NoiseSuppressionEngine;
-use crate::dsp::{Compressor, DeEsser, Limiter, ParametricEQ};
+use crate::dsp::{Compressor, DeEsser, Limiter, ParametricEQ, WarmthProcessor};
 use ringbuf::{HeapCons, HeapProd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,6 +140,16 @@ pub(super) struct DeesserShared {
     pub(super) gain_reduction: AtomicU32,
     /// De-esser detector confidence (0.0-1.0)
     pub(super) detector_confidence: AtomicU32,
+}
+
+/// Warmth saturator controls.
+pub(super) struct WarmthShared {
+    /// Control-side copy of the warmth stage; the loop owns its own.
+    pub(super) shadow: Mutex<WarmthProcessor>,
+    pub(super) enabled: AtomicBool,
+    pub(super) control: Mutex<WarmthControlState>,
+    pub(super) rt_control: AtomicWarmthControlState,
+    pub(super) dirty: AtomicBool,
 }
 
 /// Sample limiter controls and the state it publishes.
@@ -585,6 +596,7 @@ pub(super) struct Shared {
     pub(super) eq: EqShared,
     pub(super) compressor: CompressorShared,
     pub(super) deesser: DeesserShared,
+    pub(super) warmth: WarmthShared,
     pub(super) limiter: LimiterShared,
     pub(super) mode: ModeShared,
     pub(super) input: InputShared,
@@ -676,6 +688,13 @@ impl Shared {
                 dirty: AtomicBool::new(false),
                 gain_reduction: AtomicU32::new(0.0_f32.to_bits()),
                 detector_confidence: AtomicU32::new(0.0_f32.to_bits()),
+            },
+            warmth: WarmthShared {
+                shadow: Mutex::new(WarmthProcessor::new(sample_rate as f64)),
+                enabled: AtomicBool::new(ranges::WARMTH_ENABLED_DEFAULT),
+                control: Mutex::new(WarmthControlState::new()),
+                rt_control: AtomicWarmthControlState::new(),
+                dirty: AtomicBool::new(false),
             },
             limiter: LimiterShared {
                 shadow: Mutex::new(Limiter::new(

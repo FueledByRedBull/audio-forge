@@ -154,6 +154,9 @@ def _quick_failed(parent: Parent) -> bool:
     """Whether ``parent`` is, or is over, a window whose Qt Quick view could not start or render."""
     window = parent
     while window is not None:
+        surface = window.__dict__.get("window_surface")
+        if surface is not None and surface.is_quick_failed:
+            return True
         if window.__dict__.get("quick_view_failure") is not None:
             return True
         window = window.transientParent()
@@ -194,7 +197,14 @@ class _QuickDialog:
 
     def _plain_parent(self) -> QWidget | None:
         """The error screen standing in for the parent's scene, which a plain box sits over."""
-        screen = self.parent.__dict__.get("error_screen") if self.parent is not None else None
+        if self.parent is None:
+            return None
+        surface = self.parent.__dict__.get("window_surface")
+        screen = (
+            surface.dialog_parent_widget()
+            if surface is not None
+            else self.parent.__dict__.get("error_screen")
+        )
         return screen if isinstance(screen, QWidget) else None
 
     def _ensure_window(self) -> QWindow:

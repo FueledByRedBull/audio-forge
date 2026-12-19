@@ -136,7 +136,8 @@ def chain_settings(
         return {
             **{
                 name: preset_payload[name]
-                for name in ("gate", "rnnoise", "deesser", "compressor", "limiter")
+                for name in ("gate", "rnnoise", "deesser", "compressor", "warmth", "limiter")
+                if name in preset_payload
             },
             "full_chain": True,
             "input_pre_filtered": bool(input_pre_filtered),
@@ -146,7 +147,7 @@ def chain_settings(
     settings: dict[str, Any] = {}
     if owner is None:
         return settings
-    for stage in ("deesser", "compressor", "limiter"):
+    for stage in ("deesser", "compressor", "warmth", "limiter"):
         state = getattr(owner, f"{stage}_state", None)
         if state is None:
             continue

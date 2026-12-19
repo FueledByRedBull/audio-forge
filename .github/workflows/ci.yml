@@ -202,8 +202,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          .\.venv\Scripts\python.exe -m pytest python/tests -q
+          .\.venv\Scripts\python.exe -m pytest python/tests -n 4 --dist loadfile -q
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run pytest (Linux)
         if: runner.os == 'Linux'
-        run: .venv/bin/python -m pytest python/tests -q
+        run: .venv/bin/python -m pytest python/tests -n 4 --dist loadfile -q

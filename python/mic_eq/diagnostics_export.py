@@ -108,6 +108,14 @@ _PROCESSING_FIELDS = {
             "sidechain_highpass_enabled",
         }
     ),
+    "warmth": frozenset(
+        {
+            "enabled",
+            "drive_db",
+            "character",
+            "mix",
+        }
+    ),
     "limiter": frozenset(
         {
             "enabled",

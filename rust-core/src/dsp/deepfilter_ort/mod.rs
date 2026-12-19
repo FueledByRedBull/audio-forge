@@ -38,6 +38,7 @@ pub const DEFAULT_SILENCE_SKIP_POWER_FLOOR: f32 = 1e-12;
 pub const DEFAULT_MIN_DB_THRESH: f32 = -15.0;
 pub const DEFAULT_MAX_DB_ERB_THRESH: f32 = 35.0;
 pub const DEFAULT_MAX_DB_DF_THRESH: f32 = 35.0;
+pub const DEFAULT_LSNR_HYSTERESIS_DB: f32 = 1.5;
 
 const MAX_META_LEN: usize = 1024 * 1024;
 const MAX_STATE_ELEMENTS: usize = 16 * 1024 * 1024;
@@ -309,6 +310,65 @@ pub(crate) fn apply_stages(
     }
 }
 
+/// Schmitt-trigger state for DeepFilter LSNR stage transitions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StageState {
+    pub in_gain_zeros: bool,
+    pub erb_bypassed: bool,
+    pub df_bypassed: bool,
+}
+
+/// Decide which enhancement stages run for a given LSNR estimate using
+/// Schmitt-trigger hysteresis to prevent frame-to-frame chatter near thresholds.
+///
+/// Matches [`apply_stages`] outside the `hyst_db` margin around each threshold.
+#[inline]
+pub(crate) fn apply_stages_with_hysteresis(
+    lsnr: f32,
+    min_db_thresh: f32,
+    max_db_erb_thresh: f32,
+    max_db_df_thresh: f32,
+    hyst_db: f32,
+    prev: StageState,
+) -> (StageState, (bool, bool, bool)) {
+    let hyst = if hyst_db.is_finite() && hyst_db > 0.0 {
+        hyst_db
+    } else {
+        0.0
+    };
+    let in_gain_zeros = if prev.in_gain_zeros {
+        lsnr < min_db_thresh + hyst
+    } else {
+        lsnr < min_db_thresh
+    };
+    let erb_bypassed = if prev.erb_bypassed {
+        lsnr > max_db_erb_thresh - hyst
+    } else {
+        lsnr > max_db_erb_thresh
+    };
+    let df_bypassed = if prev.df_bypassed {
+        lsnr > max_db_df_thresh - hyst
+    } else {
+        lsnr > max_db_df_thresh
+    };
+    let next = StageState {
+        in_gain_zeros,
+        erb_bypassed,
+        df_bypassed,
+    };
+    let decision = if in_gain_zeros {
+        // Noise only: apply zero mask, skip both decoders.
+        (false, true, false)
+    } else if erb_bypassed {
+        // Clean speech: bypass both enhancement stages.
+        (false, false, false)
+    } else {
+        // ERB mask active; run DF decoder unless bypassed by high LSNR.
+        (true, false, !df_bypassed)
+    };
+    (next, decision)
+}
+
 /// Stateful DeepFilterNet3 processor backed by ONNX Runtime.
 pub struct DeepFilterOrt {
     metadata: AfdfMetadata,
@@ -337,6 +397,8 @@ pub struct DeepFilterOrt {
     min_db_thresh: f32,
     max_db_erb_thresh: f32,
     max_db_df_thresh: f32,
+    lsnr_hysteresis_db: f32,
+    stage_state: StageState,
     skip_counter: usize,
 }
 
@@ -427,6 +489,8 @@ impl DeepFilterOrt {
             min_db_thresh: DEFAULT_MIN_DB_THRESH,
             max_db_erb_thresh: DEFAULT_MAX_DB_ERB_THRESH,
             max_db_df_thresh: DEFAULT_MAX_DB_DF_THRESH,
+            lsnr_hysteresis_db: DEFAULT_LSNR_HYSTERESIS_DB,
+            stage_state: StageState::default(),
             skip_counter: 0,
         })
     }
@@ -529,6 +593,7 @@ impl DeepFilterOrt {
         }
         self.ring_y_head = 0;
         self.ring_x_head = 0;
+        self.stage_state = StageState::default();
         self.skip_counter = 0;
     }
 
@@ -640,12 +705,16 @@ impl DeepFilterOrt {
             return Err("DeepFilter encoder returned non-finite 'lsnr'".to_string());
         }
 
-        let (apply_gains, apply_gain_zeros, apply_df) = apply_stages(
-            lsnr,
-            self.min_db_thresh,
-            self.max_db_erb_thresh,
-            self.max_db_df_thresh,
-        );
+        let (next_stage_state, (apply_gains, apply_gain_zeros, apply_df)) =
+            apply_stages_with_hysteresis(
+                lsnr,
+                self.min_db_thresh,
+                self.max_db_erb_thresh,
+                self.max_db_df_thresh,
+                self.lsnr_hysteresis_db,
+                self.stage_state,
+            );
+        self.stage_state = next_stage_state;
         let emb_val = enc_out
             .get("emb")
             .ok_or_else(|| "DeepFilter encoder missing 'emb' output".to_string())?;

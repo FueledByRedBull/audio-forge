@@ -501,12 +501,14 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
             include_str!("dsp/rnnoise.rs"),
             &[("RNNoiseProcessor::default", SETUP)][..],
         ),
+        ("dsp/svf.rs", include_str!("dsp/svf.rs"), &[][..]),
         (
             "dsp/true_peak.rs",
             include_str!("dsp/true_peak.rs"),
             &[("generate_fir", SETUP)][..],
         ),
         ("dsp/util.rs", include_str!("dsp/util.rs"), &[][..]),
+        ("dsp/warmth.rs", include_str!("dsp/warmth.rs"), &[][..]),
         (
             "audio/rt.rs",
             include_str!("audio/rt.rs"),

@@ -22,6 +22,7 @@ from mic_eq.config import (
     LimiterSettings,
     Preset,
     RNNoiseSettings,
+    WarmthSettings,
 )
 from mic_eq.diagnostics_export import (
     MAX_SERIALIZED_BYTES,
@@ -271,6 +272,7 @@ def test_the_processing_allowlist_names_every_persisted_setting() -> None:
         "rnnoise": RNNoiseSettings,
         "deesser": DeEsserSettings,
         "compressor": CompressorSettings,
+        "warmth": WarmthSettings,
         "limiter": LimiterSettings,
     }
     native = mic_eq_core.processing_defaults()

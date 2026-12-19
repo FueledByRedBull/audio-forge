@@ -32,7 +32,7 @@ service: your audio never leaves your PC.
 | --- | --- |
 | Remove background noise | RNNoise or native ONNX DeepFilterNet3 (with a 6–30 dB attenuation limit), a speech-aware noise gate with adjustable depth (6–36 dB), and hum cleanup. |
 | Sound consistent | A compressor with speech-aware automatic makeup gain, plus peak protection that stops clipping. |
-| Shape your voice | A ten-band EQ with per-band Dynamic EQ, a one-click mud tamer, Auto-EQ, and guided Auto Voice Setup. |
+| Shape your voice | A ten-band Nyquist-matched EQ with per-band Dynamic EQ, a one-click mud tamer, an opt-in Warmth stage, Auto-EQ, and guided Auto Voice Setup. |
 | Tame harshness | A de-esser for sharp "s" and "sh" sounds and persistent harshness. |
 | Stay in control | Live headphone monitoring ("Listen to myself"), cable-free live route latency calibration, opt-in Windows Exclusive mic capture, presets, undo and redo, a mute shortcut, level meters that flag clipping, and health advice that says what to change. |
 
@@ -275,17 +275,22 @@ there.
 
 Sound processing:
 
-- Noise suppression with RNNoise or DeepFilterNet (both included).
+- Noise suppression with RNNoise or native ONNX DeepFilterNet3 (with a
+  configurable 6–30 dB attenuation limit; both included).
 - Noise gate with Threshold Only, VAD Assisted, and VAD Only modes, configurable
   attenuation depth (**Range**, 6–36 dB, default 36 dB), smooth
   speech-confidence gain control, and an automatic threshold that tracks the
   room's noise floor in the VAD modes.
-- Ten-band EQ with bell, notch, shelf, and pass filters, 12–48 dB/octave pass
-  slopes, click-free bypass, drag or keyboard editing on the graph, a readout
-  under the pointer, and per-band reset.
+- Ten-band Nyquist-matched ZDF SVF EQ with bell, notch, shelf, and pass
+  filters, 12–48 dB/octave pass slopes, per-band Dynamic EQ (threshold, range,
+  attack, release) and a one-click Tame mud (160 Hz) helper, click-free bypass,
+  drag or keyboard editing on the graph, a readout under the pointer, and
+  per-band reset.
 - Auto-EQ that uses speech detection, rejects unreliable parts of a capture,
   and declines to correct when a safe correction isn't supported.
-- Dynamic-EQ de-esser, compressor with speech-aware automatic makeup gain, and
+- Dynamic-EQ de-esser, compressor with speech-aware automatic makeup gain,
+  opt-in Warmth stage (2x oversampled ADAA1 tube or console saturation with
+  Drive, Character, and Mix; bit-exact 0 ms passthrough when off), and
   lookahead limiter.
 - True-peak protection with 96 samples of lookahead (2.0 ms at 48 kHz), in
   addition to other processing and device delays. Turning the limiter off
@@ -293,8 +298,10 @@ Sound processing:
   oversampling CPU. Turning it back on while audio is above the ceiling applies
   the ceiling immediately without a gain dip.
 - Mono alignment for stereo microphones and adaptive 50/60 Hz hum removal.
-- Latency calibration for each input/output pair. It measures your route and
-  improves the reported estimate; it can't reduce physical delay.
+- Latency calibration for each input/output pair, including cable-free live
+  route measurement on Windows (WASAPI QPC timestamps) alongside opt-in
+  Exclusive microphone capture. Calibration measures your route and improves
+  the reported estimate; it can't reduce physical delay.
 - Undo and redo for manual edits, presets, Auto-EQ, and Auto Voice Setup.
 
 Reliability and diagnostics:
@@ -351,9 +358,10 @@ Audio passes through these stages in order:
 2. Noise gate
 3. Noise suppression
 4. De-esser
-5. Ten-band EQ
+5. Ten-band EQ (with per-band Dynamic EQ)
 6. Compressor
-7. Limiter and true-peak protection
+7. Warmth (optional, off by default)
+8. Limiter and true-peak protection
 
 The noise gate runs before suppression: with the default threshold gate,
 moving it after suppression clipped the starts of phrases in testing. See

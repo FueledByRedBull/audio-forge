@@ -235,6 +235,7 @@ pub(crate) fn flatten_chain_settings<'py>(
         };
         let deesser = first_truthy(&chain, &["deesser"])?;
         let compressor = first_truthy(&chain, &["compressor"])?;
+        let warmth = first_truthy(&chain, &["warmth"])?;
         let limiter = first_truthy(&chain, &["limiter"])?;
         let gate = first_truthy(&chain, &["gate", "gate_settings"])?;
         let suppressor = first_truthy(
@@ -392,6 +393,23 @@ pub(crate) fn flatten_chain_settings<'py>(
                 "sidechain_highpass_enabled",
                 defaults::COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT,
             )?,
+        )?;
+
+        flattened.set_item(
+            "warmth_enabled",
+            section_bool(&warmth, "enabled", defaults::WARMTH_ENABLED_DEFAULT)?,
+        )?;
+        flattened.set_item(
+            "warmth_drive_db",
+            section_float(&warmth, "drive_db", defaults::WARMTH_DRIVE_DEFAULT_DB)?,
+        )?;
+        flattened.set_item(
+            "warmth_character",
+            section_float(&warmth, "character", defaults::WARMTH_CHARACTER_DEFAULT)?,
+        )?;
+        flattened.set_item(
+            "warmth_mix",
+            section_float(&warmth, "mix", defaults::WARMTH_MIX_DEFAULT)?,
         )?;
 
         flattened.set_item(
@@ -556,3 +574,156 @@ pub(crate) fn band_array_eq_inputs(eq_settings: &Bound<'_, PyAny>) -> PyResult<(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod warmth_tests {
+    use super::*;
+
+    #[test]
+    fn flatten_chain_settings_defaults_warmth_when_omitted_or_none() {
+        Python::initialize();
+        Python::attach(|py| {
+            let omitted = flatten_chain_settings(py, None).expect("flatten None");
+            assert!(!omitted
+                .get_item("warmth_enabled")
+                .unwrap()
+                .unwrap()
+                .extract::<bool>()
+                .unwrap());
+            assert_eq!(
+                omitted
+                    .get_item("warmth_drive_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                defaults::WARMTH_DRIVE_DEFAULT_DB
+            );
+            assert_eq!(
+                omitted
+                    .get_item("warmth_character")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                defaults::WARMTH_CHARACTER_DEFAULT
+            );
+            assert_eq!(
+                omitted
+                    .get_item("warmth_mix")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                defaults::WARMTH_MIX_DEFAULT
+            );
+
+            let with_none = PyDict::new(py);
+            with_none.set_item("warmth", py.None()).unwrap();
+            let flat_none =
+                flatten_chain_settings(py, Some(with_none.as_any())).expect("flatten warmth=None");
+            assert!(!flat_none
+                .get_item("warmth_enabled")
+                .unwrap()
+                .unwrap()
+                .extract::<bool>()
+                .unwrap());
+            assert_eq!(
+                flat_none
+                    .get_item("warmth_drive_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                defaults::WARMTH_DRIVE_DEFAULT_DB
+            );
+        });
+    }
+
+    #[test]
+    fn flatten_chain_settings_forwards_warmth_and_rejects_invalid_values() {
+        Python::initialize();
+        Python::attach(|py| {
+            let chain = PyDict::new(py);
+            let warmth = PyDict::new(py);
+            warmth.set_item("enabled", true).unwrap();
+            warmth.set_item("drive_db", 12.0).unwrap();
+            warmth.set_item("character", 0.6).unwrap();
+            warmth.set_item("mix", 0.85).unwrap();
+            chain.set_item("warmth", warmth).unwrap();
+
+            let flat = flatten_chain_settings(py, Some(chain.as_any())).expect("flatten warmth");
+            assert!(flat
+                .get_item("warmth_enabled")
+                .unwrap()
+                .unwrap()
+                .extract::<bool>()
+                .unwrap());
+            assert_eq!(
+                flat.get_item("warmth_drive_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                12.0
+            );
+            assert_eq!(
+                flat.get_item("warmth_character")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                0.6
+            );
+            assert_eq!(
+                flat.get_item("warmth_mix")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                0.85
+            );
+
+            // Flat override takes precedence over nested warmth section.
+            chain.set_item("warmth_drive_db", 3.5).unwrap();
+            let overridden =
+                flatten_chain_settings(py, Some(chain.as_any())).expect("flatten override");
+            assert_eq!(
+                overridden
+                    .get_item("warmth_drive_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                3.5
+            );
+
+            // Reject non-bool `enabled`.
+            let bad_enabled_chain = PyDict::new(py);
+            let bad_enabled = PyDict::new(py);
+            bad_enabled.set_item("enabled", "yes").unwrap();
+            bad_enabled_chain.set_item("warmth", bad_enabled).unwrap();
+            assert!(flatten_chain_settings(py, Some(bad_enabled_chain.as_any())).is_err());
+
+            // Reject non-finite / wrong-type numeric fields.
+            for (field, value) in [
+                ("drive_db", f64::NAN.into_pyobject(py).unwrap().into_any()),
+                (
+                    "character",
+                    f64::INFINITY.into_pyobject(py).unwrap().into_any(),
+                ),
+                ("mix", true.into_pyobject(py).unwrap().to_owned().into_any()),
+                ("drive_db", "hot".into_pyobject(py).unwrap().into_any()),
+            ] {
+                let bad_chain = PyDict::new(py);
+                let bad_section = PyDict::new(py);
+                bad_section.set_item(field, value).unwrap();
+                bad_chain.set_item("warmth", bad_section).unwrap();
+                assert!(
+                    flatten_chain_settings(py, Some(bad_chain.as_any())).is_err(),
+                    "expected error for invalid warmth.{field}"
+                );
+            }
+        });
+    }
+}

@@ -6,7 +6,7 @@ use crate::audio::rt::FixedAudioBuffer;
 use crate::dsp::eq::{EqBandConfig, NUM_BANDS};
 use crate::dsp::{
     AutoMakeupActivityInput, Compressor, DeEsser, Limiter, ParametricEQ, TruePeakDetector,
-    TruePeakLimiter,
+    TruePeakLimiter, WarmthProcessor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +46,7 @@ pub struct OfflineDspBlockProcessor {
     correction_eq: ParametricEQ,
     tone_eq: ParametricEQ,
     compressor: Compressor,
+    warmth: WarmthProcessor,
     limiter: Limiter,
     true_peak_limiter: TruePeakLimiter,
     true_peak_detector: TruePeakDetector,
@@ -72,6 +73,7 @@ impl OfflineDspBlockProcessor {
             correction_eq: ParametricEQ::new(sample_rate),
             tone_eq: ParametricEQ::new(sample_rate),
             compressor,
+            warmth: WarmthProcessor::new(sample_rate),
             limiter,
             true_peak_limiter: TruePeakLimiter::default_settings(sample_rate as f32),
             true_peak_detector: TruePeakDetector::new(),
@@ -99,6 +101,13 @@ impl OfflineDspBlockProcessor {
         self.compressor.set_enabled(enabled);
         if !self.started {
             self.compressor.finish_enable_transition();
+        }
+    }
+
+    pub fn set_warmth_enabled(&mut self, enabled: bool) {
+        self.warmth.set_enabled(enabled);
+        if !self.started {
+            self.warmth.reset();
         }
     }
 
@@ -153,6 +162,10 @@ impl OfflineDspBlockProcessor {
 
     pub fn compressor_mut(&mut self) -> &mut Compressor {
         &mut self.compressor
+    }
+
+    pub fn warmth_mut(&mut self) -> &mut WarmthProcessor {
+        &mut self.warmth
     }
 
     pub fn limiter_mut(&mut self) -> &mut Limiter {
@@ -238,6 +251,7 @@ impl OfflineDspBlockProcessor {
                 correction_eq: &mut self.correction_eq,
                 tone_eq: &mut self.tone_eq,
                 compressor: &mut self.compressor,
+                warmth: &mut self.warmth,
                 limiter: &mut self.limiter,
             },
             DownstreamStageConfig {

@@ -14,6 +14,7 @@ from mic_eq.ui.deesser_state import DeEsserState
 from mic_eq.ui.gate_state import GateState
 from mic_eq.ui.limiter_state import LimiterState
 from mic_eq.ui.processing_controls import SettingControl
+from mic_eq.ui.warmth_state import WarmthState
 
 
 class RecordingProcessor:
@@ -41,6 +42,7 @@ class RecordingProcessor:
     ("section", "state_type"),
     [
         ("limiter", LimiterState),
+        ("warmth", WarmthState),
         ("deesser", DeEsserState),
         ("compressor", CompressorState),
         ("gate", GateState),
@@ -80,6 +82,9 @@ def test_catalog_keeps_the_quick_row_labels(qapp):
             "sidechain_highpass_enabled": "Sidechain high-pass",
             "auto_makeup_enabled": "Auto makeup gain", "target_lufs": "Target LUFS",
         },
+        "warmth": {
+            "drive_db": "Drive", "character": "Character", "mix": "Mix",
+        },
         "limiter": {
             "ceiling_db": "Ceiling", "careful_output_enabled": "Careful output mode",
             "release_ms": "Release",
@@ -93,6 +98,7 @@ def test_catalog_keeps_the_quick_row_labels(qapp):
     ("state_type", "key", "edited_value"),
     [
         (LimiterState, "ceiling_db", -3.25),
+        (WarmthState, "drive_db", 9.5),
         (DeEsserState, "threshold_db", -24.5),
         (CompressorState, "threshold_db", -24.5),
         (GateState, "threshold_db", -36.5),

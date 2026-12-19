@@ -19,13 +19,13 @@ Item {
     // The row's icon as path data.
     property string icon: ""
     readonly property bool tiled: icon !== "" && wide
-    readonly property int tileSize: compact ? 28 : 32
+    readonly property int tileSize: compact ? 26 : 32
     readonly property real textLeft: tiled ? 12 + tileSize + 10 : 12
     readonly property real textRight: !!toggle ? 54 : 12
     // The row's button, where focus goes back to when what it opened closes.
     readonly property alias button: navButton
     signal opened()
-    implicitHeight: Math.max(compact ? 42 : 52, textColumn.implicitHeight + (compact ? 4 : 10))
+    implicitHeight: Math.max(compact ? 38 : 52, textColumn.implicitHeight + (compact ? 2 : 10))
     KeyButton {
         id: navButton
         readonly property bool current: nav.current
@@ -106,7 +106,7 @@ Item {
                 x: nav.textLeft
                 width: parent.width - nav.textLeft - nav.textRight
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 1
+                spacing: nav.compact ? 0 : 1
                 Text {
                     width: parent.width
                     text: nav.name

@@ -11,6 +11,7 @@ from .control_specs import CONTROL_RANGES, control_spec
 from .deesser_state import DeEsserState
 from .gate_state import GateState
 from .limiter_state import LimiterState
+from .warmth_state import WarmthState
 
 
 class SettingControl(QObject):
@@ -20,7 +21,7 @@ class SettingControl(QObject):
 
     def __init__(
         self,
-        state: LimiterState | DeEsserState | CompressorState | GateState,
+        state: LimiterState | WarmthState | DeEsserState | CompressorState | GateState,
         section: str,
         key: str,
         parent: QObject | None,

@@ -5893,6 +5893,8 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     compressor.set_auto_makeup_enabled(true);
     let mut deesser = DeEsser::new(rate);
     deesser.set_enabled(true);
+    let mut warmth = crate::dsp::WarmthProcessor::new(rate);
+    warmth.set_parameters_immediate(true, 12.0, 0.6, 0.8);
     let mut limiter = Limiter::default_settings(rate);
     let mut suppressor =
         new_noise_suppression_engine(NoiseModel::RNNoise, Arc::new(AtomicU32::new(0)));
@@ -5903,6 +5905,7 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
         eq.process_block_inplace(&mut block);
         compressor.process_block_inplace(&mut block);
         deesser.process_block_inplace(&mut block);
+        warmth.process_block_inplace(&mut block);
         limiter.process_block_inplace(&mut block);
         suppressor.push_samples(&block);
         suppressor.process_frames();
@@ -5914,6 +5917,7 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
         eq.reset();
         compressor.reset();
         deesser.reset();
+        warmth.reset();
         limiter.reset();
         suppressor.soft_reset();
         cleanup.reset_dynamic_state();
@@ -5928,7 +5932,7 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     );
     assert_eq!(
         path_change.matches(".reset()").count(),
-        7,
+        8,
         "a stage reset was added to or removed from the path change: update this test"
     );
     assert_eq!(path_change.matches(".reset_signal_state()").count(), 1);
@@ -6242,21 +6246,20 @@ fn test_full_downstream_chain_matches_golden_tolerance() {
     }
 
     let rms = (square_sum / sample_count as f64).sqrt();
-    // Deterministic multi-block integration fingerprint (updated after Wave 1A's
-    // bilinear compressor sidechain HPF, smooth adaptive release, triangular
-    // limiter gain smoother, and parabolic true-peak refinement: +0.032 dB RMS,
-    // peak 0.491831779 under the -6.0 dB ceiling of 0.501187).
+    // Deterministic multi-block integration fingerprint (updated for Vicanek
+    // Nyquist-matched 7.2 kHz band 8 decramping in `SvfSection`; warmth is
+    // disabled by default so it contributes bit-exact passthrough here).
     assert!(
-        (rms - 0.141_874_894_653).abs() <= 1.0e-6,
+        (rms - 0.141_731_831_281).abs() <= 1.0e-6,
         "rms={rms:.12} peak={peak:.9} weighted={weighted_sum:.12} compressor={max_compressor_gr:.9} deesser={max_deesser_gr:.9} limiter={max_limiter_gr:.9} events={limited_events} checkpoints={checkpoints:?}"
     );
-    assert!((peak - 0.491_831_78).abs() <= 2.0e-6);
-    assert!((weighted_sum - -3_866.940_395_258).abs() <= 0.05);
-    assert!((max_compressor_gr - 9.894_409).abs() <= 0.001);
+    assert!((peak - 0.491_182_45).abs() <= 2.0e-6);
+    assert!((weighted_sum - -3_796.217_458_985).abs() <= 0.05);
+    assert!((max_compressor_gr - 9.909_916).abs() <= 0.001);
     assert!((max_deesser_gr - 9.932_269).abs() <= 0.001);
-    assert!((max_limiter_gr - 1.154_123_3).abs() <= 0.001);
+    assert!((max_limiter_gr - 1.162_795_4).abs() <= 0.001);
     assert!((2..=6).contains(&limited_events));
-    let expected = [0.052_541_24, 0.033_059_68, 0.053_600_498, 0.029_768_756];
+    let expected = [0.052_119_74, 0.033_115_607, 0.053_371_057, 0.030_333_21];
     assert_eq!(checkpoints.len(), expected.len());
     for (actual, expected) in checkpoints.into_iter().zip(expected) {
         assert!((actual - expected).abs() <= 2.0e-5);
@@ -8426,4 +8429,322 @@ fn raw_monitor_drift_trim_uses_hysteresis_and_mean_fill_reporting() {
     };
     assert!(ctx3.write_chunk(&block, true));
     assert!(!ctx3.drift_retimer.raw_trim_active);
+}
+
+#[test]
+fn test_warmth_control_validation_clamping_and_py_api() {
+    use crate::config_ranges::{
+        WARMTH_CHARACTER_DEFAULT, WARMTH_CHARACTER_MAX, WARMTH_CHARACTER_MIN,
+        WARMTH_DRIVE_DEFAULT_DB, WARMTH_DRIVE_MAX_DB, WARMTH_DRIVE_MIN_DB, WARMTH_ENABLED_DEFAULT,
+        WARMTH_MIX_DEFAULT, WARMTH_MIX_MAX, WARMTH_MIX_MIN,
+    };
+
+    let processor = AudioProcessor::new();
+    assert_eq!(processor.is_warmth_enabled(), WARMTH_ENABLED_DEFAULT);
+    assert_eq!(processor.get_warmth_drive_db(), WARMTH_DRIVE_DEFAULT_DB);
+    assert_eq!(processor.get_warmth_character(), WARMTH_CHARACTER_DEFAULT);
+    assert_eq!(processor.get_warmth_mix(), WARMTH_MIX_DEFAULT);
+    assert_eq!(processor.get_rejected_control_value_count(), 0);
+
+    // Non-finite values are rejected, leave state unchanged, and increment the counter.
+    processor.set_warmth_drive_db(f64::NAN);
+    processor.set_warmth_character(f64::INFINITY);
+    processor.set_warmth_mix(f64::NEG_INFINITY);
+    assert_eq!(processor.get_warmth_drive_db(), WARMTH_DRIVE_DEFAULT_DB);
+    assert_eq!(processor.get_warmth_character(), WARMTH_CHARACTER_DEFAULT);
+    assert_eq!(processor.get_warmth_mix(), WARMTH_MIX_DEFAULT);
+    assert_eq!(processor.get_rejected_control_value_count(), 3);
+
+    // Out-of-range finite values clamp cleanly and publish to rt_control + dirty flag.
+    processor.set_warmth_enabled(true);
+    processor.set_warmth_drive_db(99.0);
+    processor.set_warmth_character(2.5);
+    processor.set_warmth_mix(-1.0);
+    assert!(processor.is_warmth_enabled());
+    assert_eq!(processor.get_warmth_drive_db(), WARMTH_DRIVE_MAX_DB);
+    assert_eq!(processor.get_warmth_character(), WARMTH_CHARACTER_MAX);
+    assert_eq!(processor.get_warmth_mix(), WARMTH_MIX_MIN);
+    assert!(processor.shared.warmth.dirty.load(Ordering::Acquire));
+
+    let snapshot = processor
+        .shared
+        .warmth
+        .rt_control
+        .snapshot()
+        .expect("stable warmth snapshot");
+    assert!(snapshot.enabled);
+    assert_eq!(snapshot.drive_db, WARMTH_DRIVE_MAX_DB);
+    assert_eq!(snapshot.character, WARMTH_CHARACTER_MAX);
+    assert_eq!(snapshot.mix, WARMTH_MIX_MIN);
+
+    processor.set_warmth_drive_db(-5.0);
+    processor.set_warmth_character(-0.5);
+    processor.set_warmth_mix(4.0);
+    assert_eq!(processor.get_warmth_drive_db(), WARMTH_DRIVE_MIN_DB);
+    assert_eq!(processor.get_warmth_character(), WARMTH_CHARACTER_MIN);
+    assert_eq!(processor.get_warmth_mix(), WARMTH_MIX_MAX);
+
+    // Verify the PyAudioProcessor Python bindings mirror the exact same behavior.
+    Python::initialize();
+    Python::attach(|py| {
+        let py_proc = Bound::new(
+            py,
+            PyAudioProcessor {
+                processor: AudioProcessor::new(),
+            },
+        )
+        .unwrap();
+        assert!(!py_proc
+            .call_method0("is_warmth_enabled")
+            .unwrap()
+            .extract::<bool>()
+            .unwrap());
+        assert_eq!(
+            py_proc
+                .call_method0("get_warmth_drive_db")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            WARMTH_DRIVE_DEFAULT_DB
+        );
+        assert_eq!(
+            py_proc
+                .call_method0("get_warmth_character")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            WARMTH_CHARACTER_DEFAULT
+        );
+        assert_eq!(
+            py_proc
+                .call_method0("get_warmth_mix")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            WARMTH_MIX_DEFAULT
+        );
+
+        py_proc.call_method1("set_warmth_enabled", (true,)).unwrap();
+        py_proc
+            .call_method1("set_warmth_drive_db", (14.5,))
+            .unwrap();
+        py_proc
+            .call_method1("set_warmth_character", (0.65,))
+            .unwrap();
+        py_proc.call_method1("set_warmth_mix", (0.8,)).unwrap();
+
+        assert!(py_proc
+            .call_method0("is_warmth_enabled")
+            .unwrap()
+            .extract::<bool>()
+            .unwrap());
+        assert_eq!(
+            py_proc
+                .call_method0("get_warmth_drive_db")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            14.5
+        );
+        assert_eq!(
+            py_proc
+                .call_method0("get_warmth_character")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            0.65
+        );
+        assert_eq!(
+            py_proc
+                .call_method0("get_warmth_mix")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            0.8
+        );
+
+        py_proc
+            .call_method1("set_warmth_drive_db", (f64::NAN,))
+            .unwrap();
+        assert_eq!(
+            py_proc
+                .call_method0("get_warmth_drive_db")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap(),
+            14.5
+        );
+        let diag_obj = py_proc.call_method0("get_runtime_diagnostics").unwrap();
+        let diag = diag_obj.cast::<pyo3::types::PyDict>().unwrap();
+        assert_eq!(
+            diag.get_item("rejected_control_value_count")
+                .unwrap()
+                .unwrap()
+                .extract::<u64>()
+                .unwrap(),
+            1
+        );
+    });
+}
+
+#[test]
+fn test_offline_processor_warmth_passthrough_and_harmonics_into_limiter() {
+    let sample_rate = TARGET_SAMPLE_RATE as f64;
+    let total_samples = 9_600_usize;
+    let tone_hz = 1_000.0_f64;
+    let input_signal: Vec<f32> = (0..total_samples)
+        .map(|n| {
+            0.35 * (2.0 * std::f64::consts::PI * tone_hz * n as f64 / sample_rate).sin() as f32
+        })
+        .collect();
+
+    // 1. Disabled warmth must be bit-exact passthrough (with EQ/comp/deesser/limiter disabled).
+    let mut disabled = OfflineDspBlockProcessor::new(sample_rate);
+    disabled.set_eq_enabled(false);
+    disabled.set_deesser_enabled(false);
+    disabled.set_compressor_enabled(false);
+    disabled.set_limiter_enabled(false);
+    disabled.set_normal_limiter_enabled(false);
+    disabled.set_warmth_enabled(false);
+    let latency = disabled.latency_samples();
+    let mut disabled_out = Vec::with_capacity(total_samples);
+    let mut scratch = FixedAudioBuffer::<f32, 480>::new();
+    for chunk in input_signal.chunks(480) {
+        let mut block = chunk.to_vec();
+        disabled.process_block(&mut block, &mut scratch);
+        disabled_out.extend_from_slice(scratch.as_slice());
+    }
+    let mut flush = vec![0.0_f32; latency];
+    disabled.process_block(&mut flush, &mut scratch);
+    disabled_out.extend_from_slice(scratch.as_slice());
+    let aligned_disabled = &disabled_out[latency..latency + total_samples];
+    for (expected, actual) in input_signal.iter().zip(aligned_disabled.iter()) {
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+
+    // 2. Enabled warmth produces 2nd & 3rd harmonics and stays safely under the limiter ceiling.
+    let mut enabled = OfflineDspBlockProcessor::new(sample_rate);
+    enabled.set_eq_enabled(false);
+    enabled.set_deesser_enabled(false);
+    enabled.set_compressor_enabled(false);
+    enabled.set_limiter_enabled(true);
+    enabled.limiter_mut().set_ceiling(-6.0);
+    enabled
+        .warmth_mut()
+        .set_parameters_immediate(true, 15.0, 0.7, 1.0);
+    assert_eq!(enabled.latency_samples(), 120);
+
+    let ceiling_linear = 10.0_f32.powf(-6.0 / 20.0);
+    let mut enabled_out = Vec::with_capacity(total_samples);
+    let mut max_output_peak = 0.0_f32;
+    for chunk in input_signal.chunks(480) {
+        let mut block = chunk.to_vec();
+        let stats = enabled.process_block_with_stats(&mut block, &mut scratch);
+        max_output_peak = max_output_peak.max(stats.output_sample_peak);
+        enabled_out.extend_from_slice(scratch.as_slice());
+    }
+    assert!(enabled_out.iter().all(|s| s.is_finite()));
+    assert!(
+        max_output_peak <= ceiling_linear * 1.005,
+        "output peak {max_output_peak} exceeded -6 dB ceiling {ceiling_linear}"
+    );
+
+    // Measure H2 (2 kHz) and H3 (3 kHz) over the settled tail (4800 samples = exact cycles).
+    let tail = &enabled_out[total_samples - 4_800..];
+    let tone_mag = |freq_hz: f64| -> f64 {
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        for (i, &s) in tail.iter().enumerate() {
+            let phase = omega * i as f64;
+            re += f64::from(s) * phase.cos();
+            im -= f64::from(s) * phase.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / tail.len() as f64
+    };
+    let h1 = tone_mag(tone_hz);
+    let h2 = tone_mag(2.0 * tone_hz);
+    let h3 = tone_mag(3.0 * tone_hz);
+    let h2_db = 20.0 * (h2 / h1.max(1e-12)).log10();
+    let h3_db = 20.0 * (h3 / h1.max(1e-12)).log10();
+    assert!(
+        h2_db > -30.0,
+        "expected strong even harmonic H2 with character=0.7, got {h2_db:.2} dB"
+    );
+    assert!(
+        h3_db > -30.0,
+        "expected strong odd harmonic H3 with drive=15 dB, got {h3_db:.2} dB"
+    );
+}
+
+#[test]
+fn test_simulate_auto_eq_chain_respects_warmth_settings() {
+    use numpy::PyArrayMethods;
+
+    Python::initialize();
+    Python::attach(|py| {
+        let sample_rate = TARGET_SAMPLE_RATE as f64;
+        let audio: Vec<f32> = (0..9_600)
+            .map(|n| {
+                0.35 * (2.0 * std::f64::consts::PI * 1_000.0 * n as f64 / sample_rate).sin() as f32
+            })
+            .collect();
+        let bands: Vec<(f64, f64, f64)> = (0..NUM_BANDS)
+            .map(|i| {
+                let c = EqBandConfig::default_for_index(i);
+                (c.frequency_hz, 0.0, c.q)
+            })
+            .collect();
+
+        let run = |warmth: Option<(bool, f64, f64, f64)>| -> Vec<f32> {
+            let arr = numpy::PyArray1::from_vec(py, audio.clone());
+            let settings = pyo3::types::PyDict::new(py);
+            settings.set_item("eq_enabled", false).unwrap();
+            settings.set_item("deesser_enabled", false).unwrap();
+            settings.set_item("compressor_enabled", false).unwrap();
+            settings.set_item("limiter_enabled", false).unwrap();
+            settings.set_item("return_output_audio", true).unwrap();
+            if let Some((enabled, drive_db, character, mix)) = warmth {
+                settings.set_item("warmth_enabled", enabled).unwrap();
+                settings.set_item("warmth_drive_db", drive_db).unwrap();
+                settings.set_item("warmth_character", character).unwrap();
+                settings.set_item("warmth_mix", mix).unwrap();
+            }
+            let result = simulate_auto_eq_chain(
+                py,
+                arr.readonly(),
+                sample_rate,
+                bands.clone(),
+                Some(&settings),
+            )
+            .unwrap();
+            let dict = result.bind(py).cast::<pyo3::types::PyDict>().unwrap();
+            dict.get_item("output_audio")
+                .unwrap()
+                .unwrap()
+                .extract::<numpy::PyReadonlyArray1<'_, f32>>()
+                .unwrap()
+                .as_slice()
+                .unwrap()
+                .to_vec()
+        };
+
+        let omitted = run(None);
+        let disabled = run(Some((false, 15.0, 0.8, 1.0)));
+        let enabled = run(Some((true, 15.0, 0.8, 1.0)));
+
+        assert_eq!(omitted.len(), audio.len());
+        assert!(omitted
+            .iter()
+            .zip(&disabled)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let max_diff = omitted
+            .iter()
+            .zip(&enabled)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff > 0.02,
+            "expected warmth_enabled=true to alter simulated audio, max_diff={max_diff}"
+        );
+    });
 }

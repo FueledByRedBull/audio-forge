@@ -4,7 +4,11 @@ use super::stft::{
     apply_deep_filter, erb_fb, post_filter, DfStft, FFT_SIZE, HOP_SIZE, MIN_NB_ERB_FREQS, NB_DF,
     NB_ERB, N_FREQS, SAMPLE_RATE,
 };
-use super::{apply_stages, parse_afdf, AFDF_MAGIC};
+use super::{
+    apply_stages, apply_stages_with_hysteresis, parse_afdf, StageState, AFDF_MAGIC,
+    DEFAULT_LSNR_HYSTERESIS_DB, DEFAULT_MAX_DB_DF_THRESH, DEFAULT_MAX_DB_ERB_THRESH,
+    DEFAULT_MIN_DB_THRESH,
+};
 
 fn build_synthetic_afdf(meta_json: &str, enc: &[u8], erb_dec: &[u8], df_dec: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -268,6 +272,136 @@ fn apply_stages_covers_all_four_threshold_regions() {
     assert_eq!(apply_stages(20.1, -15.0, 35.0, 20.0), (true, false, false));
     assert_eq!(apply_stages(35.0, -15.0, 35.0, 20.0), (true, false, false));
     assert_eq!(apply_stages(35.1, -15.0, 35.0, 20.0), (false, false, false));
+}
+
+#[test]
+fn apply_stages_with_hysteresis_matches_steady_state_and_prevents_chatter() {
+    let min_db = DEFAULT_MIN_DB_THRESH;
+    let max_erb = DEFAULT_MAX_DB_ERB_THRESH;
+    let max_df = DEFAULT_MAX_DB_DF_THRESH;
+    let hyst = DEFAULT_LSNR_HYSTERESIS_DB;
+
+    // Steady-state values well outside the hysteresis margins match apply_stages
+    // regardless of the previous state.
+    for start in [
+        StageState::default(),
+        StageState {
+            in_gain_zeros: true,
+            erb_bypassed: false,
+            df_bypassed: false,
+        },
+        StageState {
+            in_gain_zeros: false,
+            erb_bypassed: true,
+            df_bypassed: true,
+        },
+        StageState {
+            in_gain_zeros: false,
+            erb_bypassed: false,
+            df_bypassed: true,
+        },
+    ] {
+        for lsnr in [-30.0, -20.0, -10.0, 0.0, 20.0, 30.0, 40.0, 50.0] {
+            let (_, decision) =
+                apply_stages_with_hysteresis(lsnr, min_db, max_erb, max_df, hyst, start);
+            assert_eq!(
+                decision,
+                apply_stages(lsnr, min_db, max_erb, max_df),
+                "mismatch at lsnr={lsnr} from {start:?}"
+            );
+        }
+    }
+
+    // Oscillating around min_db_thresh (-15.0 +/- 0.5 dB) stays latched in gain_zeros
+    // until lsnr reaches min_db_thresh + 1.5 dB (-13.5 dB).
+    let (mut state, decision) =
+        apply_stages_with_hysteresis(-15.5, min_db, max_erb, max_df, hyst, StageState::default());
+    assert_eq!(decision, (false, true, false));
+    assert!(state.in_gain_zeros);
+    for lsnr in [-14.5, -15.5, -14.5, -13.6, -14.0] {
+        let (next, d) = apply_stages_with_hysteresis(lsnr, min_db, max_erb, max_df, hyst, state);
+        state = next;
+        assert_eq!(d, (false, true, false), "chattered at lsnr={lsnr}");
+        assert!(state.in_gain_zeros);
+    }
+    let (state, decision) =
+        apply_stages_with_hysteresis(-13.5, min_db, max_erb, max_df, hyst, state);
+    assert_eq!(decision, (true, false, true));
+    assert!(!state.in_gain_zeros);
+
+    // Oscillating around max_db_erb_thresh / max_db_df_thresh (+35.0 +/- 0.5 dB)
+    // stays latched in clean-speech bypass until lsnr drops to 33.5 dB.
+    let (mut state, decision) =
+        apply_stages_with_hysteresis(35.5, min_db, max_erb, max_df, hyst, StageState::default());
+    assert_eq!(decision, (false, false, false));
+    assert!(state.erb_bypassed && state.df_bypassed);
+    for lsnr in [34.5, 35.5, 34.5, 33.6, 34.0] {
+        let (next, d) = apply_stages_with_hysteresis(lsnr, min_db, max_erb, max_df, hyst, state);
+        state = next;
+        assert_eq!(d, (false, false, false), "chattered at lsnr={lsnr}");
+        assert!(state.erb_bypassed && state.df_bypassed);
+    }
+    let (state, decision) =
+        apply_stages_with_hysteresis(33.5, min_db, max_erb, max_df, hyst, state);
+    assert_eq!(decision, (true, false, true));
+    assert!(!state.erb_bypassed && !state.df_bypassed);
+
+    // Distinct DF (20.0) and ERB (35.0) thresholds latch independently.
+    let (mut state, decision) =
+        apply_stages_with_hysteresis(20.5, min_db, 35.0, 20.0, hyst, StageState::default());
+    assert_eq!(decision, (true, false, false));
+    assert!(state.df_bypassed && !state.erb_bypassed);
+    for lsnr in [19.5, 20.5, 18.6] {
+        let (next, d) = apply_stages_with_hysteresis(lsnr, min_db, 35.0, 20.0, hyst, state);
+        state = next;
+        assert_eq!(d, (true, false, false), "DF chattered at lsnr={lsnr}");
+    }
+    let (state, decision) = apply_stages_with_hysteresis(18.5, min_db, 35.0, 20.0, hyst, state);
+    assert_eq!(decision, (true, false, true));
+    assert!(!state.df_bypassed);
+
+    // Crossing down from >35 dB to 33.5 dB exits ERB bypass while keeping DF bypassed.
+    let (state, _) =
+        apply_stages_with_hysteresis(36.0, min_db, 35.0, 20.0, hyst, StageState::default());
+    let (state, decision) = apply_stages_with_hysteresis(33.5, min_db, 35.0, 20.0, hyst, state);
+    assert_eq!(decision, (true, false, false));
+    assert!(!state.erb_bypassed && state.df_bypassed);
+
+    // Non-positive or non-finite hysteresis falls back cleanly to 0.0 (stateless).
+    for bad_hyst in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let (_, decision) = apply_stages_with_hysteresis(
+            -14.9,
+            min_db,
+            max_erb,
+            max_df,
+            bad_hyst,
+            StageState {
+                in_gain_zeros: true,
+                erb_bypassed: false,
+                df_bypassed: false,
+            },
+        );
+        assert_eq!(decision, (true, false, true));
+    }
+}
+
+#[test]
+fn deepfilter_ort_reset_clears_stage_hysteresis_state() {
+    let Some(model_path) = find_ll_afdf_model() else {
+        eprintln!("SKIPPED: DeepFilterNet3_ll_ort.afdf not found");
+        return;
+    };
+    let mut engine =
+        super::DeepFilterOrt::from_file(&model_path).expect("DeepFilterNet3_ll_ort.afdf must load");
+    assert_eq!(engine.stage_state, StageState::default());
+
+    engine.stage_state = StageState {
+        in_gain_zeros: true,
+        erb_bypassed: true,
+        df_bypassed: true,
+    };
+    engine.reset();
+    assert_eq!(engine.stage_state, StageState::default());
 }
 
 fn find_ll_afdf_model() -> Option<std::path::PathBuf> {

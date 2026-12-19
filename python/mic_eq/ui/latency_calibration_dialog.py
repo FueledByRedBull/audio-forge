@@ -36,6 +36,8 @@ from .capture_session import (
     known_capture_format_context as _known_capture_format_context,
     processor_output_sample_rate as _output_sample_rate,
     processor_sample_rate as _capture_sample_rate,
+    restart_processor_for_route,
+    route_identities_match,
     selected_device_identities,
 )
 from .engine_session import AudioLease, AudioUnavailable, EngineBusy, RouteMismatch
@@ -245,6 +247,8 @@ class LatencyCalibrationDialog(SceneDialog):
         self._capture_session: CaptureSession | None = None
         self._live_recovery_owned = False
         self._previous_live_recovery_suppressed = False
+        self._temporarily_disabled_exclusive = False
+        self._restore_exclusive_restart_needed = False
         self._close_requested = False
         self._close_result = False
         self._audio_lease: AudioLease | None = None
@@ -266,6 +270,8 @@ class LatencyCalibrationDialog(SceneDialog):
         self._measurement_route_key: str | None = None
         self._measurement_format_context: tuple[int, int, int, int] | None = None
         self._measurement_context_key: str | None = None
+        self._last_measured_capture_mode: str | None = None
+        self._last_live_route_used_shared_fallback = False
         owner = find_processor_owner(self.owner)
         if owner is not None:
             context = capture_route_context(owner)
@@ -355,6 +361,8 @@ class LatencyCalibrationDialog(SceneDialog):
         self._measurement_route_key = None
         self._measurement_format_context = None
         self._measurement_context_key = None
+        self._last_measured_capture_mode = None
+        self._last_live_route_used_shared_fallback = False
         self._apply_profile_to_labels(None)
         self.view_model.set_accept_enabled(False)
 
@@ -374,6 +382,10 @@ class LatencyCalibrationDialog(SceneDialog):
             )
             return
         self._audio_lease = lease
+        self._last_measured_capture_mode = (
+            "exclusive" if self._is_exclusive_mode_enabled(owner) else "shared"
+        )
+        self._last_live_route_used_shared_fallback = False
 
         context = capture_route_context(owner)
         self._measurement_route_key = context.route_key
@@ -439,8 +451,17 @@ class LatencyCalibrationDialog(SceneDialog):
         self._measurement_route_key = None
         self._measurement_format_context = None
         self._measurement_context_key = None
+        self._last_measured_capture_mode = None
+        self._last_live_route_used_shared_fallback = False
         self._apply_profile_to_labels(None)
         self.view_model.set_accept_enabled(False)
+
+        if not self._prepare_shared_mode_for_live_route(owner):
+            return
+        self._last_measured_capture_mode = "shared"
+        self._last_live_route_used_shared_fallback = bool(
+            self._temporarily_disabled_exclusive
+        )
 
         try:
             # Deliberately do NOT mute output: Stream B taps AudioForge's live output.
@@ -451,9 +472,11 @@ class LatencyCalibrationDialog(SceneDialog):
             )
             return
         except EngineBusy as e:
+            self._restore_exclusive_mode(owner)
             dialogs.critical(self, "Audio error", str(e))
             return
         except AudioUnavailable as e:
+            self._restore_exclusive_mode(owner)
             dialogs.critical(
                 self, "Audio error", f"Failed to start processing: {e}"
             )
@@ -503,7 +526,8 @@ class LatencyCalibrationDialog(SceneDialog):
         self.view_model.set_run_enabled(False)
         self.view_model.set_accept_enabled(False)
         self.view_model.set_progress(0)
-        self.view_model.set_status("Clap or say short words 4-5 times...")
+        if not self._temporarily_disabled_exclusive:
+            self.view_model.set_status("Clap or say short words 4-5 times...")
 
         processor = owner.processor
 
@@ -521,7 +545,6 @@ class LatencyCalibrationDialog(SceneDialog):
             sample_engine_latency=sample_engine_latency,
             fallback_engine_latency_ms=fallback_engine_ms,
         )
-        self.worker = worker
         worker.progress_changed.connect(self.view_model.set_progress)
         worker.level_changed.connect(self._on_level_update)
         worker.status_changed.connect(self.view_model.set_status)
@@ -529,7 +552,14 @@ class LatencyCalibrationDialog(SceneDialog):
         worker.failed.connect(self._on_worker_failed)
         worker.finished.connect(worker.deleteLater)
         worker.finished.connect(lambda w=worker: self._on_thread_finished(w))
-        worker.start()
+        try:
+            self.worker = worker
+            worker.start()
+        except Exception as e:
+            self.worker = None
+            self._on_worker_failed(
+                f"Live route measurement failed: {type(e).__name__}: {e}"
+            )
 
     def _poll_capture(self):
         owner = find_processor_owner(self.owner)
@@ -631,6 +661,8 @@ class LatencyCalibrationDialog(SceneDialog):
 
         profile = dict(profile)
         profile["capture_format_context"] = list(self._measurement_format_context)
+        if self._last_measured_capture_mode is not None:
+            profile["capture_mode"] = self._last_measured_capture_mode
 
         self._latest_profile = profile
         self._apply_profile_to_labels(profile)
@@ -640,13 +672,19 @@ class LatencyCalibrationDialog(SceneDialog):
             float(profile.get("ambiguity_score", 0.0) or 0.0) if profile else 0.0
         )
         if ambiguity >= 0.75:
-            self.view_model.set_status(
+            status = (
                 "Calibration found the direct path, but echoes are close. Review before accepting."
             )
-        else:
-            self.view_model.set_status(
-                "Calibration succeeded. Review the values, then select Accept."
+            if self._last_live_route_used_shared_fallback:
+                status += " (Measured in shared mode; Exclusive mode restored.)"
+        elif self._last_live_route_used_shared_fallback:
+            status = (
+                "Calibration succeeded (measured in shared mode; Exclusive mode restored). "
+                "Review the values, then select Accept."
             )
+        else:
+            status = "Calibration succeeded. Review the values, then select Accept."
+        self.view_model.set_status(status)
         self.view_model.set_run_enabled(True)
         self.view_model.set_accept_enabled(True)
 
@@ -748,9 +786,96 @@ class LatencyCalibrationDialog(SceneDialog):
         if self._audio_lease is not None:
             self._audio_lease.release()
 
+    def _is_exclusive_mode_enabled(self, owner: Any) -> bool:
+        get_exclusive = getattr(owner.processor, "is_input_exclusive_mode", None)
+        if callable(get_exclusive):
+            raw = get_exclusive()
+            if isinstance(raw, bool):
+                return raw
+        config = getattr(owner, "config", None)
+        return bool(getattr(config, "input_exclusive_mode", False))
+
+    def _prepare_shared_mode_for_live_route(self, owner: Any) -> bool:
+        """Temporarily switch exclusive mic capture to shared mode without altering saved config."""
+        if not self._is_exclusive_mode_enabled(owner):
+            return True
+        set_exclusive = getattr(owner.processor, "set_input_exclusive_mode", None)
+        if not callable(set_exclusive):
+            return True
+        if owner.engine_session.view.in_use:
+            return True
+        was_running = bool(owner.processor.is_running())
+        if was_running:
+            has_pickers = hasattr(owner, "input_choice") or hasattr(owner, "output_choice")
+            selected = selected_device_identities(owner)
+            active = active_device_identities(owner.processor)
+            if has_pickers and not route_identities_match(selected, active):
+                return True
+            target_route = (active[0] or selected[0], active[1] or selected[1])
+        else:
+            target_route = (None, None)
+
+        self.view_model.set_status(
+            "Temporarily switching microphone to shared mode for live route measurement..."
+        )
+        self._temporarily_disabled_exclusive = True
+        self._restore_exclusive_restart_needed = False
+        try:
+            set_exclusive(False)
+            if was_running:
+                restart_processor_for_route(owner.processor, target_route, target_route)
+                self._restore_exclusive_restart_needed = True
+        except Exception as e:
+            try:
+                set_exclusive(True)
+            except Exception:
+                logger.warning("Failed to restore exclusive microphone mode", exc_info=True)
+            self._temporarily_disabled_exclusive = False
+            self._restore_exclusive_restart_needed = False
+            self._on_worker_failed(
+                f"Could not temporarily switch microphone to shared mode: {type(e).__name__}: {e}"
+            )
+            return False
+        return True
+
+    def _restore_exclusive_mode(self, owner: Any | None = None) -> None:
+        if not self._temporarily_disabled_exclusive:
+            return
+        self._temporarily_disabled_exclusive = False
+        restart_needed = self._restore_exclusive_restart_needed
+        self._restore_exclusive_restart_needed = False
+        if owner is None:
+            owner = find_processor_owner(self.owner)
+        if owner is None:
+            return
+        set_exclusive = getattr(owner.processor, "set_input_exclusive_mode", None)
+        if not callable(set_exclusive):
+            return
+        try:
+            set_exclusive(True)
+        except Exception:
+            logger.warning("Failed to restore exclusive microphone mode", exc_info=True)
+            return
+        if not restart_needed:
+            return
+        try:
+            if not owner.processor.is_running():
+                return
+            selected = selected_device_identities(owner)
+            active = active_device_identities(owner.processor)
+            target_route = (active[0] or selected[0], active[1] or selected[1])
+            restart_processor_for_route(owner.processor, target_route, target_route)
+        except Exception:
+            logger.warning(
+                "Failed to restart audio stream in exclusive mode after live route measurement",
+                exc_info=True,
+            )
+
     def _on_thread_finished(self, worker: LatencyCalibrationWorker | LiveQpcCalibrationWorker) -> None:
         if self.worker is worker:
             self.worker = None
+        if self.worker is None:
+            self._restore_exclusive_mode()
         if self._close_requested:
             self._finish_close()
 
@@ -776,6 +901,8 @@ class LatencyCalibrationDialog(SceneDialog):
                 owner.processor.cancel_output_probe()
             except Exception:
                 pass
+        if self.worker is None:
+            self._restore_exclusive_mode(owner)
         self._probe_started = False
         self._played_probe = False
 
@@ -795,6 +922,7 @@ class LatencyCalibrationDialog(SceneDialog):
         if self.worker is not None:
             self.worker.wait()
             self.worker = None
+        self._restore_exclusive_mode()
 
     def _request_close(self, accepted: bool) -> None:
         if self._close_requested:

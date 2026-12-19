@@ -189,7 +189,7 @@ def test_render_comparison_keeps_one_capture_and_reports_native_delay(monkeypatc
     assert result.alignment_samples == 240
     assert result.alignment_ms == pytest.approx(5.0)
     assert result.native_authoritative is True
-    assert result.excluded_stages == ("input cleanup", "gate/VAD", "noise suppression", "deesser")
+    assert result.excluded_stages == ("input cleanup", "gate/VAD", "noise suppression", "deesser", "warmth")
 
 
 def test_level_match_preserves_actual_difference_and_matches_preview_level(monkeypatch):
@@ -396,7 +396,7 @@ def test_full_chain_leaves_vad_to_native_renderer(monkeypatch):
         assert gate["vad_threshold"] == 0.48
         assert suppressor["strength"] == 0.7
         assert suppressor["model"] == "rnnoise"
-    assert result.excluded_stages == ("deesser",)
+    assert result.excluded_stages == ("deesser", "warmth")
 
 
 def test_full_chain_native_failure_is_visible(monkeypatch):

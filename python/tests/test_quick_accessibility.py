@@ -22,7 +22,7 @@ from mic_eq.ui.chain_presentation import PREFILTER_HIGHPASS_HZ
 from mic_eq.ui.eq_state import EQ_FILTER_OPTIONS
 from mic_eq.ui.level_meter import CLIP_FLAT_TOP_SAMPLES
 from mic_eq.ui.theme import SPRING_PANEL
-from test_quick_layout import segoe_font  # noqa: F401  (a fixture)
+from test_quick_layout import SEGOE_UI, segoe_font  # noqa: F401  (a fixture)
 from test_quick_shell import (
     _AccessibleScene,
     _graph_item,
@@ -1336,8 +1336,15 @@ def test_text_sizes_follow_the_app_font_and_none_is_below_twelve(quick_window, q
     assert sizes[1] == round(13 * qapp.font().pointSizeF() / 9)
 
 
+@pytest.fixture
+def _windows_ui_font(request):
+    """Ensure Segoe UI / icon fonts are loaded before building quick_window on Windows."""
+    if SEGOE_UI.is_file():
+        request.getfixturevalue("segoe_font")
+
+
 def test_the_route_stays_readable_and_shares_one_row_with_the_transport_in_a_narrow_window(
-    quick_window, qapp
+    _windows_ui_font, quick_window, qapp
 ) -> None:
     window = quick_window
     top = window.quick_bridge.model["top"]
@@ -1622,7 +1629,7 @@ def test_the_band_panel_follows_the_selected_band(quick_window, qapp, width) -> 
 
 
 @pytest.mark.parametrize("width", [900, 1400])
-def test_the_band_panel_docks_under_the_graph(quick_window, qapp, width) -> None:
+def test_the_band_panel_docks_under_the_graph(_windows_ui_font, quick_window, qapp, width) -> None:
     window = quick_window
     _show(window, qapp, EQUALIZER, width)
     QTest.qWait(50)
@@ -2144,7 +2151,7 @@ def test_the_stage_inspectors_are_opened_and_stacked_in_signal_order(quick_windo
     chain = [row for row in window.quick_bridge.model["sidebar"]["chain"] if row["card"]]
     panels = [item for item in stack.childItems() if _kind(item) == "InspectorPanel"]
     assert [panel.property("card")["key"] for panel in panels] == [row["key"] for row in chain] == [
-        "cleanup", "gate", "suppression", "deesser", "compressor", "limiter",
+        "cleanup", "gate", "suppression", "deesser", "compressor", "warmth", "limiter",
     ]
     with _AccessibleScene() as scene:
         for row in chain:

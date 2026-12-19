@@ -1039,6 +1039,7 @@ class CalibrationDialog(SceneDialog):
                     eq_settings.get("band_qs", ()),
                     layer="correction",
                     enabled=bool(eq_settings.get("enabled", True)),
+                    dynamic_mud_proposal=eq_settings.get("dynamic_mud_proposal"),
                 )
                 if validated_eq.to_dict() != expected_eq.to_dict():
                     raise ValueError(

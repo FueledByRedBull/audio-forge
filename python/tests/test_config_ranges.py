@@ -23,6 +23,7 @@ from mic_eq.config import (
     Preset,
     PresetValidationError,
     RNNoiseSettings,
+    WarmthSettings,
 )
 from mic_eq.config_parts.validation import noise_model_ids, validation_ranges
 
@@ -64,6 +65,11 @@ PINNED_NUMERIC_RANGES = {
         "base_release_ms": (20.0, 200.0),
         "target_lufs": (-24.0, -12.0),
     },
+    "warmth": {
+        "drive_db": (0.0, 18.0),
+        "character": (0.0, 1.0),
+        "mix": (0.0, 1.0),
+    },
     "limiter": {
         "ceiling_db": (-12.0, 0.0),
         "release_ms": (10.0, 500.0),
@@ -77,6 +83,7 @@ SETTINGS_CLASSES = {
     "rnnoise": RNNoiseSettings,
     "deesser": DeEsserSettings,
     "compressor": CompressorSettings,
+    "warmth": WarmthSettings,
     "limiter": LimiterSettings,
 }
 

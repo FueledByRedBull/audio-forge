@@ -450,8 +450,8 @@ def test_the_row_icons_show_only_where_the_names_keep_their_room(
     window = build_minimum_window(qapp, monkeypatch, "DaBest", "Ready", width=width)
     try:
         rows = navigation_rows(window)
-        assert len(rows) == 8
-        assert [row.property("tiled") for row in rows] == [tiled] * 8
+        assert len(rows) == 9
+        assert [row.property("tiled") for row in rows] == [tiled] * 9
     finally:
         window.close()
         window.deleteLater()

@@ -357,6 +357,7 @@ def chain_inputs(window) -> ChainInputs:
     noise = window.noise_suppression_state.get_settings()
     gate = window.gate_state.get_settings()
     eq = window.eq_state.get_eq_settings()
+    warmth = window.warmth_state.get_settings()
     return ChainInputs(
         running=_window_running(window),
         cleanup_mode=window.input_cleanup_mode_choice.currentText() or "Off",
@@ -371,6 +372,9 @@ def chain_inputs(window) -> ChainInputs:
         eq_bands=sum(1 for band in eq.bands if band.enabled),
         compressor_enabled=bool(window.compressor_state.get_settings()["enabled"]),
         compressor_reduction_db=reduction(meters.compressor_gr),
+        warmth_enabled=bool(warmth["enabled"]),
+        warmth_drive_db=float(warmth["drive_db"]),
+        warmth_mix=float(warmth["mix"]),
         limiter_enabled=bool(window.limiter_state.get_settings()["enabled"]),
         limiter_reduction_db=reduction(meters.limiter_gr),
     )
@@ -563,21 +567,24 @@ class QuickBridge(QObject):
 
     @Slot()
     def _sample_eq_dynamic(self) -> None:
-        """Poll per-band dynamic EQ gains only while the EQ page shows and a band is dynamic."""
+        """Poll per-band dynamic EQ gains while Overview or EQ shows and dynamic EQ is running."""
         window = self._window
         eq_state = window.eq_state
         graph_model = self._model["eq"]["curve"]
-        if not eq_state.has_dynamic_bands:
+        is_running = getattr(window.processor, "is_running", None)
+        running = bool(is_running()) if callable(is_running) else False
+        if not eq_state.has_dynamic_bands or not running:
             if any(graph_model.dynamic_gains_db):
                 graph_model.set_dynamic_gains(None)
             return
         page = getattr(window, "shell_page", None)
+        overview_index = getattr(window, "OVERVIEW_PAGE_INDEX", 0)
         eq_index = getattr(window, "EQUALIZER_PAGE_INDEX", 1)
         if page is not None:
             current_index = getattr(page, "currentIndex", eq_index)
             if callable(current_index):
                 current_index = current_index()
-            if current_index != eq_index:
+            if current_index not in (overview_index, eq_index):
                 return
         getter = getattr(window.processor, "get_eq_dynamic_gains_db", None)
         if not callable(getter):
@@ -621,12 +628,6 @@ class QuickBridge(QObject):
         def action(name: str):
             spec = ACTION_SPECS[name]
             command = getattr(w, name + "_action")
-            if spec.shortcut and command not in w.window_actions:
-                # No menu holds this action; the window owns its shortcut.
-                command.setShortcut(spec.shortcut)
-                # Holding the keys must not flap a live mute, as the global hotkey does not.
-                command.setAutoRepeat(False)
-                w.window_actions.append(command)
             return ActionControl(
                 command, self, name=spec.name, locked_tip=spec.locked_tip, menu=w.action_menus.get(name),
             )
@@ -770,6 +771,28 @@ class QuickBridge(QObject):
             {
                 "trace": False,
                 "alert": None,
+                "key": "warmth",
+                "title": "WARMTH",
+                "name": "Warmth",
+                "help": (
+                    "Adds subtle tube and console harmonics using 2x oversampled "
+                    "antiderivative anti-aliasing (ADAA1). Drive controls saturation "
+                    "depth, Character shifts from odd toward even harmonics, and Mix "
+                    "blends phase-aligned wet and dry signal."
+                ),
+                "toggle": SettingControl(w.warmth_state, "warmth", "enabled", self),
+                "menu": None,
+                "rows": [
+                    state_field("warmth", "drive_db", slider=True),
+                    state_field("warmth", "character", slider=True),
+                    state_field("warmth", "mix", slider=True),
+                ],
+                "readout": None,
+                "advanced": [],
+            },
+            {
+                "trace": False,
+                "alert": None,
                 "key": "limiter",
                 "title": "LIMITER",
                 "name": "Limiter",
@@ -830,6 +853,7 @@ class QuickBridge(QObject):
             stage_row("deesser"),
             chain_row("Equalizer", "eq", eq_toggle, page=w.EQUALIZER_PAGE_INDEX),
             stage_row("compressor"),
+            stage_row("warmth"),
             stage_row("limiter"),
         ]
         meters_changed = [meter.changed for meter in (meters.compressor_gr, meters.deesser_gr, meters.limiter_gr)]
@@ -842,7 +866,7 @@ class QuickBridge(QObject):
             *meters_changed, *session_changed, w.input_cleanup_mode_choice.changed,
             *(state.changed for state in (
                 w.gate_state, w.noise_suppression_state, w.deesser_state, w.eq_state,
-                w.compressor_state, w.limiter_state,
+                w.compressor_state, w.warmth_state, w.limiter_state,
             )),
         ])
         overview = OverviewState(self, w, [

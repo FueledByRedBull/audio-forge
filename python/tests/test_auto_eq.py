@@ -838,7 +838,10 @@ def test_18_q_is_narrower_for_narrower_spectral_issue():
 
     assert abs(narrow_centers[narrow_idx] - 2300.0) < 220.0
     assert abs(broad_centers[broad_idx] - 2300.0) < 450.0
-    assert narrow_qs[narrow_idx] > broad_qs[broad_idx] + 0.75
+    # Vicanek Nyquist-matched high-shelf decramping shifts the stacked broad-dip
+    # upper band slightly narrower (Q ~2.19 vs ~1.79 under RBJ) while narrow stays
+    # at the upper Q clamp (2.80).
+    assert narrow_qs[narrow_idx] > broad_qs[broad_idx] + 0.5
 
 
 def test_18a_conservative_smoothing_limits_narrow_artifact_correction():

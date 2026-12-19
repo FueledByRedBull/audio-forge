@@ -210,6 +210,12 @@
       "enabled": true,
       "model": "rnnoise",
       "strength": 1.0
+    },
+    "warmth": {
+      "character": 0.35,
+      "drive_db": 6.0,
+      "enabled": false,
+      "mix": 0.5
     }
   },
   "runtime": {

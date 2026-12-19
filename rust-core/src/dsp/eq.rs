@@ -7,6 +7,7 @@
 //! - Band 9: High shelf (16 kHz)
 
 use super::biquad::{coefficient_crossfade_samples, Biquad, BiquadType};
+use super::svf::SvfSection;
 use super::util;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -301,8 +302,20 @@ fn pass_section_count(slope_db_per_octave: u8) -> Option<usize> {
         .then_some(slope_db_per_octave as usize / 12)
 }
 
+/// Convert an amplitude-domain envelope time constant (ms) into the matching
+/// power-domain (`x²`) single-pole smoothing coefficient.
+///
+/// Because `env_sq` tracks squared amplitude `P(t) = E(t)² = E0² * exp(-2t / τ)`,
+/// using `τ_power = τ / 2` makes `10 * log10(env_sq)` decay at the exact
+/// textbook `-20 / ln(10) ≈ -8.6859 dB` per `time_ms` (and matches true RMS
+/// for equal attack/release).
+#[inline]
+fn power_envelope_time_constant_to_coeff(time_ms: f64, sample_rate: f64) -> f64 {
+    util::time_constant_to_coeff(0.5 * time_ms, sample_rate)
+}
+
 struct EqBand {
-    sections: [Biquad; MAX_PASS_SECTIONS],
+    sections: [SvfSection; MAX_PASS_SECTIONS],
     detector: Biquad,
     config: EqBandConfig,
     processing_sections: usize,
@@ -343,19 +356,31 @@ impl EqBand {
 
     #[inline]
     fn compute_dynamic_delta_db(level_db: f64, threshold_db: f64, range_db: f64) -> f64 {
-        let over = level_db - threshold_db;
-        let half_knee = DYNAMIC_KNEE_DB * 0.5;
-        let overshoot = if over <= -half_knee {
-            0.0
-        } else if over < half_knee {
-            let x = over + half_knee;
-            (x * x) / (2.0 * DYNAMIC_KNEE_DB)
-        } else {
-            over
-        };
         let abs_range = range_db.abs();
-        let amount = (overshoot / abs_range.max(1.0e-6)).min(1.0);
-        range_db * amount
+        if abs_range < 1.0e-9
+            || !level_db.is_finite()
+            || !threshold_db.is_finite()
+            || !range_db.is_finite()
+        {
+            return 0.0;
+        }
+        let w = DYNAMIC_KNEE_DB.min(abs_range);
+        let h = 0.5 * w;
+        let over = level_db - threshold_db;
+        let mag = if over <= -h {
+            0.0
+        } else if over < h {
+            let u = (over + h) / w;
+            w * u * u * u * (1.0 - 0.5 * u)
+        } else if over <= abs_range - h {
+            over
+        } else if over < abs_range + h {
+            let u = (abs_range + h - over) / w;
+            abs_range - w * u * u * u * (1.0 - 0.5 * u)
+        } else {
+            abs_range
+        };
+        range_db.signum() * mag.clamp(0.0, abs_range)
     }
 
     fn new(config: EqBandConfig, sample_rate: f64) -> Self {
@@ -364,9 +389,9 @@ impl EqBand {
             if section_index < target_sections {
                 let (filter_type, gain_db, q) =
                     Self::section_parameters(config, section_index, target_sections);
-                Biquad::new(filter_type, config.frequency_hz, gain_db, q, sample_rate)
+                SvfSection::new(filter_type, config.frequency_hz, gain_db, q, sample_rate)
             } else {
-                Biquad::new(
+                SvfSection::new(
                     BiquadType::Bypass,
                     config.frequency_hz,
                     0.0,
@@ -384,8 +409,14 @@ impl EqBand {
             processing_sections: target_sections,
             target_sections,
             env_sq: 0.0,
-            attack_coeff: util::time_constant_to_coeff(config.dynamic_attack_ms, sample_rate),
-            release_coeff: util::time_constant_to_coeff(config.dynamic_release_ms, sample_rate),
+            attack_coeff: power_envelope_time_constant_to_coeff(
+                config.dynamic_attack_ms,
+                sample_rate,
+            ),
+            release_coeff: power_envelope_time_constant_to_coeff(
+                config.dynamic_release_ms,
+                sample_rate,
+            ),
             dynamic_gain_db: 0.0,
             applied_dynamic_gain_db: 0.0,
             dynamic_update_counter: 0,
@@ -430,9 +461,9 @@ impl EqBand {
         let now_dynamic = Self::is_dynamic_active(config);
         self.config = config;
         self.attack_coeff =
-            util::time_constant_to_coeff(config.dynamic_attack_ms, self.sample_rate);
+            power_envelope_time_constant_to_coeff(config.dynamic_attack_ms, self.sample_rate);
         self.release_coeff =
-            util::time_constant_to_coeff(config.dynamic_release_ms, self.sample_rate);
+            power_envelope_time_constant_to_coeff(config.dynamic_release_ms, self.sample_rate);
 
         let detector_changed = prev.filter_type != config.filter_type
             || (prev.frequency_hz - config.frequency_hz).abs() > 1.0e-9
@@ -514,7 +545,8 @@ impl EqBand {
             if (delta_db - self.applied_dynamic_gain_db).abs() >= DYNAMIC_GAIN_UPDATE_EPS_DB {
                 let effective_gain_db = (self.config.gain_db + delta_db)
                     .clamp(DYNAMIC_EFFECTIVE_GAIN_MIN_DB, DYNAMIC_EFFECTIVE_GAIN_MAX_DB);
-                self.sections[0].set_gain_db_immediate(effective_gain_db);
+                self.sections[0]
+                    .ramp_gain_db_over(effective_gain_db, DYNAMIC_UPDATE_INTERVAL as usize);
                 self.applied_dynamic_gain_db = delta_db;
             }
         }
@@ -743,12 +775,10 @@ impl ParametricEQ {
             return;
         }
         if enabled && self.transition_remaining == 0 {
-            // Resume from full bypass with cleared filter memory, not the
-            // state frozen when processing stopped.
+            // Resume from full bypass with cleared filter memory and dynamic
+            // detector/envelope state, not the state frozen when bypassed.
             for band in &mut self.bands {
-                for section in &mut band.sections {
-                    section.reset();
-                }
+                band.reset();
             }
         }
         self.enabled = enabled;
@@ -1261,7 +1291,10 @@ mod tests {
             .fold(0xcbf2_9ce4_8422_2325_u64, |hash, sample| {
                 (hash ^ u64::from(sample.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
             });
-        assert_eq!(hash, 1_257_022_541_975_953_709);
+        // Updated for Vicanek (2016) Nyquist-matched 9 kHz HighShelf and
+        // Section 4.1 16 kHz LowPass (zero near-Nyquist passband overshoot)
+        // in `SvfSection` (previously RBJ 1_257_022_541_975_953_709).
+        assert_eq!(hash, 5_890_703_985_159_237_605);
     }
 
     /// Before the fix a reset with unchanged settings left the filters running,
@@ -1600,5 +1633,231 @@ mod tests {
             }
             let _ = eq.dynamic_gains_db();
         });
+    }
+
+    #[test]
+    fn dynamic_delta_db_soft_knee_is_c2_smooth() {
+        let threshold_db = -20.0;
+        let step = 0.01;
+
+        assert_eq!(
+            EqBand::compute_dynamic_delta_db(0.0, threshold_db, 0.0),
+            0.0
+        );
+        assert_eq!(
+            EqBand::compute_dynamic_delta_db(f64::NAN, threshold_db, -6.0),
+            0.0
+        );
+        assert_eq!(
+            EqBand::compute_dynamic_delta_db(f64::INFINITY, threshold_db, -6.0),
+            0.0
+        );
+
+        for range_db in [-1.5_f64, -3.0, -6.0, 9.0] {
+            let abs_range = range_db.abs();
+            let w = DYNAMIC_KNEE_DB.min(abs_range);
+            let sign = range_db.signum();
+
+            // Far below threshold => 0.0, far above threshold => range_db.
+            assert_eq!(
+                EqBand::compute_dynamic_delta_db(threshold_db - 20.0, threshold_db, range_db),
+                0.0
+            );
+            assert_eq!(
+                EqBand::compute_dynamic_delta_db(threshold_db + 25.0, threshold_db, range_db),
+                range_db
+            );
+
+            let start_over = -10.0;
+            let steps = 3_000;
+            let mut prev_mag = sign
+                * EqBand::compute_dynamic_delta_db(
+                    threshold_db + start_over,
+                    threshold_db,
+                    range_db,
+                );
+            let mut prev_slope: Option<f64> = None;
+            let mut prev_curv: Option<f64> = None;
+
+            for i in 1..=steps {
+                let over = start_over + i as f64 * step;
+                let delta =
+                    EqBand::compute_dynamic_delta_db(threshold_db + over, threshold_db, range_db);
+                let mag = sign * delta;
+                assert!(
+                    (-1.0e-12..=abs_range + 1.0e-12).contains(&mag),
+                    "range={range_db} over={over}: mag={mag} out of [0, {abs_range}]"
+                );
+                let slope = (mag - prev_mag) / step;
+                assert!(
+                    (-1.0e-6..=1.0 + 1.0e-6).contains(&slope),
+                    "range={range_db} over={over}: slope={slope} out of [0, 1]"
+                );
+                if let Some(ps) = prev_slope {
+                    let curv = (slope - ps) / step;
+                    let max_curv = 1.5 / w + 1.0e-4;
+                    assert!(
+                        curv.abs() <= max_curv,
+                        "range={range_db} over={over}: curvature |{curv}| > {max_curv}"
+                    );
+                    if let Some(pc) = prev_curv {
+                        let curv_jump = (curv - pc).abs();
+                        let max_curv_jump = 6.0 * step / (w * w) + 1.0e-4;
+                        assert!(
+                            curv_jump <= max_curv_jump,
+                            "range={range_db} over={over}: C2 discontinuity curv_jump={curv_jump} > {max_curv_jump}"
+                        );
+                    }
+                    let mid_over = over - 0.5 * step;
+                    if mid_over < 0.5 * abs_range - step {
+                        assert!(
+                            slope >= ps - 1.0e-6,
+                            "range={range_db} over={over}: rising knee slope not monotonic ({ps} -> {slope})"
+                        );
+                    } else if mid_over > 0.5 * abs_range + step {
+                        assert!(
+                            slope <= ps + 1.0e-6,
+                            "range={range_db} over={over}: falling knee slope not monotonic ({ps} -> {slope})"
+                        );
+                    }
+                    prev_curv = Some(curv);
+                }
+                prev_mag = mag;
+                prev_slope = Some(slope);
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_eq_fast_attack_large_range_step_is_smooth_and_converges() {
+        let sample_rate = 48_000.0;
+        let mut eq = ParametricEQ::new(sample_rate);
+        let mut cfg = eq.get_band_config(1).unwrap();
+        cfg.filter_type = EqFilterType::Bell;
+        cfg.frequency_hz = 200.0;
+        cfg.q = 2.0;
+        cfg.dynamic_enabled = true;
+        cfg.dynamic_threshold_db = -30.0;
+        cfg.dynamic_range_db = -12.0;
+        cfg.dynamic_attack_ms = 2.0;
+        cfg.dynamic_release_ms = 50.0;
+        eq.set_band_config(1, cfg);
+        eq.reset();
+
+        let mut prev = [0.0_f32; 2];
+        let mut max_d2 = 0.0_f32;
+        let mut max_abs = 0.0_f32;
+        for n in 0..19_200 {
+            let amp = if n >= 2_400 { 0.5_f32 } else { 0.005_f32 };
+            let input = (2.0 * PI * 200.0 * n as f64 / sample_rate).sin() as f32 * amp;
+            let out = eq.process_sample(input);
+            assert!(out.is_finite(), "non-finite output at sample {n}");
+            max_abs = max_abs.max(out.abs());
+            if n > 2_402 {
+                let d2 = (out - 2.0 * prev[0] + prev[1]).abs();
+                max_d2 = max_d2.max(d2);
+            }
+            prev = [out, prev[0]];
+        }
+        assert!(max_abs < 1.0, "output exceeded bound: {max_abs}");
+        assert!(
+            max_d2 < 0.03,
+            "fast-attack dynamic EQ max 2nd-diff too large: {max_d2}"
+        );
+        let settled_gain = eq.dynamic_gains_db()[1];
+        assert!(
+            (settled_gain + 12.0).abs() < 0.25,
+            "expected dynamic meter near -12 dB, got {settled_gain}"
+        );
+        // Active filter coefficients converge to the configured target response.
+        let active_db = eq.bands[1].sections[0].magnitude_response_db(200.0);
+        let target_db = eq.bands[1].sections[0].target_magnitude_response_db(200.0);
+        assert!(
+            (active_db - target_db).abs() < 1.0e-9,
+            "expected active response {active_db} dB to match target {target_db} dB"
+        );
+    }
+
+    #[test]
+    fn dynamic_eq_power_envelope_decays_at_exact_amplitude_time_constant() {
+        let sample_rate = 48_000.0;
+        let release_ms = 50.0;
+        let mut eq = ParametricEQ::new(sample_rate);
+        let mut cfg = eq.get_band_config(1).unwrap();
+        cfg.filter_type = EqFilterType::Bell;
+        cfg.frequency_hz = 1_000.0;
+        cfg.q = 1.5;
+        cfg.dynamic_enabled = true;
+        cfg.dynamic_threshold_db = -30.0;
+        cfg.dynamic_range_db = -6.0;
+        cfg.dynamic_attack_ms = 10.0;
+        cfg.dynamic_release_ms = release_ms;
+        eq.set_band_config(1, cfg);
+        eq.reset();
+
+        // Charge detector envelope directly and feed exact silence so the
+        // BandPass ring-down does not confound pure exponential release timing.
+        let initial_power = 0.25_f64;
+        eq.bands[1].env_sq = initial_power;
+        let initial_db = 10.0 * initial_power.log10();
+
+        let tau_samples = (release_ms / 1000.0 * sample_rate).round() as usize;
+        for _ in 0..tau_samples {
+            eq.bands[1].update_dynamic_detector(0.0);
+        }
+        let after_1_tau_db = 10.0 * eq.bands[1].env_sq.max(DYNAMIC_LEVEL_FLOOR_SQ).log10();
+        let expected_1_tau_drop_db = 20.0 / std::f64::consts::LN_10; // 8.6858896 dB
+        assert!(
+            ((initial_db - after_1_tau_db) - expected_1_tau_drop_db).abs() < 0.05,
+            "1-tau drop was {} dB (expected ~{expected_1_tau_drop_db} dB)",
+            initial_db - after_1_tau_db
+        );
+
+        for _ in 0..tau_samples {
+            eq.bands[1].update_dynamic_detector(0.0);
+        }
+        let after_2_tau_db = 10.0 * eq.bands[1].env_sq.max(DYNAMIC_LEVEL_FLOOR_SQ).log10();
+        assert!(
+            ((initial_db - after_2_tau_db) - 2.0 * expected_1_tau_drop_db).abs() < 0.05,
+            "2-tau drop was {} dB (expected ~{} dB)",
+            initial_db - after_2_tau_db,
+            2.0 * expected_1_tau_drop_db
+        );
+    }
+
+    #[test]
+    fn dynamic_eq_full_eq_reenable_clears_stale_dynamic_gain_and_detector() {
+        let sample_rate = 48_000.0;
+        let mut eq = ParametricEQ::new(sample_rate);
+        let mut cfg = eq.get_band_config(1).unwrap();
+        cfg.filter_type = EqFilterType::Bell;
+        cfg.frequency_hz = 200.0;
+        cfg.q = 2.0;
+        cfg.dynamic_enabled = true;
+        cfg.dynamic_threshold_db = -30.0;
+        cfg.dynamic_range_db = -6.0;
+        cfg.dynamic_attack_ms = 5.0;
+        cfg.dynamic_release_ms = 200.0;
+        eq.set_band_config(1, cfg);
+        eq.reset();
+
+        // Drive strong dynamic attenuation on band 1.
+        for n in 0..4_800 {
+            let x = (2.0 * PI * 200.0 * n as f64 / sample_rate).sin() as f32 * 0.4;
+            let _ = eq.process_sample(x);
+        }
+        assert!(eq.dynamic_gains_db()[1] < -3.0);
+
+        // Full bypass and let disable fade finish.
+        eq.set_enabled(false);
+        for _ in 0..256 {
+            let _ = eq.process_sample(0.0);
+        }
+
+        // Re-enable from full bypass: stale dynamic gain and envelope must be cleared.
+        eq.set_enabled(true);
+        assert_eq!(eq.dynamic_gains_db()[1], 0.0);
+        assert_eq!(eq.bands[1].env_sq, 0.0);
+        assert!(eq.bands[1].sections[0].magnitude_response_db(200.0).abs() < 1e-9);
     }
 }

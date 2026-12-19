@@ -65,6 +65,12 @@ pub(crate) const COMPRESSOR_MAKEUP_MIN_DB: f64 = 0.0;
 pub(crate) const COMPRESSOR_MAKEUP_MAX_DB: f64 = 24.0;
 pub(crate) const COMPRESSOR_TARGET_LUFS_MIN: f64 = -24.0;
 pub(crate) const COMPRESSOR_TARGET_LUFS_MAX: f64 = -12.0;
+pub(crate) const WARMTH_DRIVE_MIN_DB: f64 = 0.0;
+pub(crate) const WARMTH_DRIVE_MAX_DB: f64 = 18.0;
+pub(crate) const WARMTH_CHARACTER_MIN: f64 = 0.0;
+pub(crate) const WARMTH_CHARACTER_MAX: f64 = 1.0;
+pub(crate) const WARMTH_MIX_MIN: f64 = 0.0;
+pub(crate) const WARMTH_MIX_MAX: f64 = 1.0;
 pub(crate) const LIMITER_CEILING_MIN_DB: f64 = -12.0;
 pub(crate) const LIMITER_CEILING_MAX_DB: f64 = 0.0;
 pub(crate) const LIMITER_RELEASE_MIN_MS: f64 = 10.0;
@@ -112,6 +118,10 @@ pub(crate) const COMPRESSOR_TARGET_LUFS_DEFAULT: f64 = -18.0;
 pub(crate) const COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT: bool = true;
 /// Not a preset setting: the live control and the offline parsers start from it.
 pub(crate) const COMPRESSOR_NOISE_REFERENCE_RELIABILITY_DEFAULT: f64 = 0.0;
+pub(crate) const WARMTH_ENABLED_DEFAULT: bool = false;
+pub(crate) const WARMTH_DRIVE_DEFAULT_DB: f64 = 6.0;
+pub(crate) const WARMTH_CHARACTER_DEFAULT: f64 = 0.35;
+pub(crate) const WARMTH_MIX_DEFAULT: f64 = 0.50;
 pub(crate) const LIMITER_ENABLED_DEFAULT: bool = true;
 pub(crate) const LIMITER_CEILING_DEFAULT_DB: f64 = -0.5;
 pub(crate) const LIMITER_RELEASE_DEFAULT_MS: f64 = 50.0;
@@ -284,6 +294,14 @@ const PROCESSING_RANGES: &[(&str, SectionRanges)] = &[
         ],
     ),
     (
+        "warmth",
+        &[
+            ("drive_db", WARMTH_DRIVE_MIN_DB, WARMTH_DRIVE_MAX_DB),
+            ("character", WARMTH_CHARACTER_MIN, WARMTH_CHARACTER_MAX),
+            ("mix", WARMTH_MIX_MIN, WARMTH_MIX_MAX),
+        ],
+    ),
+    (
         "limiter",
         &[
             ("ceiling_db", LIMITER_CEILING_MIN_DB, LIMITER_CEILING_MAX_DB),
@@ -423,6 +441,15 @@ const PROCESSING_DEFAULTS: &[(&str, SectionDefaults)] = &[
                 "sidechain_highpass_enabled",
                 DefaultValue::Bool(COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT),
             ),
+        ],
+    ),
+    (
+        "warmth",
+        &[
+            ("enabled", DefaultValue::Bool(WARMTH_ENABLED_DEFAULT)),
+            ("drive_db", DefaultValue::Number(WARMTH_DRIVE_DEFAULT_DB)),
+            ("character", DefaultValue::Number(WARMTH_CHARACTER_DEFAULT)),
+            ("mix", DefaultValue::Number(WARMTH_MIX_DEFAULT)),
         ],
     ),
     (

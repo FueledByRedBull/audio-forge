@@ -1,7 +1,7 @@
 use super::control::{
     clamp_control_value, clamp_control_value_f32, effective_limiter_ceiling_db,
     AtomicCompressorControlState, AtomicDeesserControlState, CompressorControlState,
-    DeesserControlState,
+    DeesserControlState, WarmthControlState,
 };
 use super::{
     AudioProcessor, COMPRESSOR_ATTACK_MAX_MS, COMPRESSOR_ATTACK_MIN_MS,
@@ -21,6 +21,8 @@ use crate::config_ranges::{
     COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT, DEESSER_AUTO_AMOUNT_DEFAULT,
     DEESSER_HIGH_CUT_DEFAULT_HZ, DEESSER_LOW_CUT_DEFAULT_HZ, DEESSER_MAX_REDUCTION_DEFAULT_DB,
     DEESSER_RATIO_DEFAULT, DEESSER_THRESHOLD_DEFAULT_DB, LIMITER_CEILING_DEFAULT_DB,
+    WARMTH_CHARACTER_DEFAULT, WARMTH_CHARACTER_MAX, WARMTH_CHARACTER_MIN, WARMTH_DRIVE_DEFAULT_DB,
+    WARMTH_DRIVE_MAX_DB, WARMTH_DRIVE_MIN_DB, WARMTH_MIX_DEFAULT, WARMTH_MIX_MAX, WARMTH_MIX_MIN,
 };
 use std::sync::atomic::Ordering;
 
@@ -205,6 +207,140 @@ impl AudioProcessor {
         } else {
             COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT
         }
+    }
+
+    // === Warmth Controls ===
+
+    /// Enable/disable warmth saturator.
+    pub fn set_warmth_enabled(&self, enabled: bool) {
+        self.shared.warmth.enabled.store(enabled, Ordering::Release);
+        if let Ok(mut w) = self.shared.warmth.shadow.lock() {
+            w.set_enabled(enabled);
+        }
+        if let Ok(mut control) = self.shared.warmth.control.lock() {
+            control.enabled = enabled;
+        }
+        self.shared.warmth.rt_control.set_enabled(enabled);
+        self.shared.warmth.dirty.store(true, Ordering::Release);
+    }
+
+    /// Check if warmth saturator is enabled.
+    pub fn is_warmth_enabled(&self) -> bool {
+        self.shared.warmth.enabled.load(Ordering::Acquire)
+    }
+
+    /// Set warmth drive in dB.
+    pub fn set_warmth_drive_db(&self, drive_db: f64) {
+        let Some(drive_db) =
+            self.clamp_live_control(drive_db, WARMTH_DRIVE_MIN_DB, WARMTH_DRIVE_MAX_DB)
+        else {
+            return;
+        };
+        if let Ok(mut w) = self.shared.warmth.shadow.lock() {
+            w.set_drive_db(drive_db);
+        }
+        if let Ok(mut control) = self.shared.warmth.control.lock() {
+            control.drive_db = drive_db;
+        }
+        self.shared.warmth.rt_control.set_drive_db(drive_db);
+        self.shared.warmth.dirty.store(true, Ordering::Release);
+    }
+
+    /// Get warmth drive in dB.
+    pub fn get_warmth_drive_db(&self) -> f64 {
+        if let Ok(w) = self.shared.warmth.shadow.lock() {
+            w.drive_db()
+        } else {
+            WARMTH_DRIVE_DEFAULT_DB
+        }
+    }
+
+    /// Set warmth triode bias character (`0.0..=1.0`).
+    pub fn set_warmth_character(&self, character: f64) {
+        let Some(character) =
+            self.clamp_live_control(character, WARMTH_CHARACTER_MIN, WARMTH_CHARACTER_MAX)
+        else {
+            return;
+        };
+        if let Ok(mut w) = self.shared.warmth.shadow.lock() {
+            w.set_character(character);
+        }
+        if let Ok(mut control) = self.shared.warmth.control.lock() {
+            control.character = character;
+        }
+        self.shared.warmth.rt_control.set_character(character);
+        self.shared.warmth.dirty.store(true, Ordering::Release);
+    }
+
+    /// Get warmth triode bias character (`0.0..=1.0`).
+    pub fn get_warmth_character(&self) -> f64 {
+        if let Ok(w) = self.shared.warmth.shadow.lock() {
+            w.character()
+        } else {
+            WARMTH_CHARACTER_DEFAULT
+        }
+    }
+
+    /// Set warmth wet/dry mix (`0.0..=1.0`).
+    pub fn set_warmth_mix(&self, mix: f64) {
+        let Some(mix) = self.clamp_live_control(mix, WARMTH_MIX_MIN, WARMTH_MIX_MAX) else {
+            return;
+        };
+        if let Ok(mut w) = self.shared.warmth.shadow.lock() {
+            w.set_mix(mix);
+        }
+        if let Ok(mut control) = self.shared.warmth.control.lock() {
+            control.mix = mix;
+        }
+        self.shared.warmth.rt_control.set_mix(mix);
+        self.shared.warmth.dirty.store(true, Ordering::Release);
+    }
+
+    /// Get warmth wet/dry mix (`0.0..=1.0`).
+    pub fn get_warmth_mix(&self) -> f64 {
+        if let Ok(w) = self.shared.warmth.shadow.lock() {
+            w.mix()
+        } else {
+            WARMTH_MIX_DEFAULT
+        }
+    }
+
+    /// Apply all warmth settings atomically in a single RT seqlock publication.
+    pub fn apply_warmth_settings(&self, enabled: bool, drive_db: f64, character: f64, mix: f64) {
+        let mut state = self
+            .shared
+            .warmth
+            .control
+            .lock()
+            .map(|control| control.clone())
+            .unwrap_or_else(|_| WarmthControlState::new());
+        state.enabled = enabled;
+        self.clamp_into(
+            &mut state.drive_db,
+            drive_db,
+            WARMTH_DRIVE_MIN_DB,
+            WARMTH_DRIVE_MAX_DB,
+        );
+        self.clamp_into(
+            &mut state.character,
+            character,
+            WARMTH_CHARACTER_MIN,
+            WARMTH_CHARACTER_MAX,
+        );
+        self.clamp_into(&mut state.mix, mix, WARMTH_MIX_MIN, WARMTH_MIX_MAX);
+
+        self.shared
+            .warmth
+            .enabled
+            .store(state.enabled, Ordering::Release);
+        if let Ok(mut w) = self.shared.warmth.shadow.lock() {
+            w.set_parameters(state.enabled, state.drive_db, state.character, state.mix);
+        }
+        self.shared.warmth.rt_control.publish(&state);
+        if let Ok(mut control) = self.shared.warmth.control.lock() {
+            *control = state;
+        }
+        self.shared.warmth.dirty.store(true, Ordering::Release);
     }
 
     // === Limiter Controls ===

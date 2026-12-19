@@ -69,6 +69,7 @@ class DeviceRouteMixin:
         enabled = bool(enabled)
         self.config.input_exclusive_mode = enabled
         self._apply_input_exclusive_mode(enabled)
+        self._apply_latency_compensation_for_current_devices()
         saved = self._save_config_safely()
         running = False
         try:

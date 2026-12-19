@@ -15,11 +15,13 @@ from .auto_eq import simulate_candidate_chain
 from .cancellation import check_analysis_cancelled
 from .parallel import ANALYSIS_WORKERS
 from .signal_processing import clamp as _clamp
-from ..config import LimiterSettings
+from ..config import LimiterSettings, WarmthSettings
 from ..mic_eq_core import is_headroom_safe
 
 _DEFAULT_LIMITER_SETTINGS: dict[str, Any] = asdict(LimiterSettings())
 _LIMITER_SETTING_KEYS = frozenset(_DEFAULT_LIMITER_SETTINGS)
+_DEFAULT_WARMTH_SETTINGS: dict[str, Any] = asdict(WarmthSettings())
+_WARMTH_SETTING_KEYS = frozenset(_DEFAULT_WARMTH_SETTINGS)
 
 
 def normalise_limiter_settings(
@@ -37,6 +39,25 @@ def normalise_limiter_settings(
             return None
         raise ValueError(
             "limiter settings are missing: " + ", ".join(sorted(missing))
+        )
+    return dict(settings)
+
+
+def normalise_warmth_settings(
+    settings: Mapping[str, Any] | None = None,
+    *,
+    require_complete: bool = False,
+) -> dict[str, Any] | None:
+    if settings is None:
+        return None if require_complete else dict(_DEFAULT_WARMTH_SETTINGS)
+    if not isinstance(settings, Mapping):
+        raise ValueError("warmth settings must be a mapping")
+    missing = _WARMTH_SETTING_KEYS.difference(settings)
+    if missing:
+        if require_complete:
+            return None
+        raise ValueError(
+            "warmth settings are missing: " + ", ".join(sorted(missing))
         )
     return dict(settings)
 
@@ -164,6 +185,7 @@ class _CompressorCalibration:
         target_median_db: float,
         peak_cap_db: float,
         limiter_settings: Mapping[str, Any] | None = None,
+        warmth_settings: Mapping[str, Any] | None = None,
         auto_makeup_activity: list[tuple[float, float, float, float]] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str, int], None] | None = None,
@@ -183,6 +205,10 @@ class _CompressorCalibration:
         if effective_limiter_settings is None:
             raise ValueError("limiter settings are incomplete")
         self.effective_limiter_settings = effective_limiter_settings
+        effective_warmth_settings = normalise_warmth_settings(warmth_settings)
+        if effective_warmth_settings is None:
+            raise ValueError("warmth settings are incomplete")
+        self.effective_warmth_settings = effective_warmth_settings
         self.diagnostics: dict[str, Any] = {
             "backend": "unavailable",
             "objective": "bounded_multi_objective_compressor_search_v2",
@@ -232,6 +258,7 @@ class _CompressorCalibration:
         simulation_chain: dict[str, Any] = {
             "deesser": self.deesser_settings,
             "compressor": simulation_compressor,
+            "warmth": dict(self.effective_warmth_settings),
             "limiter": dict(self.effective_limiter_settings),
         }
         if self.auto_makeup_activity is not None:
@@ -571,6 +598,7 @@ def _calibrate_compressor_threshold(
     target_median_db: float,
     peak_cap_db: float,
     limiter_settings: Mapping[str, Any] | None = None,
+    warmth_settings: Mapping[str, Any] | None = None,
     auto_makeup_activity: list[tuple[float, float, float, float]] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[str, int], None] | None = None,
@@ -586,6 +614,7 @@ def _calibrate_compressor_threshold(
         target_median_db=target_median_db,
         peak_cap_db=peak_cap_db,
         limiter_settings=limiter_settings,
+        warmth_settings=warmth_settings,
         auto_makeup_activity=auto_makeup_activity,
         cancel_check=cancel_check,
         progress_callback=progress_callback,

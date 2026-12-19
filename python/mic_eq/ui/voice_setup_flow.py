@@ -177,6 +177,7 @@ def _candidate_eq(base_eq: EQSettings, eq_candidate: Mapping[str, Any]) -> EQSet
         eq_candidate.get("band_qs", ()),
         layer="correction",
         enabled=bool(eq_candidate.get("enabled", True)),
+        dynamic_mud_proposal=eq_candidate.get("dynamic_mud_proposal"),
     )
 
 
@@ -1201,6 +1202,7 @@ class VoiceSetupFlow(QObject):
                 continue
 
         limiter_settings: Mapping[str, Any] | None = None
+        warmth_settings: Mapping[str, Any] | None = None
         target_lufs = self.view_model.number("lufs")
         limiter_state = getattr(parent, "limiter_state", None)
         get_limiter_settings = getattr(limiter_state, "get_settings", None)
@@ -1208,6 +1210,12 @@ class VoiceSetupFlow(QObject):
             candidate_limiter_settings = get_limiter_settings()
             if isinstance(candidate_limiter_settings, Mapping):
                 limiter_settings = candidate_limiter_settings
+        warmth_state = getattr(parent, "warmth_state", None)
+        get_warmth_settings = getattr(warmth_state, "get_settings", None)
+        if callable(get_warmth_settings):
+            candidate_warmth_settings = get_warmth_settings()
+            if isinstance(candidate_warmth_settings, Mapping):
+                warmth_settings = candidate_warmth_settings
 
         self._cancel_analysis_workers()
         generation = self._workers.begin()
@@ -1278,6 +1286,7 @@ class VoiceSetupFlow(QObject):
                 custom_target_p95_db=custom_target_p95_db,
                 custom_peak_cap_db=custom_peak_cap_db,
                 limiter_settings=limiter_settings,
+                warmth_settings=warmth_settings,
                 noise_metadata=self.noise_metadata,
                 speech_metadata=self.voice_metadata,
                 target_lufs=target_lufs,

@@ -99,6 +99,14 @@ class EQPresentation(QObject):
             [band.to_native() for band in settings.bands],
             correction=[band.to_native() for band in settings.correction_bands or ()],
             enabled=settings.enabled,
+            dynamic_bands=[
+                (
+                    bool(band.dynamic_enabled),
+                    float(band.dynamic_range_db),
+                    float(band.dynamic_threshold_db),
+                )
+                for band in settings.bands
+            ],
         )
         self._render_presentation()
 

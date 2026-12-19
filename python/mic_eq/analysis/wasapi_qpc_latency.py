@@ -49,6 +49,10 @@ INSUFFICIENT_EVENTS_MESSAGE = (
     "Not enough clear claps or spoken words were heard. "
     "Clap or say short words 4-5 times."
 )
+DEVICE_IN_USE_MESSAGE = (
+    "The microphone or output device is currently held in Exclusive mode by "
+    "another application (such as Windows Sound Settings). Close that app and try again."
+)
 
 
 # --- Virtual cable pairing ------------------------------------------------
@@ -269,6 +273,7 @@ def _failure_analysis(
         "total_latency_ms": 0.0,
         "agreement_ms": 0.0,
         "confidence": 0.0,
+        "ambiguity_score": 0.0,
         "repetition_count": 0,
         "events_found": len(events),
         "events": events,
@@ -294,7 +299,7 @@ def analyze_qpc_streams(
     """Match onset events from ``stream_a`` in ``stream_b`` using envelope NCC.
 
     Returns a dictionary containing ``success``, ``total_latency_ms``,
-    ``agreement_ms`` (MAD), ``confidence`` (median peak NCC),
+    ``agreement_ms`` (MAD), composite ``confidence``, ``ambiguity_score``,
     ``repetition_count``, per-event diagnostics, ``route_kind``, and ``message``.
     """
     if len(stream_a.samples) == 0 or len(stream_b.samples) == 0:
@@ -361,6 +366,16 @@ def analyze_qpc_streams(
                 frac = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
         lag = peak + frac
         ncc = float(corr[peak])
+        guard = max(1, int(round(0.015 * fs)))
+        lo_guard = max(0, peak - guard)
+        hi_guard = min(len(corr), peak + guard + 1)
+        if lo_guard > 0 or hi_guard < len(corr):
+            masked = np.concatenate((corr[:lo_guard], corr[hi_guard:]))
+            sidelobe_ncc = float(np.max(masked))
+        else:
+            sidelobe_ncc = 0.0
+        peak_margin = max(0.0, ncc - max(0.0, sidelobe_ncc))
+        ambiguity = max(0.0, min(1.0, max(0.0, sidelobe_ncc) / max(ncc, 1e-6)))
         match_pos = b0 + lag * (stream_b.rate / fs)
         match_idx = max(0, min(len(stream_b.samples) - 1, int(match_pos)))
         delay_ms = float(
@@ -368,6 +383,9 @@ def analyze_qpc_streams(
         )
         ev["ncc"] = ncc
         ev["delay_ms"] = delay_ms
+        ev["sidelobe_ncc"] = sidelobe_ncc
+        ev["peak_margin"] = peak_margin
+        ev["ambiguity"] = ambiguity
 
         if ncc < min_ncc:
             ev["reject_reason"] = f"correlation {ncc:.2f} below threshold {min_ncc:.2f}"
@@ -375,27 +393,64 @@ def analyze_qpc_streams(
         if not (min_delay_ms <= delay_ms <= max_delay_ms):
             ev["reject_reason"] = f"delay {delay_ms:.2f} ms outside search range"
             continue
+        if sidelobe_ncc >= 0.70 and peak_margin < 0.08:
+            ev["reject_reason"] = f"ambiguous correlation peak (margin {peak_margin:.2f})"
+            continue
 
         ev["accepted"] = True
 
+    required_events = max(1, int(min_events))
     accepted = [ev for ev in events if ev["accepted"]]
-    if len(accepted) < max(1, int(min_events)):
+    if len(accepted) < required_events:
         return _failure_analysis(
             route_kind=route_kind,
             message=INSUFFICIENT_EVENTS_MESSAGE,
             events=events,
         )
 
+    if len(accepted) >= 3:
+        raw_delays = [float(ev["delay_ms"]) for ev in accepted]
+        raw_median = float(statistics.median(raw_delays))
+        raw_mad = float(statistics.median(abs(d - raw_median) for d in raw_delays))
+        outlier_tol_ms = max(3.5 * 1.4826 * raw_mad, 8.0)
+        for ev in accepted:
+            delay_ms = float(ev["delay_ms"])
+            if abs(delay_ms - raw_median) > outlier_tol_ms:
+                ev["accepted"] = False
+                ev["reject_reason"] = (
+                    f"outlier delay {delay_ms:.2f} ms vs median {raw_median:.2f} ms"
+                )
+        accepted = [ev for ev in accepted if ev["accepted"]]
+        if len(accepted) < required_events:
+            return _failure_analysis(
+                route_kind=route_kind,
+                message=(
+                    "Measured events did not agree consistently enough to estimate latency. "
+                    "Clap or say short words 4-5 times."
+                ),
+                events=events,
+            )
+
     delays = [float(ev["delay_ms"]) for ev in accepted]
     nccs = [float(ev["ncc"]) for ev in accepted]
+    ambiguities = [float(ev.get("ambiguity", 0.0)) for ev in accepted]
     total_ms = float(statistics.median(delays))
     agreement_ms = float(statistics.median(abs(d - total_ms) for d in delays))
-    confidence = max(0.0, min(1.0, float(statistics.median(nccs))))
+    median_ncc = float(statistics.median(nccs))
+    ambiguity_score = max(0.0, min(1.0, float(statistics.median(ambiguities))))
+    corr_term = max(0.0, min(1.0, median_ncc))
+    agreement_term = math.exp(-agreement_ms / 20.0)
+    count_term = min(1.0, 0.85 + 0.05 * max(0, len(accepted) - 1))
+    sharpness_term = max(0.4, 1.0 - 0.5 * max(0.0, ambiguity_score - 0.5))
+    confidence = max(
+        0.0, min(1.0, corr_term * agreement_term * count_term * sharpness_term)
+    )
     return {
         "success": True,
         "total_latency_ms": total_ms,
         "agreement_ms": agreement_ms,
         "confidence": confidence,
+        "ambiguity_score": ambiguity_score,
         "repetition_count": len(accepted),
         "events_found": len(events),
         "events": events,
@@ -456,7 +511,7 @@ def qpc_analysis_to_result(
         message=str(analysis.get("message") or ""),
         repetition_count=int(analysis.get("repetition_count", 0) or 0),
         agreement_ms=max(0.0, float(analysis.get("agreement_ms", 0.0) or 0.0)),
-        ambiguity_score=0.0,
+        ambiguity_score=max(0.0, min(1.0, float(analysis.get("ambiguity_score", 0.0) or 0.0))),
         sub_sample_offset=0.0,
         route_latency_ms=route_ms,
         directional_latency_ms=total_ms,
@@ -470,6 +525,7 @@ def qpc_analysis_to_result(
 _COINIT_MULTITHREADED = 0
 _S_OK = 0
 _S_FALSE = 1
+_AUDCLNT_E_DEVICE_IN_USE = 0x8889000A
 _CLSCTX_ALL = 0x17
 _E_RENDER = 0
 _E_CAPTURE = 1
@@ -551,7 +607,11 @@ _PKEY_Device_FriendlyName = _PROPERTYKEY(
 
 class _ComError(OSError):
     def __init__(self, what: str, hr: int):
-        super().__init__(f"{what} failed: HRESULT 0x{hr & 0xFFFFFFFF:08X}")
+        code = hr & 0xFFFFFFFF
+        if code == _AUDCLNT_E_DEVICE_IN_USE:
+            super().__init__(DEVICE_IN_USE_MESSAGE)
+        else:
+            super().__init__(f"{what} failed: HRESULT 0x{code:08X}")
         self.hr = hr
 
 
@@ -1113,6 +1173,7 @@ __all__ = [
     "DEFAULT_DURATION_S",
     "DEFAULT_MAX_DELAY_MS",
     "DEFAULT_MIN_DELAY_MS",
+    "DEVICE_IN_USE_MESSAGE",
     "INSUFFICIENT_EVENTS_MESSAGE",
     "QpcStream",
     "analyze_qpc_streams",

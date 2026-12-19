@@ -21,6 +21,26 @@ if TYPE_CHECKING:
 class LatencyMixin:
     """Latency profiles for the current device pair and the commands that measure or reset them."""
 
+    def _current_capture_mode(self: "MainWindow") -> str:
+        config = getattr(self, "config", None)
+        return (
+            "exclusive"
+            if bool(getattr(config, "input_exclusive_mode", False))
+            else "shared"
+        )
+
+    def _latency_profile_matches_capture_mode(
+        self: "MainWindow", profile: LatencyCalibrationProfile
+    ) -> bool:
+        if profile.capture_mode is None:
+            return True
+        if (
+            profile.compensation_basis == "measured_live_qpc_route"
+            and profile.capture_mode == "shared"
+        ):
+            return True
+        return profile.capture_mode == self._current_capture_mode()
+
     def _latency_profile_matches_capture_format(
         self: "MainWindow", profile: LatencyCalibrationProfile
     ) -> bool:
@@ -65,6 +85,7 @@ class LatencyMixin:
             return (
                 profile
                 if self._latency_profile_matches_capture_format(profile)
+                and self._latency_profile_matches_capture_mode(profile)
                 else None
             )
 
@@ -81,6 +102,7 @@ class LatencyMixin:
             profile
             if profile is not None
             and self._latency_profile_matches_capture_format(profile)
+            and self._latency_profile_matches_capture_mode(profile)
             else None
         )
 
@@ -92,7 +114,10 @@ class LatencyMixin:
             raise ValueError(
                 "Stable endpoint identity is unavailable for this duplicate-name route"
             )
-        if not self._latency_profile_matches_capture_format(profile):
+        if not (
+            self._latency_profile_matches_capture_format(profile)
+            and self._latency_profile_matches_capture_mode(profile)
+        ):
             raise ValueError(
                 "Latency calibration result is stale for the current route or format"
             )

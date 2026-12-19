@@ -22,6 +22,7 @@ from .compressor_calibration import (
     _calibrate_compressor_threshold,
     _compressor_p95_target_status,
     normalise_limiter_settings,
+    normalise_warmth_settings,
 )
 from .deesser_fusion import (
     CLIP_FEATURE_NAMES,
@@ -1089,6 +1090,7 @@ class VoiceSetupRequest:
     custom_peak_cap_db: float = 8.0
     target_lufs: float | None = None
     limiter_settings: Mapping[str, Any] | None = None
+    warmth_settings: Mapping[str, Any] | None = None
     noise_model: str = RNNoiseSettings.model
     suppressor_strength: float = RNNoiseSettings.strength
     suppressor_enabled: bool = RNNoiseSettings.enabled
@@ -1118,6 +1120,7 @@ def analyze_voice_setup(
     custom_peak_cap_db = request.custom_peak_cap_db
     target_lufs = request.target_lufs
     limiter_settings = request.limiter_settings
+    warmth_settings = request.warmth_settings
     noise_model = request.noise_model
     suppressor_strength = request.suppressor_strength
     suppressor_enabled = request.suppressor_enabled
@@ -1136,6 +1139,9 @@ def analyze_voice_setup(
     effective_limiter_settings = normalise_limiter_settings(limiter_settings)
     if effective_limiter_settings is None:
         raise ValueError("limiter settings are incomplete")
+    effective_warmth_settings = normalise_warmth_settings(warmth_settings)
+    if effective_warmth_settings is None:
+        raise ValueError("warmth settings are incomplete")
     noise_arr = np.asarray(noise_audio, dtype=float)
     speech_arr = np.asarray(speech_audio, dtype=float)
     raw_noise_arr = (
@@ -1477,6 +1483,7 @@ def analyze_voice_setup(
                 eq_settings["band_qs"],
                 layer="correction",
                 enabled=bool(eq_settings.get("enabled", True)),
+                dynamic_mud_proposal=eq_settings.get("dynamic_mud_proposal"),
             ).to_dict()
         except (KeyError, TypeError, ValueError) as exc:
             full_chain_eq_settings = None
@@ -1489,6 +1496,7 @@ def analyze_voice_setup(
         "rnnoise": dict(suppressor_settings),
         "deesser": dict(deesser_settings),
         "compressor": dict(compressor_settings),
+        "warmth": dict(effective_warmth_settings),
         "limiter": dict(effective_limiter_settings),
         "full_chain": True,
         "input_pre_filtered": not full_chain_raw_available,
@@ -1511,6 +1519,7 @@ def analyze_voice_setup(
                 **full_chain_settings,
                 "deesser": {"enabled": False},
                 "compressor": {**compressor_settings, "enabled": False},
+                "warmth": {"enabled": False},
                 "limiter": {"enabled": False},
                 "return_auto_makeup_activity": True,
             },
@@ -1525,6 +1534,7 @@ def analyze_voice_setup(
             target_median_db=float(compressor_diag["target_median_reduction_db"]),
             peak_cap_db=float(compressor_diag["peak_reduction_cap_db"]),
             limiter_settings=effective_limiter_settings,
+            warmth_settings=effective_warmth_settings,
             auto_makeup_activity=frontend["auto_makeup_activity"],
             cancel_check=cancel_check,
             progress_callback=progress_callback,
@@ -2031,6 +2041,8 @@ def validate_voice_setup_verification(
             "limiter": dict(effective_limiter_settings),
             "return_output_audio": True,
         }
+        if isinstance(setup_result.get("warmth_settings"), Mapping):
+            chain["warmth"] = dict(setup_result["warmth_settings"])
         render_noise = noise
         render_verification = verification
 

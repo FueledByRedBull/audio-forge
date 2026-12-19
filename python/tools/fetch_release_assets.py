@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -339,7 +340,11 @@ def _extract_archive_asset(
 
 
 def _build_derived_model_asset(
-    asset: Mapping[str, object], manifest_entry: dict[str, object], temporary: Path
+    asset: Mapping[str, object],
+    manifest_entry: dict[str, object],
+    temporary: Path,
+    *,
+    keep_source_dir: Path | None = None,
 ) -> Path:
     origin = manifest_entry.get("origin")
     if not isinstance(origin, dict):
@@ -380,6 +385,10 @@ def _build_derived_model_asset(
             f"{upstream_size} bytes/{upstream_sha}, got {byte_count} bytes/{actual_sha}"
         )
 
+    if keep_source_dir is not None:
+        keep_source_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_copy(tmp_tar, keep_source_dir / filename)
+
     import optimize_deepfilter_onnx
 
     blob, _meta = optimize_deepfilter_onnx.build_afdf_from_tar(
@@ -389,6 +398,57 @@ def _build_derived_model_asset(
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(blob)
     return output
+
+
+def _ensure_derived_model_source_archive(
+    asset: Mapping[str, object],
+    manifest_entry: dict[str, object],
+    temporary: Path,
+    source_dir: Path,
+) -> Path:
+    origin = manifest_entry.get("origin")
+    if not isinstance(origin, dict):
+        raise RuntimeError(f"{asset['name']} derived model manifest entry has no origin object")
+    raw_url = manifest_entry.get("source")
+    upstream_sha = origin.get("upstream_sha256")
+    upstream_size = origin.get("upstream_size")
+    if (
+        not isinstance(raw_url, str)
+        or not raw_url
+        or not isinstance(upstream_sha, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", upstream_sha)
+        or type(upstream_size) is not int
+        or upstream_size <= 0
+    ):
+        raise RuntimeError(
+            f"{asset['name']} derived model entry has invalid source or upstream hash/size"
+        )
+    filename = Path(urllib.parse.urlsplit(raw_url).path).name
+    if not filename:
+        raise RuntimeError(f"{asset['name']} derived model source URL has no filename")
+    dest = source_dir / filename
+    if dest.is_file() and dest.stat().st_size == upstream_size:
+        with dest.open("rb") as fh:
+            if hashlib.file_digest(fh, "sha256").hexdigest().lower() == upstream_sha.lower():
+                return dest
+    tmp_tar = temporary / f"keep.{asset['name']}.{filename}"
+    byte_count, actual_sha = download(
+        raw_url,
+        tmp_tar,
+        hosts=RAW_GITHUB_HOSTS,
+        max_bytes=upstream_size,
+        timeout=120,
+        refusal="derived model upstream archives must use trusted raw.githubusercontent.com HTTPS",
+        too_large=f"derived model upstream archive exceeded {upstream_size} bytes",
+    )
+    if byte_count != upstream_size or actual_sha.lower() != upstream_sha.lower():
+        raise RuntimeError(
+            f"{asset['name']} upstream archive verification failed: expected "
+            f"{upstream_size} bytes/{upstream_sha}, got {byte_count} bytes/{actual_sha}"
+        )
+    source_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_copy(tmp_tar, dest)
+    return dest
 
 
 def _atomic_copy(source: Path, destination: Path) -> None:
@@ -465,6 +525,14 @@ def main() -> int:
         action="store_true",
         help="Hydrate and verify only the derived DeepFilterNet3 AFDF models.",
     )
+    parser.add_argument(
+        "--keep-deepfilter-sources",
+        action="store_true",
+        help=(
+            "Keep the verified upstream DeepFilterNet3 ONNX source archives under models/ "
+            "so CI parity tests can compare upstream ONNX graphs against derived AFDF bundles."
+        ),
+    )
     args = parser.parse_args()
 
     try:
@@ -510,13 +578,24 @@ def main() -> int:
 
         for asset in assets:
             destination = REPO_ROOT / asset["destination"]
+            derived_entry = _derived_model_entry(asset, manifest_entries)
+            keep_source_dir = REPO_ROOT / "models" if args.keep_deepfilter_sources else None
             if str(asset["destination"]) in kept:
                 print(f"Keeping verified {destination.relative_to(REPO_ROOT)}")
+                if derived_entry is not None and keep_source_dir is not None:
+                    kept_tar = _ensure_derived_model_source_archive(
+                        asset, derived_entry, temp_dir, keep_source_dir
+                    )
+                    print(
+                        f"Verified upstream source archive -> "
+                        f"{kept_tar.relative_to(REPO_ROOT)}"
+                    )
                 continue
 
-            derived_entry = _derived_model_entry(asset, manifest_entries)
             if derived_entry is not None:
-                source = _build_derived_model_asset(asset, derived_entry, temp_dir)
+                source = _build_derived_model_asset(
+                    asset, derived_entry, temp_dir, keep_source_dir=keep_source_dir
+                )
                 _install_verified_asset(source, destination)
                 print(
                     f"Built {asset['name']} from pinned upstream archive -> "

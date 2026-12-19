@@ -1084,3 +1084,82 @@ def test_capture_worker_requests_raw_before_get_mix_format_and_skips_loopback(
     fail_worker.run()
     assert fail_worker.error is not None
     assert fail_worker.raw_mode_status == qpc.RAW_MODE_FAILED
+
+
+def test_live_route_worker_and_dialog_surface_raw_mode_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mic_eq.analysis import wasapi_qpc_latency as qpc
+    from mic_eq.analysis.latency_calibration import LatencyCalibrationResult
+    from mic_eq.ui import latency_calibration_dialog as lcd
+
+    fake_result = LatencyCalibrationResult(
+        success=True,
+        measured_round_trip_ms=52.0,
+        estimated_one_way_ms=32.0,
+        applied_compensation_ms=32.0,
+        confidence=0.92,
+        peak_sample_offset=1536,
+        message="Measured live route.",
+        ambiguity_score=0.1,
+        route_latency_ms=32.0,
+    )
+
+    def fake_measure(**_kwargs: Any) -> tuple[dict[str, Any], LatencyCalibrationResult]:
+        return (
+            {
+                "input_raw_mode_status": qpc.RAW_MODE_REJECTED_FALLBACK,
+                "input_raw_mode_hresult": -2004287480,
+            },
+            fake_result,
+        )
+
+    monkeypatch.setattr(lcd, "measure_live_route_qpc", fake_measure)
+    worker = lcd.LiveQpcCalibrationWorker(
+        sample_rate=48_000,
+        input_endpoint_id="mic-1",
+        output_endpoint_id="out-1",
+        fallback_engine_latency_ms=20.0,
+    )
+    payloads: list[dict[str, Any]] = []
+    worker.result_ready.connect(payloads.append)
+    worker.run()
+
+    assert len(payloads) == 1
+    assert payloads[0]["raw_mode_status"] == qpc.RAW_MODE_REJECTED_FALLBACK
+    assert payloads[0]["raw_mode_hresult"] == -2004287480
+
+    statuses: list[str] = []
+
+    class _DummyVM:
+        def set_progress(self, _value: int) -> None:
+            pass
+
+        def set_status(self, text: str) -> None:
+            statuses.append(text)
+
+        def set_run_enabled(self, _value: bool) -> None:
+            pass
+
+        def set_accept_enabled(self, _value: bool) -> None:
+            pass
+
+    class _DummyDialog:
+        _close_requested = False
+        _measurement_format_context = ("48000", "48000", "shared")
+        _last_measured_capture_mode = "shared"
+        _last_live_route_used_shared_fallback = False
+        _latest_profile: dict[str, Any] | None = None
+        view_model = _DummyVM()
+
+        def _apply_profile_to_labels(self, _profile: dict[str, Any]) -> None:
+            pass
+
+        def _teardown_worker(self) -> None:
+            pass
+
+    dummy = _DummyDialog()
+    lcd.LatencyCalibrationDialog._on_worker_finished(dummy, payloads[0])  # type: ignore[arg-type]
+    assert "RAW mode was unavailable" in statuses[-1]
+
+    accepted_payload = dict(payloads[0], raw_mode_status=qpc.RAW_MODE_ACCEPTED)
+    lcd.LatencyCalibrationDialog._on_worker_finished(dummy, accepted_payload)  # type: ignore[arg-type]
+    assert "RAW mode was unavailable" not in statuses[-1]

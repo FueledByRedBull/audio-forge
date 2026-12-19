@@ -1471,6 +1471,9 @@ mod tests {
         }
     }
 
+    /// Broad bounded-stability stress sweep across all 4 sample rates and 7 filter types
+    /// under extreme 16-sample parameter jumps up to `fs/2 - 1 Hz`.
+    /// (Click-free transition smoothness is verified by the targeted transition tests above.)
     #[test]
     fn svf_vicanek_aggressive_per_block_modulation_across_sample_rates_and_types() {
         let sample_rates: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
@@ -1544,6 +1547,9 @@ mod tests {
         }
     }
 
+    /// Broad stability qualification for continuous near-Nyquist sweeps and fast
+    /// Dynamic-EQ-style gain swings across all 4 sample rates and 7 filter types.
+    /// (Click-free transition bounds are covered by the targeted transition tests above.)
     #[test]
     fn svf_vicanek_continuous_near_nyquist_ramps_and_fast_gain_mod_are_step_bounded() {
         let sample_rates: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];

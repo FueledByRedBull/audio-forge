@@ -9259,14 +9259,28 @@ fn test_pi_drift_controller_underrun_overrun_and_reset_recovery() {
         0
     );
     // Run 800 blocks of steady write -> read; PI expands output to rebuild the
-    // starved queue smoothly from 0 back to TARGET_CENTER.
-    for _ in 0..800 {
+    // starved queue smoothly from 0 back to TARGET_CENTER without further underruns.
+    let mut underrun_short_reads = 0usize;
+    for block in 0..800 {
         assert!(writer.write_chunk(&input, false));
         let read = consumer.read(&mut drain[..BLOCK_LEN]);
+        if read < BLOCK_LEN {
+            underrun_short_reads += 1;
+        }
+        if block >= 2 {
+            assert_eq!(
+                read, BLOCK_LEN,
+                "unexpected underrun short read during recovery at block {block}: read={read}"
+            );
+        }
         for &s in &drain[..read] {
             assert!(s.is_finite() && s.abs() <= 1.0);
         }
     }
+    assert_eq!(
+        underrun_short_reads, 0,
+        "PI underrun recovery should keep feeding full blocks once write_chunk resumes"
+    );
     let fill_after_underrun = writer
         .output_producer
         .capacity()

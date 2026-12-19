@@ -184,7 +184,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py --only-silero-model
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py --only-deepfilter-models
+          .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py --only-deepfilter-models --keep-deepfilter-sources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:VIRTUAL_ENV = (Resolve-Path .venv).Path
           $env:PYO3_PYTHON = (Resolve-Path .venv\Scripts\python.exe).Path
@@ -199,7 +199,7 @@ jobs:
           .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
           .venv/bin/python python/tools/fetch_release_assets.py --only-cpu-runtime
           .venv/bin/python python/tools/fetch_release_assets.py --only-silero-model
-          .venv/bin/python python/tools/fetch_release_assets.py --only-deepfilter-models
+          .venv/bin/python python/tools/fetch_release_assets.py --only-deepfilter-models --keep-deepfilter-sources
           VIRTUAL_ENV="$PWD/.venv" PYO3_PYTHON="$PWD/.venv/bin/python" .venv/bin/maturin develop --release --locked
           .venv/bin/python -c "import mic_eq; assert mic_eq.CORE_AVAILABLE, 'native core missing'"
       - name: Run pytest (Windows)

@@ -66,6 +66,13 @@ def test_ci_test_jobs_hydrate_deepfilter_models_on_every_os() -> None:
             run = hydrate_runs[0]
             for flag in ("--only-cpu-runtime", "--only-silero-model", "--only-deepfilter-models"):
                 assert f"fetch_release_assets.py {flag}" in run, f"{job_name}/{os_name} must run {flag}"
+            if job_name == "python-tests":
+                assert (
+                    "fetch_release_assets.py --only-deepfilter-models --keep-deepfilter-sources" in run
+                ), (
+                    f"{job_name}/{os_name} must keep upstream DeepFilter archives for real-model "
+                    "ONNX parity tests"
+                )
             if os_name == "Windows":
                 deepfilter_line = next(
                     line for line in run.splitlines() if "--only-deepfilter-models" in line

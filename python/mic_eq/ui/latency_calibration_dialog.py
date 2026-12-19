@@ -22,6 +22,8 @@ from ..analysis.signal_processing import resample_poly
 from ..analysis.wasapi_qpc_latency import (
     DEFAULT_DURATION_S as LIVE_QPC_DURATION_S,
     INSUFFICIENT_EVENTS_MESSAGE,
+    RAW_MODE_INTERFACE_UNAVAILABLE,
+    RAW_MODE_REJECTED_FALLBACK,
     measure_live_route_qpc,
 )
 from ..runtime_snapshot import RuntimeSnapshot
@@ -185,7 +187,7 @@ class LiveQpcCalibrationWorker(QThread):
             if self._stop_event.is_set():
                 return
             self.status_changed.emit("Clap or say short words 4-5 times...")
-            _analysis, result = measure_live_route_qpc(
+            qpc_analysis, result = measure_live_route_qpc(
                 input_endpoint_id=self.input_endpoint_id,
                 input_name=self.input_name,
                 output_endpoint_id=self.output_endpoint_id,
@@ -205,6 +207,16 @@ class LiveQpcCalibrationWorker(QThread):
             engine_ms = max(0.0, float(result.measured_round_trip_ms) - float(result.route_latency_ms))
             payload = {
                 "analysis": result,
+                "raw_mode_status": (
+                    qpc_analysis.get("input_raw_mode_status")
+                    if isinstance(qpc_analysis, dict)
+                    else None
+                ),
+                "raw_mode_hresult": (
+                    qpc_analysis.get("input_raw_mode_hresult")
+                    if isinstance(qpc_analysis, dict)
+                    else None
+                ),
                 "profile": result_to_profile(
                     result,
                     sample_rate=self.sample_rate,
@@ -671,6 +683,11 @@ class LatencyCalibrationDialog(SceneDialog):
         ambiguity = (
             float(profile.get("ambiguity_score", 0.0) or 0.0) if profile else 0.0
         )
+        raw_mode_status = payload.get("raw_mode_status")
+        raw_fallback = raw_mode_status in (
+            RAW_MODE_REJECTED_FALLBACK,
+            RAW_MODE_INTERFACE_UNAVAILABLE,
+        )
         if ambiguity >= 0.75:
             status = (
                 "Calibration found the direct path, but echoes are close. Review before accepting."
@@ -684,15 +701,18 @@ class LatencyCalibrationDialog(SceneDialog):
             )
         else:
             status = "Calibration succeeded. Review the values, then select Accept."
+        if raw_fallback:
+            status += " (Note: microphone RAW mode was unavailable; measured in standard shared mode.)"
         self.view_model.set_status(status)
         self.view_model.set_run_enabled(True)
         self.view_model.set_accept_enabled(True)
 
         if analysis is not None and DEBUG:
             logger.debug(
-                "Latency calibration success route=%.2fms conf=%.2f",
+                "Latency calibration success route=%.2fms conf=%.2f raw_mode=%s",
                 analysis.measured_round_trip_ms,
                 analysis.confidence,
+                raw_mode_status,
             )
 
         self._teardown_worker()

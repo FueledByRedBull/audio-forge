@@ -652,36 +652,21 @@ def test_streaming_rewrite_numerical_equivalence_fp32_and_qint8_in_ort() -> None
 @pytest.mark.parametrize(
     ("tar_path", "quantize_q8"),
     [
-        pytest.param(
-            STD_TAR,
-            False,
-            id="standard_fp32",
-            marks=pytest.mark.skipif(
-                not STD_TAR.is_file(), reason="models/DeepFilterNet3_onnx.tar.gz not present"
-            ),
-        ),
-        pytest.param(
-            LL_TAR,
-            False,
-            id="ll_fp32",
-            marks=pytest.mark.skipif(
-                not LL_TAR.is_file(), reason="models/DeepFilterNet3_ll_onnx.tar.gz not present"
-            ),
-        ),
-        pytest.param(
-            LL_TAR,
-            True,
-            id="ll_hybrid_qint8",
-            marks=pytest.mark.skipif(
-                not LL_TAR.is_file(), reason="models/DeepFilterNet3_ll_onnx.tar.gz not present"
-            ),
-        ),
+        pytest.param(STD_TAR, False, id="standard_fp32"),
+        pytest.param(LL_TAR, False, id="ll_fp32"),
+        pytest.param(LL_TAR, True, id="ll_hybrid_qint8"),
     ],
 )
 def test_real_deepfilternet3_streaming_matches_upstream_onnx_in_ort(
     tar_path: Path, quantize_q8: bool
 ) -> None:
     """Compare real upstream DeepFilterNet3 ONNX submodels against rewritten streaming graphs."""
+    if not tar_path.is_file():
+        if _running_in_ci():
+            pytest.fail(
+                f"Upstream DeepFilterNet3 archive must be hydrated in CI: {tar_path.name}"
+            )
+        pytest.skip(f"{tar_path.relative_to(REPO_ROOT).as_posix()} not present")
     rt = _require_ort_runtime()
     try:
         afdf_bytes, meta = opt.build_afdf_from_tar(tar_path, quantize_decoders_qint8=quantize_q8)

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..config_parts.validation import validation_ranges
+from ..config_parts.validation import processing_constants, validation_ranges
 
 
 GATE_MODES = ("Threshold Only", "VAD Assisted", "VAD Only")
+_CAREFUL_OUTPUT_CEILING_DB = float(
+    processing_constants().get("careful_output_ceiling_db", -1.5)
+)
 
 CONTROL_RANGES = {
     section: ranges
     for section, ranges in validation_ranges().items()
-    if section in {"limiter", "deesser", "compressor", "gate"}
+    if section in {"limiter", "deesser", "compressor", "gate", "rnnoise"}
 }
 
 
@@ -36,7 +39,7 @@ CONTROL_SPECS = {
         ),
         "careful_output_enabled": ControlSpec(
             "Enable careful output mode",
-            "Adds conservative output headroom by limiting the effective ceiling to -1.5 dB.",
+            f"Adds conservative output headroom by limiting the effective ceiling to {_CAREFUL_OUTPUT_CEILING_DB:g} dB.",
             label="Careful output mode",
         ),
         "ceiling_db": ControlSpec(
@@ -103,7 +106,7 @@ CONTROL_SPECS = {
         "adaptive_release": ControlSpec(
             "Enable adaptive release",
             "Release time adapts based on signal dynamics.\n"
-            "Scales from 50ms to 400ms based on sustained overage.\n"
+            "Scales from base release up to 8x (capped at 1000ms) based on sustained overage.\n"
             "Longer release for consistent loud signals, shorter for transients.",
             label="Adaptive release",
         ),
@@ -180,6 +183,13 @@ CONTROL_SPECS = {
         "gate_margin_db": ControlSpec(
             "Automatic gate margin", "Margin above noise floor for gate threshold (0-20 dB)", 1.0, " dB",
             label="Margin",
+        ),
+    },
+    "rnnoise": {
+        "attenuation_limit_db": ControlSpec(
+            "Attenuation limit (noise suppression)",
+            "Maximum DeepFilterNet noise reduction (6–30 dB). Lower values preserve more natural room ambience in quiet pauses.",
+            1.0, " dB", decimals=0, label="Attenuation limit",
         ),
     },
 }

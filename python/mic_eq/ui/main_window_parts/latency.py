@@ -206,7 +206,10 @@ class LatencyMixin:
             return False
         self._apply_latency_compensation_for_current_devices()
         route_latency_ms = float(profile.route_latency_ms)
-        if route_latency_ms <= 0.0:
+        if (
+            route_latency_ms <= 0.0
+            and profile.compensation_basis != "measured_live_qpc_route"
+        ):
             route_latency_ms = float(profile.measured_round_trip_ms)
         self.status_message.showMessage(
             f"Measured route latency saved for current device pair ({route_latency_ms:.1f} ms)",

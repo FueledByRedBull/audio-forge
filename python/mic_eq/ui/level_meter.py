@@ -55,12 +55,23 @@ def paint_trough(painter: QPainter, rect: QRectF, fill: str, radius: float = 0.0
         painter.drawRect(ring)
 
 
-def level_ramp(x1: float, y1: float, x2: float, y2: float) -> QLinearGradient:
+def level_ramp(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    *,
+    db_min: float = -60.0,
+    db_max: float = 0.0,
+) -> QLinearGradient:
     """The level colors from quiet at (x1, y1) to full scale at (x2, y2): blue-grey, yellow, then red."""
+    span = db_max - db_min if db_max > db_min else 60.0
+    caution_stop = max(0.0, min(1.0, (-20.0 - db_min) / span))
+    danger_stop = max(0.0, min(1.0, (-6.0 - db_min) / span))
     gradient = QLinearGradient(x1, y1, x2, y2)
     gradient.setColorAt(0.0, qcolor(PALETTE.meter_safe))
-    gradient.setColorAt(0.67, qcolor(PALETTE.meter_caution))  # -20 dB
-    gradient.setColorAt(0.9, qcolor(PALETTE.meter_danger))  # -6 dB
+    gradient.setColorAt(caution_stop, qcolor(PALETTE.meter_caution))  # -20 dB
+    gradient.setColorAt(danger_stop, qcolor(PALETTE.meter_danger))  # -6 dB
     gradient.setColorAt(1.0, qcolor(PALETTE.meter_danger))  # 0 dB
     return gradient
 
@@ -182,7 +193,8 @@ class LevelMeter(MeterModel):
     DB_MIN = -60.0
     DB_MAX = 0.0
 
-    # Peak hold decay (dB per second)
+    # Peak hold dwell (seconds) before decay begins, and decay rate (dB per second)
+    PEAK_HOLD_DWELL_S = 0.4
     PEAK_DECAY_RATE = 20.0
 
     # Scale marks to display
@@ -203,6 +215,7 @@ class LevelMeter(MeterModel):
         self.peak_hold_db = -120.0
         self.is_clipping = False
         self._clip_strip_until = 0.0
+        self._peak_hold_until = 0.0
         self._decayed_at = 0.0
         self.clip_marker = False
         self.muted = False
@@ -243,11 +256,13 @@ class LevelMeter(MeterModel):
         self.measurement_available = self.peak_available = True
         self.rms_db = max(self.DB_MIN, min(self.DB_MAX, rms_db))
         self.peak_db = max(self.DB_MIN, min(self.DB_MAX, peak_db))
-        if self.peak_db > self.peak_hold_db:
+        now = self.clock()
+        if self.peak_db >= self.peak_hold_db and self.peak_db > self.DB_MIN:
             self.peak_hold_db = self.peak_db
+            self._peak_hold_until = now + self.PEAK_HOLD_DWELL_S
         if peak_db >= -0.5:
             self.is_clipping = True
-            self._clip_strip_until = self.clock() + CLIP_STRIP_SECONDS
+            self._clip_strip_until = now + CLIP_STRIP_SECONDS
         self._sync_decay_timer()
         if previous != (self.rms_db, self.peak_db, True, True):
             self.changed.emit()
@@ -276,7 +291,10 @@ class LevelMeter(MeterModel):
         hold_db = _linear_to_db(peak)
         final_db = _linear_to_db(clip_peak)
         if hold_db is not None:
-            self.peak_hold_db = max(self.peak_hold_db, min(self.DB_MAX, hold_db))
+            clamped_hold = min(self.DB_MAX, hold_db)
+            if clamped_hold >= self.peak_hold_db and clamped_hold > self.DB_MIN:
+                self.peak_hold_db = clamped_hold
+                self._peak_hold_until = now + self.PEAK_HOLD_DWELL_S
             self._recent_peaks.append((now, hold_db))
         while self._recent_peaks and now - self._recent_peaks[0][0] >= RECENT_PEAK_SECONDS:
             self._recent_peaks.popleft()
@@ -353,6 +371,7 @@ class LevelMeter(MeterModel):
         self.peak_available = False
         self.rms_db = max(self.DB_MIN, min(self.DB_MAX, rms_db))
         self.peak_db = self.peak_hold_db = self.DB_MIN
+        self._peak_hold_until = 0.0
         self.is_clipping = False
         self._sync_decay_timer()
         if previous != (self.rms_db, True, False):
@@ -362,6 +381,7 @@ class LevelMeter(MeterModel):
         changed = self.measurement_available
         self.measurement_available = self.peak_available = False
         self.rms_db = self.peak_db = self.peak_hold_db = self.DB_MIN
+        self._peak_hold_until = 0.0
         self.is_clipping = False
         self._clear_clip()
         self.decay_timer.stop()
@@ -373,8 +393,13 @@ class LevelMeter(MeterModel):
         """Decay measured peak hold; stop repainting once it reaches the floor."""
         previous = (self.peak_hold_db, self.is_clipping, self.clip_marker)
         now = self.clock()
-        # Fall by the time that passed, so a late timer tick does not slow the hold line.
-        self.peak_hold_db = max(self.DB_MIN, self.peak_hold_db - self.PEAK_DECAY_RATE * (now - self._decayed_at))
+        # Hold for PEAK_HOLD_DWELL_S, then fall by the time that passed so late ticks catch up.
+        if now > self._peak_hold_until:
+            decay_start = max(self._decayed_at, self._peak_hold_until)
+            self.peak_hold_db = max(
+                self.DB_MIN,
+                self.peak_hold_db - self.PEAK_DECAY_RATE * (now - decay_start),
+            )
         self._decayed_at = now
         if self.is_clipping and now >= self._clip_strip_until:
             self.is_clipping = False
@@ -444,7 +469,7 @@ class LevelMeter(MeterModel):
         if self.rms_db > self.DB_MIN:
             bar_rect = QRectF(4, rms_y, meter_width - 6, meter_height + 4 - rms_y)
 
-            painter.fillRect(bar_rect, level_ramp(0, meter_height + 4, 0, 4))
+            painter.fillRect(bar_rect, level_ramp(0, meter_height + 4, 0, 4, db_min=self.DB_MIN, db_max=self.DB_MAX))
 
         # Draw peak hold line
         if self.peak_hold_db > self.DB_MIN:
@@ -519,7 +544,7 @@ class LevelMeter(MeterModel):
             return width * (1.0 - self._db_to_y(db, 1.0))
 
         if self.rms_db > self.DB_MIN:
-            painter.setBrush(level_ramp(0, 0, width, 0))
+            painter.setBrush(level_ramp(0, 0, width, 0, db_min=self.DB_MIN, db_max=self.DB_MAX))
             painter.drawRoundedRect(QRectF(0, 0, x_of(self.rms_db), height), radius, radius)
 
         if self.peak_hold_db > self.DB_MIN:
@@ -548,7 +573,7 @@ class LevelMeter(MeterModel):
             for left in _step_lefts(width)
         ]
         # The ramp spans the whole bar, so a lit step keeps the color of its place on the scale.
-        painter.setBrush(level_ramp(0, 0, width, 0))
+        painter.setBrush(level_ramp(0, 0, width, 0, db_min=self.DB_MIN, db_max=self.DB_MAX))
         for step in steps:
             if step.left() < lit_to:
                 painter.drawRect(step)
@@ -691,7 +716,7 @@ class GateLevelMeter(MeterModel):
         if live and self.level_db > self.DB_MIN:
             painter.fillRect(
                 QRectF(2, 2, max(0.0, self.x_of(self.level_db, width) - 2), height - 4),
-                level_ramp(0, 0, width, 0),
+                level_ramp(0, 0, width, 0, db_min=self.DB_MIN, db_max=self.DB_MAX),
             )
         elif not live:
             painter.setPen(QPen(qcolor(PALETTE.meter_scale)))

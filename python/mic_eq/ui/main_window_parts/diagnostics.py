@@ -259,6 +259,12 @@ class DiagnosticsMixin:
                     update_summary()
             return
 
+        gate_state = self.__dict__.get("gate_state")
+        gate_range_db = (
+            float(gate_state.get_settings().get("range_db", 36.0))
+            if gate_state is not None
+            else 36.0
+        )
         reading = self.health_monitor.read(
             self.processor,
             self.input_meter,
@@ -266,6 +272,7 @@ class DiagnosticsMixin:
             limiter_enabled=bool(self.limiter_state.get_settings()["enabled"]),
             output_muted=self.engine_session.view.output_muted,
             processing=self._processing,
+            gate_range_db=gate_range_db,
         )
         diag_timer = self.__dict__.get("diagnostics_timer")
         if diag_timer is not None and diag_timer.interval() != 250:

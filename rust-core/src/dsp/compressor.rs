@@ -24,6 +24,29 @@ const PLOSIVE_RATIO_START: f64 = 1.25;
 const PLOSIVE_RATIO_FULL: f64 = 5.0;
 const PLOSIVE_MIN_DETECTOR_GAIN: f64 = 0.35;
 
+/// Exact bilinear 1st-order Butterworth high-pass filter coefficients.
+/// Transfer function: `H(z) = b0 * (1 - z^-1) / (1 - p * z^-1)`.
+/// Guarantees exact 0.00 dB gain at Nyquist and -3.0103 dB at `cutoff_hz`.
+#[derive(Clone, Copy, Debug)]
+struct BilinearHpfCoeffs {
+    b0: f64,
+    p: f64,
+}
+
+impl BilinearHpfCoeffs {
+    #[inline]
+    fn new(cutoff_hz: f64, sample_rate: f64) -> Self {
+        let fs = sample_rate.max(1.0);
+        let fc = cutoff_hz.clamp(20.0, fs * 0.45);
+        let k = (std::f64::consts::PI * fc / fs).tan();
+        let denom = 1.0 + k;
+        Self {
+            b0: 1.0 / denom,
+            p: (1.0 - k) / denom,
+        }
+    }
+}
+
 /// Non-realtime speech evidence used only by auto-makeup measurement/control.
 ///
 /// All fields are soft evidence in `[0, 1]` except `noise_floor_db`. Invalid
@@ -93,10 +116,10 @@ pub struct Compressor {
     makeup: MakeupController,
     /// Whether the detector sidechain ignores most plosive/rumble energy.
     sidechain_highpass_enabled: bool,
-    /// Sidechain high-pass coefficient.
-    sidechain_highpass_coeff: f64,
-    /// Presence-band high-pass coefficient applied to the voiced sidechain.
-    presence_highpass_coeff: f64,
+    /// Sidechain high-pass coefficients (exact bilinear 1st-order Butterworth).
+    sidechain_highpass_coeffs: BilinearHpfCoeffs,
+    /// Presence-band high-pass coefficients applied to the voiced sidechain.
+    presence_highpass_coeffs: BilinearHpfCoeffs,
     /// Previous sidechain high-pass input sample.
     sidechain_highpass_prev_input: f64,
     /// Previous sidechain high-pass output sample.
@@ -134,7 +157,7 @@ impl Compressor {
         let rms_coeff = util::time_constant_to_coeff(20.0, sample_rate);
         let release_smoothing_coeff = util::time_constant_to_coeff(100.0, sample_rate);
         let adaptive_fast_release_coeff =
-            util::time_constant_to_coeff(ADAPTIVE_FAST_RELEASE_MS, sample_rate);
+            util::time_constant_to_coeff(release_ms.min(ADAPTIVE_FAST_RELEASE_MS), sample_rate);
         let adaptive_slow_charge_coeff =
             util::time_constant_to_coeff(ADAPTIVE_SLOW_CHARGE_MS, sample_rate);
         let adaptive_slow_release_coeff =
@@ -180,14 +203,11 @@ impl Compressor {
             slow_release_env_db: 0.0,
             makeup: MakeupController::new(makeup_gain_db, sample_rate),
             sidechain_highpass_enabled: false,
-            sidechain_highpass_coeff: Self::sidechain_highpass_coeff(
+            sidechain_highpass_coeffs: BilinearHpfCoeffs::new(
                 SIDECHAIN_HIGHPASS_DEFAULT_HZ,
                 sample_rate,
             ),
-            presence_highpass_coeff: Self::sidechain_highpass_coeff(
-                PRESENCE_HIGHPASS_HZ,
-                sample_rate,
-            ),
+            presence_highpass_coeffs: BilinearHpfCoeffs::new(PRESENCE_HIGHPASS_HZ, sample_rate),
             sidechain_highpass_prev_input: 0.0,
             sidechain_highpass_prev_output: 0.0,
             presence_highpass_prev_input: 0.0,
@@ -202,7 +222,15 @@ impl Compressor {
 
     /// Create with default parameters suitable for voice
     pub fn default_voice(sample_rate: f64) -> Self {
-        Self::new(-20.0, 4.0, 10.0, 200.0, 0.0, 6.0, sample_rate)
+        Self::new(
+            crate::config_ranges::COMPRESSOR_THRESHOLD_DEFAULT_DB,
+            crate::config_ranges::COMPRESSOR_RATIO_DEFAULT,
+            crate::config_ranges::COMPRESSOR_ATTACK_DEFAULT_MS,
+            crate::config_ranges::COMPRESSOR_RELEASE_DEFAULT_MS,
+            crate::config_ranges::COMPRESSOR_MAKEUP_DEFAULT_DB,
+            6.0,
+            sample_rate,
+        )
     }
 
     /// Set threshold in dB
@@ -274,6 +302,10 @@ impl Compressor {
             return;
         }
         self.base_release_ms = release_ms;
+        self.adaptive_fast_release_coeff = util::time_constant_to_coeff(
+            release_ms.min(ADAPTIVE_FAST_RELEASE_MS),
+            self.sample_rate,
+        );
         if self.adaptive_release {
             self.update_adaptive_release_time_meter();
             self.adaptive_release_coeff_samples_until_update = 1;
@@ -428,11 +460,10 @@ impl Compressor {
             .set_limiter_feedback_gain_reduction_db(gain_reduction_db);
     }
 
-    #[inline]
-    fn sidechain_highpass_coeff(cutoff_hz: f64, sample_rate: f64) -> f64 {
-        let cutoff_hz = cutoff_hz.clamp(20.0, sample_rate * 0.45);
-        let omega = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate.max(1.0);
-        1.0 / (1.0 + omega)
+    /// Propagate the downstream limiter ceiling into auto-makeup headroom estimation.
+    #[allow(dead_code)]
+    pub fn set_limiter_ceiling_db(&mut self, ceiling_db: f64) {
+        self.makeup.set_limiter_ceiling_db(ceiling_db);
     }
 
     #[inline]
@@ -468,8 +499,9 @@ impl Compressor {
             return input;
         }
 
-        let output = self.sidechain_highpass_coeff
-            * (self.sidechain_highpass_prev_output + input - self.sidechain_highpass_prev_input);
+        let output = self.sidechain_highpass_coeffs.b0
+            * (input - self.sidechain_highpass_prev_input)
+            + self.sidechain_highpass_coeffs.p * self.sidechain_highpass_prev_output;
         self.sidechain_highpass_prev_input = input;
         self.sidechain_highpass_prev_output = output;
         output
@@ -477,8 +509,8 @@ impl Compressor {
 
     #[inline]
     fn process_presence_highpass_sample(&mut self, input: f64) -> f64 {
-        let output = self.presence_highpass_coeff
-            * (self.presence_highpass_prev_output + input - self.presence_highpass_prev_input);
+        let output = self.presence_highpass_coeffs.b0 * (input - self.presence_highpass_prev_input)
+            + self.presence_highpass_coeffs.p * self.presence_highpass_prev_output;
         self.presence_highpass_prev_input = input;
         self.presence_highpass_prev_output = output;
         output
@@ -517,9 +549,15 @@ impl Compressor {
             + (1.0 - coeff) * non_presence_component * non_presence_component;
 
         let low_rms = self.low_band_env_sq.sqrt();
-        let voiced_rms = self.voiced_band_env_sq.sqrt().max(1e-8);
+        let voiced_rms = self
+            .voiced_band_env_sq
+            .sqrt()
+            .max(util::AUDIO_FLOOR_LINEAR as f64);
         let presence_rms = self.presence_band_env_sq.sqrt();
-        let non_presence_rms = self.non_presence_band_env_sq.sqrt().max(1e-8);
+        let non_presence_rms = self
+            .non_presence_band_env_sq
+            .sqrt()
+            .max(util::AUDIO_FLOOR_LINEAR as f64);
         self.plosive_ratio = (low_rms / voiced_rms).clamp(0.0, 32.0);
 
         let plosive_amount = ((self.plosive_ratio - PLOSIVE_RATIO_START)
@@ -614,10 +652,18 @@ impl Compressor {
         }
     }
 
-    /// Detector level in dB: the peak/RMS blend, scaled by the sidechain
-    /// weight, with one logarithm for all of it.
+    /// Detector level in dB: linear-domain peak/RMS blend scaled by the
+    /// sidechain weight, converted with one logarithm.
+    ///
+    /// Kept linear rather than blending `peak_db` and `rms_db` directly: on a
+    /// sudden transient after silence (peak at -20 dB, uncharged RMS at the
+    /// -120 dB floor), a dB blend drops the detector to -60 dB and misses the
+    /// attack, whereas the linear blend tracks within ~4.4 dB of the peak.
     #[inline]
     fn blended_detector_db(peak_envelope: f64, rms_envelope_sq: f64, detector_weight: f64) -> f64 {
+        // Keep the historical 1e-10 (-200 dB) floor with separate operand
+        // clamping to preserve the exact contract verified by
+        // `linear_detector_blend_matches_the_db_round_trip_within_a_micro_db`.
         const FLOOR: f64 = 1e-10;
         let peak = peak_envelope.abs().max(FLOOR);
         let rms = rms_envelope_sq.sqrt().abs().max(FLOOR);
@@ -687,13 +733,8 @@ impl Compressor {
         // release equal to the base one, so there is nothing to update.
         if self.adaptive_release {
             self.update_adaptive_release_time_meter();
-            let release_diff = self.target_release_ms - self.current_release_ms;
-            if release_diff.abs() > 1.0 {
-                self.current_release_ms = self.release_smoothing_coeff * self.current_release_ms
-                    + (1.0 - self.release_smoothing_coeff) * self.target_release_ms;
-            } else {
-                self.current_release_ms = self.target_release_ms;
-            }
+            self.current_release_ms = self.release_smoothing_coeff * self.current_release_ms
+                + (1.0 - self.release_smoothing_coeff) * self.target_release_ms;
             if self.adaptive_release_coeff_samples_until_update <= 1 {
                 self.release_coeff =
                     util::time_constant_to_coeff(self.current_release_ms, self.sample_rate);
@@ -2062,76 +2103,77 @@ mod tests {
         trace
     }
 
-    /// Gain reduction (dB) and release time (ms) recorded from the compressor
-    /// before the detector blend ran in the linear domain and the release
-    /// controller was skipped with adaptive release off.
+    /// Gain reduction (dB) and release time (ms) recorded after switching the
+    /// sidechain/presence HPF to exact bilinear Butterworth, removing the 1 ms
+    /// adaptive-release snap discontinuity, and tying fast adaptive release to
+    /// `base_release_ms.min(ADAPTIVE_FAST_RELEASE_MS)`.
     const FIXED_RELEASE_TRACE: [(f64, f64); 32] = [
         (0.0, 80.0),
-        (16.254949286065433, 80.0),
-        (16.783761786511604, 80.0),
-        (16.902848007708066, 80.0),
-        (16.924307374369576, 80.0),
-        (16.95697580465317, 80.0),
-        (15.696953144029777, 80.0),
-        (13.314754570391674, 80.0),
-        (11.269718383489561, 80.0),
-        (9.732147907090313, 80.0),
-        (8.637154502207643, 80.0),
-        (12.767358756611353, 80.0),
-        (14.337959535636607, 80.0),
-        (14.536478923110266, 80.0),
-        (14.612011819717354, 160.0),
-        (14.681549178986117, 160.0),
-        (14.685589387923399, 160.0),
-        (13.318061914440987, 160.0),
-        (11.451363968955821, 160.0),
-        (9.597319248814559, 160.0),
-        (7.968488954608713, 40.0),
-        (3.8187814132182876, 40.0),
-        (16.961651611293973, 40.0),
-        (17.889131590546015, 40.0),
-        (18.037137412138314, 40.0),
-        (18.058330715397126, 40.0),
-        (18.02024458127285, 40.0),
-        (17.34399693095954, 40.0),
-        (14.475654994354866, 40.0),
-        (12.64937545891085, 40.0),
-        (11.645398345509712, 40.0),
-        (11.170778757883646, 40.0),
+        (16.294486786522196, 80.0),
+        (16.82299383115669, 80.0),
+        (16.94248671161064, 80.0),
+        (16.96353714707854, 80.0),
+        (16.99602922027877, 80.0),
+        (15.735840217711145, 80.0),
+        (13.353779170396251, 80.0),
+        (11.308853630089823, 80.0),
+        (9.771472613554192, 80.0),
+        (8.676490257918855, 80.0),
+        (12.806185663045603, 80.0),
+        (14.376749227231493, 80.0),
+        (14.575134350795071, 80.0),
+        (14.651132350438322, 160.0),
+        (14.720979121663406, 160.0),
+        (14.724825332025786, 160.0),
+        (13.357261547181587, 160.0),
+        (11.490478921806002, 160.0),
+        (9.634266918274877, 160.0),
+        (8.002022772978338, 40.0),
+        (3.842526915744165, 40.0),
+        (17.001825906136045, 40.0),
+        (17.92857861877784, 40.0),
+        (18.076206240520023, 40.0),
+        (18.09699615512765, 40.0),
+        (18.058900008906928, 40.0),
+        (17.383180521978606, 40.0),
+        (14.514864846376272, 40.0),
+        (12.688494546851008, 40.0),
+        (11.684270678208778, 40.0),
+        (11.209726160990527, 40.0),
     ];
     const ADAPTIVE_RELEASE_TRACE: [(f64, f64); 32] = [
         (0.0, 80.0),
-        (16.256829990119105, 114.24444756484891),
-        (16.80478518533586, 208.41690812626604),
-        (16.947145653009485, 342.29318770398186),
-        (17.00090315833051, 444.0),
-        (17.038175325044932, 444.0),
-        (16.783948520902598, 449.6652595407817),
-        (16.270521529442927, 538.442853537679),
-        (15.77663180649086, 598.7212191008923),
-        (15.319900902128596, 633.9307602331519),
-        (14.891674329539969, 640.0),
-        (14.59735944446219, 631.7520019198176),
-        (14.592576284878485, 581.8324995347372),
-        (14.643917091844399, 555.0474934008744),
-        (14.690965499624433, 594.3772955871467),
-        (14.741084550498302, 651.6337720894071),
-        (14.751162961390657, 698.8703647889307),
-        (14.429054848855085, 753.7306156891322),
-        (13.97801971967647, 819.3163365115712),
-        (13.506852625884827, 867.8090078964793),
-        (13.053802689573562, 903.1453522603052),
-        (12.577912599011201, 746.6382536612895),
-        (17.125494990552543, 614.4250652661896),
-        (17.94816820346639, 509.1043109391581),
-        (18.12546101338888, 432.0500010210459),
-        (18.17819121831807, 375.6758636072543),
-        (18.186519426165475, 335.8850313855375),
-        (18.101646578656055, 309.68005293204703),
-        (17.517131852054746, 298.5107173545444),
-        (16.885400188920727, 307.189115114338),
-        (16.309978913447665, 320.0),
-        (15.790742846159054, 320.0),
+        (16.294701889409147, 83.31439338985155),
+        (16.829166907544028, 103.93183961381744),
+        (16.963563460889436, 150.4291977836177),
+        (17.011472705124906, 221.15982352293793),
+        (17.054146890193447, 280.96664413213955),
+        (16.698419081942628, 324.75109348422995),
+        (15.984552895840649, 371.1323653149327),
+        (15.308194505054306, 424.9655770468159),
+        (14.721640565762783, 476.8896262240601),
+        (14.215235196023718, 520.4746971310913),
+        (13.947656453563127, 543.7733265241644),
+        (14.438271165663258, 525.4103017511638),
+        (14.629547747430706, 514.4135381022148),
+        (14.707860404025103, 564.7861567678348),
+        (14.771719087316324, 630.0521513254254),
+        (14.78564724902588, 683.0854353853309),
+        (14.457860727893268, 742.161350257149),
+        (14.001545213299124, 810.847900783402),
+        (13.526464808698567, 861.6133679650192),
+        (13.070644396122535, 898.6125252551254),
+        (12.592481503549159, 743.3219665809878),
+        (17.16539320857844, 611.9991578666031),
+        (17.987616528407486, 507.32947917124227),
+        (18.16449806160651, 430.7515063608881),
+        (18.217000368438235, 374.7258646197786),
+        (18.22536372808212, 335.183833153969),
+        (18.140621412610347, 309.22068295521524),
+        (17.556498792862183, 299.5239411652221),
+        (16.92408671585494, 300.8988082792273),
+        (16.328885663717948, 305.8066262794273),
+        (15.79192969430467, 309.61590595857496),
     ];
 
     #[test]
@@ -2245,5 +2287,91 @@ mod tests {
                 by_release.current_release_time()
             );
         }
+    }
+
+    #[test]
+    fn bilinear_hpf_has_exact_nyquist_and_minus_3db_cutoff() {
+        for sample_rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            for cutoff_hz in [SIDECHAIN_HIGHPASS_DEFAULT_HZ, PRESENCE_HIGHPASS_HZ] {
+                let c = BilinearHpfCoeffs::new(cutoff_hz, sample_rate);
+                // Analytical magnitude response |H(e^{jw})|
+                let mag_db = |freq_hz: f64| -> f64 {
+                    let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+                    let cos_w = w.cos();
+                    let sin_w = w.sin();
+                    // Numerator: b0 * (1 - z^-1)
+                    let num_re = c.b0 * (1.0 - cos_w);
+                    let num_im = c.b0 * sin_w;
+                    // Denominator: 1 - p * z^-1
+                    let den_re = 1.0 - c.p * cos_w;
+                    let den_im = c.p * sin_w;
+                    let mag = ((num_re * num_re + num_im * num_im)
+                        / (den_re * den_re + den_im * den_im))
+                        .sqrt();
+                    20.0 * mag.log10()
+                };
+                let nyquist_db = mag_db(sample_rate * 0.5);
+                let cutoff_db = mag_db(cutoff_hz);
+                assert!(
+                    nyquist_db.abs() < 1e-12,
+                    "fs={sample_rate} fc={cutoff_hz} nyquist_db={nyquist_db}"
+                );
+                assert!(
+                    (cutoff_db + 3.010_299_956_639_812).abs() < 1e-9,
+                    "fs={sample_rate} fc={cutoff_hz} cutoff_db={cutoff_db}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_release_converges_smoothly_and_fast_release_tracks_base() {
+        let mut comp = Compressor::new(-24.0, 4.0, 2.0, 20.0, 0.0, 0.0, 48_000.0);
+        comp.set_adaptive_release(true);
+        let expected_fast = util::time_constant_to_coeff(20.0, 48_000.0);
+        assert!((comp.adaptive_fast_release_coeff - expected_fast).abs() < 1e-12);
+        comp.set_base_release_time(120.0);
+        let expected_capped = util::time_constant_to_coeff(ADAPTIVE_FAST_RELEASE_MS, 48_000.0);
+        assert!((comp.adaptive_fast_release_coeff - expected_capped).abs() < 1e-12);
+
+        // Ensure no 1 ms step discontinuity when crossing within 1 ms of target.
+        comp.set_base_release_time(50.0);
+        comp.current_release_ms = 51.2;
+        comp.target_release_ms = 50.0;
+        let mut prev = comp.current_release_ms;
+        let mut max_step = 0.0_f64;
+        for _ in 0..4800 {
+            comp.process_sample(0.0);
+            let step = (comp.current_release_ms - prev).abs();
+            max_step = max_step.max(step);
+            prev = comp.current_release_ms;
+        }
+        assert!(max_step < 0.01, "release jumped by {max_step} ms");
+    }
+
+    #[test]
+    fn auto_makeup_headroom_tracks_limiter_ceiling() {
+        let mut loose = Compressor::default_voice(48_000.0);
+        loose.set_auto_makeup_enabled(true);
+        loose.set_target_lufs(-12.0);
+        loose.set_limiter_ceiling_db(0.0);
+
+        let mut careful = Compressor::default_voice(48_000.0);
+        careful.set_auto_makeup_enabled(true);
+        careful.set_target_lufs(-12.0);
+        careful.set_limiter_ceiling_db(-4.0);
+
+        for _ in 0..10 {
+            let mut block = vec![0.04_f32; 48_000];
+            loose.process_block_inplace(&mut block);
+            block.fill(0.04);
+            careful.process_block_inplace(&mut block);
+        }
+        assert!(
+            careful.current_makeup_gain() + 1.0 < loose.current_makeup_gain(),
+            "careful={} loose={}",
+            careful.current_makeup_gain(),
+            loose.current_makeup_gain()
+        );
     }
 }

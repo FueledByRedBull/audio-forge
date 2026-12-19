@@ -353,6 +353,11 @@ class StartupMixin:
                     f"Destination '{output_identity.name}' is disconnected; select a replacement"
                 )
 
+        # Restore input exclusive capture preference (Windows WASAPI opt-in)
+        self._apply_input_exclusive_mode(
+            bool(getattr(self.config, "input_exclusive_mode", False))
+        )
+
         # Restore preset (startup preset takes priority over last used)
         restore = self.configuration.restore_saved_preset()
         config_dirty = config_dirty or restore.config_changed

@@ -479,6 +479,21 @@ Page {
                     elide: Text.ElideRight
                     Layout.fillWidth: true
                 }
+                PushButton {
+                    objectName: "tameProximityButton"
+                    text: "Tame mud (160 Hz)"
+                    look: "soft"
+                    Accessible.name: "Tame proximity and mud around 160 Hz"
+                    Accessible.description: "Enables a gentle -4.5 dB dynamic cut on the 160 Hz band without changing your other EQ bands."
+                    Hint { text: "Enables a gentle -4.5 dB dynamic cut on the 160 Hz band without changing your other EQ bands." }
+                    onClicked: equalizerPage.ui.tameProximityMud()
+                }
+                Toggle {
+                    objectName: "bandDynamicToggle"
+                    proxy: equalizerPage.band.dynamicEnabled
+                    text: "Dynamic"
+                    visible: proxy.shown
+                }
                 IconBtn {
                     glyph: equalizerPage.m.glyphs.previous
                     label: "Prev"
@@ -549,6 +564,74 @@ Page {
                         proxy: equalizerPage.band.slope
                         visible: proxy.shown
                         implicitWidth: 120
+                    }
+                }
+            }
+            // Dynamic EQ sliders appear only when dynamic mode is enabled on the selected band.
+            GridLayout {
+                id: dynamicRow
+                objectName: "bandDynamicRow"
+                visible: equalizerPage.band.dynamicThreshold.shown
+                readonly property bool oneRow: width >= dynMainRow.implicitWidth + columnSpacing + dynTimingRow.implicitWidth
+                columns: oneRow ? 2 : 1
+                columnSpacing: 18
+                rowSpacing: 8
+                Layout.fillWidth: true
+                RowLayout {
+                    id: dynMainRow
+                    spacing: 8
+                    Layout.fillWidth: true
+                    Caption { text: "Thresh"; font.pixelSize: Look.fsCaption }
+                    Fader {
+                        objectName: "bandDynamicThresholdFader"
+                        proxy: equalizerPage.band.dynamicThreshold
+                        snap: 1.0
+                        implicitWidth: 72
+                        Layout.minimumWidth: 64
+                        Layout.fillWidth: true
+                    }
+                    ValueBox {
+                        objectName: "bandDynamicThresholdBox"
+                        m: equalizerPage.m
+                        proxy: equalizerPage.band.dynamicThreshold
+                        unit: "dB"
+                        implicitWidth: 72
+                    }
+                    Caption { text: "Range"; font.pixelSize: Look.fsCaption; Layout.leftMargin: 6 }
+                    Fader {
+                        objectName: "bandDynamicRangeFader"
+                        proxy: equalizerPage.band.dynamicRange
+                        snap: 0.5
+                        implicitWidth: 72
+                        Layout.minimumWidth: 64
+                        Layout.fillWidth: true
+                    }
+                    ValueBox {
+                        objectName: "bandDynamicRangeBox"
+                        m: equalizerPage.m
+                        proxy: equalizerPage.band.dynamicRange
+                        unit: "dB"
+                        implicitWidth: 72
+                    }
+                }
+                RowLayout {
+                    id: dynTimingRow
+                    spacing: 8
+                    Caption { text: "Attack"; font.pixelSize: Look.fsCaption }
+                    ValueBox {
+                        objectName: "bandDynamicAttackBox"
+                        m: equalizerPage.m
+                        proxy: equalizerPage.band.dynamicAttack
+                        unit: "ms"
+                        implicitWidth: 68
+                    }
+                    Caption { text: "Release"; font.pixelSize: Look.fsCaption; Layout.leftMargin: 6 }
+                    ValueBox {
+                        objectName: "bandDynamicReleaseBox"
+                        m: equalizerPage.m
+                        proxy: equalizerPage.band.dynamicRelease
+                        unit: "ms"
+                        implicitWidth: 72
                     }
                 }
             }

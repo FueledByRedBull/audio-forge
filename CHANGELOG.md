@@ -1,5 +1,35 @@
 # Changelog
 
+## v1.27.0
+
+### Noise suppression, speech detection, and Dynamic EQ
+
+- Moved DeepFilterNet3 Standard and Low Latency onto a native in-process Rust ONNX Runtime engine using pinned `AFDF` model bundles, retiring the external `df.dll` library and dynamic loader.
+- Added a DeepFilter **Attenuation limit (`6–30 dB`, default `30 dB`)** control across the DSP engine, UI, preset schema, and diagnostics so users can soften heavy suppression without leaving DeepFilterNet.
+- Upgraded Silero VAD to **6.3** for speech-aware gating and offline Voice Setup analysis.
+- Added real-time **Dynamic EQ** (threshold, range, attack, and release) for Bell, Low Shelf, and High Shelf bands on the Equalizer page, plus a **Tame mud (160 Hz)** action.
+- Exposed the engine's live effective Noise Gate threshold directly to the gate level bar so auto-tracked threshold movement stays exact.
+
+### Windows latency, Exclusive capture, and live route calibration
+
+- Enabled Windows WASAPI RAW audio mode on low-period shared render and capture paths, cutting VB-CABLE output periods down to 2 ms (96 frames at 48 kHz) and extending low-period shared mode to non-VB-CABLE endpoints with automatic fallback.
+- Added opt-in **Exclusive microphone capture** in **Settings > Audio** with zero-allocation real-time format conversion (32-bit float, 24-in-32, 32-bit integer, and 16-bit PCM). `config.json` moves to schema version 4 for this setting; existing configs carry over and older builds leave schema-4 files untouched.
+- Replaced fixed drift trimming with a PI drift controller and Hermite interpolation, added high-resolution Windows wait timers, and included capture/output stream buffer latency in engine latency reporting and diagnostics.
+- Added **Measure live route** in **Latency Calibration** on Windows to measure end-to-end mic-to-virtual-cable or mic-to-headphone delay from four to five claps or short words using WASAPI QPC timestamps, with no physical loopback cable required.
+
+### Voice Setup and Auto-EQ
+
+- Centered Adaptive Auto-EQ offsets on long-term average speech spectrum medians with smooth `tanh` compression and log-frequency quadrature weighting so real voices no longer saturate adaptive limits.
+- Switched Voice Setup tonal verification to log-frequency weighted error, added crest-factor-aware compressor timing, fixed sample-rate scaling across gate, de-esser, and health thresholds, and aligned VAD probability interpolation during noise-reference analysis.
+- Presets saved by 1.27.0 are stamped `1.27.0` for `rnnoise.attenuation_limit_db` and per-band Dynamic EQ settings; older `1.12.0`–`1.26.0` presets load unchanged.
+
+### Installer, icons, and maintenance
+
+- Added an interactive setup wizard to the Windows MSI installer (Welcome with optional Desktop shortcut, Progress, Finish with Launch AudioForge checkbox, and Repair/Uninstall maintenance dialogs) while keeping `/qn` silent installs unattended.
+- Fixed missing window, dialog, compact-window, tray, and shortcut icons in packaged Windows builds by shipping `AudioForge.ico` inside the bundle and applying it across all secondary windows.
+- Compacted the Latency Calibration dialog layout so it opens cleanly without a vertical scrollbar, and consolidated dialog registry and compact-window QML components.
+- Updated Rust and build dependencies (`ringbuf` 0.6.0, `thiserror` 2.0.21, `realfft` 3.5.1, `ebur128` 0.1.11, `maturin` 1.16.0, and the pinned `dtolnay/rust-toolchain` workflow SHA).
+
 ## v1.26.0
 
 ### Latency, CPU, and real-time audio

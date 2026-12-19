@@ -16,6 +16,7 @@ from mic_eq.config import (
 )
 from .auto_eq_parts.constants import debug_log
 from .auto_eq_parts.headroom import headroom_excess_split_db, headroom_shortfall_db
+from .signal_processing import log_freq_quadrature_weights, weighted_quantile
 from .spectrum import find_octave_spaced_peaks
 
 
@@ -35,7 +36,7 @@ class AnalysisValidationError(ValueError):
         self.failures = failures
 
 
-def calculate_spectral_flatness(spectrum_db):
+def calculate_spectral_flatness(spectrum_db, freqs=None):
     """
     Calculate spectral flatness (Wiener entropy).
 
@@ -46,33 +47,43 @@ def calculate_spectral_flatness(spectrum_db):
 
     Args:
         spectrum_db: Spectrum in dB
+        freqs: Optional frequency array in Hz for log-frequency quadrature weighting
 
     Returns:
         flatness: Spectral flatness (0.0 to 1.0)
     """
+    spectrum_arr = np.asarray(spectrum_db, dtype=float)
     # Convert dB to linear power
-    linear = 10 ** (spectrum_db / 10)
+    linear = 10 ** (spectrum_arr / 10)
 
     # Avoid log(0)
     linear = np.maximum(linear, 1e-12)
 
-    # Geometric mean (exp of mean of log)
-    geometric_mean = np.exp(np.mean(np.log(linear)))
-
-    # Arithmetic mean
-    arithmetic_mean = np.mean(linear)
+    if freqs is not None:
+        weights = log_freq_quadrature_weights(np.asarray(freqs, dtype=float))
+        if weights.shape == linear.shape:
+            geometric_mean = np.exp(float(np.sum(weights * np.log(linear))))
+            arithmetic_mean = float(np.sum(weights * linear))
+        else:
+            geometric_mean = np.exp(np.mean(np.log(linear)))
+            arithmetic_mean = np.mean(linear)
+    else:
+        # Geometric mean (exp of mean of log)
+        geometric_mean = np.exp(np.mean(np.log(linear)))
+        # Arithmetic mean
+        arithmetic_mean = np.mean(linear)
 
     # Flatness ratio
     if arithmetic_mean < 1e-12:
         return 1.0  # Silent
 
     flatness = geometric_mean / arithmetic_mean
-    return min(flatness, 1.0)  # Clip to [0, 1]
+    return float(min(flatness, 1.0))  # Clip to [0, 1]
 
 
 def calculate_spectral_contrast(freqs, spectrum_db):
     """
-    Measure robust spectral contrast in the voice band.
+    Measure robust spectral contrast in the voice band using log-frequency weighting.
 
     This is not an SNR estimate because it has no independent noise reference.
     It remains useful for rejecting spectrally featureless captures.
@@ -98,15 +109,17 @@ def calculate_spectral_contrast(freqs, spectrum_db):
         spec = spectrum_db
         f_voice = freqs
 
+    voice_weights = log_freq_quadrature_weights(f_voice)
     # Mid-band (300-3400 Hz) carries most intelligibility.
     mid_mask = (f_voice >= 300.0) & (f_voice <= 3400.0)
     if np.any(mid_mask):
-        signal_level_db = float(np.percentile(spec[mid_mask], 80))
+        mid_weights = log_freq_quadrature_weights(f_voice[mid_mask])
+        signal_level_db = weighted_quantile(spec[mid_mask], mid_weights, 0.80)
     else:
-        signal_level_db = float(np.percentile(spec, 80))
+        signal_level_db = weighted_quantile(spec, voice_weights, 0.80)
 
     # Floor estimate from lower percentile of whole voice band.
-    lower_percentile_db = float(np.percentile(spec, 20))
+    lower_percentile_db = weighted_quantile(spec, voice_weights, 0.20)
 
     return signal_level_db - lower_percentile_db
 
@@ -159,9 +172,11 @@ def validate_analysis(eq_settings, spectrum_db, freqs):
         spectrum_voice = spectrum_db
         freqs_voice = freqs
 
-    # Check 2: Dynamic range in voice band (robust percentile spread)
+    # Check 2: Dynamic range in voice band (log-frequency weighted percentile spread)
+    voice_weights = log_freq_quadrature_weights(freqs_voice)
     dynamic_range = float(
-        np.percentile(spectrum_voice, 95) - np.percentile(spectrum_voice, 5)
+        weighted_quantile(spectrum_voice, voice_weights, 0.95)
+        - weighted_quantile(spectrum_voice, voice_weights, 0.05)
     )
 
     # Check 3: use matched noise-referenced SNR when the analysis pipeline
@@ -193,7 +208,7 @@ def validate_analysis(eq_settings, spectrum_db, freqs):
     )
 
     # Check 4: Spectral flatness (structured spectrum vs noise-like spectrum)
-    flatness = calculate_spectral_flatness(spectrum_voice)
+    flatness = calculate_spectral_flatness(spectrum_voice, freqs=freqs_voice)
 
     # Check 5: Excessive correction request suggests unreliable capture.
     band_gains = np.asarray(eq_settings.get("band_gains", []), dtype=float)

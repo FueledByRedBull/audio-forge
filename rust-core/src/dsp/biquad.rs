@@ -71,6 +71,7 @@ pub enum BiquadType {
     HighShelf,
     Peaking,
     Notch,
+    BandPass,
     HighPass,
     LowPass,
     Bypass,
@@ -214,6 +215,16 @@ impl Biquad {
                 let b0 = 1.0;
                 let b1 = -2.0 * cos_omega;
                 let b2 = 1.0;
+                let a0 = 1.0 + alpha;
+                let a1 = -2.0 * cos_omega;
+                let a2 = 1.0 - alpha;
+                (b0, b1, b2, a0, a1, a2)
+            }
+            BiquadType::BandPass => {
+                // Constant 0 dB peak gain band-pass filter (for sidechain detection).
+                let b0 = alpha;
+                let b1 = 0.0;
+                let b2 = -alpha;
                 let a0 = 1.0 + alpha;
                 let a1 = -2.0 * cos_omega;
                 let a2 = 1.0 - alpha;

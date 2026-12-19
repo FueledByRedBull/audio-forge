@@ -103,17 +103,22 @@ pub(crate) struct GateCompensation {
     position: usize,
     filled: usize,
     permission_samples: usize,
+    gain_floor: f32,
 }
 
 impl GateCompensation {
     pub fn new(delay: usize) -> Self {
         assert!(delay <= GATE_COMPENSATION_MAX_DELAY);
+        // Derive the attenuation floor from the canonical gate range so the
+        // two constants cannot drift.
+        let gain_floor = 10_f32.powf(-(crate::config_ranges::GATE_RANGE_MAX_DB as f32) / 20.0);
         Self {
             history: [GateControl::BYPASS; GATE_COMPENSATION_MAX_DELAY],
             delay,
             position: 0,
             filled: 0,
             permission_samples: 0,
+            gain_floor,
         }
     }
 
@@ -137,10 +142,10 @@ impl GateCompensation {
             return 1.0;
         }
 
-        // The floor is the gate's existing 36 dB attenuation range. Emit the
+        // The floor is the gate's maximum attenuation range. Emit the
         // weight before advancing it, so neither permission edge steps the ratio.
-        const GAIN_FLOOR: f32 = 0.015_848_933;
-        let raw_ratio = (current.gain.max(future.gain) / current.gain.max(GAIN_FLOOR)).max(1.0);
+        let raw_ratio =
+            (current.gain.max(future.gain) / current.gain.max(self.gain_floor)).max(1.0);
         let weight = self.permission_samples as f32 / self.delay as f32;
         let ratio = 1.0 + weight * (raw_ratio - 1.0);
         if future.open {
@@ -181,6 +186,14 @@ pub trait NoiseSuppressor: Send {
 
     /// Get current wet/dry mix strength
     fn get_strength(&self) -> f32;
+
+    /// Set attenuation limit in dB (DeepFilterNet; no-op for RNNoise).
+    fn set_attenuation_limit_db(&self, _limit_db: f32) {}
+
+    /// Get attenuation limit in dB (DeepFilterNet; default 30 dB for RNNoise).
+    fn get_attenuation_limit_db(&self) -> f32 {
+        crate::config_ranges::DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB as f32
+    }
 
     /// Enable or disable processing (disabled = passthrough)
     fn set_enabled(&mut self, enabled: bool);

@@ -18,7 +18,7 @@ def _configure_frozen_runtime():
     if not getattr(sys, "frozen", False) or sys.platform != "win32":
         return
 
-    # The bundle's DLLs (df.dll, ORT, Qt) all live in the PyInstaller content
+    # The bundle's DLLs (ORT, Qt) all live in the PyInstaller content
     # directory; the executable's own folder holds only the exe, so it stays off
     # the search path.
     meipass = getattr(sys, "_MEIPASS", None)

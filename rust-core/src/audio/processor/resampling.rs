@@ -84,6 +84,30 @@ pub(super) fn next_process_idle_sleep_us_with_pending(
         .min(PROCESS_IDLE_MAX_SLEEP_US)
 }
 
+/// Predictive idle sleep: when the measured input callback period indicates
+/// the next packet is due within 1.5 ms, clamp sleep to 250-500 us instead of
+/// backing off across the incoming packet.
+pub(super) fn next_process_idle_sleep_us_with_prediction(
+    consecutive_idle_wakeups: u32,
+    input_callback_age_us: u64,
+    has_pending_work: bool,
+    measured_period_us: u64,
+) -> u64 {
+    let base = next_process_idle_sleep_us_with_pending(
+        consecutive_idle_wakeups,
+        input_callback_age_us,
+        has_pending_work,
+    );
+    if measured_period_us > 0
+        && input_callback_age_us >= measured_period_us.saturating_sub(1_500)
+        && input_callback_age_us <= measured_period_us.saturating_add(5_000)
+    {
+        let predictive_cap = if has_pending_work { 250 } else { 500 };
+        return base.min(predictive_cap);
+    }
+    base
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct LatencyComponents {
     pub(super) input_resampler_delay_samples: u64,
@@ -172,16 +196,69 @@ pub(super) fn displayed_latency_us(engine_us: u64, compensation_us: u64, device_
     })
 }
 
-#[derive(Default)]
+/// 4-point cubic Hermite (Catmull-Rom) interpolation between `y1` (t=0) and `y2` (t=1).
+#[inline]
+fn cubic_hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct DriftRetimer {
     next_source_position: f64,
-    previous_sample: Option<f32>,
+    /// Three prior input samples `[x[-3], x[-2], x[-1]]` for chunk-invariant cubic Hermite.
+    prev_samples: [f32; 3],
+    has_history: bool,
+    /// Critically damped PI integrator state (fractional rate ratio).
+    pub(super) integral_ratio: f64,
+    /// Output sample rate used by the PI controller time step.
+    pub(super) sample_rate_hz: f32,
     pub(super) raw_trim_active: bool,
 }
 
+impl Default for DriftRetimer {
+    fn default() -> Self {
+        Self {
+            next_source_position: 0.0,
+            prev_samples: [0.0; 3],
+            has_history: false,
+            integral_ratio: 0.0,
+            sample_rate_hz: 48_000.0,
+            raw_trim_active: false,
+        }
+    }
+}
+
 impl DriftRetimer {
+    pub(super) fn with_sample_rate(sample_rate_hz: f32) -> Self {
+        Self {
+            sample_rate_hz: sample_rate_hz.max(1.0),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn reset(&mut self) {
-        *self = Self::default();
+        let sample_rate_hz = self.sample_rate_hz;
+        *self = Self {
+            sample_rate_hz,
+            ..Self::default()
+        };
+    }
+}
+
+#[inline]
+fn drift_sample_at(input: &[f32], prev: &[f32; 3], idx: isize) -> f32 {
+    if idx >= 0 {
+        input[idx as usize]
+    } else if idx == -1 {
+        prev[2]
+    } else if idx == -2 {
+        prev[1]
+    } else {
+        prev[0]
     }
 }
 
@@ -197,28 +274,34 @@ pub(super) fn retime_audio_block<'a, const N: usize>(
         return output.as_slice();
     }
 
+    if !state.has_history {
+        state.prev_samples = [input[0]; 3];
+        state.has_history = true;
+    }
+
     let speed_ratio = speed_ratio.max(0.5) as f64;
     let output_limit = max_output_len.min(output.capacity());
+    let input_len = input.len() as isize;
     output.clear();
     loop {
         let source_position = state.next_source_position;
-        let sample = if source_position < 0.0 {
-            let previous = state.previous_sample.unwrap_or(input[0]);
-            let fraction = (source_position + 1.0).clamp(0.0, 1.0) as f32;
-            previous + (input[0] - previous) * fraction
+        let idx = source_position.floor() as isize;
+        // Require `idx + 2 < input.len()` so 4-point cubic Hermite is strictly
+        // chunk-invariant across arbitrary block splits (1-2 samples lookahead).
+        if idx + 2 >= input_len {
+            break;
+        }
+        let fraction = (source_position - idx as f64) as f32;
+        let sample = if fraction <= f32::EPSILON {
+            drift_sample_at(input, &state.prev_samples, idx)
         } else {
-            let index = source_position.floor() as usize;
-            if index >= input.len() {
-                break;
-            }
-            let fraction = (source_position - index as f64) as f32;
-            if fraction <= f32::EPSILON {
-                input[index]
-            } else if index + 1 < input.len() {
-                input[index] + (input[index + 1] - input[index]) * fraction
-            } else {
-                break;
-            }
+            cubic_hermite(
+                drift_sample_at(input, &state.prev_samples, idx - 1),
+                drift_sample_at(input, &state.prev_samples, idx),
+                drift_sample_at(input, &state.prev_samples, idx + 1),
+                drift_sample_at(input, &state.prev_samples, idx + 2),
+                fraction,
+            )
         };
 
         if output.len() < output_limit {
@@ -228,7 +311,16 @@ pub(super) fn retime_audio_block<'a, const N: usize>(
     }
 
     state.next_source_position -= input.len() as f64;
-    state.previous_sample = input.last().copied();
+    if input.len() >= 3 {
+        let tail = &input[input.len() - 3..];
+        state.prev_samples = [tail[0], tail[1], tail[2]];
+    } else {
+        for &s in input {
+            state.prev_samples[0] = state.prev_samples[1];
+            state.prev_samples[1] = state.prev_samples[2];
+            state.prev_samples[2] = s;
+        }
+    }
 
     output.as_slice()
 }

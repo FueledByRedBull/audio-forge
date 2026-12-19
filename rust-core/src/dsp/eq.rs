@@ -7,39 +7,51 @@
 //! - Band 9: High shelf (16 kHz)
 
 use super::biquad::{coefficient_crossfade_samples, Biquad, BiquadType};
-use std::f64::consts::PI;
+use super::util;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// Default EQ band frequencies (Hz)
-pub const DEFAULT_FREQUENCIES: [f64; 10] = [
-    80.0,    // Band 0: Low shelf
-    160.0,   // Band 1: Peaking
-    320.0,   // Band 2: Peaking
-    640.0,   // Band 3: Peaking
-    1280.0,  // Band 4: Peaking
-    2500.0,  // Band 5: Peaking
-    5000.0,  // Band 6: Peaking
-    8000.0,  // Band 7: Peaking
-    12000.0, // Band 8: Peaking
-    16000.0, // Band 9: High shelf
-];
+pub const DEFAULT_FREQUENCIES: [f64; 10] = crate::config_ranges::EQ_DEFAULT_FREQUENCIES;
 
 /// Default Q factor for peaking bands (~1 octave bandwidth)
-pub const DEFAULT_Q: f64 = 1.41;
+pub const DEFAULT_Q: f64 = crate::config_ranges::EQ_DEFAULT_Q;
 
 /// Number of EQ bands
-pub const NUM_BANDS: usize = 10;
+pub const NUM_BANDS: usize = crate::config_ranges::EQ_NUM_BANDS;
 
 /// Maximum number of second-order sections in one selectable pass filter.
 pub const MAX_PASS_SECTIONS: usize = 4;
 
 /// Supported pass-filter slopes. Each biquad contributes 12 dB/octave.
-pub const SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE: [u8; 4] = [12, 24, 36, 48];
-pub const EQ_GAIN_MIN_DB: f64 = -12.0;
-pub const EQ_GAIN_MAX_DB: f64 = 12.0;
-pub const EQ_Q_MIN: f64 = 0.1;
-pub const EQ_Q_MAX: f64 = 10.0;
-pub const EQ_FREQ_MIN_HZ: f64 = 20.0;
+pub const SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE: [u8; 4] =
+    crate::config_ranges::EQ_SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE;
+pub const EQ_GAIN_MIN_DB: f64 = crate::config_ranges::EQ_GAIN_MIN_DB;
+pub const EQ_GAIN_MAX_DB: f64 = crate::config_ranges::EQ_GAIN_MAX_DB;
+pub const EQ_Q_MIN: f64 = crate::config_ranges::EQ_Q_MIN;
+pub const EQ_Q_MAX: f64 = crate::config_ranges::EQ_Q_MAX;
+pub const EQ_FREQ_MIN_HZ: f64 = crate::config_ranges::EQ_FREQ_MIN_HZ;
 pub const EQ_NYQUIST_MARGIN_HZ: f64 = 1.0;
+pub const EQ_DYNAMIC_THRESHOLD_MIN_DB: f64 = crate::config_ranges::EQ_DYNAMIC_THRESHOLD_MIN_DB;
+pub const EQ_DYNAMIC_THRESHOLD_MAX_DB: f64 = crate::config_ranges::EQ_DYNAMIC_THRESHOLD_MAX_DB;
+pub const EQ_DYNAMIC_THRESHOLD_DEFAULT_DB: f64 =
+    crate::config_ranges::EQ_DYNAMIC_THRESHOLD_DEFAULT_DB;
+pub const EQ_DYNAMIC_RANGE_MIN_DB: f64 = crate::config_ranges::EQ_DYNAMIC_RANGE_MIN_DB;
+pub const EQ_DYNAMIC_RANGE_MAX_DB: f64 = crate::config_ranges::EQ_DYNAMIC_RANGE_MAX_DB;
+pub const EQ_DYNAMIC_RANGE_DEFAULT_DB: f64 = crate::config_ranges::EQ_DYNAMIC_RANGE_DEFAULT_DB;
+pub const EQ_DYNAMIC_ATTACK_MIN_MS: f64 = crate::config_ranges::EQ_DYNAMIC_ATTACK_MIN_MS;
+pub const EQ_DYNAMIC_ATTACK_MAX_MS: f64 = crate::config_ranges::EQ_DYNAMIC_ATTACK_MAX_MS;
+pub const EQ_DYNAMIC_ATTACK_DEFAULT_MS: f64 = crate::config_ranges::EQ_DYNAMIC_ATTACK_DEFAULT_MS;
+pub const EQ_DYNAMIC_RELEASE_MIN_MS: f64 = crate::config_ranges::EQ_DYNAMIC_RELEASE_MIN_MS;
+pub const EQ_DYNAMIC_RELEASE_MAX_MS: f64 = crate::config_ranges::EQ_DYNAMIC_RELEASE_MAX_MS;
+pub const EQ_DYNAMIC_RELEASE_DEFAULT_MS: f64 = crate::config_ranges::EQ_DYNAMIC_RELEASE_DEFAULT_MS;
+const DYNAMIC_UPDATE_INTERVAL: u8 = 16;
+const DYNAMIC_KNEE_DB: f64 = 6.0;
+const DYNAMIC_RANGE_EPS_DB: f64 = 1.0e-4;
+const DYNAMIC_EFFECTIVE_GAIN_MIN_DB: f64 = -24.0;
+const DYNAMIC_EFFECTIVE_GAIN_MAX_DB: f64 = 24.0;
+const DYNAMIC_GAIN_UPDATE_EPS_DB: f64 = 0.01;
+const DYNAMIC_ENV_FLOOR_SQ: f64 = 1.0e-30;
+const DYNAMIC_LEVEL_FLOOR_SQ: f64 = 1.0e-12;
 
 /// Stable public filter identifiers shared with Python and persisted presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +130,11 @@ pub struct EqBandConfig {
     pub q: f64,
     pub slope_db_per_octave: u8,
     pub enabled: bool,
+    pub dynamic_enabled: bool,
+    pub dynamic_threshold_db: f64,
+    pub dynamic_range_db: f64,
+    pub dynamic_attack_ms: f64,
+    pub dynamic_release_ms: f64,
 }
 
 impl EqBandConfig {
@@ -135,7 +152,22 @@ impl EqBandConfig {
             q: DEFAULT_Q,
             slope_db_per_octave: 12,
             enabled: true,
+            dynamic_enabled: crate::config_ranges::EQ_DYNAMIC_ENABLED_DEFAULT,
+            dynamic_threshold_db: EQ_DYNAMIC_THRESHOLD_DEFAULT_DB,
+            dynamic_range_db: EQ_DYNAMIC_RANGE_DEFAULT_DB,
+            dynamic_attack_ms: EQ_DYNAMIC_ATTACK_DEFAULT_MS,
+            dynamic_release_ms: EQ_DYNAMIC_RELEASE_DEFAULT_MS,
         }
+    }
+
+    /// Copy the dynamic EQ parameters from `other` onto `self`.
+    pub fn with_dynamic_from(mut self, other: Self) -> Self {
+        self.dynamic_enabled = other.dynamic_enabled;
+        self.dynamic_threshold_db = other.dynamic_threshold_db;
+        self.dynamic_range_db = other.dynamic_range_db;
+        self.dynamic_attack_ms = other.dynamic_attack_ms;
+        self.dynamic_release_ms = other.dynamic_release_ms;
+        self
     }
 
     /// Validate the complete public runtime contract for one band.
@@ -145,6 +177,14 @@ impl EqBandConfig {
         validate_eq_gain_db(self.gain_db).map_err(|message| format!("Band {index}: {message}"))?;
         validate_eq_q(self.q).map_err(|message| format!("Band {index}: {message}"))?;
         validate_eq_slope(self.slope_db_per_octave)
+            .map_err(|message| format!("Band {index}: {message}"))?;
+        validate_eq_dynamic_threshold_db(self.dynamic_threshold_db)
+            .map_err(|message| format!("Band {index}: {message}"))?;
+        validate_eq_dynamic_range_db(self.dynamic_range_db)
+            .map_err(|message| format!("Band {index}: {message}"))?;
+        validate_eq_dynamic_attack_ms(self.dynamic_attack_ms)
+            .map_err(|message| format!("Band {index}: {message}"))?;
+        validate_eq_dynamic_release_ms(self.dynamic_release_ms)
             .map_err(|message| format!("Band {index}: {message}"))
     }
 }
@@ -201,6 +241,54 @@ pub fn validate_eq_slope(slope_db_per_octave: u8) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_eq_dynamic_threshold_db(threshold_db: f64) -> Result<(), String> {
+    if !threshold_db.is_finite() {
+        return Err("dynamic threshold must be finite".to_string());
+    }
+    if !(EQ_DYNAMIC_THRESHOLD_MIN_DB..=EQ_DYNAMIC_THRESHOLD_MAX_DB).contains(&threshold_db) {
+        return Err(format!(
+            "dynamic threshold {threshold_db} dB out of range [{EQ_DYNAMIC_THRESHOLD_MIN_DB}, {EQ_DYNAMIC_THRESHOLD_MAX_DB}]"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_eq_dynamic_range_db(range_db: f64) -> Result<(), String> {
+    if !range_db.is_finite() {
+        return Err("dynamic range must be finite".to_string());
+    }
+    if !(EQ_DYNAMIC_RANGE_MIN_DB..=EQ_DYNAMIC_RANGE_MAX_DB).contains(&range_db) {
+        return Err(format!(
+            "dynamic range {range_db} dB out of range [{EQ_DYNAMIC_RANGE_MIN_DB}, {EQ_DYNAMIC_RANGE_MAX_DB}]"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_eq_dynamic_attack_ms(attack_ms: f64) -> Result<(), String> {
+    if !attack_ms.is_finite() {
+        return Err("dynamic attack must be finite".to_string());
+    }
+    if !(EQ_DYNAMIC_ATTACK_MIN_MS..=EQ_DYNAMIC_ATTACK_MAX_MS).contains(&attack_ms) {
+        return Err(format!(
+            "dynamic attack {attack_ms} ms out of range [{EQ_DYNAMIC_ATTACK_MIN_MS}, {EQ_DYNAMIC_ATTACK_MAX_MS}]"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_eq_dynamic_release_ms(release_ms: f64) -> Result<(), String> {
+    if !release_ms.is_finite() {
+        return Err("dynamic release must be finite".to_string());
+    }
+    if !(EQ_DYNAMIC_RELEASE_MIN_MS..=EQ_DYNAMIC_RELEASE_MAX_MS).contains(&release_ms) {
+        return Err(format!(
+            "dynamic release {release_ms} ms out of range [{EQ_DYNAMIC_RELEASE_MIN_MS}, {EQ_DYNAMIC_RELEASE_MAX_MS}]"
+        ));
+    }
+    Ok(())
+}
+
 fn butterworth_section_q(section_index: usize, section_count: usize) -> f64 {
     let order = 2 * section_count;
     let angle = (2 * section_index + 1) as f64 * PI / (2 * order) as f64;
@@ -215,12 +303,61 @@ fn pass_section_count(slope_db_per_octave: u8) -> Option<usize> {
 
 struct EqBand {
     sections: [Biquad; MAX_PASS_SECTIONS],
+    detector: Biquad,
     config: EqBandConfig,
     processing_sections: usize,
     target_sections: usize,
+    env_sq: f64,
+    attack_coeff: f64,
+    release_coeff: f64,
+    dynamic_gain_db: f64,
+    applied_dynamic_gain_db: f64,
+    dynamic_update_counter: u8,
+    sample_rate: f64,
 }
 
 impl EqBand {
+    #[inline]
+    fn is_dynamic_active(config: EqBandConfig) -> bool {
+        config.enabled
+            && config.dynamic_enabled
+            && config.dynamic_range_db.abs() >= DYNAMIC_RANGE_EPS_DB
+            && matches!(
+                config.filter_type,
+                EqFilterType::Bell | EqFilterType::LowShelf | EqFilterType::HighShelf
+            )
+    }
+
+    fn detector_parameters(config: EqBandConfig) -> (BiquadType, f64, f64) {
+        match config.filter_type {
+            EqFilterType::Bell => (
+                BiquadType::BandPass,
+                config.frequency_hz,
+                config.q.clamp(0.5, 6.0),
+            ),
+            EqFilterType::LowShelf => (BiquadType::LowPass, config.frequency_hz, FRAC_1_SQRT_2),
+            EqFilterType::HighShelf => (BiquadType::HighPass, config.frequency_hz, FRAC_1_SQRT_2),
+            _ => (BiquadType::Bypass, config.frequency_hz, DEFAULT_Q),
+        }
+    }
+
+    #[inline]
+    fn compute_dynamic_delta_db(level_db: f64, threshold_db: f64, range_db: f64) -> f64 {
+        let over = level_db - threshold_db;
+        let half_knee = DYNAMIC_KNEE_DB * 0.5;
+        let overshoot = if over <= -half_knee {
+            0.0
+        } else if over < half_knee {
+            let x = over + half_knee;
+            (x * x) / (2.0 * DYNAMIC_KNEE_DB)
+        } else {
+            over
+        };
+        let abs_range = range_db.abs();
+        let amount = (overshoot / abs_range.max(1.0e-6)).min(1.0);
+        range_db * amount
+    }
+
     fn new(config: EqBandConfig, sample_rate: f64) -> Self {
         let target_sections = Self::required_sections(config);
         let sections = std::array::from_fn(|section_index| {
@@ -238,11 +375,21 @@ impl EqBand {
                 )
             }
         });
+        let (det_type, det_freq, det_q) = Self::detector_parameters(config);
+        let detector = Biquad::new(det_type, det_freq, 0.0, det_q, sample_rate);
         Self {
             sections,
+            detector,
             config,
             processing_sections: target_sections,
             target_sections,
+            env_sq: 0.0,
+            attack_coeff: util::time_constant_to_coeff(config.dynamic_attack_ms, sample_rate),
+            release_coeff: util::time_constant_to_coeff(config.dynamic_release_ms, sample_rate),
+            dynamic_gain_db: 0.0,
+            applied_dynamic_gain_db: 0.0,
+            dynamic_update_counter: 0,
+            sample_rate,
         }
     }
 
@@ -278,15 +425,50 @@ impl EqBand {
     }
 
     fn set_config(&mut self, config: EqBandConfig) {
+        let prev = self.config;
+        let was_dynamic = Self::is_dynamic_active(prev);
+        let now_dynamic = Self::is_dynamic_active(config);
         self.config = config;
+        self.attack_coeff =
+            util::time_constant_to_coeff(config.dynamic_attack_ms, self.sample_rate);
+        self.release_coeff =
+            util::time_constant_to_coeff(config.dynamic_release_ms, self.sample_rate);
+
+        let detector_changed = prev.filter_type != config.filter_type
+            || (prev.frequency_hz - config.frequency_hz).abs() > 1.0e-9
+            || (prev.q - config.q).abs() > 1.0e-9
+            || was_dynamic != now_dynamic;
+        if detector_changed {
+            let (det_type, det_freq, det_q) = Self::detector_parameters(config);
+            if !was_dynamic && now_dynamic {
+                self.detector
+                    .set_parameters_immediate(det_type, det_freq, 0.0, det_q);
+                self.detector.clear_state();
+            } else {
+                self.detector.set_parameters(det_type, det_freq, 0.0, det_q);
+            }
+        }
+
+        if !now_dynamic {
+            self.env_sq = 0.0;
+            self.dynamic_gain_db = 0.0;
+            self.applied_dynamic_gain_db = 0.0;
+            self.dynamic_update_counter = 0;
+        }
+
         let target_sections = Self::required_sections(config);
         let processing_sections = self.processing_sections.max(target_sections);
         for section_index in 0..processing_sections {
-            let (filter_type, gain_db, q) = if section_index < target_sections {
+            let (filter_type, mut gain_db, q) = if section_index < target_sections {
                 Self::section_parameters(config, section_index, target_sections)
             } else {
                 (BiquadType::Bypass, 0.0, DEFAULT_Q)
             };
+            if now_dynamic && section_index == 0 {
+                gain_db = (gain_db + self.dynamic_gain_db)
+                    .clamp(DYNAMIC_EFFECTIVE_GAIN_MIN_DB, DYNAMIC_EFFECTIVE_GAIN_MAX_DB);
+                self.applied_dynamic_gain_db = self.dynamic_gain_db;
+            }
             self.sections[section_index].set_parameters(
                 filter_type,
                 config.frequency_hz,
@@ -307,7 +489,42 @@ impl EqBand {
     }
 
     #[inline]
+    fn update_dynamic_detector(&mut self, input: f32) {
+        let sc = f64::from(self.detector.process_sample(input));
+        let inst_sq = sc * sc;
+        let coeff = if inst_sq > self.env_sq {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.env_sq = coeff * self.env_sq + (1.0 - coeff) * inst_sq;
+        if self.env_sq < DYNAMIC_ENV_FLOOR_SQ || !self.env_sq.is_finite() {
+            self.env_sq = 0.0;
+        }
+        self.dynamic_update_counter = self.dynamic_update_counter.wrapping_add(1);
+        if self.dynamic_update_counter >= DYNAMIC_UPDATE_INTERVAL {
+            self.dynamic_update_counter = 0;
+            let level_db = 10.0 * self.env_sq.max(DYNAMIC_LEVEL_FLOOR_SQ).log10();
+            let delta_db = Self::compute_dynamic_delta_db(
+                level_db,
+                self.config.dynamic_threshold_db,
+                self.config.dynamic_range_db,
+            );
+            self.dynamic_gain_db = delta_db;
+            if (delta_db - self.applied_dynamic_gain_db).abs() >= DYNAMIC_GAIN_UPDATE_EPS_DB {
+                let effective_gain_db = (self.config.gain_db + delta_db)
+                    .clamp(DYNAMIC_EFFECTIVE_GAIN_MIN_DB, DYNAMIC_EFFECTIVE_GAIN_MAX_DB);
+                self.sections[0].set_gain_db_immediate(effective_gain_db);
+                self.applied_dynamic_gain_db = delta_db;
+            }
+        }
+    }
+
+    #[inline]
     fn process_sample(&mut self, mut sample: f32) -> f32 {
+        if Self::is_dynamic_active(self.config) {
+            self.update_dynamic_detector(sample);
+        }
         for section in &mut self.sections[..self.processing_sections] {
             sample = section.process_sample(sample);
         }
@@ -316,8 +533,20 @@ impl EqBand {
     }
 
     fn process_block_inplace(&mut self, buffer: &mut [f32]) {
-        for section in &mut self.sections[..self.processing_sections] {
-            section.process_block_inplace(buffer);
+        if !Self::is_dynamic_active(self.config) {
+            for section in &mut self.sections[..self.processing_sections] {
+                section.process_block_inplace(buffer);
+            }
+            self.finish_retired_sections();
+            return;
+        }
+        for sample in buffer.iter_mut() {
+            self.update_dynamic_detector(*sample);
+            let mut value = *sample;
+            for section in &mut self.sections[..self.processing_sections] {
+                value = section.process_sample(value);
+            }
+            *sample = value;
         }
         self.finish_retired_sections();
     }
@@ -334,6 +563,14 @@ impl EqBand {
             // Also drop the filter memory, so a NaN cannot survive the reset.
             section.clear_state();
         }
+        let (det_type, det_freq, det_q) = Self::detector_parameters(self.config);
+        self.detector
+            .set_parameters_immediate(det_type, det_freq, 0.0, det_q);
+        self.detector.clear_state();
+        self.env_sq = 0.0;
+        self.dynamic_gain_db = 0.0;
+        self.applied_dynamic_gain_db = 0.0;
+        self.dynamic_update_counter = 0;
         self.processing_sections = target_sections;
         self.target_sections = target_sections;
     }
@@ -482,11 +719,22 @@ impl ParametricEQ {
 
     /// Apply one complete band configuration in one coefficient transition.
     pub fn set_band_config(&mut self, band_index: usize, config: EqBandConfig) {
-        let finite =
-            config.frequency_hz.is_finite() && config.gain_db.is_finite() && config.q.is_finite();
+        let finite = config.frequency_hz.is_finite()
+            && config.gain_db.is_finite()
+            && config.q.is_finite()
+            && config.dynamic_threshold_db.is_finite()
+            && config.dynamic_range_db.is_finite()
+            && config.dynamic_attack_ms.is_finite()
+            && config.dynamic_release_ms.is_finite();
         if band_index < NUM_BANDS && finite {
             self.bands[band_index].set_config(config);
         }
+    }
+
+    /// Return the live dynamic gain offset (dB) currently applied to each band.
+    #[inline]
+    pub fn dynamic_gains_db(&self) -> [f32; NUM_BANDS] {
+        std::array::from_fn(|index| self.bands[index].dynamic_gain_db as f32)
     }
 
     /// Enable or disable the entire EQ
@@ -1123,5 +1371,234 @@ mod tests {
         let mut block = vec![0.1_f32; 4_800];
         eq.process_block_inplace(&mut block);
         assert!(block.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn dynamic_eq_disabled_or_zero_range_is_bit_exact_with_static() {
+        let sample_rate = 48_000.0;
+        let input = tone_and_noise(4_096, sample_rate);
+
+        let mut static_eq = ParametricEQ::new(sample_rate);
+        static_eq.set_band_frequency(2, 200.0);
+        static_eq.set_band_gain(2, -3.0);
+        static_eq.set_band_q(2, 1.5);
+        static_eq.set_band_gain(0, 2.0);
+        static_eq.set_band_gain(9, -1.5);
+        static_eq.reset();
+
+        let mut dyn_disabled = ParametricEQ::new(sample_rate);
+        for band in 0..NUM_BANDS {
+            dyn_disabled.set_band_config(band, static_eq.get_band_config(band).unwrap());
+        }
+        let mut cfg = dyn_disabled.get_band_config(2).unwrap();
+        cfg.dynamic_enabled = false;
+        cfg.dynamic_threshold_db = -40.0;
+        cfg.dynamic_range_db = -12.0;
+        dyn_disabled.set_band_config(2, cfg);
+        dyn_disabled.reset();
+
+        let mut dyn_zero_range = ParametricEQ::new(sample_rate);
+        for band in 0..NUM_BANDS {
+            dyn_zero_range.set_band_config(band, static_eq.get_band_config(band).unwrap());
+        }
+        let mut cfg_zero = dyn_zero_range.get_band_config(2).unwrap();
+        cfg_zero.dynamic_enabled = true;
+        cfg_zero.dynamic_threshold_db = -40.0;
+        cfg_zero.dynamic_range_db = 0.0;
+        dyn_zero_range.set_band_config(2, cfg_zero);
+        dyn_zero_range.reset();
+
+        let mut a = input.clone();
+        let mut b = input.clone();
+        let mut c = input;
+        static_eq.process_block_inplace(&mut a);
+        dyn_disabled.process_block_inplace(&mut b);
+        dyn_zero_range.process_block_inplace(&mut c);
+
+        for i in 0..a.len() {
+            assert_eq!(a[i].to_bits(), b[i].to_bits(), "disabled mismatch at {i}");
+            assert_eq!(a[i].to_bits(), c[i].to_bits(), "zero-range mismatch at {i}");
+        }
+        assert_eq!(dyn_disabled.dynamic_gains_db(), [0.0; NUM_BANDS]);
+        assert_eq!(dyn_zero_range.dynamic_gains_db(), [0.0; NUM_BANDS]);
+    }
+
+    #[test]
+    fn dynamic_eq_mud_tamer_attenuates_loud_200hz_only() {
+        let sample_rate = 48_000.0;
+        let make_eq = || {
+            let mut eq = ParametricEQ::new(sample_rate);
+            let mut cfg = eq.get_band_config(1).unwrap();
+            cfg.filter_type = EqFilterType::Bell;
+            cfg.frequency_hz = 200.0;
+            cfg.gain_db = 0.0;
+            cfg.q = 2.0;
+            cfg.dynamic_enabled = true;
+            cfg.dynamic_threshold_db = -24.0;
+            cfg.dynamic_range_db = -6.0;
+            cfg.dynamic_attack_ms = 5.0;
+            cfg.dynamic_release_ms = 50.0;
+            eq.set_band_config(1, cfg);
+            eq.reset();
+            eq
+        };
+
+        let measure_rms_db = |freq_hz: f64, amplitude: f32| -> (f64, f32) {
+            let mut eq = make_eq();
+            let total = 24_000;
+            let settle = 12_000;
+            let mut in_sq = 0.0_f64;
+            let mut out_sq = 0.0_f64;
+            let mut block = Vec::with_capacity(total);
+            for n in 0..total {
+                let s = (2.0 * PI * freq_hz * n as f64 / sample_rate).sin() as f32 * amplitude;
+                block.push(s);
+            }
+            let input = block.clone();
+            eq.process_block_inplace(&mut block);
+            for n in settle..total {
+                in_sq += f64::from(input[n]) * f64::from(input[n]);
+                out_sq += f64::from(block[n]) * f64::from(block[n]);
+            }
+            let gain_db = 10.0 * (out_sq / in_sq.max(1.0e-30)).log10();
+            (gain_db, eq.dynamic_gains_db()[1])
+        };
+
+        // Loud 200 Hz (~ -9 dBFS RMS, well above -24 dB threshold) -> cut ~ -6 dB.
+        let (loud_200_gain, loud_200_meter) = measure_rms_db(200.0, 0.5);
+        assert!(
+            (loud_200_gain + 6.0).abs() < 0.75,
+            "expected ~-6 dB cut on loud 200 Hz, got {loud_200_gain:.2} dB"
+        );
+        assert!(
+            (loud_200_meter + 6.0).abs() < 0.2,
+            "expected meter near -6 dB, got {loud_200_meter:.2} dB"
+        );
+
+        // Quiet 200 Hz (~ -43 dBFS RMS, well below -24 dB threshold) -> untouched.
+        let (quiet_200_gain, quiet_200_meter) = measure_rms_db(200.0, 0.01);
+        assert!(
+            quiet_200_gain.abs() < 0.1,
+            "expected quiet 200 Hz untouched, got {quiet_200_gain:.3} dB"
+        );
+        assert!(quiet_200_meter.abs() < 1.0e-3);
+
+        // Loud 3 kHz tone is far from the 200 Hz sidechain bandpass -> unaffected.
+        let (loud_3k_gain, loud_3k_meter) = measure_rms_db(3_000.0, 0.5);
+        assert!(
+            loud_3k_gain.abs() < 0.2,
+            "expected loud 3 kHz unaffected, got {loud_3k_gain:.3} dB"
+        );
+        assert!(loud_3k_meter.abs() < 0.1);
+    }
+
+    #[test]
+    fn dynamic_eq_supports_positive_boost_and_shelves() {
+        let sample_rate = 48_000.0;
+        for (band, filter_type, freq_hz, range_db) in [
+            (0, EqFilterType::LowShelf, 150.0, -6.0),
+            (9, EqFilterType::HighShelf, 6_000.0, 6.0),
+        ] {
+            let mut eq = ParametricEQ::new(sample_rate);
+            let mut cfg = eq.get_band_config(band).unwrap();
+            cfg.filter_type = filter_type;
+            cfg.frequency_hz = freq_hz;
+            cfg.dynamic_enabled = true;
+            cfg.dynamic_threshold_db = -24.0;
+            cfg.dynamic_range_db = range_db;
+            cfg.dynamic_attack_ms = 5.0;
+            cfg.dynamic_release_ms = 50.0;
+            eq.set_band_config(band, cfg);
+            eq.reset();
+
+            let probe_hz = if filter_type == EqFilterType::LowShelf {
+                80.0
+            } else {
+                10_000.0
+            };
+            let mut block: Vec<f32> = (0..16_000)
+                .map(|n| (2.0 * PI * probe_hz * n as f64 / sample_rate).sin() as f32 * 0.4)
+                .collect();
+            eq.process_block_inplace(&mut block);
+            let meter = eq.dynamic_gains_db()[band];
+            assert!(
+                (meter - range_db as f32).abs() < 0.5,
+                "band={band} type={filter_type:?} expected meter near {range_db}, got {meter}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_eq_threshold_crossing_is_click_free_and_subnormals_stay_finite() {
+        let sample_rate = 48_000.0;
+        let mut eq = ParametricEQ::new(sample_rate);
+        let mut cfg = eq.get_band_config(1).unwrap();
+        cfg.filter_type = EqFilterType::Bell;
+        cfg.frequency_hz = 200.0;
+        cfg.q = 2.0;
+        cfg.dynamic_enabled = true;
+        cfg.dynamic_threshold_db = -24.0;
+        cfg.dynamic_range_db = -12.0;
+        cfg.dynamic_attack_ms = 10.0;
+        cfg.dynamic_release_ms = 80.0;
+        eq.set_band_config(1, cfg);
+        eq.reset();
+
+        let mut output = Vec::with_capacity(24_000);
+        let mut prev = 0.0_f32;
+        let mut max_step = 0.0_f32;
+        for n in 0..24_000 {
+            let amp = if (4_800..14_400).contains(&n) {
+                0.5_f32
+            } else {
+                0.02_f32
+            };
+            let input = (2.0 * PI * 200.0 * n as f64 / sample_rate).sin() as f32 * amp;
+            let sample = eq.process_sample(input);
+            assert!(sample.is_finite());
+            if n != 4_800 && n != 14_400 {
+                max_step = max_step.max((sample - prev).abs());
+            }
+            prev = sample;
+            output.push(sample);
+        }
+        assert!(
+            max_step < 0.08,
+            "unexpected dynamic EQ zipper step {max_step}"
+        );
+
+        // 10,000 samples of silence and subnormals must stay finite and return meter to 0.
+        for n in 0..10_000 {
+            let tiny = if n % 2 == 0 {
+                0.0
+            } else {
+                f32::MIN_POSITIVE * 0.5
+            };
+            let out = eq.process_sample(tiny);
+            assert!(out.is_finite());
+        }
+        assert!(eq.dynamic_gains_db()[1].abs() < 0.5);
+    }
+
+    #[test]
+    fn dynamic_eq_processing_does_not_allocate() {
+        let sample_rate = 48_000.0;
+        let mut eq = ParametricEQ::new(sample_rate);
+        let mut cfg = eq.get_band_config(1).unwrap();
+        cfg.filter_type = EqFilterType::Bell;
+        cfg.frequency_hz = 200.0;
+        cfg.dynamic_enabled = true;
+        cfg.dynamic_threshold_db = -24.0;
+        cfg.dynamic_range_db = -6.0;
+        eq.set_band_config(1, cfg);
+        eq.reset();
+
+        let mut block = [0.25_f32; 480];
+        crate::test_alloc::assert_no_allocations("dynamic EQ process_block_inplace", || {
+            for _ in 0..10 {
+                eq.process_block_inplace(&mut block);
+            }
+            let _ = eq.dynamic_gains_db();
+        });
     }
 }

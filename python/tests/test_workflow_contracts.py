@@ -28,7 +28,8 @@ def test_ci_workflow_enforces_master_isolation_audits_and_windows_fail_fast() ->
     assert "pip_audit --require-hashes -r requirements/runtime.txt --disable-pip" in lint_runs
     assert "pip_audit --require-hashes -r requirements/dev.txt --disable-pip" in lint_runs
     assert "cargo audit --deny warnings" in lint_runs
-    assert "build-support/deepfilter/Cargo.lock" in lint_runs
+    assert "build-support/deepfilter/Cargo.lock" not in lint_runs
+    assert "--features deepfilter" in lint_runs
     audit_idx = next(i for i, s in enumerate(lint_steps) if s.get("name") == "RustSec audit")
     save_idx = next(
         i for i, s in enumerate(lint_steps) if s.get("name") == "Save pinned cargo-audit and advisory database"

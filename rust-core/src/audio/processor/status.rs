@@ -140,6 +140,23 @@ impl AudioProcessor {
             .unwrap_or_default()
     }
 
+    /// Enable or disable opt-in Windows WASAPI exclusive capture mode.
+    /// Takes effect on the next stream start or restart.
+    pub fn set_input_exclusive_mode(&self, enabled: bool) {
+        self.shared
+            .input
+            .exclusive_mode_requested
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Whether opt-in Windows WASAPI exclusive capture mode is requested.
+    pub fn is_input_exclusive_mode(&self) -> bool {
+        self.shared
+            .input
+            .exclusive_mode_requested
+            .load(Ordering::Acquire)
+    }
+
     /// Get sample rate
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate

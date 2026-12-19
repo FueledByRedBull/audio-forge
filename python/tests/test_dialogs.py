@@ -235,6 +235,30 @@ def test_close_all_dismisses_every_open_dialog_newest_first(host, qapp):
     assert second.window is not None and not second.window.isVisible()
 
 
+def test_close_all_shares_one_registry_with_scene_dialogs(host, qapp):
+    order: list[str] = []
+    setup = SceneDialog(host, "Setup")
+    setup_reject = setup.reject
+    setup.reject = lambda: (order.append("setup"), setup_reject())  # type: ignore[method-assign]
+    message = dialogs.MessageDialog(host, "Confirm", "Continue?", ("OK", "Cancel"))
+    message_close = message.close
+    message.close = lambda: (order.append("message"), message_close())  # type: ignore[method-assign]
+
+    setup.show()
+    message.show()
+    try:
+        assert dialogs._open_dialogs == [setup, message]
+        dialogs.close_all()
+        qapp.processEvents()
+        assert order == ["message", "setup"]
+        assert dialogs._open_dialogs == []
+        assert not setup.isVisible()
+        assert message.result() == "Cancel"
+    finally:
+        setup.hide()
+        setup.deleteLater()
+
+
 # ---- text prompt ---------------------------------------------------------------------------
 
 

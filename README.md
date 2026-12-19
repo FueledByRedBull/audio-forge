@@ -30,11 +30,11 @@ service: your audio never leaves your PC.
 
 | Your goal | What AudioForge gives you |
 | --- | --- |
-| Remove background noise | RNNoise or DeepFilterNet noise suppression, a speech-aware noise gate with adjustable depth (6–36 dB), and hum cleanup. |
+| Remove background noise | RNNoise or native ONNX DeepFilterNet3 (with a 6–30 dB attenuation limit), a speech-aware noise gate with adjustable depth (6–36 dB), and hum cleanup. |
 | Sound consistent | A compressor with speech-aware automatic makeup gain, plus peak protection that stops clipping. |
-| Shape your voice | A ten-band EQ you can drag or type into, Auto-EQ, and guided Auto Voice Setup. |
+| Shape your voice | A ten-band EQ with per-band Dynamic EQ, a one-click mud tamer, Auto-EQ, and guided Auto Voice Setup. |
 | Tame harshness | A de-esser for sharp "s" and "sh" sounds and persistent harshness. |
-| Stay in control | Live headphone monitoring ("Listen to myself"), presets, undo and redo, a mute shortcut, level meters that flag clipping, and health advice that says what to change. |
+| Stay in control | Live headphone monitoring ("Listen to myself"), cable-free live route latency calibration, opt-in Windows Exclusive mic capture, presets, undo and redo, a mute shortcut, level meters that flag clipping, and health advice that says what to change. |
 
 <details>
 <summary>More screenshots: Overview and Auto Voice Setup</summary>
@@ -440,8 +440,9 @@ maturin develop --release
 AUDIOFORGE_ENABLE_DEEPFILTER=1 python -m mic_eq
 ```
 
-`fetch_release_assets.py` downloads the pinned ONNX Runtime and models and
-builds `libdf.so` from the pinned DeepFilterNet source. `./build_linux.sh` builds
+`fetch_release_assets.py` downloads the pinned ONNX Runtime and models (and
+derives the `.afdf` DeepFilterNet3 streaming bundles from the pinned upstream
+archives). `./build_linux.sh` builds
 the bundle in `dist/AudioForge`, and `python python/tools/linux_package.py`
 turns it into the release `.tar.gz` tarball (optional local `--appimagetool`
 packaging remains supported for developers, though GitHub Releases ship the

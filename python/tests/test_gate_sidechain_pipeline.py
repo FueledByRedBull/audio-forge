@@ -3,11 +3,34 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from mic_eq.mic_eq_core import simulate_gate_suppressor_order
+from mic_eq.mic_eq_core import (
+    configure_deepfilter_runtime_paths,
+    simulate_gate_suppressor_order,
+)
+
+MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
+
+
+@pytest.fixture(autouse=True)
+def _bundled_deepfilter_models():
+    """Register the repo's bundled DeepFilter models when present and clear on teardown."""
+    has_models = (
+        (MODELS_DIR / "DeepFilterNet3_ll_ort.afdf").is_file()
+        and (MODELS_DIR / "DeepFilterNet3_ort.afdf").is_file()
+    )
+    if not has_models:
+        yield
+        return
+    configure_deepfilter_runtime_paths(None, str(MODELS_DIR))
+    try:
+        yield
+    finally:
+        configure_deepfilter_runtime_paths(None, None)
 
 MODELS = [
     "rnnoise",

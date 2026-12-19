@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..config_parts.validation import processing_constants
 from .overview_presentation import DOT
 
 # A reduction this deep fills the row's activity bar.
 FULL_ACTIVITY_DB = 12.0
 # The corner of the fixed input high-pass, as input_prefilter_response_db draws it.
-PREFILTER_HIGHPASS_HZ = 80
+PREFILTER_HIGHPASS_HZ = int(round(float(processing_constants().get("prefilter_hz", 80))))
 
 
 @dataclass(frozen=True, slots=True)

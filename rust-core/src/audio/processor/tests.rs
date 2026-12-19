@@ -437,18 +437,24 @@ fn test_short_queue_applies_only_while_callbacks_are_short() {
     let short = ShortCallbackQueue {
         standard: QueueTier {
             max_callback_frames: duration_samples(48_000, OUTPUT_SHORT_CALLBACK_MAX_MS),
-            target_center_samples: duration_samples(48_000, 15),
+            target_center_samples: duration_samples(48_000, 11),
             hard_backlog_samples: duration_samples(48_000, OUTPUT_SHORT_HARD_BACKLOG_MS),
         },
         low_period: QueueTier {
             max_callback_frames: duration_samples(48_000, OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS),
-            target_center_samples: duration_samples(48_000, 8),
+            target_center_samples: duration_samples(48_000, 5),
             hard_backlog_samples: duration_samples(48_000, OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS),
         },
+        low_period_deepfilter_target_samples: 312,
     };
     let center = |short, sustained| {
         active_queue_limits(qualified, short, sustained, false).output_target_center_samples
     };
+    assert_eq!(
+        active_queue_limits_for_mode(qualified, Some(short), 128, false, true)
+            .output_target_center_samples,
+        312
+    );
 
     // Nothing seen yet, a device on the qualified 20 ms callback, and a route
     // with a resampler all keep the qualified headroom.
@@ -532,15 +538,14 @@ fn test_short_queue_degraded_scheduling_keeps_qualified_limits() {
 }
 
 #[test]
-fn test_short_queue_for_needs_windows_and_no_resampler() {
+fn test_short_queue_for_needs_windows_and_allows_low_period_with_resampler() {
     assert!(short_queue_for(false, false, false, 48_000).is_none());
-    // With 256-sample resampler chunks (5.3 ms), resampled Windows streams
-    // qualify for the standard short-callback tier (15 ms center) while staying
-    // out of the ultra-tight low-period tier (8 ms center).
+    // With 128-sample resampler chunks (2.67 ms at 48 kHz), resampled Windows
+    // streams keep both the standard short-callback tier and the low-period tier.
     for (in_rs, out_rs) in [(true, false), (false, true), (true, true)] {
         let short = short_queue_for(true, in_rs, out_rs, 48_000).unwrap();
         assert!(short.standard.max_callback_frames > 0);
-        assert_eq!(short.low_period.max_callback_frames, 0);
+        assert!(short.low_period.max_callback_frames > 0);
     }
     for sample_rate in [44_100, 48_000, 96_000] {
         let short = short_queue_for(true, false, false, sample_rate).unwrap();
@@ -563,19 +568,12 @@ fn test_short_queue_for_needs_windows_and_no_resampler() {
 
 #[test]
 fn test_short_queue_center_leaves_a_reserve_after_one_callback() {
-    const RESERVE_AFTER_10_MS_CALLBACK_MS: u32 = 5;
-    const RESERVE_AFTER_LIMIT_CALLBACK_MS: u32 = 3;
+    // Standard 10 ms CPAL callbacks need at least 1 ms reserve above one full callback.
     for sample_rate in [44_100, 48_000, 96_000] {
         let short = short_queue_for(true, false, false, sample_rate).unwrap();
         let center = short.standard.target_center_samples;
-        assert!(
-            center - duration_samples(sample_rate, 10)
-                >= duration_samples(sample_rate, RESERVE_AFTER_10_MS_CALLBACK_MS)
-        );
-        assert!(
-            center - short.standard.max_callback_frames
-                >= duration_samples(sample_rate, RESERVE_AFTER_LIMIT_CALLBACK_MS)
-        );
+        assert_eq!(center, duration_samples(sample_rate, 11));
+        assert!(center - duration_samples(sample_rate, 10) >= duration_samples(sample_rate, 1));
         assert!(
             short.standard.hard_backlog_samples
                 > duration_samples(sample_rate, OUTPUT_SHORT_TARGET_HIGH_MS)
@@ -584,19 +582,20 @@ fn test_short_queue_center_leaves_a_reserve_after_one_callback() {
 }
 
 #[test]
-fn test_low_period_center_leaves_a_reserve_after_one_callback() {
-    const RESERVE_AFTER_128_FRAME_CALLBACK_MS: u32 = 5;
-    const RESERVE_AFTER_LIMIT_CALLBACK_MS: u32 = 2;
+fn test_low_period_center_leaves_a_reserve_after_one_raw_callback() {
+    // Tightened low-period target to 4.0 ms (Off/RNNoise) and 5.5 ms (DeepFilter),
+    // leaving 2.0 ms reserve over the 96-frame (2.0 ms) VB-Cable RAW period.
+    const RESERVE_AFTER_96_FRAME_RAW_CALLBACK_MS: u32 = 2;
     for sample_rate in [44_100, 48_000, 96_000] {
         let short = short_queue_for(true, false, false, sample_rate).unwrap();
         let center = short.low_period.target_center_samples;
         assert!(
-            center - sample_rate.div_ceil(375) as usize
-                >= duration_samples(sample_rate, RESERVE_AFTER_128_FRAME_CALLBACK_MS)
+            center - duration_samples(sample_rate, 2)
+                >= duration_samples(sample_rate, RESERVE_AFTER_96_FRAME_RAW_CALLBACK_MS)
         );
         assert!(
-            center - short.low_period.max_callback_frames
-                >= duration_samples(sample_rate, RESERVE_AFTER_LIMIT_CALLBACK_MS)
+            short.low_period_deepfilter_target_samples > center,
+            "DeepFilter tier must hold extra cushion above Off/RNNoise"
         );
         assert!(
             short.low_period.hard_backlog_samples
@@ -656,17 +655,18 @@ fn test_published_latency_counts_lookahead_limiter_only_on_full_path() {
             );
             published.load(Ordering::Relaxed)
         };
-        let without_limiter =
-            samples_to_micros(480, sample_rate) + samples_to_micros(true_peak, sample_rate);
-        let normal = without_limiter + samples_to_micros(lookahead, sample_rate);
+        let without_limiters_or_suppressor = samples_to_micros(480, sample_rate);
+        let normal = without_limiters_or_suppressor
+            + samples_to_micros(true_peak, sample_rate)
+            + samples_to_micros(lookahead, sample_rate);
 
         // A processor started in Raw publishes the true figure at once.
-        assert_eq!(publish(true, false), without_limiter);
+        assert_eq!(publish(true, false), without_limiters_or_suppressor);
         // Switching modes while running moves the value both ways.
         assert_eq!(publish(false, false), normal);
-        assert_eq!(publish(false, true), without_limiter);
+        assert_eq!(publish(false, true), without_limiters_or_suppressor);
         assert_eq!(publish(false, false), normal);
-        assert_eq!(publish(true, true), without_limiter);
+        assert_eq!(publish(true, true), without_limiters_or_suppressor);
     }
 }
 
@@ -1389,6 +1389,116 @@ fn test_compensation_change_moves_the_total_before_the_next_publish() {
     processor.set_latency_compensation_ms(0.0);
     assert_eq!(processor.get_latency_ms(), 57.0);
     assert_eq!(processor.get_engine_latency_ms(), 30.0);
+}
+
+#[test]
+fn test_input_and_output_stream_latency_and_diagnostics() {
+    let wrapper = PyAudioProcessor {
+        processor: AudioProcessor::new(),
+    };
+    let processor = &wrapper.processor;
+    processor
+        .shared
+        .dsp
+        .latency_us
+        .store(30_000, Ordering::Relaxed);
+    set_device_buffer(processor, DEVICE_BUFFER_FRAMES, DEVICE_PERIOD_FRAMES);
+    processor
+        .shared
+        .output
+        .device_stream_latency_us
+        .store(2_500, Ordering::Relaxed);
+    // Input: 480-frame CPAL fallback period (half = 240 frames = 5.0 ms),
+    // 96 smoothed samples (2.0 ms), plus 1.5 ms driver stream latency = 8.5 ms.
+    processor
+        .shared
+        .input
+        .sample_rate
+        .store(48_000, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .device_period_frames
+        .store(480, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .device_buffer_frames
+        .store(1056, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .smoothed_buffer_len
+        .store(96, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .device_stream_latency_us
+        .store(1_500, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .low_period_frames
+        .store(0, Ordering::Relaxed);
+    processor.set_input_exclusive_mode(true);
+    processor
+        .shared
+        .input
+        .exclusive_mode_active
+        .store(false, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .exclusive_mode_failure_code
+        .store(0x8889_000A, Ordering::Relaxed);
+
+    assert_eq!(processor.get_input_device_latency_ms(), 8.5);
+    // Output device: 27.0 ms buffer+half-period + 2.5 ms stream latency = 29.5 ms.
+    assert_eq!(processor.get_output_device_latency_ms(), 29.5);
+    // Total uncalibrated: 30.0 ms engine + 29.5 ms output + 8.5 ms input = 68.0 ms.
+    assert_eq!(processor.get_latency_ms(), 68.0);
+    // With measured route compensation, device terms are excluded.
+    processor.set_latency_compensation_ms(12.0);
+    assert_eq!(processor.get_latency_ms(), 42.0);
+    processor.set_latency_compensation_ms(0.0);
+
+    Python::initialize();
+    Python::attach(|py| {
+        let diagnostics = wrapper.get_runtime_diagnostics(py).unwrap();
+        let diagnostics = diagnostics.bind(py).cast::<PyDict>().unwrap().clone();
+        let read = |key: &str| diagnostics.get_item(key).unwrap().unwrap();
+        assert_eq!(
+            read("input_device_period_frames").extract::<u32>().unwrap(),
+            480
+        );
+        assert_eq!(
+            read("input_device_buffer_frames").extract::<u32>().unwrap(),
+            1056
+        );
+        assert_eq!(
+            read("input_device_latency_ms").extract::<f32>().unwrap(),
+            8.5
+        );
+        assert_eq!(read("input_low_period_frames").extract::<u32>().unwrap(), 0);
+        assert!(read("input_exclusive_mode_requested")
+            .extract::<bool>()
+            .unwrap());
+        assert!(!read("input_exclusive_mode_active")
+            .extract::<bool>()
+            .unwrap());
+        assert_eq!(
+            read("input_exclusive_mode_failure_code")
+                .extract::<u32>()
+                .unwrap(),
+            0x8889_000A
+        );
+        assert_eq!(
+            read("output_device_stream_latency_ms")
+                .extract::<f32>()
+                .unwrap(),
+            2.5
+        );
+    });
 }
 
 #[test]
@@ -3522,7 +3632,7 @@ fn test_raw_monitor_sanitizes_but_skips_prefilter_shaping() {
 
 fn process_fixed_input_prefilter(input: &[f32], sample_rate: f32) -> Vec<f32> {
     let mut output = input.to_vec();
-    let mut pre_filter_state = InputPreFilterState::default();
+    let mut pre_filter_state = InputPreFilterState::new(sample_rate as f64);
     let mut pre_filter = Biquad::new(
         BiquadType::HighPass,
         INPUT_PREFILTER_HZ,
@@ -3553,7 +3663,7 @@ fn measured_input_conditioning_gain_db(
     let mut audio: Vec<f32> = (0..total)
         .map(|n| (AMPLITUDE * (omega * n as f64).sin()) as f32)
         .collect();
-    let mut pre_filter_state = InputPreFilterState::default();
+    let mut pre_filter_state = InputPreFilterState::new(sample_rate);
     let mut pre_filter = new_input_pre_filter(sample_rate);
     let mut cleanup = AdaptiveInputCleanupState::new(sample_rate as f32);
     cleanup.set_mode(mode);
@@ -3632,7 +3742,7 @@ fn process_adaptive_input_cleanup(
     sample_rate: f32,
     chunk_size: usize,
 ) -> (Vec<f32>, bool, bool, f32, f32) {
-    let mut pre_filter_state = InputPreFilterState::default();
+    let mut pre_filter_state = InputPreFilterState::new(sample_rate as f64);
     let mut pre_filter = Biquad::new(
         BiquadType::HighPass,
         INPUT_PREFILTER_HZ,
@@ -4386,6 +4496,7 @@ fn run_live_path_with_ceiling_change(clean_path: bool, consume: bool) -> (f32, f
     control.set_ceiling_db(0.0);
     let dirty = AtomicBool::new(false);
     let mut limiter_rt = Limiter::default_settings(48_000.0);
+    let mut compressor_rt = Compressor::default_voice(48_000.0);
     let release_ms = Cell::new(50.0_f32);
     let lookahead_samples = AtomicU64::new(0);
     let mut changed_at = None;
@@ -4407,6 +4518,7 @@ fn run_live_path_with_ceiling_change(clean_path: bool, consume: bool) -> (f32, f
                     &dirty,
                     &control,
                     &mut limiter_rt,
+                    &mut compressor_rt,
                     &release_ms,
                     ceiling,
                     &lookahead_samples,
@@ -4469,14 +4581,16 @@ fn test_pending_limiter_change_is_rearmed_while_the_snapshot_is_unstable() {
     let control = AtomicLimiterControlState::new();
     let dirty = AtomicBool::new(true);
     let mut limiter_rt = Limiter::default_settings(48_000.0);
+    let mut compressor_rt = Compressor::default_voice(48_000.0);
     let release_ms = Cell::new(50.0_f32);
     let ceiling = Cell::new(1.0_f32);
     let lookahead_samples = AtomicU64::new(0);
-    let consume = |limiter_rt: &mut Limiter| {
+    let mut consume = |limiter_rt: &mut Limiter| {
         apply_pending_limiter_control(
             &dirty,
             &control,
             limiter_rt,
+            &mut compressor_rt,
             &release_ms,
             &ceiling,
             &lookahead_samples,
@@ -5265,7 +5379,7 @@ fn test_output_writer_accounts_for_queue_full_short_write() {
 fn test_output_writer_retime_can_expand_and_compress_output() {
     let input: Vec<f32> = (0..256).map(|i| i as f32 / 255.0).collect();
 
-    let expand_rb = AudioRingBuffer::new(1024);
+    let expand_rb = AudioRingBuffer::new(2048);
     let (mut expand_producer, mut expand_consumer) = expand_rb.split();
     let mut expand_control_scratch = FixedAudioBuffer::<f32, 512>::new();
     let mut expand_fade_scratch = FixedAudioBuffer::<f32, 512>::new();
@@ -5310,17 +5424,24 @@ fn test_output_writer_retime_can_expand_and_compress_output() {
             &expand_output_buffer_len,
             &expand_last_output_write_time,
         ),
-        limits: test_output_writer_limits(128, 256, 4),
+        limits: test_output_writer_limits(128, 4096, 4),
     };
 
-    assert!(expand_writer.write_chunk(&input, false));
-    let mut expanded = vec![0.0_f32; 512];
-    let expanded_len = expand_consumer.read(&mut expanded);
-    assert!(expanded_len > input.len());
-    assert_eq!(
-        expand_output_retime_adjustment_count.load(Ordering::Relaxed),
-        1
+    // With normal PI catchup capped at +/-3000 ppm (near pitch JND) and 1-2
+    // samples of cubic Hermite lookahead, run 4 blocks (1024 samples) so
+    // steady-state expansion clearly exceeds input length.
+    let mut total_expanded = 0usize;
+    let mut drain = vec![0.0_f32; 512];
+    for _ in 0..4 {
+        assert!(expand_writer.write_chunk(&input, false));
+        total_expanded += expand_consumer.read(&mut drain);
+    }
+    assert!(
+        total_expanded > input.len() * 4,
+        "total_expanded={total_expanded} input_total={}",
+        input.len() * 4
     );
+    assert!(expand_output_retime_adjustment_count.load(Ordering::Relaxed) >= 1);
     assert_eq!(
         expand_output_recovery_event_count.load(Ordering::Relaxed),
         0
@@ -5807,7 +5928,7 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     );
     assert_eq!(
         path_change.matches(".reset()").count(),
-        5,
+        7,
         "a stage reset was added to or removed from the path change: update this test"
     );
     assert_eq!(path_change.matches(".reset_signal_state()").count(), 1);
@@ -6121,20 +6242,21 @@ fn test_full_downstream_chain_matches_golden_tolerance() {
     }
 
     let rms = (square_sum / sample_count as f64).sqrt();
-    // Deterministic multi-block integration fingerprint (updated for 8x/767-tap
-    // Kaiser true-peak limiter with 96-sample / 2.0 ms lookahead and 10 ms
-    // hold at 48 kHz).
+    // Deterministic multi-block integration fingerprint (updated after Wave 1A's
+    // bilinear compressor sidechain HPF, smooth adaptive release, triangular
+    // limiter gain smoother, and parabolic true-peak refinement: +0.032 dB RMS,
+    // peak 0.491831779 under the -6.0 dB ceiling of 0.501187).
     assert!(
-        (rms - 0.141_350_648_187).abs() <= 1.0e-6,
+        (rms - 0.141_874_894_653).abs() <= 1.0e-6,
         "rms={rms:.12} peak={peak:.9} weighted={weighted_sum:.12} compressor={max_compressor_gr:.9} deesser={max_deesser_gr:.9} limiter={max_limiter_gr:.9} events={limited_events} checkpoints={checkpoints:?}"
     );
-    assert!((peak - 0.492_012_38).abs() <= 2.0e-6);
-    assert!((weighted_sum - -3_793.108_868_182).abs() <= 0.05);
-    assert!((max_compressor_gr - 9.894_508).abs() <= 0.001);
-    assert!((max_deesser_gr - 9.932_909).abs() <= 0.001);
-    assert!((max_limiter_gr - 1.139_794_8).abs() <= 0.001);
+    assert!((peak - 0.491_831_78).abs() <= 2.0e-6);
+    assert!((weighted_sum - -3_866.940_395_258).abs() <= 0.05);
+    assert!((max_compressor_gr - 9.894_409).abs() <= 0.001);
+    assert!((max_deesser_gr - 9.932_269).abs() <= 0.001);
+    assert!((max_limiter_gr - 1.154_123_3).abs() <= 0.001);
     assert!((2..=6).contains(&limited_events));
-    let expected = [0.052_541_24, 0.032_884_255, 0.053_516_254, 0.029_783_363];
+    let expected = [0.052_541_24, 0.033_059_68, 0.053_600_498, 0.029_768_756];
     assert_eq!(checkpoints.len(), expected.len());
     for (actual, expected) in checkpoints.into_iter().zip(expected) {
         assert!((actual - expected).abs() <= 2.0e-5);
@@ -8065,6 +8187,138 @@ fn idle_sleep_stays_fast_while_pending_work_is_in_flight() {
             false
         ) > PROCESS_IDLE_SLEEP_US
     );
+}
+
+#[test]
+fn test_predictive_wake_clamps_sleep_near_next_input_callback() {
+    // Period = 10 ms: age 8.6 ms is inside the 1.5 ms wake window -> clamp to 500 us.
+    assert_eq!(
+        next_process_idle_sleep_us_with_prediction(10, 8_600, false, 10_000),
+        500
+    );
+    // With pending suppressor work inside the wake window -> clamp to 250 us.
+    assert!(next_process_idle_sleep_us_with_prediction(10, 8_600, true, 10_000) <= 250);
+    // Far from next callback (age 3 ms) keeps normal backoff.
+    assert_eq!(
+        next_process_idle_sleep_us_with_prediction(10, 3_000, false, 10_000),
+        PROCESS_IDLE_MAX_SLEEP_US
+    );
+}
+
+#[test]
+fn test_uncalibrated_latency_includes_input_capture_half_period_and_fill() {
+    let processor = AudioProcessor::new();
+    set_device_buffer(&processor, DEVICE_BUFFER_FRAMES, DEVICE_PERIOD_FRAMES);
+    processor
+        .shared
+        .dsp
+        .latency_us
+        .store(10_000, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .sample_rate
+        .store(48_000, Ordering::Relaxed);
+    // 160-frame capture period -> half period = 80 frames; smoothed fill = 160 frames.
+    // Total input capture = 240 frames @ 48 kHz = 5.0 ms.
+    processor
+        .shared
+        .input
+        .device_period_frames
+        .store(160, Ordering::Relaxed);
+    processor
+        .shared
+        .input
+        .smoothed_buffer_len
+        .store(160, Ordering::Relaxed);
+
+    assert!((processor.get_latency_ms() - (10.0 + 27.0 + 5.0)).abs() < 0.01);
+    // Calibrated route replaces device + input terms.
+    processor.set_latency_compensation_ms(12.0);
+    assert!((processor.get_latency_ms() - 22.0).abs() < 0.01);
+}
+
+#[test]
+fn test_dc_blocker_corner_and_meter_floor_monotonicity() {
+    for rate in [16_000.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+        let corner_db = dc_block_response_db(INPUT_DC_BLOCK_CUTOFF_HZ, rate);
+        assert!(
+            (corner_db + 3.01).abs() < 0.05,
+            "rate={rate} corner_db={corner_db}"
+        );
+        let nyquist_db = dc_block_response_db(rate * 0.499, rate);
+        assert!(
+            nyquist_db.abs() < 0.05,
+            "rate={rate} nyquist_db={nyquist_db}"
+        );
+    }
+
+    let mut state = MeterState::default();
+    let coeff = smoothing_coeff_for_time_constant(48_000.0, 100.0);
+    let silent = update_meter_block_stats(&[0.0; 64], &mut state, coeff);
+    let tiny = update_meter_block_stats(&[1.0e-7; 64], &mut state, coeff);
+    assert_eq!(silent.peak_db, -120.0);
+    assert_eq!(tiny.peak_db, -120.0);
+    assert_eq!(silent.rms_db, -120.0);
+    assert_eq!(tiny.rms_db, -120.0);
+}
+
+#[test]
+fn test_bypass_and_raw_monitor_skip_true_peak_limiter_delay() {
+    let rb = AudioRingBuffer::new(512);
+    let (mut producer, mut consumer) = rb.split();
+    let mut control_scratch = FixedAudioBuffer::<f32, 256>::new();
+    let mut fade_scratch = FixedAudioBuffer::<f32, 256>::new();
+    let mut safety_scratch = FixedAudioBuffer::<f32, 256>::new();
+    let mut drift_error_ema = 0.0_f32;
+    let mut drift_retimer = DriftRetimer::default();
+    let fade_remaining = Cell::new(0usize);
+    let limiter_enabled = AtomicBool::new(true);
+    let output_ceiling_linear = Cell::new(0.8_f32);
+    let jitter_dropped_samples = AtomicU64::new(0);
+    let output_retime_adjustment_count = AtomicU64::new(0);
+    let output_recovery_event_count = AtomicU64::new(0);
+    let output_short_write_dropped_samples = AtomicU64::new(0);
+    let rt_buffer_overflow_count = AtomicU64::new(0);
+    let rt_error_code = AtomicU32::new(RtErrorCode::None as u32);
+    let output_buffer_len = AtomicU32::new(0);
+    let last_output_write_time = AtomicU64::new(0);
+    let mut true_peak_detector = TruePeakDetector::new();
+    let mut true_peak_limiter = TruePeakLimiter::default_settings(48_000.0);
+    let mut writer = OutputWriteContext {
+        output_producer: &mut producer,
+        output_queue_control_scratch: &mut control_scratch,
+        discontinuity_fade_scratch: &mut fade_scratch,
+        output_safety_scratch: &mut safety_scratch,
+        true_peak_detector: &mut true_peak_detector,
+        true_peak_limiter: &mut true_peak_limiter,
+        drift_error_ema: &mut drift_error_ema,
+        drift_retimer: &mut drift_retimer,
+        discontinuity_fade_remaining: &fade_remaining,
+        output_fade_remaining: 0,
+        limiter_enabled: &limiter_enabled,
+        output_ceiling_linear: &output_ceiling_linear,
+        counters: output_writer_counters(
+            (
+                &jitter_dropped_samples,
+                &output_retime_adjustment_count,
+                &output_recovery_event_count,
+            ),
+            &output_short_write_dropped_samples,
+            &rt_buffer_overflow_count,
+            &rt_error_code,
+            &output_buffer_len,
+            &last_output_write_time,
+        ),
+        limits: test_output_writer_limits(128, 256, 4),
+    };
+    let impulse = [0.95_f32; 32];
+    assert!(writer.write_chunk_with_limiter(&impulse, true, true));
+    let mut out = [0.0_f32; 32];
+    let read = consumer.read(&mut out);
+    assert_eq!(read, 32);
+    // With TruePeakLimiter skipped, sample 0 arrives immediately (no 96-sample delay).
+    assert!((out[0] - 0.95).abs() < 1e-6);
 }
 
 #[test]

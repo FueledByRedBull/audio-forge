@@ -10,10 +10,10 @@
 use super::{DeepFilterFFI, DeepFilterProcessError, DEEPFILTER_FRAME_SIZE};
 use crate::audio::buffer::{AudioConsumer, AudioProducer, AudioRingBuffer};
 #[cfg(windows)]
-use crate::audio::scheduling::ProAudioThread;
+use crate::audio::scheduling::{HighResWaitTimer, ProAudioThread};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32 as TransitAtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,12 @@ const WORKER_STALL_STEP: Duration = Duration::from_millis(50);
 /// inside `WORKER_STALL_TIME`, so a slow RTKit never reads as a stalled worker.
 #[cfg(target_os = "linux")]
 const REALTIME_PROMOTION_TIMEOUT: Duration = Duration::from_millis(100);
-/// How often an idle worker looks for a frame.
-const POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// How often an idle worker looks for a frame (500 us with high-res wait timer).
+const POLL_INTERVAL: Duration = Duration::from_micros(500);
+/// Minimum and maximum clamped bounds for the measured worker transit EWMA
+/// (1 ms .. 50 ms at 48 kHz).
+const MIN_TRANSIT_EWMA_SAMPLES: u32 = 48;
+const MAX_TRANSIT_EWMA_SAMPLES: u32 = 2_400;
 /// With no frame for this long (the stage is off, or processing stopped), the
 /// worker looks less often, so a loaded but unused model costs no 1000 wakeups
 /// a second.
@@ -70,19 +74,38 @@ pub(super) fn poll_interval(idle_for: Duration) -> Duration {
     }
 }
 
-#[derive(Default)]
 struct WorkerShared {
     /// `DeepFilterProcessError` code of why the worker stopped, 0 while it runs.
     /// Stored once, after the last result it produced is queued.
     failure: AtomicU8,
     stop: AtomicBool,
     inferred_frames: AtomicU64,
+    /// Smoothed measured transit time (in 48 kHz samples) from `offer` to `take_head`.
+    transit_samples_ewma: TransitAtomicU32,
+    /// Shared target attenuation limit (dB as `f32` bits), polled per frame.
+    attenuation_limit_db: TransitAtomicU32,
     /// A `TestFault` the tests ask for; always 0 in production.
     #[cfg_attr(not(test), allow(dead_code))]
     fault: AtomicU8,
     /// Looks the worker took at the idle interval; counted by the tests only.
     #[cfg_attr(not(test), allow(dead_code))]
     idle_polls: AtomicU64,
+}
+
+impl Default for WorkerShared {
+    fn default() -> Self {
+        Self {
+            failure: AtomicU8::new(0),
+            stop: AtomicBool::new(false),
+            inferred_frames: AtomicU64::new(0),
+            transit_samples_ewma: TransitAtomicU32::new(WORKER_TRANSIT_SAMPLES as u32),
+            attenuation_limit_db: TransitAtomicU32::new(
+                super::DEFAULT_DEEPFILTER_ATTENUATION_LIMIT_DB.to_bits(),
+            ),
+            fault: AtomicU8::new(0),
+            idle_polls: AtomicU64::new(0),
+        }
+    }
 }
 
 /// The loop's end of the worker: its queues and a way to stop it. The thread
@@ -97,20 +120,41 @@ pub(super) struct InferenceWorker {
 impl InferenceWorker {
     /// Start a worker that owns `df`. Runs on the control thread, where model
     /// loading already happens.
-    pub(super) fn spawn(df: DeepFilterFFI) -> Result<Self, String> {
+    pub(super) fn spawn(
+        df: DeepFilterFFI,
+        initial_attenuation_limit_db: f32,
+    ) -> Result<Self, String> {
         let shared = Arc::new(WorkerShared::default());
+        shared
+            .attenuation_limit_db
+            .store(initial_attenuation_limit_db.to_bits(), Ordering::Relaxed);
         let (input, worker_input) = AudioRingBuffer::new(QUEUE_SAMPLES).split();
         let (worker_output, output) = AudioRingBuffer::new(QUEUE_SAMPLES).split();
         let worker_shared = Arc::clone(&shared);
+        let initial_atten_lim_bits = initial_attenuation_limit_db.to_bits();
         std::thread::Builder::new()
             .name("deepfilter-worker".to_string())
-            .spawn(move || run(df, &worker_shared, worker_input, worker_output))
+            .spawn(move || {
+                run(
+                    df,
+                    &worker_shared,
+                    worker_input,
+                    worker_output,
+                    initial_atten_lim_bits,
+                )
+            })
             .map_err(|error| error.to_string())?;
         Ok(Self {
             shared,
             input,
             output,
         })
+    }
+
+    pub(super) fn set_attenuation_limit_db(&self, limit_db: f32) {
+        self.shared
+            .attenuation_limit_db
+            .store(limit_db.to_bits(), Ordering::Relaxed);
     }
 
     /// Why the worker stopped, once it has. Read this before collecting
@@ -143,6 +187,28 @@ impl InferenceWorker {
 
     pub(super) fn inferred_frames(&self) -> u64 {
         self.shared.inferred_frames.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn record_transit_us(&self, transit_us: u64) {
+        let measured = transit_us
+            .saturating_mul(48)
+            .checked_div(1_000)
+            .unwrap_or(WORKER_TRANSIT_SAMPLES as u64)
+            .clamp(
+                u64::from(MIN_TRANSIT_EWMA_SAMPLES),
+                u64::from(MAX_TRANSIT_EWMA_SAMPLES),
+            ) as u32;
+        let prev = self.shared.transit_samples_ewma.load(Ordering::Relaxed);
+        let next = ((u64::from(prev) * 7 + u64::from(measured) + 4) / 8) as u32;
+        self.shared.transit_samples_ewma.store(
+            next.clamp(MIN_TRANSIT_EWMA_SAMPLES, MAX_TRANSIT_EWMA_SAMPLES),
+            Ordering::Relaxed,
+        );
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn transit_samples(&self) -> usize {
+        self.shared.transit_samples_ewma.load(Ordering::Relaxed) as usize
     }
 
     #[cfg(test)]
@@ -205,8 +271,15 @@ impl WorkerLink {
 
     /// A result came back.
     fn heard_from_worker(&mut self) {
+        let transit_us = self.owed_since[self.owed_head].elapsed().as_micros() as u64;
+        self.worker.record_transit_us(transit_us);
         self.forget_silence();
         self.owed_head = (self.owed_head + 1) % WORKER_QUEUE_FRAMES;
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn transit_samples(&self) -> usize {
+        self.worker.transit_samples()
     }
 
     fn forget_silence(&mut self) {
@@ -266,6 +339,10 @@ impl WorkerLink {
 
     pub(super) fn stop(&self) {
         self.worker.stop();
+    }
+
+    pub(super) fn set_attenuation_limit_db(&self, limit_db: f32) {
+        self.worker.set_attenuation_limit_db(limit_db);
     }
 
     /// Drop the results of abandoned frames that are back. `scratch` takes them.
@@ -438,7 +515,13 @@ impl Drop for Exit<'_> {
     }
 }
 
-fn run(df: DeepFilterFFI, shared: &WorkerShared, input: AudioConsumer, output: AudioProducer) {
+fn run(
+    df: DeepFilterFFI,
+    shared: &WorkerShared,
+    input: AudioConsumer,
+    output: AudioProducer,
+    initial_atten_lim_bits: u32,
+) {
     let _exit = Exit(shared);
     // Like the DSP thread, the worker needs the audio scheduling class to keep
     // up with it; without it the worker runs at normal priority, which still
@@ -457,7 +540,9 @@ fn run(df: DeepFilterFFI, shared: &WorkerShared, input: AudioConsumer, output: A
     // compiler may assume the default FP environment; the risk is confined to
     // this thread, which does not rely on exact results of denormal arithmetic.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { no_denormals::no_denormals(|| serve(df, shared, input, output)) };
+    unsafe {
+        no_denormals::no_denormals(|| serve(df, shared, input, output, initial_atten_lim_bits))
+    };
     #[cfg(windows)]
     if let Some(scheduling) = scheduling {
         let _ = scheduling.finish();
@@ -471,10 +556,13 @@ fn serve(
     shared: &WorkerShared,
     mut input: AudioConsumer,
     mut output: AudioProducer,
+    mut applied_atten_lim_bits: u32,
 ) {
     let mut frame = [0.0_f32; DEEPFILTER_FRAME_SIZE];
     let mut wet = [0.0_f32; DEEPFILTER_FRAME_SIZE];
     let mut last_frame = Instant::now();
+    #[cfg(windows)]
+    let wait_timer = HighResWaitTimer::new();
     #[cfg(target_os = "linux")]
     let mut busy_since = Instant::now();
     while !shared.stop.load(Ordering::Acquire) {
@@ -488,6 +576,9 @@ fn serve(
             if interval == IDLE_POLL_INTERVAL {
                 shared.idle_polls.fetch_add(1, Ordering::Relaxed);
             }
+            #[cfg(windows)]
+            wait_timer.wait(interval);
+            #[cfg(not(windows))]
             std::thread::sleep(interval);
             #[cfg(target_os = "linux")]
             {
@@ -504,6 +595,14 @@ fn serve(
             busy_since = Instant::now();
         }
         input.read(&mut frame);
+        let target_atten_bits = shared.attenuation_limit_db.load(Ordering::Relaxed);
+        if target_atten_bits != applied_atten_lim_bits {
+            let target_atten = f32::from_bits(target_atten_bits);
+            if target_atten.is_finite() {
+                df.set_atten_lim(target_atten);
+                applied_atten_lim_bits = target_atten_bits;
+            }
+        }
         let inference = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
             if shared.fault.load(Ordering::Acquire) == TestFault::Panic as u8 {

@@ -6,6 +6,7 @@ import QtQuick.Layouts
 Item {
     id: page
     property string label
+    readonly property alias contentHeight: scroll.contentHeight
     default property alias content: column.data
 
     // Give the page the keyboard, for a control that is about to hide or disable itself.

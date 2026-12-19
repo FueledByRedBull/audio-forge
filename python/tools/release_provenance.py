@@ -1,9 +1,8 @@
-"""Bundle manifest, size comparison, and DeepFilter attestation contract helpers."""
+"""Bundle manifest and size comparison helpers."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from collections.abc import Sequence
@@ -14,27 +13,6 @@ from verify_release_assets import sha256_file
 
 # A file name goes into a Markdown table cell inside backticks.
 _TABLE_CELL_ESCAPES = str.maketrans({"|": "&#124;", "`": "'", "\n": " ", "\r": " "})
-
-DEEPFILTER_RECIPE_FILES = (
-    "build_deepfilter.ps1",
-    "build-support/deepfilter/Cargo.toml",
-    "build-support/deepfilter/Cargo.lock",
-    "build-support/deepfilter/capi.rs",
-    "build-support/deepfilter/provenance.json",
-    "models/DeepFilterNet3_onnx.tar.gz",
-    "models/DeepFilterNet3_ll_onnx.tar.gz",
-)
-# build_deepfilter.py builds libdf.so from the same provenance for this target.
-DEEPFILTER_LINUX_LIBRARY = "libdf.so"
-DEEPFILTER_LINUX_TARGET = "x86_64-unknown-linux-gnu"
-DEEPFILTER_LINUX_RECIPE_FILES = (
-    *(
-        "python/tools/build_deepfilter.py" if name == "build_deepfilter.ps1" else name
-        for name in DEEPFILTER_RECIPE_FILES
-    ),
-    "python/tools/bounded_download.py",
-)
-DEEPFILTER_TEXT_RECIPE_SUFFIXES = frozenset({".json", ".lock", ".ps1", ".py", ".toml"})
 
 
 def bundle_platform(bundle: Path) -> str:
@@ -89,9 +67,9 @@ def _bundle_component(path: str) -> str:
         return "Qt and bindings"
     if relative.startswith(("numpy/", "numpy.libs/")):
         return "NumPy and bundled BLAS"
-    if relative.startswith("models/deepfilternet3_ll_onnx"):
+    if relative.startswith(("models/deepfilternet3_ll_ort", "models/deepfilternet3_ll_onnx")):
         return "DeepFilter LL model"
-    if relative.startswith("models/deepfilternet3_onnx"):
+    if relative.startswith(("models/deepfilternet3_ort", "models/deepfilternet3_onnx")):
         return "DeepFilter Standard model"
     if relative == "models/silero_vad.onnx":
         return "Silero model"
@@ -171,80 +149,6 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{path} must contain a JSON object")
     return value
-
-
-def _deepfilter_recipe_sha256(path: Path) -> str:
-    """Hash recipe text canonically while preserving binary model hashes."""
-    if path.suffix.casefold() not in DEEPFILTER_TEXT_RECIPE_SUFFIXES:
-        return sha256_file(path)
-    canonical = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _deepfilter_attestation_contract_errors(
-    attestation: dict[str, Any],
-    provenance: dict[str, Any],
-    *,
-    label: str = "DeepFilter attestation",
-    target: str | None = None,
-) -> list[str]:
-    """Validate the shared DeepFilter attestation schema and build contract.
-
-    ``target`` replaces the provenance target for a library built for another platform.
-    """
-    errors: list[str] = []
-    if attestation.get("schema_version") != 1:
-        errors.append(f"{label} schema_version must be 1")
-    if attestation.get("kind") != "audioforge.deepfilter.build":
-        errors.append(f"{label} kind is invalid")
-
-    source = attestation.get("source")
-    expected_upstream = provenance.get("upstream")
-    if not isinstance(source, dict) or not isinstance(expected_upstream, dict):
-        errors.append(f"{label} source/provenance upstream data is incomplete")
-    else:
-        for field in ("repository", "commit"):
-            if source.get(field) != expected_upstream.get(field):
-                errors.append(f"{label} source {field} does not match provenance")
-
-    recipe = attestation.get("recipe")
-    expected_build = provenance.get("build")
-    if not isinstance(expected_build, dict) or not isinstance(recipe, dict):
-        errors.append(f"{label} build identity is incomplete")
-        return errors
-
-    expected_fields = {**expected_build, "target": target or expected_build.get("target")}
-    for field in ("target", "profile", "features", "default_features"):
-        if recipe.get(field) != expected_fields.get(field):
-            errors.append(f"{label} {field} does not match provenance")
-    abi = attestation.get("abi")
-    expected_exports = expected_build.get("required_exports")
-    actual_exports = abi.get("required_exports") if isinstance(abi, dict) else None
-    if not isinstance(expected_exports, list) or actual_exports != expected_exports:
-        errors.append(f"{label} ABI exports do not match provenance")
-
-    expected_patch = provenance.get("tract_linalg_patch")
-    if not isinstance(expected_patch, dict):
-        errors.append(f"{label} tract-linalg patch identity is missing from provenance")
-    else:
-        patch_bindings = {
-            "tract_linalg_archive_sha256": "archive_sha256",
-            "tract_linalg_patched_manifest_sha256": "patched_cargo_toml_sha256",
-            "tract_linalg_build_rs_sha256": "build_rs_sha256",
-        }
-        for attested_name, provenance_name in patch_bindings.items():
-            if recipe.get(attested_name) != expected_patch.get(provenance_name):
-                errors.append(f"{label} {attested_name} does not match provenance")
-
-    toolchain = attestation.get("toolchain")
-    tested_rust = expected_build.get("tested_rust")
-    if not isinstance(toolchain, dict) or not isinstance(toolchain.get("rustc"), str):
-        errors.append(f"{label} Rust toolchain is missing")
-    elif isinstance(tested_rust, str):
-        tested_release = tested_rust.split(maxsplit=1)[0]
-        if not toolchain["rustc"].startswith(f"rustc {tested_release} "):
-            errors.append(f"{label} Rust toolchain does not match provenance")
-    return errors
 
 
 def _parser() -> argparse.ArgumentParser:

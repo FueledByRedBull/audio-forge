@@ -7,7 +7,7 @@ KeyButton {
     text: proxy ? proxy.text : ""
     enabled: proxy ? proxy.enabled : false
     readonly property bool hcDisabled: !enabled && Look.t.highContrast
-    opacity: enabled || Look.t.highContrast ? 1 : 0.45
+    opacity: Look.controlOpacity(enabled)
     implicitWidth: linkText.implicitWidth
     implicitHeight: 24
     onClicked: if (proxy) Scene.press(this, proxy)

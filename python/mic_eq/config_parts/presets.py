@@ -63,6 +63,10 @@ _STAGE_SETTINGS = {
     "compressor": CompressorSettings,
     "limiter": LimiterSettings,
 }
+# Fields added in a backward-compatible way that older presets may omit.
+_OPTIONAL_STAGE_FIELDS = {
+    "rnnoise": frozenset({"attenuation_limit_db"}),
+}
 
 
 def validate_preset_file_size(filepath: Path) -> None:
@@ -240,7 +244,11 @@ class Preset:
                             f"Current preset section {section} must be an object"
                         )
                     unknown = set(values) - expected_fields
-                    missing = expected_fields - set(values)
+                    missing = (
+                        expected_fields
+                        - set(values)
+                        - _OPTIONAL_STAGE_FIELDS.get(section, frozenset())
+                    )
                     if unknown or missing:
                         details = []
                         if unknown:
@@ -486,6 +494,15 @@ class Preset:
                     "rnnoise",
                 ),
                 model=model,
+                attenuation_limit_db=validate_range(
+                    rnnoise_data.get(
+                        "attenuation_limit_db",
+                        rnnoise_defaults.attenuation_limit_db,
+                    ),
+                    *rnnoise_ranges.get("attenuation_limit_db", (6.0, 30.0)),
+                    "attenuation_limit_db",
+                    "rnnoise",
+                ),
             )
 
             deesser_data = data.get("deesser", {})

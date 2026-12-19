@@ -258,6 +258,7 @@ pub(crate) fn validate_sample_rate(sample_rate: f64) -> PyResult<()> {
 }
 
 type PyEqBandV2 = (String, f64, f64, f64, u8, bool);
+pub(crate) type PyEqBandDynamic = (bool, f64, f64, f64, f64);
 
 fn parse_eq_v2_bands(bands: &[PyEqBandV2], sample_rate: f64) -> PyResult<Vec<dsp::EqBandConfig>> {
     validate_sample_rate(sample_rate)?;
@@ -283,6 +284,11 @@ fn parse_eq_v2_bands(bands: &[PyEqBandV2], sample_rate: f64) -> PyResult<Vec<dsp
             q: *q,
             slope_db_per_octave: *slope,
             enabled: *enabled,
+            dynamic_enabled: config_ranges::EQ_DYNAMIC_ENABLED_DEFAULT,
+            dynamic_threshold_db: config_ranges::EQ_DYNAMIC_THRESHOLD_DEFAULT_DB,
+            dynamic_range_db: config_ranges::EQ_DYNAMIC_RANGE_DEFAULT_DB,
+            dynamic_attack_ms: config_ranges::EQ_DYNAMIC_ATTACK_DEFAULT_MS,
+            dynamic_release_ms: config_ranges::EQ_DYNAMIC_RELEASE_DEFAULT_MS,
         };
         config
             .validate(index, sample_rate)
@@ -290,6 +296,33 @@ fn parse_eq_v2_bands(bands: &[PyEqBandV2], sample_rate: f64) -> PyResult<Vec<dsp
         configs.push(config);
     }
     Ok(configs)
+}
+
+fn apply_eq_dynamic_bands(
+    configs: &mut [dsp::EqBandConfig],
+    dynamic_bands: &[PyEqBandDynamic],
+    sample_rate: f64,
+) -> PyResult<()> {
+    if dynamic_bands.len() != dsp::eq::NUM_BANDS {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "expected {} dynamic EQ bands, got {}",
+            dsp::eq::NUM_BANDS,
+            dynamic_bands.len()
+        )));
+    }
+    for (index, &(enabled, threshold_db, range_db, attack_ms, release_ms)) in
+        dynamic_bands.iter().enumerate()
+    {
+        configs[index].dynamic_enabled = enabled;
+        configs[index].dynamic_threshold_db = threshold_db;
+        configs[index].dynamic_range_db = range_db;
+        configs[index].dynamic_attack_ms = attack_ms;
+        configs[index].dynamic_release_ms = release_ms;
+        configs[index]
+            .validate(index, sample_rate)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    }
+    Ok(())
 }
 
 #[pyfunction]
@@ -318,16 +351,20 @@ fn eq_magnitude_response_v2(
 }
 
 #[pyfunction]
-#[pyo3(signature = (audio, sample_rate, bands, return_output_audio=false))]
+#[pyo3(signature = (audio, sample_rate, bands, return_output_audio=false, dynamic_bands=None))]
 fn simulate_eq_v2(
     py: Python<'_>,
     audio: numpy::PyReadonlyArray1<'_, f32>,
     sample_rate: f64,
     bands: Vec<PyEqBandV2>,
     return_output_audio: bool,
+    dynamic_bands: Option<Vec<PyEqBandDynamic>>,
 ) -> PyResult<Py<PyAny>> {
     crate::catch_panic(|| {
-        let configs = parse_eq_v2_bands(&bands, sample_rate)?;
+        let mut configs = parse_eq_v2_bands(&bands, sample_rate)?;
+        if let Some(ref dyn_bands) = dynamic_bands {
+            apply_eq_dynamic_bands(&mut configs, dyn_bands, sample_rate)?;
+        }
         let input = audio.as_slice()?.to_vec();
         if input.iter().any(|sample| !sample.is_finite()) {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -497,6 +534,7 @@ fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(config_ranges::processing_ranges, m)?)?;
     m.add_function(wrap_pyfunction!(config_ranges::processing_defaults, m)?)?;
+    m.add_function(wrap_pyfunction!(config_ranges::processing_constants, m)?)?;
     m.add_function(wrap_pyfunction!(config_ranges::noise_model_ids, m)?)?;
 
     analysis::headroom::register(m)?;

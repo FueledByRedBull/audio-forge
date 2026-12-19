@@ -1246,12 +1246,11 @@ def test_production_compressor_search_keeps_nonthreshold_controls(monkeypatch):
     )
 
     assert observed_controls == {(2.0, 20.0, 300.0)}
-    assert observed_thresholds == {
-        -24.0,
-        *(float(value) for value in np.linspace(-55.0, -6.0, 33)),
-    }
-    assert simulation_count == 35  # 34 fixed threshold candidates plus winner recheck.
-    assert diagnostics["candidate_count"] == 35
+    # Threshold-only analytical seed + coarse bracket + bisection refinement (<= 20 candidates + winner recheck).
+    assert -24.0 in observed_thresholds
+    assert len(observed_thresholds) <= 20
+    assert simulation_count == len(observed_thresholds) + 1
+    assert diagnostics["candidate_count"] == len(observed_thresholds) + 1
     assert (calibrated["ratio"], calibrated["attack_ms"], calibrated["release_ms"]) == (
         2.0,
         20.0,

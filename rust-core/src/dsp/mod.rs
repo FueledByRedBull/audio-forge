@@ -8,6 +8,8 @@ pub mod gate;
 pub mod limiter;
 pub mod loudness;
 pub mod noise_suppressor;
+#[cfg(any(feature = "deepfilter", feature = "vad"))]
+pub(crate) mod ort_init;
 pub mod rnnoise;
 #[cfg(any(feature = "vad", feature = "deepfilter"))]
 pub(crate) mod sha256;
@@ -19,6 +21,9 @@ pub mod vad;
 
 #[cfg(feature = "deepfilter")]
 pub mod deepfilter_ffi;
+
+#[cfg(feature = "deepfilter")]
+pub(crate) mod deepfilter_ort;
 
 pub use biquad::{Biquad, BiquadType};
 pub use compressor::{AutoMakeupActivityInput, Compressor};

@@ -1,18 +1,31 @@
 use super::shared::Shared;
 use super::{
-    resampling::{duration_samples, retime_audio_block, DriftRetimer},
+    resampling::{duration_samples, retime_audio_block, smoothing_coeff_for_block, DriftRetimer},
     routing::{
         record_level_extremes, sanitize_and_clamp_output_inplace_with_metrics,
         sanitize_non_finite_inplace, update_decaying_peak_db,
     },
 };
 use super::{
-    OUTPUT_DRIFT_MAX_EXPANSION_RATIO, OUTPUT_DRIFT_MAX_RATIO_ADJUST,
-    OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS, OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS,
-    OUTPUT_LOW_PERIOD_TARGET_HIGH_MS, OUTPUT_LOW_PERIOD_TARGET_LOW_MS,
-    OUTPUT_SHORT_CALLBACK_MAX_MS, OUTPUT_SHORT_HARD_BACKLOG_MS, OUTPUT_SHORT_TARGET_HIGH_MS,
-    OUTPUT_SHORT_TARGET_LOW_MS,
+    OUTPUT_DRIFT_EMA_TAU_MS, OUTPUT_DRIFT_MAX_INTEGRAL_RATIO, OUTPUT_DRIFT_NORMAL_MAX_RATIO_ADJUST,
+    OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS, OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS,
+    OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS, OUTPUT_LOW_PERIOD_TARGET_HIGH_MS,
+    OUTPUT_LOW_PERIOD_TARGET_LOW_MS, OUTPUT_SHORT_CALLBACK_MAX_MS, OUTPUT_SHORT_HARD_BACKLOG_MS,
+    OUTPUT_SHORT_TARGET_HIGH_MS, OUTPUT_SHORT_TARGET_LOW_MS,
 };
+
+/// Critically damped PI gains ($\zeta = 1/\sqrt{2}$, $\omega_n = 1.5\text{ rad/s}$).
+const DRIFT_PI_OMEGA_N: f64 = 1.5;
+const DRIFT_PI_KP: f64 = std::f64::consts::SQRT_2 * DRIFT_PI_OMEGA_N;
+const DRIFT_PI_KI: f64 = DRIFT_PI_OMEGA_N * DRIFT_PI_OMEGA_N;
+/// Peak-hold decay rate (0.15 dB per 10 ms nominal block).
+const PEAK_HOLD_DECAY_DB_PER_10MS: f32 = 0.15;
+
+#[inline]
+pub(super) fn peak_decay_db_for_block(block_len: usize, sample_rate_hz: f32) -> f32 {
+    let sr = sample_rate_hz.max(1.0);
+    PEAK_HOLD_DECAY_DB_PER_10MS * (block_len as f32 / (sr * 0.010))
+}
 use crate::audio::buffer::AudioProducer;
 use crate::audio::clock::now_micros;
 use crate::audio::rt::{store_rt_error, FixedAudioBuffer, RtErrorCode};
@@ -80,6 +93,7 @@ pub(super) struct OutputWriteLimits {
     /// whole output callback (a PipeWire cycle) plus this many samples.
     pub(super) output_cycle_reserve_samples: Option<usize>,
     pub(super) discontinuity_fade_samples: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) max_catchup_ratio: f32,
     pub(super) max_emergency_catchup_ratio: f32,
 }
@@ -109,62 +123,91 @@ impl QueueTier {
 pub(super) struct ShortCallbackQueue {
     pub(super) standard: QueueTier,
     pub(super) low_period: QueueTier,
+    pub(super) low_period_deepfilter_target_samples: usize,
 }
 
-/// The short queue is enabled on Windows whenever callback periods are short;
-/// with the 256-sample (5.3 ms) resampler chunk size, resampled endpoints can
-/// use the standard short-callback tier (15 ms center) but stay out of the
-/// ultra-tight low-period tier (8 ms center).
+/// The short queue is enabled on Windows whenever callback periods are short.
+/// With `RESAMPLER_CHUNK_SIZE = 128` (2.67 ms at 48 kHz), the low-period tier
+/// remains enabled even when resampling is active.
 pub(super) fn short_queue_for(
     is_windows: bool,
-    input_resampled: bool,
-    output_resampled: bool,
+    _input_resampled: bool,
+    _output_resampled: bool,
     output_sample_rate: u32,
 ) -> Option<ShortCallbackQueue> {
-    let resampled = input_resampled || output_resampled;
-    is_windows.then(|| {
-        let mut low_period = QueueTier::at(
+    is_windows.then(|| ShortCallbackQueue {
+        standard: QueueTier::at(
+            output_sample_rate,
+            OUTPUT_SHORT_CALLBACK_MAX_MS,
+            OUTPUT_SHORT_TARGET_LOW_MS,
+            OUTPUT_SHORT_TARGET_HIGH_MS,
+            OUTPUT_SHORT_HARD_BACKLOG_MS,
+        ),
+        low_period: QueueTier::at(
             output_sample_rate,
             OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS,
             OUTPUT_LOW_PERIOD_TARGET_LOW_MS,
             OUTPUT_LOW_PERIOD_TARGET_HIGH_MS,
             OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS,
-        );
-        if resampled {
-            low_period.max_callback_frames = 0;
-        }
-        ShortCallbackQueue {
-            standard: QueueTier::at(
-                output_sample_rate,
-                OUTPUT_SHORT_CALLBACK_MAX_MS,
-                OUTPUT_SHORT_TARGET_LOW_MS,
-                OUTPUT_SHORT_TARGET_HIGH_MS,
-                OUTPUT_SHORT_HARD_BACKLOG_MS,
-            ),
-            low_period,
-        }
+        ),
+        low_period_deepfilter_target_samples: (((u64::from(output_sample_rate))
+            * u64::from(OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS)
+            + 5_000)
+            / 10_000)
+            .max(1) as usize,
     })
 }
 
 /// The targets for the callbacks seen so far: the qualified ones until the
 /// callbacks are short, for good once they sustain a long request, and whenever
 /// the DSP thread's scheduling is degraded. With a cycle reserve the hard
-/// backlog never sits closer than one sustained callback above the target: a
-/// write can land before that cycle's read, so the fill it sees may hold a whole
-/// cycle more than the target, and the graph can lengthen the cycle while the
-/// stream runs.
+/// backlog never sits closer than one sustained callback above the target.
+#[cfg(test)]
 pub(super) fn active_queue_limits(
     qualified: OutputWriteLimits,
     short: Option<ShortCallbackQueue>,
     sustained_callback_frames: usize,
     scheduling_degraded: bool,
 ) -> OutputWriteLimits {
+    active_queue_limits_for_mode(
+        qualified,
+        short,
+        sustained_callback_frames,
+        scheduling_degraded,
+        false,
+    )
+}
+
+pub(super) fn active_queue_limits_for_mode(
+    qualified: OutputWriteLimits,
+    short: Option<ShortCallbackQueue>,
+    sustained_callback_frames: usize,
+    scheduling_degraded: bool,
+    deepfilter_active: bool,
+) -> OutputWriteLimits {
     let fits =
         |tier: &QueueTier| (1..=tier.max_callback_frames).contains(&sustained_callback_frames);
-    let tier = short
-        .filter(|_| !scheduling_degraded)
-        .and_then(|short| [short.low_period, short.standard].into_iter().find(fits));
-    let limits = match tier {
+    let picked = short.filter(|_| !scheduling_degraded).and_then(|short| {
+        if fits(&short.low_period) {
+            let target_center_samples = if deepfilter_active {
+                short
+                    .low_period
+                    .target_center_samples
+                    .max(short.low_period_deepfilter_target_samples)
+            } else {
+                short.low_period.target_center_samples
+            };
+            Some(QueueTier {
+                target_center_samples,
+                ..short.low_period
+            })
+        } else if fits(&short.standard) {
+            Some(short.standard)
+        } else {
+            None
+        }
+    });
+    let limits = match picked {
         Some(tier) => OutputWriteLimits {
             output_target_center_samples: tier.target_center_samples,
             output_hard_backlog_samples: tier.hard_backlog_samples,
@@ -222,7 +265,17 @@ impl<
         OUTPUT_SAFETY_CAPACITY,
     >
 {
+    #[cfg(test)]
     pub(super) fn write_chunk(&mut self, write_source: &[f32], clean_path: bool) -> bool {
+        self.write_chunk_with_limiter(write_source, clean_path, false)
+    }
+
+    pub(super) fn write_chunk_with_limiter(
+        &mut self,
+        write_source: &[f32],
+        clean_path: bool,
+        skip_true_peak_limiter: bool,
+    ) -> bool {
         if write_source.is_empty() {
             return false;
         }
@@ -273,13 +326,15 @@ impl<
             }
         }
 
-        let (_limiting, output_ceiling) = Self::sanitize_and_limit_samples(
+        let (_limiting, output_ceiling) = Self::sanitize_and_limit_samples_mode(
             write_slice,
             self.output_safety_scratch,
             self.true_peak_limiter,
             self.limiter_enabled,
             self.output_ceiling_linear,
             &self.counters,
+            skip_true_peak_limiter,
+            self.drift_retimer.sample_rate_hz,
         );
         fade_in(
             self.output_safety_scratch.as_mut_slice(),
@@ -319,30 +374,36 @@ impl<
         limits: OutputWriteLimits,
     ) -> &'b [f32] {
         let (fill, producer_capacity) = queue;
+        let sample_rate_hz = drift_retimer.sample_rate_hz.max(1.0);
         let error = fill as f32 - limits.output_target_center_samples as f32;
-        *drift_error_ema = *drift_error_ema * 0.85 + error * 0.15;
-        let positive_zone = limits
-            .output_hard_backlog_samples
-            .saturating_sub(limits.output_target_center_samples)
-            .max(1) as f32;
-        let negative_zone = limits.output_target_center_samples.max(1) as f32;
-        let normalized_error = if *drift_error_ema >= 0.0 {
-            (*drift_error_ema / positive_zone).clamp(0.0, 1.0)
+        let keep_coeff =
+            smoothing_coeff_for_block(sample_rate_hz, OUTPUT_DRIFT_EMA_TAU_MS, write_source.len());
+        *drift_error_ema = *drift_error_ema * keep_coeff + error * (1.0 - keep_coeff);
+
+        let dt_s = write_source.len() as f64 / f64::from(sample_rate_hz);
+        let error_sec = f64::from(*drift_error_ema) / f64::from(sample_rate_hz);
+        let normal_cap = f64::from(OUTPUT_DRIFT_NORMAL_MAX_RATIO_ADJUST);
+        let mut queue_speed_ratio = if fill >= limits.output_hard_backlog_samples {
+            limits.max_emergency_catchup_ratio
         } else {
-            (*drift_error_ema / negative_zone).clamp(-1.0, 0.0)
+            let p_term = DRIFT_PI_KP * error_sec;
+            let candidate_i = (drift_retimer.integral_ratio + DRIFT_PI_KI * error_sec * dt_s)
+                .clamp(
+                    -OUTPUT_DRIFT_MAX_INTEGRAL_RATIO,
+                    OUTPUT_DRIFT_MAX_INTEGRAL_RATIO,
+                );
+            let combined = p_term + candidate_i;
+            let ratio_delta =
+                if combined.abs() <= normal_cap || combined.signum() != error_sec.signum() {
+                    drift_retimer.integral_ratio = candidate_i;
+                    combined
+                } else {
+                    (p_term + drift_retimer.integral_ratio).clamp(-normal_cap, normal_cap)
+                };
+            (1.0 + ratio_delta) as f32
         };
-        // Ramp positive backlog smoothly toward `max_catchup_ratio` so startup
-        // or glitch surplus drains in ~1 s instead of staying capped at 0.8%.
-        let ratio_delta = if normalized_error > 0.0 {
-            let max_pos_delta = (limits.max_catchup_ratio - 1.0).max(OUTPUT_DRIFT_MAX_RATIO_ADJUST);
-            normalized_error * max_pos_delta
-        } else {
-            normalized_error * OUTPUT_DRIFT_MAX_RATIO_ADJUST
-        };
-        let mut queue_speed_ratio =
-            (1.0 + ratio_delta).clamp(OUTPUT_DRIFT_MAX_EXPANSION_RATIO, limits.max_catchup_ratio);
-        if fill >= limits.output_hard_backlog_samples {
-            queue_speed_ratio = limits.max_emergency_catchup_ratio;
+        if !queue_speed_ratio.is_finite() {
+            queue_speed_ratio = 1.0;
         }
 
         let adjusted_slice = retime_audio_block(
@@ -395,6 +456,7 @@ impl<
         discontinuity_fade_scratch.as_slice()
     }
 
+    #[cfg(test)]
     pub(super) fn sanitize_and_limit_samples(
         write_slice: &[f32],
         output_safety_scratch: &mut FixedAudioBuffer<f32, OUTPUT_SAFETY_CAPACITY>,
@@ -403,36 +465,74 @@ impl<
         output_ceiling_linear: &Cell<f32>,
         counters: &OutputWriteCounters<'_>,
     ) -> (bool, f32) {
+        Self::sanitize_and_limit_samples_mode(
+            write_slice,
+            output_safety_scratch,
+            true_peak_limiter,
+            limiter_enabled,
+            output_ceiling_linear,
+            counters,
+            false,
+            48_000.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sanitize_and_limit_samples_mode(
+        write_slice: &[f32],
+        output_safety_scratch: &mut FixedAudioBuffer<f32, OUTPUT_SAFETY_CAPACITY>,
+        true_peak_limiter: &mut TruePeakLimiter,
+        limiter_enabled: &AtomicBool,
+        output_ceiling_linear: &Cell<f32>,
+        counters: &OutputWriteCounters<'_>,
+        skip_true_peak_limiter: bool,
+        sample_rate_hz: f32,
+    ) -> (bool, f32) {
         output_safety_scratch.clear();
         let safety_written = output_safety_scratch.extend_from_slice(write_slice);
         if safety_written < write_slice.len() {
             Self::record_fixed_buffer_overflow(counters);
         }
-        let limiting = limiter_enabled.load(Ordering::Acquire);
+        let limiting = !skip_true_peak_limiter && limiter_enabled.load(Ordering::Acquire);
         let output_ceiling = if limiting {
             output_ceiling_linear.get()
         } else {
             1.0
         };
         sanitize_non_finite_inplace(output_safety_scratch.as_mut_slice());
-        // The stage always runs so its delay never leaves or re-enters the
-        // output timeline when the limiter is toggled.
-        if limiting {
-            true_peak_limiter.set_ceiling_linear(output_ceiling);
-        }
-        true_peak_limiter.set_enabled(limiting);
-        let stats = true_peak_limiter.process_block_inplace(output_safety_scratch.as_mut_slice());
-        if limiting {
-            Self::record_true_peak_limiter_stats(stats, counters);
-        } else {
+        let decay_db = peak_decay_db_for_block(output_safety_scratch.len(), sample_rate_hz);
+        if skip_true_peak_limiter {
+            // Bypass and RawMonitor skip the 96-sample (2.0 ms) true-peak delay line;
+            // path switches already trigger a 6 ms discontinuity crossfade.
             counters
                 .output_true_peak_gain_reduction_db
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
             update_decaying_peak_db(
                 0.0,
                 counters.output_true_peak_gain_reduction_history_db,
-                0.15,
+                decay_db,
             );
+        } else {
+            // On the Full path the stage stays inline so toggling limiting never
+            // shifts latency.
+            if limiting {
+                true_peak_limiter.set_ceiling_linear(output_ceiling);
+            }
+            true_peak_limiter.set_enabled(limiting);
+            let stats =
+                true_peak_limiter.process_block_inplace(output_safety_scratch.as_mut_slice());
+            if limiting {
+                Self::record_true_peak_limiter_stats(stats, counters, decay_db);
+            } else {
+                counters
+                    .output_true_peak_gain_reduction_db
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                update_decaying_peak_db(
+                    0.0,
+                    counters.output_true_peak_gain_reduction_history_db,
+                    decay_db,
+                );
+            }
         }
         sanitize_and_clamp_output_inplace_with_metrics(
             output_safety_scratch.as_mut_slice(),
@@ -464,6 +564,7 @@ impl<
     fn record_true_peak_limiter_stats(
         stats: TruePeakLimiterBlockStats,
         counters: &OutputWriteCounters<'_>,
+        decay_db: f32,
     ) {
         if stats.limited_events > 0 {
             counters
@@ -480,7 +581,7 @@ impl<
         update_decaying_peak_db(
             stats.max_gain_reduction_db,
             counters.output_true_peak_gain_reduction_history_db,
-            0.15,
+            decay_db,
         );
     }
 

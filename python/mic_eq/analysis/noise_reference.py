@@ -7,6 +7,8 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from .signal_processing import log_freq_quadrature_weights, weighted_quantile
+from .spectrum import _interpolate_vad_probabilities
 from .vad import VAD_NOISE_CONTAMINATION_THRESHOLD
 
 MIN_NOISE_DURATION_S = 1.5
@@ -105,6 +107,8 @@ class _FrameAnalysis:
     rms_spread_db: float
     octave_stability_db: float
     spectral_flux_db: float
+    frame_starts: np.ndarray
+    frame_size: int
 
 
 def _clean_optional_text(value: object) -> str | None:
@@ -148,6 +152,7 @@ def _frame_analysis(
     frames = np.lib.stride_tricks.sliding_window_view(audio, frame_size)[::hop_size]
     if frames.shape[0] == 0:
         return None
+    frame_starts = np.arange(frames.shape[0], dtype=np.int64) * hop_size
 
     centered = frames - np.mean(frames, axis=1, keepdims=True)
     frame_power = np.mean(np.square(centered, dtype=np.float64), axis=1)
@@ -207,26 +212,25 @@ def _frame_analysis(
         rms_spread_db=rms_spread_db,
         octave_stability_db=octave_stability_db,
         spectral_flux_db=spectral_flux_db,
+        frame_starts=frame_starts,
+        frame_size=frame_size,
     )
 
 
 def _interpolate_vad(
     probabilities: np.ndarray | None,
-    frame_count: int,
+    frame_starts: np.ndarray,
+    frame_size: int,
+    sample_rate: int,
 ) -> np.ndarray | None:
-    if probabilities is None or frame_count <= 0:
+    """Map 32 ms Silero posteriors onto analysis-frame centres in samples."""
+    if frame_size <= 0:
         return None
-    values = np.asarray(probabilities, dtype=float).reshape(-1)
-    if values.size == 0:
-        return None
-    source = (np.arange(values.size, dtype=float) + 0.5) / values.size
-    target = (np.arange(frame_count, dtype=float) + 0.5) / frame_count
-    return np.interp(
-        target,
-        source,
-        np.clip(values, 0.0, 1.0),
-        left=float(np.clip(values[0], 0.0, 1.0)),
-        right=float(np.clip(values[-1], 0.0, 1.0)),
+    return _interpolate_vad_probabilities(
+        probabilities,
+        frame_starts,
+        frame_size,
+        sample_rate,
     )
 
 
@@ -280,12 +284,18 @@ def _metadata_mismatches(
 def _select_in_capture_noise(
     speech_frames: _FrameAnalysis | None,
     speech_vad_probabilities: np.ndarray | None,
+    sample_rate: int,
 ) -> tuple[np.ndarray | None, float | None, int]:
     if speech_frames is None or speech_frames.spectra_db.shape[0] < 4:
         return None, None, 0
 
     frame_rms = speech_frames.frame_rms_db
-    vad = _interpolate_vad(speech_vad_probabilities, frame_rms.size)
+    vad = _interpolate_vad(
+        speech_vad_probabilities,
+        speech_frames.frame_starts,
+        speech_frames.frame_size,
+        sample_rate,
+    )
     if vad is not None:
         threshold = float(np.percentile(frame_rms, 35.0))
         mask = (vad <= 0.25) & (frame_rms <= threshold)
@@ -409,9 +419,15 @@ def analyze_noise_reference(
             reasons.append("room-noise capture contains strong transients")
             guidance.append("Recapture without keyboard, handling, or impact sounds.")
 
-    noise_vad = _interpolate_vad(
-        noise_vad_probabilities,
-        noise_frames.frame_rms_db.size if noise_frames is not None else 0,
+    noise_vad = (
+        _interpolate_vad(
+            noise_vad_probabilities,
+            noise_frames.frame_starts,
+            noise_frames.frame_size,
+            sample_rate,
+        )
+        if noise_frames is not None
+        else None
     )
     vad_contamination_ratio = (
         (
@@ -472,7 +488,7 @@ def analyze_noise_reference(
         else None
     )
     in_capture_spectrum, in_capture_rms_db, in_capture_frame_count = (
-        _select_in_capture_noise(speech_frames, speech_vad_probabilities)
+        _select_in_capture_noise(speech_frames, speech_vad_probabilities, sample_rate)
     )
 
     level_delta_db: float | None = None
@@ -496,14 +512,15 @@ def analyze_noise_reference(
         voice_mask = (frequencies >= 80.0) & (frequencies <= 8000.0)
         if not np.any(voice_mask):
             voice_mask = np.ones(frequencies.shape, dtype=bool)
-        explicit_shape = explicit_spectrum[voice_mask] - float(
-            np.median(explicit_spectrum[voice_mask])
+        log_weights = log_freq_quadrature_weights(frequencies[voice_mask])
+        explicit_shape = explicit_spectrum[voice_mask] - weighted_quantile(
+            explicit_spectrum[voice_mask], log_weights, 0.5
         )
-        capture_shape = aligned_in_capture[voice_mask] - float(
-            np.median(aligned_in_capture[voice_mask])
+        capture_shape = aligned_in_capture[voice_mask] - weighted_quantile(
+            aligned_in_capture[voice_mask], log_weights, 0.5
         )
-        spectral_shape_distance_db = float(
-            np.median(np.abs(explicit_shape - capture_shape))
+        spectral_shape_distance_db = weighted_quantile(
+            np.abs(explicit_shape - capture_shape), log_weights, 0.5
         )
 
         conservative_spectrum = np.maximum(explicit_spectrum, aligned_in_capture)

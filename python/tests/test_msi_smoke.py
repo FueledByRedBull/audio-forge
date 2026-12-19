@@ -232,3 +232,133 @@ def test_msi_build_script_targets_x64() -> None:
 
     assert "& $WixPath build `" in source
     assert "        -arch x64 `" in source
+
+
+def test_msi_ui_wizard_and_optional_desktop_shortcut() -> None:
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(Path(__file__).parents[2] / "installer" / "AudioForge.wxs").getroot()
+    ns = {"w": "http://wixtoolset.org/schemas/v4/wxs"}
+
+    # Desktop shortcut is optional, default unchecked, per-user HKCU KeyPath.
+    desktop_prop = root.find(".//w:Property[@Id='INSTALLDESKTOPSHORTCUT']", ns)
+    assert desktop_prop is not None
+    assert desktop_prop.attrib.get("Secure") == "yes"
+    assert "Value" not in desktop_prop.attrib
+
+    assert root.find(".//w:StandardDirectory[@Id='DesktopFolder']", ns) is not None
+    desktop_comp = root.find(".//w:Component[@Id='DesktopShortcut']", ns)
+    assert desktop_comp is not None
+    assert desktop_comp.attrib.get("Directory") == "DesktopFolder"
+    assert desktop_comp.attrib.get("Condition") == "INSTALLDESKTOPSHORTCUT = 1"
+    desktop_reg = desktop_comp.find("w:RegistryValue", ns)
+    assert desktop_reg is not None
+    assert desktop_reg.attrib.get("Root") == "HKCU"
+    assert desktop_reg.attrib.get("KeyPath") == "yes"
+    assert desktop_comp.find("w:Shortcut", ns) is not None
+
+    # LaunchApplication is asyncNoWait and NEVER in InstallExecuteSequence.
+    launch_ca = root.find(".//w:CustomAction[@Id='LaunchApplication']", ns)
+    assert launch_ca is not None
+    assert launch_ca.attrib.get("Directory") == "INSTALLFOLDER"
+    assert launch_ca.attrib.get("Execute") == "immediate"
+    assert launch_ca.attrib.get("Impersonate") == "yes"
+    assert launch_ca.attrib.get("Return") == "asyncNoWait"
+
+    exec_seq = root.find(".//w:InstallExecuteSequence", ns)
+    assert exec_seq is not None
+    exec_actions = [el.attrib.get("Action", "") for el in exec_seq.findall("w:Custom", ns)]
+    assert not any("Launch" in name for name in exec_actions)
+
+    # LAUNCHAPPLICATION default is scoped to UI sequence only.
+    set_launch = root.find(".//w:SetProperty[@Id='LAUNCHAPPLICATION']", ns)
+    assert set_launch is not None
+    assert set_launch.attrib.get("Value") == "1"
+    assert set_launch.attrib.get("Sequence") == "ui"
+    assert set_launch.attrib.get("Condition") == "NOT Installed"
+    assert root.find(".//w:Property[@Id='LAUNCHAPPLICATION']", ns) is None
+
+    # Native UI wizard dialogs and error/exit dialogs.
+    ui = root.find(".//w:UI[@Id='AudioForgeUI']", ns)
+    assert ui is not None
+    dialogs = {d.attrib["Id"]: d for d in ui.findall("w:Dialog", ns)}
+    for required in (
+        "WelcomeDlg",
+        "MaintenanceDlg",
+        "VerifyRemoveDlg",
+        "PrepareDlg",
+        "ProgressDlg",
+        "ExitDlg",
+        "UserExitDlg",
+        "FatalErrorDlg",
+        "CancelDlg",
+        "ErrorDlg",
+        "FilesInUse",
+    ):
+        assert required in dialogs
+
+    # Welcome dialog: Desktop shortcut checkbox + install path + Install/Cancel.
+    welcome = dialogs["WelcomeDlg"]
+    shortcut_cb = welcome.find("w:Control[@Id='DesktopShortcutCheckBox']", ns)
+    assert shortcut_cb is not None
+    assert shortcut_cb.attrib.get("Type") == "CheckBox"
+    assert shortcut_cb.attrib.get("Property") == "INSTALLDESKTOPSHORTCUT"
+    assert shortcut_cb.attrib.get("CheckBoxValue") == "1"
+    location_text = welcome.find("w:Control[@Id='LocationPath']", ns)
+    assert location_text is not None
+    assert "[INSTALLFOLDER]" in location_text.attrib.get("Text", "")
+    assert welcome.find("w:Control[@Id='Install']", ns) is not None
+    assert welcome.find("w:Control[@Id='Cancel']", ns) is not None
+
+    # Progress dialog: modeless with progress bar and action text subscriptions.
+    progress = dialogs["ProgressDlg"]
+    assert progress.attrib.get("Modeless") == "yes"
+    progress_bar = progress.find("w:Control[@Id='ProgressBar']", ns)
+    assert progress_bar is not None
+    assert progress_bar.find("w:Subscribe[@Event='SetProgress']", ns) is not None
+    action_text = progress.find("w:Control[@Id='ActionText']", ns)
+    assert action_text is not None
+    assert action_text.find("w:Subscribe[@Event='ActionText']", ns) is not None
+
+    # Exit dialog: Launch checkbox hidden when Installed; Finish triggers DoAction.
+    exit_dlg = dialogs["ExitDlg"]
+    launch_cb = exit_dlg.find("w:Control[@Id='LaunchCheckBox']", ns)
+    assert launch_cb is not None
+    assert launch_cb.attrib.get("Type") == "CheckBox"
+    assert launch_cb.attrib.get("Property") == "LAUNCHAPPLICATION"
+    assert launch_cb.attrib.get("ShowCondition") == "NOT Installed"
+    assert launch_cb.attrib.get("HideCondition") == "Installed"
+    finish_btn = exit_dlg.find("w:Control[@Id='Finish']", ns)
+    assert finish_btn is not None
+    do_launch = finish_btn.find("w:Publish[@Event='DoAction'][@Value='LaunchApplication']", ns)
+    assert do_launch is not None
+    assert do_launch.attrib.get("Condition") == 'LAUNCHAPPLICATION = 1 AND NOT Installed AND REMOVE <> "ALL"'
+
+    # Maintenance dialog: Repair and Uninstall confirmation flow.
+    maint = dialogs["MaintenanceDlg"]
+    repair_btn = maint.find("w:Control[@Id='Repair']", ns)
+    assert repair_btn is not None
+    assert repair_btn.find("w:Publish[@Event='Reinstall'][@Value='ALL']", ns) is not None
+    assert repair_btn.find("w:Publish[@Event='ReinstallMode'][@Value='omus']", ns) is not None
+    uninstall_btn = maint.find("w:Control[@Id='Uninstall']", ns)
+    assert uninstall_btn is not None
+    assert uninstall_btn.find("w:Publish[@Event='NewDialog'][@Value='VerifyRemoveDlg']", ns) is not None
+    verify_remove = dialogs["VerifyRemoveDlg"]
+    remove_btn = verify_remove.find("w:Control[@Id='Remove']", ns)
+    assert remove_btn is not None
+    assert remove_btn.find("w:Publish[@Event='Remove'][@Value='ALL']", ns) is not None
+
+    # Error dialog & UI sequence exit hooks.
+    error_prop = ui.find("w:Property[@Id='ErrorDialog']", ns)
+    assert error_prop is not None
+    assert error_prop.attrib.get("Value") == "ErrorDlg"
+    assert dialogs["ErrorDlg"].attrib.get("ErrorDialog") == "yes"
+
+    ui_seq = ui.find("w:InstallUISequence", ns)
+    assert ui_seq is not None
+    assert ui_seq.find("w:Show[@Dialog='ExitDlg'][@OnExit='success']", ns) is not None
+    assert ui_seq.find("w:Show[@Dialog='UserExitDlg'][@OnExit='cancel']", ns) is not None
+    assert ui_seq.find("w:Show[@Dialog='FatalErrorDlg'][@OnExit='error']", ns) is not None
+    assert ui_seq.find("w:Show[@Dialog='WelcomeDlg'][@Condition='NOT Installed']", ns) is not None
+    assert ui_seq.find("w:Show[@Dialog='MaintenanceDlg']", ns) is not None
+    assert ui_seq.find("w:Show[@Dialog='ProgressDlg'][@Before='ExecuteAction']", ns) is not None

@@ -29,7 +29,7 @@ APP_ID = "io.github.FueledByRedBull.AudioForge"
 DESKTOP_DIR = ROOT / "installer" / "linux"
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 ORT_LIBRARY = "libonnxruntime.so.1.23.2"
-MODELS = ("DeepFilterNet3_ll_onnx.tar.gz", "DeepFilterNet3_onnx.tar.gz", "silero_vad.onnx")
+MODELS = ("DeepFilterNet3_ll_ort.afdf", "DeepFilterNet3_ort.afdf", "silero_vad.onnx")
 
 # AudioForge.spec leaves these out of the bundle. Every supported desktop has
 # them, and they must match it: the audio, D-Bus, Kerberos (Qt Network's
@@ -330,7 +330,6 @@ def check_bundle(bundle: Path, version: str) -> list[str]:
         for relative in (
             "AudioForge",
             f"_internal/{ORT_LIBRARY}",
-            "_internal/libdf.so",
             "_internal/AudioForge.ico",
             *(f"_internal/models/{model}" for model in MODELS),
             *(f"_internal/{library}" for library in XCB_LIBRARIES),

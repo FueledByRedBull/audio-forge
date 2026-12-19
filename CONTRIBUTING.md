@@ -192,8 +192,8 @@ to hydrate them, then verify before running or packaging:
 ```
 
 Bundled assets take precedence over the working directory. Source runs use
-`AUDIOFORGE_ENABLE_DEEPFILTER=1` to enable DeepFilterNet. External
-`DEEPFILTER_LIB_PATH` and `DEEPFILTER_MODEL_PATH` overrides require
+`AUDIOFORGE_ENABLE_DEEPFILTER=1` to enable DeepFilterNet. An external
+`DEEPFILTER_MODEL_PATH` override requires
 `AUDIOFORGE_ALLOW_EXTERNAL_DF=1`; an unavailable external path uses the registered
 bundled asset. `VAD_MODEL_PATH` selects the Silero model for source runs.
 

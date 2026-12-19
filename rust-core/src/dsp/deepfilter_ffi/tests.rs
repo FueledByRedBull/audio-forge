@@ -34,28 +34,28 @@ mod tests {
         );
     }
 
-    /// The passthrough tests above pass without the library; this one needs the
-    /// real load wherever the development df.dll sits at the repository root.
+    /// Native ORT loads the bundled `.afdf` containers from `models/` without
+    /// needing any `df.dll` / `libdf.so`.
     #[test]
-    fn repository_df_dll_loads_when_present() {
-        let library = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("rust-core sits under the repository root")
-            .join("df.dll");
-        if !cfg!(all(windows, debug_assertions)) || !library.is_file() {
-            eprintln!(
-                "SKIPPED repository_df_dll_loads_when_present: {} absent or not a debug Windows build",
-                library.display()
-            );
+    fn model_availability_checks_afdf_without_df_dll() {
+        let _ = configure_app_owned_paths(Some("/nonexistent/retired/df.dll"), None);
+        if !crate::dsp::noise_suppressor::deepfilter_experimental_enabled() {
+            assert!(!DeepFilterProcessor::is_model_available(
+                DeepFilterModel::LowLatency
+            ));
             return;
         }
-        let loaded = DeepFilterLib::try_load(&AppOwnedDeepFilterPaths::default(), false);
-        assert!(
-            loaded.is_ok(),
-            "{} must load: {:?}",
-            library.display(),
-            loaded.err()
-        );
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for model in [DeepFilterModel::LowLatency, DeepFilterModel::Standard] {
+            let model_path = repo_root.join("models").join(model.filename());
+            if cfg!(debug_assertions) && model_path.is_file() {
+                assert!(
+                    DeepFilterProcessor::is_model_available(model),
+                    "{} must be reported available without df.dll",
+                    model_path.display()
+                );
+            }
+        }
     }
 
     #[test]
@@ -360,31 +360,16 @@ mod tests {
     }
 
     #[test]
-    fn long_digital_silence_keeps_ffi_finite_under_rt_fp_mode() {
+    fn long_digital_silence_keeps_engine_finite_under_rt_fp_mode() {
         const SILENCE_FRAMES: usize = 7_800;
         const TONE_FRAMES: usize = 20;
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let app_paths = AppOwnedDeepFilterPaths {
-            library: Some(repo_root.join(if cfg!(target_os = "windows") {
-                "df.dll"
-            } else if cfg!(target_os = "macos") {
-                "libdf.dylib"
-            } else {
-                "libdf.so"
-            })),
             model: Some(repo_root.join("models")),
-        };
-        let lib = match DeepFilterLib::try_load(&app_paths, false) {
-            Ok(lib) => Arc::new(lib),
-            Err(error) => {
-                eprintln!("Skipping native DeepFilter silence regression: {error}");
-                return;
-            }
         };
 
         for model in [DeepFilterModel::LowLatency, DeepFilterModel::Standard] {
             let mut ffi = match DeepFilterFFI::new(
-                lib.clone(),
                 model,
                 DeepFilterRuntimeConfig::default(),
                 &app_paths,
@@ -614,7 +599,6 @@ mod tests {
         fs::write(&model_path, []).unwrap();
 
         let app_paths = AppOwnedDeepFilterPaths {
-            library: None,
             model: Some(temp_dir.clone()),
         };
         let resolved = find_model_path(DeepFilterModel::LowLatency, &app_paths, false, None);
@@ -629,11 +613,10 @@ mod tests {
         let bundled_dir = temp_dir.join("bundled");
         fs::create_dir_all(&bundled_dir).unwrap();
         let bundled_model = bundled_dir.join(DeepFilterModel::LowLatency.filename());
-        let external_model = temp_dir.join("external-model.tar.gz");
+        let external_model = temp_dir.join("external-model.afdf");
         fs::write(&bundled_model, []).unwrap();
         fs::write(&external_model, []).unwrap();
         let app_paths = AppOwnedDeepFilterPaths {
-            library: None,
             model: Some(bundled_dir),
         };
 
@@ -652,85 +635,6 @@ mod tests {
 
         assert_eq!(default_path, Some(bundled_model));
         assert_eq!(overridden_path, Some(external_model));
-        let _ = fs::remove_dir_all(temp_dir);
-    }
-
-    #[test]
-    fn test_external_library_path_requires_explicit_opt_in() {
-        let temp_dir = temp_test_dir("deepfilter-library");
-        let library_path = temp_dir.join(if cfg!(target_os = "windows") {
-            "df.dll"
-        } else if cfg!(target_os = "macos") {
-            "libdf.dylib"
-        } else {
-            "libdf.so"
-        });
-        fs::write(&library_path, []).unwrap();
-        let library_name = library_path.file_name().unwrap().to_str().unwrap();
-
-        let blocked = DeepFilterLib::trusted_library_candidates(
-            library_name,
-            &AppOwnedDeepFilterPaths::default(),
-            false,
-            Some(&library_path),
-        );
-        let allowed = DeepFilterLib::trusted_library_candidates(
-            library_name,
-            &AppOwnedDeepFilterPaths::default(),
-            true,
-            Some(&library_path),
-        );
-
-        let canonical = library_path.canonicalize().unwrap();
-        assert!(!blocked.contains(&canonical));
-        assert!(allowed.contains(&canonical));
-        let _ = fs::remove_dir_all(temp_dir);
-    }
-
-    #[test]
-    fn test_opted_in_external_library_precedes_app_owned_library() {
-        let temp_dir = temp_test_dir("deepfilter-library-precedence");
-        let library_name = if cfg!(target_os = "windows") {
-            "df.dll"
-        } else if cfg!(target_os = "macos") {
-            "libdf.dylib"
-        } else {
-            "libdf.so"
-        };
-        let bundled_dir = temp_dir.join("bundled");
-        let external_dir = temp_dir.join("external");
-        fs::create_dir_all(&bundled_dir).unwrap();
-        fs::create_dir_all(&external_dir).unwrap();
-        let bundled_library = bundled_dir.join(library_name);
-        let external_library = external_dir.join(library_name);
-        fs::write(&bundled_library, []).unwrap();
-        fs::write(&external_library, []).unwrap();
-        let app_paths = AppOwnedDeepFilterPaths {
-            library: Some(bundled_library.clone()),
-            model: None,
-        };
-
-        let default_candidates = DeepFilterLib::trusted_library_candidates(
-            library_name,
-            &app_paths,
-            false,
-            Some(&external_library),
-        );
-        let override_candidates = DeepFilterLib::trusted_library_candidates(
-            library_name,
-            &app_paths,
-            true,
-            Some(&external_library),
-        );
-
-        assert_eq!(
-            default_candidates.first(),
-            bundled_library.canonicalize().ok().as_ref()
-        );
-        assert_eq!(
-            override_candidates.first(),
-            external_library.canonicalize().ok().as_ref()
-        );
         let _ = fs::remove_dir_all(temp_dir);
     }
 
@@ -879,31 +783,19 @@ mod tests {
         assert!(processor.is_ffi_available());
     }
 
-    /// The real library ends the process on a model file it cannot parse, so
-    /// a corrupt bundled model must be refused before the library is called.
     #[test]
-    fn a_corrupt_bundled_model_is_refused_before_the_real_library_sees_it() {
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let library = repo_root.join("df.dll");
-        if !cfg!(all(windows, debug_assertions)) || !library.is_file() {
-            eprintln!(
-                "SKIPPED: {} absent or not a debug Windows build",
-                library.display()
-            );
-            return;
-        }
-        let model = temp_test_dir("corrupt-bundled-model").join("model.tar.gz");
+    fn a_corrupt_bundled_model_is_refused_by_identity_check() {
+        let temp_dir = temp_test_dir("corrupt-bundled-model");
+        let model = temp_dir.join("model.afdf");
         fs::write(&model, b"truncated download").unwrap();
         let app_paths = AppOwnedDeepFilterPaths {
-            library: Some(library),
             model: Some(model),
         };
         for model_kind in [DeepFilterModel::LowLatency, DeepFilterModel::Standard] {
-            let mut processor = DeepFilterProcessor::from_library(
+            let mut processor = DeepFilterProcessor::from_paths(
                 Arc::new(AtomicU32::new(1.0_f32.to_bits())),
                 model_kind,
                 DeepFilterRuntimeConfig::default(),
-                DeepFilterLib::try_load(&app_paths, false),
                 &app_paths,
                 false,
                 None,
@@ -914,99 +806,23 @@ mod tests {
             assert!(!processor.is_ffi_available());
             assert_dry_passthrough(&run_frames(&mut processor, 2));
         }
+        let _ = fs::remove_dir_all(temp_dir);
     }
 
-    /// The shipped library must answer a model it cannot load with a null
-    /// state. A library without the abort-free C API ends the process
-    /// instead, so the check runs in a child process: such a library fails
-    /// this test and leaves the rest of the run alone.
     #[test]
-    fn the_real_library_reports_a_corrupt_model_instead_of_aborting() {
-        const CHILD: &str = "AUDIOFORGE_TEST_CORRUPT_MODEL_CHILD";
-        let library = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join(if cfg!(windows) { "df.dll" } else { "libdf.so" });
-        if std::env::var_os(CHILD).is_none() {
-            if !library.is_file() {
-                eprintln!("SKIPPED: {} is absent", library.display());
-                return;
-            }
-            // The test re-runs its own binary in a child process, which may abort.
-            // nosemgrep: rust.lang.security.current-exe.current-exe
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture"])
-                .arg("dsp::deepfilter_ffi::tests::the_real_library_reports_a_corrupt_model_instead_of_aborting")
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
+    fn a_corrupt_or_truncated_afdf_is_rejected_without_panicking() {
+        let temp_dir = temp_test_dir("corrupt-afdf");
+        let corrupt = temp_dir.join("DeepFilterNet3_ll_ort.afdf");
+        for payload in [b"".as_slice(), b"AFDF", b"truncated download"] {
+            fs::write(&corrupt, payload).unwrap();
+            let error = DeepFilterFFI::open(DeepFilterRuntimeConfig::default(), &corrupt, None)
+                .err()
+                .expect("a corrupt or truncated AFDF must return Err");
             assert!(
-                status.success(),
-                "{} ended the process on a corrupt model ({status}); rebuild it with build_deepfilter.ps1",
-                library.display()
+                error.contains("Failed to create DeepFilterNet instance"),
+                "{error}"
             );
-            return;
         }
-
-        let app_paths = AppOwnedDeepFilterPaths {
-            library: Some(library),
-            model: None,
-        };
-        let lib = Arc::new(DeepFilterLib::try_load(&app_paths, false).expect("the library loads"));
-        let corrupt = temp_test_dir("corrupt-model").join("DeepFilterNet3_ll_onnx.tar.gz");
-        fs::write(&corrupt, b"truncated download").unwrap();
-        let error = DeepFilterFFI::open(lib, DeepFilterRuntimeConfig::default(), &corrupt, None)
-            .err()
-            .expect("a corrupt model is an error");
-        assert!(
-            error.contains("Failed to create DeepFilterNet instance"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn verify_library_loadable_cached_rejects_corrupt_binary_and_rechecks_on_change() {
-        let dir = temp_test_dir("corrupt-df-lib");
-        #[cfg(target_os = "windows")]
-        let lib_path = dir.join("df.dll");
-        #[cfg(target_os = "linux")]
-        let lib_path = dir.join("libdf.so");
-        #[cfg(target_os = "macos")]
-        let lib_path = dir.join("libdf.dylib");
-
-        let count_before = VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-        fs::write(&lib_path, b"not a valid shared library").unwrap();
-        assert!(!verify_library_loadable_cached(&lib_path));
-        let count_after_first =
-            VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(count_after_first, count_before + 1, "first check must probe");
-
-        // Cached negative result stays false on repeat calls without re-probing.
-        assert!(!verify_library_loadable_cached(&lib_path));
-        assert_eq!(
-            VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-            count_after_first,
-            "unchanged file must hit cache without re-probing"
-        );
-
-        // Mutate file length and verify the cache key invalidates and re-probes.
-        let before_meta = fs::metadata(&lib_path).unwrap();
-        fs::write(
-            &lib_path,
-            b"still not a valid shared library, but different length and mtime",
-        )
-        .unwrap();
-        let after_meta = fs::metadata(&lib_path).unwrap();
-        assert_ne!(before_meta.len(), after_meta.len());
-        assert!(!verify_library_loadable_cached(&lib_path));
-        assert_eq!(
-            VERIFY_LIBRARY_PROBE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-            count_after_first + 1,
-            "mutated file must invalidate cache and trigger a fresh probe"
-        );
-
-        // Removing the file fails immediately on metadata lookup without stale cache hit.
-        fs::remove_file(&lib_path).unwrap();
-        assert!(!verify_library_loadable_cached(&lib_path));
+        let _ = fs::remove_dir_all(temp_dir);
     }
 }

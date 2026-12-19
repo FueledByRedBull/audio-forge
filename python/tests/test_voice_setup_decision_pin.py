@@ -130,6 +130,7 @@ def _without_silero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     run_dir.mkdir()
     monkeypatch.chdir(run_dir)
     monkeypatch.delenv("VAD_MODEL_PATH", raising=False)
+    monkeypatch.delenv("AUDIOFORGE_ENABLE_DEEPFILTER", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
 
 
@@ -142,6 +143,7 @@ def test_the_analysis_decides_what_it_decided_before(monkeypatch, tmp_path, name
         if not UPDATE and _read()["model_sha256"] != bm.file_sha256(model):
             pytest.skip("the provisioned Silero model is not the one the stored values were made with")
         monkeypatch.setenv("VAD_MODEL_PATH", str(model))
+        monkeypatch.delenv("AUDIOFORGE_ENABLE_DEEPFILTER", raising=False)
         assert bm.silero_available()
     else:
         _without_silero(monkeypatch, tmp_path)

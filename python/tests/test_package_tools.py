@@ -23,7 +23,6 @@ import check_versions
 import fetch_release_assets
 import package_smoke
 import prune_bundle
-import release_provenance
 import verify_release_assets
 
 
@@ -369,7 +368,6 @@ def test_package_smoke_rejects_empty_models_directory(tmp_path):
     bundle = tmp_path / "AudioForge"
     (bundle / "_internal" / "models").mkdir(parents=True)
     (bundle / "AudioForge.exe").write_bytes(b"x")
-    _write_bundle_file(bundle, "_internal/df.dll")
     _write_bundle_file(bundle, "_internal/onnxruntime.dll")
     _write_bundle_file(bundle, "_internal/onnxruntime_providers_shared.dll")
     _write_bundle_file(bundle, f"_internal/mic_eq/{_native_extension_name()}")
@@ -377,8 +375,8 @@ def test_package_smoke_rejects_empty_models_directory(tmp_path):
 
     errors = package_smoke.check_dist_bundle(bundle)
 
-    assert any("DeepFilterNet3_ll_onnx.tar.gz" in error for error in errors)
-    assert any("DeepFilterNet3_onnx.tar.gz" in error for error in errors)
+    assert any("DeepFilterNet3_ll_ort.afdf" in error for error in errors)
+    assert any("DeepFilterNet3_ort.afdf" in error for error in errors)
     assert any("silero_vad.onnx" in error for error in errors)
 
 
@@ -818,7 +816,7 @@ def test_package_smoke_rejects_misplaced_decoy_assets(tmp_path):
 
     errors = package_smoke.check_dist_bundle(bundle)
 
-    assert any("_internal/df.dll" in error for error in errors)
+    assert any("_internal/onnxruntime.dll" in error for error in errors)
     assert any("does not contain _internal/mic_eq/mic_eq_core" in error for error in errors)
 
 
@@ -976,123 +974,59 @@ def test_verify_release_assets_rejects_absolute_and_traversal_paths(
     assert any(r"models\..\bundle.bin" in error for error in errors)
 
 
-def test_verify_release_assets_accepts_attested_source_build(tmp_path, monkeypatch):
-    dll = tmp_path / "df.dll"
-    dll.write_bytes(b"verified-source-build")
-    for relative in release_provenance.DEEPFILTER_RECIPE_FILES:
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if relative != "build-support/deepfilter/provenance.json":
-            path.write_bytes(relative.encode("utf-8"))
-
-    provenance = {
-        "schema_version": 1,
-        "upstream": {
-            "repository": "https://github.com/Rikorose/DeepFilterNet.git",
-            "commit": "a" * 40,
-        },
-        "build": {
-            "target": "x86_64-pc-windows-msvc",
-            "profile": "release-lto",
-            "features": ["capi"],
-            "default_features": False,
-            "required_exports": ["df_create"],
-            "tested_rust": "1.94.0 (x86_64-pc-windows-msvc)",
-        },
-        "tract_linalg_patch": {
-            "archive_sha256": "b" * 64,
-            "patched_cargo_toml_sha256": "c" * 64,
-            "build_rs_sha256": "d" * 64,
+def test_verify_release_assets_validates_derived_model_contract(tmp_path, monkeypatch):
+    builder = tmp_path / "python/tools/optimize_deepfilter_onnx.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text("# builder stub\n", encoding="utf-8")
+    model = tmp_path / "models/DeepFilterNet3_ort.afdf"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"afdf-bundle")
+    valid_entry = {
+        "path": "models/DeepFilterNet3_ort.afdf",
+        "size": model.stat().st_size,
+        "sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+        "source": "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/rev/models/DeepFilterNet3_onnx.tar.gz",
+        "origin": {
+            "status": "derived-upstream-model",
+            "upstream_size": 1234,
+            "upstream_sha256": "a" * 64,
+            "builder": "python/tools/optimize_deepfilter_onnx.py",
+            "quantize_decoders_qint8": False,
         },
     }
-    (tmp_path / "build-support/deepfilter/provenance.json").write_text(
-        json.dumps(provenance), encoding="utf-8"
-    )
-    recipe_files = {
-        relative: verify_release_assets.sha256_file(tmp_path / relative)
-        for relative in release_provenance.DEEPFILTER_RECIPE_FILES
-    }
-    attestation = {
-        "schema_version": 1,
-        "kind": "audioforge.deepfilter.build",
-        "output": {
-            "name": "df.dll",
-            "bytes": dll.stat().st_size,
-            "sha256": verify_release_assets.sha256_file(dll),
-        },
-        "source": {
-            "repository": provenance["upstream"]["repository"],
-            "commit": provenance["upstream"]["commit"],
-        },
-        "recipe": {
-            "files": recipe_files,
-            "tract_linalg_archive_sha256": provenance["tract_linalg_patch"]["archive_sha256"],
-            "tract_linalg_patched_manifest_sha256": provenance["tract_linalg_patch"]["patched_cargo_toml_sha256"],
-            "tract_linalg_build_rs_sha256": provenance["tract_linalg_patch"]["build_rs_sha256"],
-            "target": provenance["build"]["target"],
-            "profile": provenance["build"]["profile"],
-            "features": provenance["build"]["features"],
-            "default_features": provenance["build"]["default_features"],
-        },
-        "toolchain": {"rustc": "rustc 1.94.0 (test)"},
-        "abi": {"required_exports": provenance["build"]["required_exports"]},
-    }
-    (tmp_path / "attestation.json").write_text(
-        json.dumps(attestation), encoding="utf-8"
-    )
     manifest = tmp_path / "release-assets.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "assets": [
-                    {
-                        "path": "df.dll",
-                        "size": 1,
-                        "sha256": "0" * 64,
-                        "origin": {
-                            "status": "verified-source-build",
-                            "attestation_path": "attestation.json",
-                            "provenance": "build-support/deepfilter/provenance.json",
-                        },
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    manifest.write_text(json.dumps({"assets": [valid_entry]}), encoding="utf-8")
     monkeypatch.setattr(verify_release_assets, "REPO_ROOT", tmp_path)
 
     assert verify_release_assets.verify_assets(manifest) == []
 
-    # A source build's DLL and receipt must both validate before either replaces
-    # the installed pair. Recipe metadata is still checked against the checkout.
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    staged_dll = staging / "df.dll"
-    staged_receipt = staging / "attestation.json"
-    staged_dll.write_bytes(dll.read_bytes())
-    valid_receipt = (tmp_path / "attestation.json").read_bytes()
-    staged_receipt.write_text("{}")
-    dll.write_bytes(b"previous-good-build")
-    installed_receipt = tmp_path / "attestation.json"
-    installed_receipt.write_bytes(b"previous-good-receipt")
-    monkeypatch.setattr(fetch_release_assets, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(fetch_release_assets, "MANIFEST_PATH", manifest)
-    with pytest.raises(RuntimeError, match="verification"):
-        fetch_release_assets._install_verified_asset(
-            staged_dll, dll, attestation=(staged_receipt, installed_receipt)
-        )
-    assert dll.read_bytes() == b"previous-good-build"
-    assert installed_receipt.read_bytes() == b"previous-good-receipt"
-    staged_receipt.write_bytes(valid_receipt)
-    fetch_release_assets._install_verified_asset(
-        staged_dll, dll, attestation=(staged_receipt, installed_receipt)
-    )
-    assert verify_release_assets.verify_assets(manifest) == []
-
-    (tmp_path / "models/DeepFilterNet3_onnx.tar.gz").write_bytes(b"tampered")
+    # Missing builder fails verification.
+    builder.unlink()
     errors = verify_release_assets.verify_assets(manifest)
-    assert any("recipe hash mismatch" in error for error in errors)
+    assert any("derived model builder is missing" in error for error in errors)
+    builder.write_text("# builder stub\n", encoding="utf-8")
+
+    # Rejects untrusted source host, invalid upstream hash/size, traversal builder, non-bool flag.
+    bad_entry = {
+        **valid_entry,
+        "source": "https://evil.example/model.tar.gz",
+        "origin": {
+            **valid_entry["origin"],
+            "upstream_sha256": "short",
+            "upstream_size": 0,
+            "builder": "../escape.py",
+            "quantize_decoders_qint8": "yes",
+        },
+    }
+    manifest.write_text(json.dumps({"assets": [bad_entry]}), encoding="utf-8")
+    with pytest.raises(ValueError) as raised:
+        verify_release_assets.load_asset_manifest(manifest)
+    msg = str(raised.value)
+    assert "raw.githubusercontent.com" in msg
+    assert "upstream_sha256" in msg
+    assert "upstream_size" in msg
+    assert "'..' traversal" in msg
+    assert "quantize_decoders_qint8" in msg
 
 
 class _FakeOpener:
@@ -1278,7 +1212,9 @@ def test_repository_manifest_pins_a_linux_cpu_ort_archive():
     linux_runtime = [path for path in linux.entries if path.startswith("target/onnxruntime-cpu/")]
     assert linux_runtime == ["target/onnxruntime-cpu/lib/libonnxruntime.so.1.23.2"]
     assert not any(path.endswith(".so.1.23.2") for path in windows.entries)
-    assert "df.dll" in windows.entries and "df.dll" not in linux.entries
+    assert "df.dll" not in windows.entries and "libdf.so" not in linux.entries
+    assert "models/DeepFilterNet3_ort.afdf" in windows.entries
+    assert "models/DeepFilterNet3_ll_ort.afdf" in linux.entries
     origin = linux.entries[linux_runtime[0]]["origin"]
     assert origin["archive_member"] == "runtimes/linux-x64/native/libonnxruntime.so"
 
@@ -1492,40 +1428,56 @@ def test_fetch_release_assets_default_tag_comes_from_manifest(tmp_path, monkeypa
     assert fetch_release_assets._default_asset_source_tag() == "v9.8.7"
 
 
-def test_fetch_source_asset_invokes_pinned_builder_without_release_fallback(
+def test_fetch_derived_model_asset_downloads_verifies_and_builds_without_release_fallback(
     tmp_path, monkeypatch
 ):
-    commands = []
+    import optimize_deepfilter_onnx
 
-    def fake_run(command, **kwargs):
-        commands.append(command)
-        output = Path(command[command.index("-OutputPath") + 1])
-        attestation = Path(command[command.index("-AttestationPath") + 1])
-        output.write_bytes(b"source-built")
-        attestation.parent.mkdir(parents=True, exist_ok=True)
-        attestation.write_text("{}", encoding="utf-8")
-        return ""
+    upstream_bytes = b"fake-tar-gz-bytes"
+    upstream_sha = hashlib.sha256(upstream_bytes).hexdigest()
+    recorded: list[tuple[str, int, bool]] = []
 
-    monkeypatch.setattr(fetch_release_assets, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(fetch_release_assets.shutil, "which", lambda name: "pwsh.exe")
-    monkeypatch.setattr(fetch_release_assets, "_run", fake_run)
-    asset = {"name": "df.dll", "destination": Path("df.dll")}
+    def fake_download(url, dest, *, hosts, max_bytes, **kwargs):
+        assert hosts == verify_release_assets.RAW_GITHUB_HOSTS
+        recorded.append((url, max_bytes, False))
+        dest.write_bytes(upstream_bytes)
+        return len(upstream_bytes), upstream_sha
+
+    def fake_build(tar_path, quantize_decoders_qint8=False):
+        assert tar_path.read_bytes() == upstream_bytes
+        recorded.append((tar_path.name, 0, quantize_decoders_qint8))
+        return b"afdf-bytes", {"variant": "ll"}
+
+    monkeypatch.setattr(fetch_release_assets, "download", fake_download)
+    monkeypatch.setattr(optimize_deepfilter_onnx, "build_afdf_from_tar", fake_build)
+    asset = {"name": "DeepFilterNet3_ll_ort.afdf", "destination": Path("models/DeepFilterNet3_ll_ort.afdf")}
     entry = {
-        "path": "df.dll",
+        "path": "models/DeepFilterNet3_ll_ort.afdf",
+        "source": "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/rev/models/DeepFilterNet3_ll_onnx.tar.gz",
         "origin": {
-            "status": "verified-source-build",
-            "attestation_path": "target/deepfilter/df.dll.provenance.json",
+            "status": "derived-upstream-model",
+            "upstream_size": len(upstream_bytes),
+            "upstream_sha256": upstream_sha,
+            "builder": "python/tools/optimize_deepfilter_onnx.py",
+            "quantize_decoders_qint8": True,
         },
     }
 
-    output = fetch_release_assets._build_source_asset(asset, entry, tmp_path / "tmp")
+    output = fetch_release_assets._build_derived_model_asset(asset, entry, tmp_path)
 
-    assert output.read_bytes() == b"source-built"
-    assert len(commands) == 1
-    assert "build_deepfilter.ps1" in " ".join(commands[0])
-    assert "gh" not in commands[0]
-    assert not (tmp_path / "target/deepfilter/df.dll.provenance.json").exists()
-    assert (tmp_path / "tmp/target/deepfilter/df.dll.provenance.json").is_file()
+    assert output.read_bytes() == b"afdf-bytes"
+    assert recorded[0] == (entry["source"], len(upstream_bytes), False)
+    assert recorded[1][2] is True
+
+    # Mismatched upstream digest fails closed before invoking the builder.
+    recorded.clear()
+    bad_entry = {
+        **entry,
+        "origin": {**entry["origin"], "upstream_sha256": "0" * 64},
+    }
+    with pytest.raises(RuntimeError, match="upstream archive verification failed"):
+        fetch_release_assets._build_derived_model_asset(asset, bad_entry, tmp_path)
+    assert len(recorded) == 1
 
 
 def _direct_asset_workspace(tmp_path, monkeypatch, installed_bytes):

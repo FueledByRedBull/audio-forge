@@ -27,6 +27,7 @@ HealthRow 1.0 HealthRow.qml
 Hint 1.0 Hint.qml
 HoldBtn 1.0 HoldBtn.qml
 IconBtn 1.0 IconBtn.qml
+InputField 1.0 InputField.qml
 Inspector 1.0 Inspector.qml
 InspectorPanel 1.0 InspectorPanel.qml
 KeyButton 1.0 KeyButton.qml

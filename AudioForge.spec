@@ -56,10 +56,6 @@ for component in components:
 
 windows = sys.platform == "win32"
 
-df_dll = repo_root / ("df.dll" if windows else "libdf.so")
-if df_dll.exists():
-    binaries.append((str(df_dll), "."))
-
 ort_lib_dir = repo_root / "target" / "onnxruntime-cpu" / "lib"
 ort_names = (
     ("onnxruntime.dll", "onnxruntime_providers_shared.dll")
@@ -73,16 +69,17 @@ for ort_dll_name in ort_names:
 
 models_dir = repo_root / "models"
 for model_name in (
-    "DeepFilterNet3_ll_onnx.tar.gz",
-    "DeepFilterNet3_onnx.tar.gz",
+    "DeepFilterNet3_ll_ort.afdf",
+    "DeepFilterNet3_ort.afdf",
     "silero_vad.onnx",
 ):
     model_path = models_dir / model_name
     if model_path.exists():
         datas.append((str(model_path), "models"))
 icon_file = repo_root / "AudioForge.ico"
-if not windows and icon_file.exists():
-    # Windows reads the icon from the executable; an ELF file has none.
+if icon_file.exists():
+    # Bundle AudioForge.ico on every platform so Qt's QIcon (via qico) can load
+    # crisp icons for dialogs, compact windows, and the system tray too.
     datas.append((str(icon_file), "."))
 
 

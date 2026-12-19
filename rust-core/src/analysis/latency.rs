@@ -22,6 +22,9 @@ const BARKER_13: [f64; 13] = [
     1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0,
 ];
 const REPETITIONS: i64 = 4;
+/// Asymptotic scale factor relating median absolute deviation (MAD) to Gaussian
+/// standard deviation: `1 / Phi^-1(3/4)`.
+const NORMAL_MAD_TO_SIGMA: f64 = 1.482_602_218_505_602;
 pub const DEFAULT_ROUTE_KIND: &str = "output_to_input";
 pub const COMPENSATION_BASIS: &str = "measured_output_to_input_route";
 
@@ -223,12 +226,7 @@ fn at(values: &[f64], index: i64) -> Result<f64, LatencyError> {
     }
 }
 
-/// A single coded burst and its start offsets inside a probe of `total_samples`.
-fn coded_probe_components(
-    sample_rate: f64,
-    total_samples: i64,
-    hanning: &mut HannWindow<'_>,
-) -> Result<(Vec<f64>, Vec<i64>), LatencyError> {
+fn probe_chip_samples(sample_rate: f64, total_samples: i64) -> Result<i64, LatencyError> {
     let mut chip_samples = py_round(sample_rate * 0.0005)?.max(4);
     let min_spacing = chip_samples.max(py_round(sample_rate * 0.006)?);
     while chip_samples > 4 {
@@ -238,6 +236,17 @@ fn coded_probe_components(
         }
         chip_samples -= 1;
     }
+    Ok(chip_samples)
+}
+
+/// A single coded burst and its start offsets inside a probe of `total_samples`.
+fn coded_probe_components(
+    sample_rate: f64,
+    total_samples: i64,
+    hanning: &mut HannWindow<'_>,
+) -> Result<(Vec<f64>, Vec<i64>), LatencyError> {
+    let chip_samples = probe_chip_samples(sample_rate, total_samples)?;
+    let min_spacing = chip_samples.max(py_round(sample_rate * 0.006)?);
 
     let code: Vec<f64> = BARKER_13
         .iter()
@@ -477,7 +486,7 @@ struct Peak {
 
 /// The earliest peak within `direct_path_bias` of the strongest, with its
 /// margin over and ambiguity against the strongest off-peak score.
-fn pick_peak(lags: &[i64], scores: &[f64], direct_path_bias: f64) -> Peak {
+fn pick_peak(lags: &[i64], scores: &[f64], direct_path_bias: f64, exclude_radius: usize) -> Peak {
     if scores.is_empty() {
         return Peak {
             lag: 0.0,
@@ -495,8 +504,8 @@ fn pick_peak(lags: &[i64], scores: &[f64], direct_path_bias: f64) -> Peak {
     let score = scores[peak_index];
     let lag = lags[peak_index] as f64 + parabolic_peak_offset(scores, peak_index);
 
-    let radius = (scores.len() / 50).clamp(1, 128);
-    let excluded = peak_index.saturating_sub(radius)..peak_index + radius + 1;
+    let radius = exclude_radius.max(1);
+    let excluded = peak_index.saturating_sub(radius)..peak_index.saturating_add(radius + 1);
     let off_peak: Vec<f64> = scores
         .iter()
         .enumerate()
@@ -514,6 +523,41 @@ fn pick_peak(lags: &[i64], scores: &[f64], direct_path_bias: f64) -> Peak {
         margin: py_max(0.0, 1.0 - (second_peak / (score + 1e-6))),
         ambiguity: clip(second_peak / (score + 1e-6), 0.0, 1.0),
     }
+}
+
+/// Exact closed-form maximizer over `f in [0, 1]` of
+/// `|(1 - f) * a + f * b| / sqrt(energy + 2 * f * (1 - f) * (r1 - energy))`.
+///
+/// Setting the derivative to zero yields
+/// `f* = (b * energy - a * r1) / ((energy - r1) * (a + b))`.
+/// Evaluates the endpoints `{0.0, 1.0}` and `f*` when it lies strictly in `(0, 1)`.
+fn optimal_fractional_lag(a: f64, b: f64, energy: f64, r1: f64) -> (f64, f64, f64, f64) {
+    let eval = |f: f64| {
+        let corr = (1.0 - f) * a + f * b;
+        let shifted_energy = energy + 2.0 * f * (1.0 - f) * (r1 - energy);
+        let score = if shifted_energy > 0.0 {
+            corr.abs() / shifted_energy.sqrt()
+        } else {
+            -1.0
+        };
+        (f, score, corr, shifted_energy)
+    };
+    let mut best = eval(0.0);
+    let end = eval(1.0);
+    if end.1 > best.1 {
+        best = end;
+    }
+    let denom = (energy - r1) * (a + b);
+    if denom.abs() > 1e-18 {
+        let f_star = (b * energy - a * r1) / denom;
+        if f_star.is_finite() && f_star > 0.0 && f_star < 1.0 {
+            let interior = eval(f_star);
+            if interior.1 > best.1 {
+                best = interior;
+            }
+        }
+    }
+    best
 }
 
 /// The strongest probe match earlier than the selected one, as a noise
@@ -581,23 +625,7 @@ fn earlier_probe_match_z(
         )
     };
 
-    let fractions: Vec<f64> = (0..=100)
-        .map(|index| {
-            if index == 100 {
-                1.0
-            } else {
-                index as f64 * (1.0 / 100.0) + 0.0
-            }
-        })
-        .collect();
     let adjacent_correlation = reference_correlations[(lag_offset + 1) as usize];
-    let template_energies: Vec<f64> = fractions
-        .iter()
-        .map(|fraction| {
-            reference_energy
-                + 2.0 * fraction * (1.0 - fraction) * (adjacent_correlation - reference_energy)
-        })
-        .collect();
     let mut best_score = -1.0;
     let mut late_lag = late_center as f64;
     let mut late_energy = reference_energy;
@@ -605,20 +633,12 @@ fn earlier_probe_match_z(
     for base_lag in base_lags {
         let first = recording_correlations[(base_lag + lag_offset) as usize];
         let second = recording_correlations[(base_lag + 1 + lag_offset) as usize];
-        let scores: Vec<f64> = fractions
-            .iter()
-            .zip(&template_energies)
-            .map(|(fraction, energy)| {
-                ((1.0 - fraction) * first + fraction * second).abs() / energy.sqrt()
-            })
-            .collect();
-        let fraction_index = argmax(&scores);
-        let score = scores[fraction_index];
+        let (fraction, score, corr, energy) =
+            optimal_fractional_lag(first, second, reference_energy, adjacent_correlation);
         if score > best_score {
-            let fraction = fractions[fraction_index];
             late_lag = base_lag as f64 + fraction;
-            late_energy = template_energies[fraction_index];
-            late_correlation = (1.0 - fraction) * first + fraction * second;
+            late_energy = energy;
+            late_correlation = corr;
             best_score = score;
         }
     }
@@ -646,7 +666,7 @@ fn earlier_probe_match_z(
         .iter()
         .map(|sample| (sample - recording_median).abs())
         .collect();
-    let noise_sigma = py_max(1.4826 * median(&deviations), 1e-8);
+    let noise_sigma = py_max(NORMAL_MAD_TO_SIGMA * median(&deviations), 1e-8);
     let z_scores = |correlations: &[f64], energies: &[f64]| -> Vec<f64> {
         correlations
             .iter()
@@ -826,10 +846,14 @@ pub fn analyze_latency(
     }
     // Individual bursts reveal the earliest direct arrival even when a louder
     // delayed copy dominates correlation against the full repeated probe.
+    let chip_samples = probe_chip_samples(rate, reference.len() as i64)?;
+    // Derive peak exclusion from the probe autocorrelation mainlobe width
+    // rather than an arbitrary fraction of the search window length.
+    let peak_exclusion_radius = (2 * chip_samples).max(py_round(0.002 * rate)?).max(1) as usize;
     let (coarse_lags, coarse_scores) =
         correlator.normalized_scores(&recording, &burst, min_lag, max_lag);
-    let coarse = pick_peak(&coarse_lags, &coarse_scores, 0.94);
-    let full = pick_peak(&full_lags, &full_scores, 0.985);
+    let coarse = pick_peak(&coarse_lags, &coarse_scores, 0.94, peak_exclusion_radius);
+    let full = pick_peak(&full_lags, &full_scores, 0.985, peak_exclusion_radius);
     let local_radius = py_round(rate * 0.010)?.max(burst.len() as i64);
     let full_max_lag = full_lags[argmax(&full_scores)];
     let mut earlier_probe_z = 0.0;
@@ -864,7 +888,7 @@ pub fn analyze_latency(
         if lag_window.is_empty() {
             continue;
         }
-        let peak = pick_peak(&lag_window, &scores, 0.94);
+        let peak = pick_peak(&lag_window, &scores, 0.94, peak_exclusion_radius);
         if peak.score < 0.035 {
             continue;
         }
@@ -883,7 +907,7 @@ pub fn analyze_latency(
     }
 
     if estimates.is_empty() {
-        let peak = pick_peak(&full_lags, &full_scores, 0.985);
+        let peak = pick_peak(&full_lags, &full_scores, 0.985, peak_exclusion_radius);
         estimates = vec![peak.lag];
         peak_values = vec![peak.score];
         margins = vec![peak.margin];

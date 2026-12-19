@@ -23,12 +23,31 @@ unsafe extern "system" {
         ProcessInformation: *const c_void,
         ProcessInformationSize: u32,
     ) -> i32;
+    fn CreateWaitableTimerExW(
+        lpTimerAttributes: *const c_void,
+        lpTimerName: *const u16,
+        dwFlags: u32,
+        dwDesiredAccess: u32,
+    ) -> *mut c_void;
+    fn SetWaitableTimer(
+        hTimer: *mut c_void,
+        lpDueTime: *const i64,
+        lPeriod: i32,
+        pfnCompletionRoutine: *const c_void,
+        lpArgToCompletionRoutine: *mut c_void,
+        fResume: i32,
+    ) -> i32;
+    fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+    fn CloseHandle(hObject: *mut c_void) -> i32;
 }
 
 const TIMERR_NOERROR: u32 = 0;
 const PROCESS_POWER_THROTTLING_CLASS: i32 = 4;
 const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
 const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+const INFINITE_WAIT_MS: u32 = 0xFFFF_FFFF;
 
 #[repr(C)]
 struct ProcessPowerThrottlingState {
@@ -204,6 +223,85 @@ impl Drop for ProAudioThread {
     }
 }
 
+/// Reusable Windows high-resolution waitable timer (~0.5 ms granularity on
+/// Windows 10 1803+) with automatic fallback to `std::thread::sleep` when the
+/// OS rejects `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`. Create once per thread
+/// at startup so loops never allocate or recreate kernel handles.
+pub(crate) struct HighResWaitTimer {
+    handle: Option<NonNull<c_void>>,
+}
+
+// SAFETY: Waitable timer kernel handles can be waited on and closed across threads.
+// nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+unsafe impl Send for HighResWaitTimer {}
+
+impl HighResWaitTimer {
+    pub(crate) fn new() -> Self {
+        // SAFETY: Null attributes and name request an unnamed private timer.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self {
+            handle: NonNull::new(handle),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_high_res(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    /// Wait for `duration` using the pre-allocated timer handle, falling back
+    /// to `std::thread::sleep` when no handle is available or arming fails.
+    pub(crate) fn wait(&self, duration: std::time::Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let Some(handle) = self.handle else {
+            std::thread::sleep(duration);
+            return;
+        };
+        // Relative wait times are negative 100-nanosecond intervals.
+        let hns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -hns;
+        // SAFETY: `handle` stays open until `Drop`, and `due_time` outlives the call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let armed = unsafe {
+            SetWaitableTimer(
+                handle.as_ptr(),
+                &due_time,
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if armed == 0 {
+            std::thread::sleep(duration);
+            return;
+        }
+        // SAFETY: `handle` is a valid synchronization waitable timer handle.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let _ = unsafe { WaitForSingleObject(handle.as_ptr(), INFINITE_WAIT_MS) };
+    }
+}
+
+impl Drop for HighResWaitTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: Paired with the successful handle creation in `new`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { CloseHandle(handle.as_ptr()) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +415,22 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn high_res_wait_timer_waits_and_falls_back_cleanly() {
+        let timer = HighResWaitTimer::new();
+        assert!(timer.is_high_res());
+        let start = std::time::Instant::now();
+        timer.wait(std::time::Duration::from_micros(500));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "{elapsed:?}"
+        );
+
+        let fallback = HighResWaitTimer { handle: None };
+        assert!(!fallback.is_high_res());
+        fallback.wait(std::time::Duration::from_micros(250));
     }
 }

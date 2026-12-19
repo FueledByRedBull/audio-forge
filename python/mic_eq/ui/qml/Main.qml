@@ -67,8 +67,8 @@ Rectangle {
         id: tip
         objectName: "tooltip"
         delay: 500
-        onClosed: Scene.tipClosedAt = Date.now()
         Component.onCompleted: Scene.tip = tip
+        Component.onDestruction: if (Scene.tip === tip) Scene.tip = null
     }
 
     // The menu a button opens (the presets, the microphones, a settings row's choices).
@@ -76,6 +76,7 @@ Rectangle {
         id: actionMenu
         objectName: "actionMenu"
         Component.onCompleted: Scene.menu = actionMenu
+        Component.onDestruction: if (Scene.menu === actionMenu) Scene.menu = null
     }
 
     // The window's keyboard shortcuts, each through the action its menu entry or button uses.

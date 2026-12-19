@@ -15,6 +15,9 @@ BARKER_13 = np.array(
     dtype=np.float64,
 )
 DEFAULT_REPETITIONS = 4
+# Asymptotic scale factor relating median absolute deviation (MAD) to Gaussian
+# standard deviation: 1 / Phi^-1(3/4).
+NORMAL_MAD_TO_SIGMA = 1.482_602_218_505_602
 
 
 @dataclass
@@ -59,12 +62,11 @@ def generate_probe_signal(
     return probe.astype(np.float32)
 
 
-def _coded_probe_components(
+def _probe_chip_samples(
     sample_rate: int,
     total_samples: int,
     repetitions: int = DEFAULT_REPETITIONS,
-) -> tuple[np.ndarray, list[int]]:
-    """Return a single coded burst and start offsets inside the full probe."""
+) -> int:
     repetitions = max(1, int(repetitions))
     chip_samples = max(4, int(round(sample_rate * 0.0005)))
     min_spacing = max(chip_samples, int(round(sample_rate * 0.006)))
@@ -75,6 +77,18 @@ def _coded_probe_components(
         if required <= total_samples:
             break
         chip_samples -= 1
+    return chip_samples
+
+
+def _coded_probe_components(
+    sample_rate: int,
+    total_samples: int,
+    repetitions: int = DEFAULT_REPETITIONS,
+) -> tuple[np.ndarray, list[int]]:
+    """Return a single coded burst and start offsets inside the full probe."""
+    repetitions = max(1, int(repetitions))
+    chip_samples = _probe_chip_samples(sample_rate, total_samples, repetitions)
+    min_spacing = max(chip_samples, int(round(sample_rate * 0.006)))
 
     code = np.repeat(BARKER_13, chip_samples)
     window = np.hanning(code.size)
@@ -164,6 +178,33 @@ def _normalized_correlation_scores(
     return lag_window, normalized_scores
 
 
+def _optimal_fractional_lag(
+    a: float,
+    b: float,
+    energy: float,
+    r1: float,
+) -> tuple[float, float, float, float]:
+    """Exact closed-form maximizer over f in [0, 1] matching rust-core."""
+    def eval_at(f: float) -> tuple[float, float, float, float]:
+        corr = (1.0 - f) * a + f * b
+        shifted_energy = energy + 2.0 * f * (1.0 - f) * (r1 - energy)
+        score = abs(corr) / float(np.sqrt(shifted_energy)) if shifted_energy > 0.0 else -1.0
+        return f, score, corr, shifted_energy
+
+    best = eval_at(0.0)
+    end = eval_at(1.0)
+    if end[1] > best[1]:
+        best = end
+    denom = (energy - r1) * (a + b)
+    if abs(denom) > 1e-18:
+        f_star = (b * energy - a * r1) / denom
+        if np.isfinite(f_star) and 0.0 < f_star < 1.0:
+            interior = eval_at(f_star)
+            if interior[1] > best[1]:
+                best = interior
+    return best
+
+
 def _earlier_probe_match_z(
     rec: np.ndarray,
     ref: np.ndarray,
@@ -226,28 +267,21 @@ def _earlier_probe_match_z(
             + fraction * recording_correlations[base + 1 + lag_offset]
         )
 
-    fractions = np.linspace(0.0, 1.0, 101)
     adjacent_correlation = float(reference_correlations[lag_offset + 1])
-    template_energies = ref_energy + (
-        2.0 * fractions * (1.0 - fractions) * (adjacent_correlation - ref_energy)
-    )
     best_score = -1.0
     late_lag = float(late_center)
     late_energy = ref_energy
     late_correlation = 0.0
     for base_lag in base_lags:
-        first = recording_correlations[base_lag + lag_offset]
-        second = recording_correlations[base_lag + 1 + lag_offset]
-        scores = np.abs((1.0 - fractions) * first + fractions * second) / np.sqrt(
-            template_energies
+        first = float(recording_correlations[base_lag + lag_offset])
+        second = float(recording_correlations[base_lag + 1 + lag_offset])
+        fraction, score, corr, energy = _optimal_fractional_lag(
+            first, second, ref_energy, adjacent_correlation
         )
-        fraction_index = int(np.argmax(scores))
-        score = float(scores[fraction_index])
         if score > best_score:
-            fraction = float(fractions[fraction_index])
             late_lag = float(base_lag) + fraction
-            late_energy = float(template_energies[fraction_index])
-            late_correlation = float((1.0 - fraction) * first + fraction * second)
+            late_energy = energy
+            late_correlation = corr
             best_score = score
 
     candidate_lags = np.arange(
@@ -262,7 +296,7 @@ def _earlier_probe_match_z(
     candidate_correlations = recording_correlations[candidate_lags + lag_offset]
     residual_correlations = candidate_correlations - first_projection * late_correlation
 
-    noise_sigma = 1.4826 * float(np.median(np.abs(rec - np.median(rec))))
+    noise_sigma = NORMAL_MAD_TO_SIGMA * float(np.median(np.abs(rec - np.median(rec))))
     noise_sigma = max(noise_sigma, 1e-8)
     first_z_scores = np.abs(residual_correlations) / (
         noise_sigma * np.sqrt(residual_energy)
@@ -376,6 +410,7 @@ def _pick_peak(
     scores: np.ndarray,
     *,
     direct_path_bias: float = 0.82,
+    exclude_radius: int = 1,
 ) -> tuple[float, float, float, float, float]:
     """Pick earliest strong peak and return lag, score, margin, ambiguity, background."""
     if lags.size == 0 or scores.size == 0:
@@ -389,7 +424,7 @@ def _pick_peak(
     peak_score = float(scores[peak_index])
     peak_lag = float(lags[peak_index]) + _parabolic_peak_offset(scores, peak_index)
 
-    exclusion_radius = max(1, min(128, scores.size // 50))
+    exclusion_radius = max(1, int(exclude_radius))
     off_peak_mask = np.ones_like(scores, dtype=bool)
     excluded_start = max(0, peak_index - exclusion_radius)
     excluded_stop = peak_index + exclusion_radius + 1
@@ -518,6 +553,8 @@ def analyze_latency(
         )
     # Individual bursts reveal the earliest direct arrival even when a louder
     # delayed copy dominates correlation against the full repeated probe.
+    chip_samples = _probe_chip_samples(sample_rate, ref.size)
+    peak_exclusion_radius = max(1, max(2 * chip_samples, int(round(0.002 * sample_rate))))
     coarse_lags, coarse_scores = _normalized_correlation_scores(
         rec,
         burst,
@@ -528,11 +565,13 @@ def analyze_latency(
         coarse_lags,
         coarse_scores,
         direct_path_bias=0.94,
+        exclude_radius=peak_exclusion_radius,
     )
     _, full_peak, full_margin, full_ambiguity, _background = _pick_peak(
         full_lags,
         full_scores,
         direct_path_bias=0.985,
+        exclude_radius=peak_exclusion_radius,
     )
     local_radius = max(int(round(sample_rate * 0.010)), burst.size)
     full_max_lag = int(full_lags[np.argmax(full_scores)])
@@ -577,6 +616,7 @@ def analyze_latency(
             lag_window,
             scores,
             direct_path_bias=0.94,
+            exclude_radius=peak_exclusion_radius,
         )
         if peak_value < 0.035:
             continue
@@ -619,6 +659,7 @@ def analyze_latency(
             lag_window,
             scores,
             direct_path_bias=0.985,
+            exclude_radius=peak_exclusion_radius,
         )
         estimates = [peak_lag]
         peak_values = [peak_value]

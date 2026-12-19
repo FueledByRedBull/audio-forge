@@ -22,9 +22,12 @@ def resolve_bundle_layout(bundle_root: Path) -> dict[str, Path]:
     internal = root / "_internal"
     linux = is_linux_bundle(root)
     executable = root / ("AudioForge" if linux else "AudioForge.exe")
-    library = internal / ("libdf.so" if linux else "df.dll")
     model_root = internal / "models"
     vad_model = model_root / "silero_vad.onnx"
+    df_models = (
+        model_root / "DeepFilterNet3_ll_ort.afdf",
+        model_root / "DeepFilterNet3_ort.afdf",
+    )
     extension = "*.so" if linux else "*.pyd"
     native_candidates = sorted(
         (internal / "mic_eq").glob(f"mic_eq_core{extension}"),
@@ -34,10 +37,12 @@ def resolve_bundle_layout(bundle_root: Path) -> dict[str, Path]:
         raise FileNotFoundError(f"bundle executable is missing: {executable}")
     if not internal.is_dir():
         raise FileNotFoundError(f"bundle internal directory is missing: {internal}")
-    if not library.is_file():
-        raise FileNotFoundError(f"bundle DeepFilter library is missing: {library}")
     if not model_root.is_dir():
         raise FileNotFoundError(f"bundle model directory is missing: {model_root}")
+    if not any(model.is_file() for model in df_models):
+        raise FileNotFoundError(
+            f"bundle DeepFilter model is missing under: {model_root}"
+        )
     if not vad_model.is_file():
         raise FileNotFoundError(f"bundle VAD model is missing: {vad_model}")
     if len(native_candidates) != 1:
@@ -54,7 +59,6 @@ def resolve_bundle_layout(bundle_root: Path) -> dict[str, Path]:
         "root": root,
         "internal": internal,
         "executable": executable,
-        "library": library,
         "model_root": model_root,
         "vad_model": vad_model,
         "native_extension": native_candidates[0],
@@ -84,5 +88,5 @@ def load_bundled_core(bundle_root: Path) -> ModuleType:
     configure = getattr(module, "configure_deepfilter_runtime_paths", None)
     if not callable(configure):
         raise ImportError("bundled native runtime lacks DeepFilter path configuration")
-    configure(str(layout["library"]), str(layout["model_root"]))
+    configure(None, str(layout["model_root"]))
     return module

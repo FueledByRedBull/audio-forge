@@ -43,6 +43,7 @@ PINNED_NUMERIC_RANGES = {
     },
     "rnnoise": {
         "strength": (0.0, 1.0),
+        "attenuation_limit_db": (6.0, 30.0),
     },
     "deesser": {
         "auto_amount": (0.0, 1.0),

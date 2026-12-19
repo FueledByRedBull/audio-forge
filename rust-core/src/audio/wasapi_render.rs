@@ -4,46 +4,51 @@
 //! client a 22 ms buffer on a 10 ms engine period however short a buffer it asks
 //! for. `IAudioClient3` runs the endpoint's engine on a shorter period when the
 //! driver offers one; on VB-Cable a 128-frame period took about 48 ms off the
-//! time from writing a sample to reading it back from CABLE Output. A device
-//! that offers nothing shorter, or refuses the stream, stays on cpal, and so does
+//! time from writing a sample to reading it back from CABLE Output. Any
+//! endpoint advertising a shorter shared-mode period is tried; a device that
+//! offers nothing shorter, or refuses the stream, stays on cpal, and so does
 //! one whose short-period stream failed before it had run, until the app
 //! restarts. A stream that ran and then failed, as when the driver or the audio
-//! service restarts, is retried on the next start. VB-Cable is
-//! the only endpoint measured this way, so only VB-Audio's are tried: the period
-//! belongs to the endpoint, and a hardware device has more to lose from it.
+//! service restarts, is retried on the next start.
 
 use super::bounded::{self, Unanswered};
+use super::monitor::MonitorRenderer;
 use super::output::{OutputDeviceBuffer, OutputFailure, OutputRenderer};
 use super::scheduling::ProAudioThread;
 use cpal::SampleFormat;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-type Hresult = i32;
+pub(super) type Hresult = i32;
 type Unused = usize;
 
 #[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
+pub(super) struct Guid(
+    pub(super) u32,
+    pub(super) u16,
+    pub(super) u16,
+    pub(super) [u8; 8],
+);
 
-const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid(
+pub(super) const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid(
     0xBCDE0395,
     0xE52F,
     0x467C,
     [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
 );
-const IID_MM_DEVICE_ENUMERATOR: Guid = Guid(
+pub(super) const IID_MM_DEVICE_ENUMERATOR: Guid = Guid(
     0xA95664D2,
     0x9614,
     0x4F35,
     [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
 );
-const IID_AUDIO_CLIENT3: Guid = Guid(
+pub(super) const IID_AUDIO_CLIENT3: Guid = Guid(
     0x7ED4EE07,
     0x8E67,
     0x4CD4,
@@ -57,47 +62,61 @@ const IID_AUDIO_RENDER_CLIENT: Guid = Guid(
 );
 
 const COINIT_MULTITHREADED: u32 = 0;
-const CLSCTX_ALL: u32 = 23;
-const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
-const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
+pub(super) const CLSCTX_ALL: u32 = 23;
+pub(super) const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+pub(super) const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1;
+pub(super) const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
 const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+/// `AUDCLNT_STREAMOPTIONS_RAW`: bypass endpoint signal processing when offered.
+const AUDCLNT_STREAMOPTIONS_RAW: u32 = 1;
+/// `AudioCategory_Other`.
+const AUDIO_CATEGORY_OTHER: u32 = 0;
 /// The flags cpal opens its shared-mode streams with.
-const CPAL_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+pub(super) const CPAL_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
 /// 100 ns units in a second, the unit of buffer durations and device periods.
-const HNS_PER_SECOND: i64 = 10_000_000;
-const WAIT_OBJECT_0: u32 = 0;
-const WAIT_OBJECT_1: u32 = 1;
-const WAIT_TIMEOUT: u32 = 258;
-const WAIT_MS: u32 = 500;
+pub(super) const HNS_PER_SECOND: i64 = 10_000_000;
+/// Target shared-mode engine period for VB-Audio endpoints (~2.67 ms = 128 frames @ 48 kHz).
+pub(super) const TARGET_LOW_PERIOD_HNS: i64 = 26_667;
+/// Target shared-mode engine period for general hardware endpoints (~3.33 ms = 160 frames @ 48 kHz).
+const TARGET_GENERAL_LOW_PERIOD_HNS: i64 = 33_334;
+/// Exact divisors of 480 at 48 kHz preferred for VB-Audio when offered below the 128-frame target.
+const PREFERRED_48K_VBAUDIO_RAW_PERIODS: [u32; 2] = [96, 120];
+/// Exact divisors of 480 at 48 kHz preferred for general hardware endpoints (stability first).
+const PREFERRED_48K_GENERAL_RENDER_PERIODS: [u32; 4] = [160, 120, 240, 96];
+pub(super) const WAIT_OBJECT_0: u32 = 0;
+pub(super) const WAIT_OBJECT_1: u32 = 1;
+pub(super) const WAIT_TIMEOUT: u32 = 258;
+pub(super) const WAIT_MS: u32 = 500;
 /// Waits with no event before the stream counts as dead: 2 s, under the watchdog's
 /// limit, and the watchdog does not run during a recording.
-const MAX_SILENT_WAITS: u32 = 4;
-const E_FAIL: Hresult = 0x8000_4005_u32 as Hresult;
-const E_POINTER: Hresult = 0x8000_4003_u32 as Hresult;
+pub(super) const MAX_SILENT_WAITS: u32 = 4;
+pub(super) const E_FAIL: Hresult = 0x8000_4005_u32 as Hresult;
+pub(super) const E_POINTER: Hresult = 0x8000_4003_u32 as Hresult;
 const AUDCLNT_E_DEVICE_INVALIDATED: Hresult = 0x8889_0004_u32 as Hresult;
 const AUDCLNT_E_RESOURCES_INVALIDATED: Hresult = 0x8889_0026_u32 as Hresult;
 const AUDCLNT_E_SERVICE_NOT_RUNNING: Hresult = 0x8889_0010_u32 as Hresult;
-const E_INVALIDARG: Hresult = 0x8007_0057_u32 as Hresult;
+pub(super) const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: Hresult = 0x8889_0019_u32 as Hresult;
+pub(super) const E_INVALIDARG: Hresult = 0x8007_0057_u32 as Hresult;
 /// HRESULT_FROM_WIN32(ERROR_TIMEOUT): the output-buffer probe did not answer in time.
-const PROBE_TIMED_OUT: Hresult = 0x8007_05B4_u32 as Hresult;
+pub(super) const PROBE_TIMED_OUT: Hresult = 0x8007_05B4_u32 as Hresult;
 /// How long Start waits for the output-buffer probe, a display-only reading.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-const WAVEFORMATEX_LEN: usize = 18;
-const WAVEFORMATEXTENSIBLE_LEN: usize = 40;
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+pub(super) const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+pub(super) const WAVEFORMATEX_LEN: usize = 18;
+pub(super) const WAVEFORMATEXTENSIBLE_LEN: usize = 40;
 /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT as it lies in memory.
-const FLOAT_SUBFORMAT: [u8; 16] = [
+pub(super) const FLOAT_SUBFORMAT: [u8; 16] = [
     0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 /// KSDATAFORMAT_SUBTYPE_PCM as it lies in memory.
-const PCM_SUBFORMAT: [u8; 16] = [
+pub(super) const PCM_SUBFORMAT: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
-const WAVE_FORMAT_PCM: u16 = 1;
+pub(super) const WAVE_FORMAT_PCM: u16 = 1;
 
 #[link(name = "ole32")]
 unsafe extern "system" {
@@ -132,24 +151,25 @@ unsafe extern "system" {
 }
 
 #[repr(C)]
-struct UnknownVtbl {
+pub(super) struct UnknownVtbl {
     query_interface: Unused,
     add_ref: Unused,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
 #[repr(C)]
-struct DeviceEnumeratorVtbl {
+pub(super) struct DeviceEnumeratorVtbl {
     unknown: UnknownVtbl,
     enum_audio_endpoints: Unused,
     get_default_audio_endpoint: Unused,
-    get_device: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> Hresult,
+    pub(super) get_device:
+        unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> Hresult,
 }
 
 #[repr(C)]
-struct DeviceVtbl {
+pub(super) struct DeviceVtbl {
     unknown: UnknownVtbl,
-    activate: unsafe extern "system" fn(
+    pub(super) activate: unsafe extern "system" fn(
         *mut c_void,
         *const Guid,
         u32,
@@ -158,10 +178,19 @@ struct DeviceVtbl {
     ) -> Hresult,
 }
 
+/// `AudioClientProperties` passed to `IAudioClient2::SetClientProperties`.
 #[repr(C)]
-struct AudioClient3Vtbl {
+struct AudioClientProperties {
+    cb_size: u32,
+    is_offload: i32,
+    category: u32,
+    options: u32,
+}
+
+#[repr(C)]
+pub(super) struct AudioClient3Vtbl {
     unknown: UnknownVtbl,
-    initialize: unsafe extern "system" fn(
+    pub(super) initialize: unsafe extern "system" fn(
         *mut c_void,
         u32,
         u32,
@@ -170,21 +199,25 @@ struct AudioClient3Vtbl {
         *const u8,
         *const Guid,
     ) -> Hresult,
-    get_buffer_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult,
-    get_stream_latency: Unused,
-    get_current_padding: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult,
-    is_format_supported: Unused,
+    pub(super) get_buffer_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult,
+    pub(super) get_stream_latency: unsafe extern "system" fn(*mut c_void, *mut i64) -> Hresult,
+    pub(super) get_current_padding: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult,
+    pub(super) is_format_supported:
+        unsafe extern "system" fn(*mut c_void, u32, *const u8, *mut *mut u8) -> Hresult,
     get_mix_format: unsafe extern "system" fn(*mut c_void, *mut *mut u8) -> Hresult,
-    get_device_period: unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> Hresult,
-    start: unsafe extern "system" fn(*mut c_void) -> Hresult,
-    stop: unsafe extern "system" fn(*mut c_void) -> Hresult,
+    pub(super) get_device_period:
+        unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> Hresult,
+    pub(super) start: unsafe extern "system" fn(*mut c_void) -> Hresult,
+    pub(super) stop: unsafe extern "system" fn(*mut c_void) -> Hresult,
     reset: Unused,
-    set_event_handle: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hresult,
-    get_service: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult,
+    pub(super) set_event_handle: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hresult,
+    pub(super) get_service:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult,
     is_offload_capable: Unused,
-    set_client_properties: Unused,
+    set_client_properties:
+        unsafe extern "system" fn(*mut c_void, *const AudioClientProperties) -> Hresult,
     get_buffer_size_limits: Unused,
-    get_shared_mode_engine_period: unsafe extern "system" fn(
+    pub(super) get_shared_mode_engine_period: unsafe extern "system" fn(
         *mut c_void,
         *const u8,
         *mut u32,
@@ -193,7 +226,7 @@ struct AudioClient3Vtbl {
         *mut u32,
     ) -> Hresult,
     get_current_shared_mode_engine_period: Unused,
-    initialize_shared_audio_stream:
+    pub(super) initialize_shared_audio_stream:
         unsafe extern "system" fn(*mut c_void, u32, u32, *const u8, *const Guid) -> Hresult,
 }
 
@@ -205,7 +238,7 @@ struct RenderClientVtbl {
 }
 
 /// An owned COM interface whose vtable is `V`, which starts with `UnknownVtbl`.
-struct Com<V> {
+pub(super) struct Com<V> {
     object: NonNull<c_void>,
     vtable: PhantomData<*const V>,
 }
@@ -215,7 +248,7 @@ impl<V> Com<V> {
     ///
     /// # Safety
     /// On success `object` must be an interface whose vtable is `V`.
-    unsafe fn own(hresult: Hresult, object: *mut c_void) -> Result<Self, Hresult> {
+    pub(super) unsafe fn own(hresult: Hresult, object: *mut c_void) -> Result<Self, Hresult> {
         check(hresult)?;
         let object = NonNull::new(object).ok_or(E_POINTER)?;
         Ok(Self {
@@ -224,11 +257,11 @@ impl<V> Com<V> {
         })
     }
 
-    fn raw(&self) -> *mut c_void {
+    pub(super) fn raw(&self) -> *mut c_void {
         self.object.as_ptr()
     }
 
-    fn vtbl(&self) -> &V {
+    pub(super) fn vtbl(&self) -> &V {
         // SAFETY: A COM object starts with its vtable pointer, and `own` requires
         // the interface `V` describes, which lives as long as `self`.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -247,7 +280,7 @@ impl<V> Drop for Com<V> {
     }
 }
 
-fn check(hresult: Hresult) -> Result<(), Hresult> {
+pub(super) fn check(hresult: Hresult) -> Result<(), Hresult> {
     if hresult >= 0 {
         Ok(())
     } else {
@@ -255,23 +288,114 @@ fn check(hresult: Hresult) -> Result<(), Hresult> {
     }
 }
 
-/// Whether this endpoint's short period has been measured. See the module note.
-pub(crate) fn short_period_is_verified(device_name: &str) -> bool {
-    device_name.contains("VB-Audio")
+/// Whether this endpoint is eligible for `IAudioClient3` low-period shared mode.
+/// All endpoints advertising a shorter shared-mode period are attempted; drivers
+/// that fail before serving one second of audio are remembered and fall back to cpal.
+pub(crate) fn short_period_is_verified(_device_name: &str) -> bool {
+    true
+}
+
+/// Best-effort opt into `AUDCLNT_STREAMOPTIONS_RAW` before querying engine
+/// periods or initializing the stream. Drivers that decline stay in default mode.
+pub(super) fn try_enable_raw_mode(audio: &Com<AudioClient3Vtbl>) {
+    let props = AudioClientProperties {
+        cb_size: std::mem::size_of::<AudioClientProperties>() as u32,
+        is_offload: 0,
+        category: AUDIO_CATEGORY_OTHER,
+        options: AUDCLNT_STREAMOPTIONS_RAW,
+    };
+    // SAFETY: `audio` is live and `props` outlives the call, which copies it.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let _ = unsafe { (audio.vtbl().set_client_properties)(audio.raw(), &props) };
+}
+
+/// Best-effort query of `IAudioClient::GetStreamLatency` in microseconds.
+pub(super) fn query_stream_latency_us(audio: &Com<AudioClient3Vtbl>) -> u32 {
+    let mut latency_hns = 0_i64;
+    // SAFETY: The client is initialized and `latency_hns` is valid.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if check(unsafe { (audio.vtbl().get_stream_latency)(audio.raw(), &mut latency_hns) }).is_ok() {
+        hns_to_us(latency_hns)
+    } else {
+        0
+    }
+}
+
+/// Convert 100 ns reference time units to microseconds, clamping negatives to 0.
+pub(super) fn hns_to_us(hns: i64) -> u32 {
+    let us = hns.max(0) / 10;
+    u32::try_from(us).unwrap_or(u32::MAX)
+}
+
+/// Preferred target period in frames for `device_name` at `sample_rate`.
+/// VB-Audio virtual cables target ~2.67 ms (128 frames @ 48 kHz) when RAW is
+/// unavailable; general hardware endpoints target ~3.33 ms (160 frames @ 48 kHz,
+/// an exact divisor of 480) rounded up to the driver's fundamental period.
+pub(super) fn target_low_period_frames(device_name: &str, sample_rate: u32) -> u32 {
+    let target_hns = if device_name.contains("VB-Audio") {
+        TARGET_LOW_PERIOD_HNS
+    } else {
+        TARGET_GENERAL_LOW_PERIOD_HNS
+    };
+    hns_to_frames(target_hns, sample_rate).max(1)
+}
+
+/// Choose the shared-mode render period in frames.
+/// At 48 kHz:
+/// - VB-Audio endpoints prefer RAW exact divisors of 480 below 128 (`[96, 120]`),
+///   otherwise fall back to `short_period_frames(periods, 128)` (so `min=128` picks `128`).
+/// - General hardware endpoints prefer exact divisors of 480 in `[160, 120, 240, 96]`
+///   for stability, else `short_period_frames(periods, target_low_period_frames(...))`.
+pub(super) fn select_render_period_frames(
+    periods: EnginePeriods,
+    device_name: &str,
+    sample_rate: u32,
+) -> Option<u32> {
+    if periods.fundamental == 0 || periods.default == 0 {
+        return None;
+    }
+    let min_valid = periods.min.max(periods.fundamental);
+    let max_valid = periods.max.min(periods.default.saturating_sub(1));
+    if min_valid > max_valid {
+        return None;
+    }
+    if sample_rate == 48_000 {
+        if device_name.contains("VB-Audio") {
+            for candidate in PREFERRED_48K_VBAUDIO_RAW_PERIODS {
+                if candidate >= min_valid
+                    && candidate <= max_valid
+                    && candidate % periods.fundamental == 0
+                {
+                    return Some(candidate);
+                }
+            }
+        } else {
+            for candidate in PREFERRED_48K_GENERAL_RENDER_PERIODS {
+                if candidate >= min_valid
+                    && candidate <= max_valid
+                    && candidate % periods.fundamental == 0
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let wanted = target_low_period_frames(device_name, sample_rate);
+    short_period_frames(periods, wanted)
 }
 
 /// The shared-mode periods an endpoint offers, in frames.
 #[derive(Clone, Copy, Default)]
-struct EnginePeriods {
-    default: u32,
-    fundamental: u32,
-    min: u32,
-    max: u32,
+pub(super) struct EnginePeriods {
+    pub(super) default: u32,
+    pub(super) fundamental: u32,
+    pub(super) min: u32,
+    pub(super) max: u32,
 }
 
 /// The shortest offered period not under `wanted`, if it beats the default.
 /// Every offered period is a multiple of the fundamental one.
-fn short_period_frames(periods: EnginePeriods, wanted: u32) -> Option<u32> {
+pub(super) fn short_period_frames(periods: EnginePeriods, wanted: u32) -> Option<u32> {
     if periods.fundamental == 0 {
         return None;
     }
@@ -284,7 +408,7 @@ fn short_period_frames(periods: EnginePeriods, wanted: u32) -> Option<u32> {
 
 /// Whether a mix format is 32-bit float at this rate and channel count, the only
 /// form the renderer writes here. The rest go to cpal, which converts.
-fn is_float32_mix(format: &[u8], sample_rate: u32, channels: u16) -> bool {
+pub(super) fn is_float32_mix(format: &[u8], sample_rate: u32, channels: u16) -> bool {
     let u16_at = |at: usize| u16::from_le_bytes([format[at], format[at + 1]]);
     if format.len() < WAVEFORMATEX_LEN {
         return false;
@@ -325,13 +449,13 @@ fn device_is_gone(hresult: Hresult) -> bool {
 /// be tried again at the next start. A second is many periods, so a stream that
 /// failed on its own is not mistaken for one that works, and short of the point
 /// where a device's later transient fault would shut the short period off.
-struct RunProgress {
+pub(super) struct RunProgress {
     needed_frames: u64,
     filled_frames: u64,
 }
 
 impl RunProgress {
-    fn new(sample_rate: u32) -> Self {
+    pub(super) fn new(sample_rate: u32) -> Self {
         Self {
             needed_frames: u64::from(sample_rate.max(1)),
             filled_frames: 0,
@@ -339,21 +463,21 @@ impl RunProgress {
     }
 
     /// A fill that handed the device `frames`.
-    fn filled(&mut self, frames: u32) {
+    pub(super) fn filled(&mut self, frames: u32) {
         self.filled_frames = self.filled_frames.saturating_add(u64::from(frames));
     }
 
-    fn has_run(&self) -> bool {
+    pub(super) fn has_run(&self) -> bool {
         self.filled_frames >= self.needed_frames
     }
 }
 
 /// How a started stream ended in failure.
-struct RunFailure {
-    hresult: Hresult,
+pub(super) struct RunFailure {
+    pub(super) hresult: Hresult,
     /// Whether the stream had filled a second of audio (`RunProgress`) before
     /// the failure.
-    ran: bool,
+    pub(super) ran: bool,
 }
 
 impl RunFailure {
@@ -361,7 +485,7 @@ impl RunFailure {
     /// worked and then lost its device or hit a transient error. A stream that
     /// failed before it had run is the refusal, unless the device is gone; the
     /// rest are retried at next start.
-    fn is_refusal(&self) -> bool {
+    pub(super) fn is_refusal(&self) -> bool {
         !self.ran && !device_is_gone(self.hresult)
     }
 }
@@ -386,16 +510,16 @@ fn remember_refused(endpoint_id: &str, hresult: Hresult) {
     }
 }
 
-fn win32_hresult(error: &std::io::Error) -> Hresult {
+pub(super) fn win32_hresult(error: &std::io::Error) -> Hresult {
     error.raw_os_error().map_or(E_FAIL, |code| {
         (0x8007_0000_u32 | (code as u32 & 0xFFFF)) as Hresult
     })
 }
 
-struct MixFormat(NonNull<u8>);
+pub(super) struct MixFormat(NonNull<u8>);
 
 impl MixFormat {
-    fn of(client: &Com<AudioClient3Vtbl>) -> Result<Self, Hresult> {
+    pub(super) fn of(client: &Com<AudioClient3Vtbl>) -> Result<Self, Hresult> {
         let mut format = null_mut();
         // SAFETY: The client is live and `format` receives a CoTaskMem allocation.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -403,11 +527,11 @@ impl MixFormat {
         NonNull::new(format).map(Self).ok_or(E_POINTER)
     }
 
-    fn as_ptr(&self) -> *const u8 {
+    pub(super) fn as_ptr(&self) -> *const u8 {
         self.0.as_ptr()
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         // SAFETY: A mix format is a WAVEFORMATEX followed by its cbSize extra bytes.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
@@ -425,7 +549,7 @@ impl Drop for MixFormat {
     }
 }
 
-struct Event(NonNull<c_void>);
+pub(super) struct Event(NonNull<c_void>);
 
 // SAFETY: A kernel event handle may be used from any thread.
 // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -435,7 +559,7 @@ unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    fn new() -> Result<Self, Hresult> {
+    pub(super) fn new() -> Result<Self, Hresult> {
         // SAFETY: All pointers may be null: default security, unnamed, auto-reset.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
@@ -444,11 +568,11 @@ impl Event {
             .ok_or_else(|| win32_hresult(&std::io::Error::last_os_error()))
     }
 
-    fn raw(&self) -> *mut c_void {
+    pub(super) fn raw(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 
-    fn set(&self) {
+    pub(super) fn set(&self) {
         // SAFETY: The handle stays open until this value drops.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { SetEvent(self.raw()) };
@@ -463,10 +587,10 @@ impl Drop for Event {
     }
 }
 
-struct Apartment;
+pub(super) struct Apartment;
 
 impl Apartment {
-    fn enter() -> Result<Self, Hresult> {
+    pub(super) fn enter() -> Result<Self, Hresult> {
         // SAFETY: A new thread has no apartment yet; `Drop` leaves it on this thread.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         check(unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED) })?;
@@ -482,6 +606,22 @@ impl Drop for Apartment {
     }
 }
 
+/// Target renderer driven by a low-period `IAudioClient3` render thread.
+pub(crate) enum RenderTarget {
+    Output(OutputRenderer),
+    Monitor(MonitorRenderer),
+}
+
+impl RenderTarget {
+    #[inline]
+    fn render_f32(&mut self, data: &mut [f32]) {
+        match self {
+            Self::Output(renderer) => renderer.render(data),
+            Self::Monitor(renderer) => renderer.render(data),
+        }
+    }
+}
+
 /// An initialized render client and what its loop needs.
 pub(crate) struct Client {
     audio: Com<AudioClient3Vtbl>,
@@ -490,13 +630,20 @@ pub(crate) struct Client {
     buffer_frames: u32,
     channels: usize,
     period_frames: u32,
+    stream_latency_us: u32,
     sample_rate: u32,
 }
 
 impl Client {
     /// `None` when the endpoint offers no short period or an unsuitable format.
-    fn open(endpoint_id: &str, sample_rate: u32, channels: u16) -> Result<Option<Self>, Hresult> {
+    fn open(
+        endpoint_id: &str,
+        device_name: &str,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Option<Self>, Hresult> {
         let audio = Self::activate(endpoint_id)?;
+        try_enable_raw_mode(&audio);
         let format = MixFormat::of(&audio)?;
         if !is_float32_mix(format.bytes(), sample_rate, channels) {
             return Ok(None);
@@ -514,8 +661,8 @@ impl Client {
                 &mut periods.max,
             )
         })?;
-        // 2.67 ms; below it the engine's own wakeups start to cost more than they save.
-        let Some(period_frames) = short_period_frames(periods, sample_rate.div_ceil(375)) else {
+        let Some(period_frames) = select_render_period_frames(periods, device_name, sample_rate)
+        else {
             return Ok(None);
         };
         // SAFETY: As above; the format outlives the call, which copies it.
@@ -548,6 +695,7 @@ impl Client {
                 render,
             )?
         };
+        let stream_latency_us = query_stream_latency_us(&audio);
         Ok(Some(Self {
             audio,
             render,
@@ -555,11 +703,12 @@ impl Client {
             buffer_frames,
             channels: usize::from(channels),
             period_frames,
+            stream_latency_us,
             sample_rate,
         }))
     }
 
-    fn activate(endpoint_id: &str) -> Result<Com<AudioClient3Vtbl>, Hresult> {
+    pub(super) fn activate(endpoint_id: &str) -> Result<Com<AudioClient3Vtbl>, Hresult> {
         let wide: Vec<u16> = endpoint_id.encode_utf16().chain([0]).collect();
         let (mut enumerator, mut device, mut client) = (null_mut(), null_mut(), null_mut());
         // SAFETY: The GUIDs and the NUL-terminated ID outlive these calls, and
@@ -590,7 +739,7 @@ impl Client {
 
     // RT_REGION_START: wasapi_render_step
     /// Hand the device everything it has room for; returns the frames handed over.
-    fn fill(&self, renderer: &mut OutputRenderer) -> Result<u32, Hresult> {
+    fn fill(&self, target: &mut RenderTarget) -> Result<u32, Hresult> {
         let mut padding = 0;
         // SAFETY: The client is live; GetBuffer returns room for `room` frames of
         // the float mix format, and the slice ends before ReleaseBuffer.
@@ -614,7 +763,7 @@ impl Client {
                 return Err(E_POINTER);
             }
             let samples = room as usize * self.channels;
-            renderer.render(std::slice::from_raw_parts_mut(data.cast::<f32>(), samples));
+            target.render_f32(std::slice::from_raw_parts_mut(data.cast::<f32>(), samples));
             check((self.render.vtbl().release_buffer)(
                 self.render.raw(),
                 room,
@@ -627,7 +776,7 @@ impl Client {
 
     fn run(
         &self,
-        renderer: &mut OutputRenderer,
+        target: &mut RenderTarget,
         started: &Event,
         stop: &Event,
     ) -> Result<(), RunFailure> {
@@ -655,7 +804,7 @@ impl Client {
                 WAIT_OBJECT_0 => break Ok(()),
                 WAIT_OBJECT_1 => {
                     silent_waits = 0;
-                    match self.fill(renderer) {
+                    match self.fill(target) {
                         Ok(frames) => progress.filled(frames),
                         Err(hresult) => break Err(hresult),
                     }
@@ -690,13 +839,13 @@ impl Client {
 }
 
 /// Frames of a duration in 100 ns units at `sample_rate`.
-fn hns_to_frames(hns: i64, sample_rate: u32) -> u32 {
+pub(super) fn hns_to_frames(hns: i64, sample_rate: u32) -> u32 {
     let frames = (hns.max(0) as u64 * u64::from(sample_rate) + 5_000_000) / HNS_PER_SECOND as u64;
     u32::try_from(frames).unwrap_or(u32::MAX)
 }
 
 /// The buffer duration cpal asks for: its fixed size, or 0 for the engine's default.
-fn buffer_duration_hns(fixed_frames: Option<u32>, sample_rate: u32) -> i64 {
+pub(super) fn buffer_duration_hns(fixed_frames: Option<u32>, sample_rate: u32) -> i64 {
     fixed_frames.map_or(0, |frames| {
         i64::from(frames) * HNS_PER_SECOND / i64::from(sample_rate.max(1))
     })
@@ -704,7 +853,7 @@ fn buffer_duration_hns(fixed_frames: Option<u32>, sample_rate: u32) -> i64 {
 
 /// The WAVEFORMAT cpal builds for a stream of this sample format, or `None` for
 /// a format cpal does not open. U8 and I16 are plain PCM; the rest extensible.
-fn wave_format(
+pub(super) fn wave_format(
     sample_rate: u32,
     channels: u16,
     sample_format: SampleFormat,
@@ -783,7 +932,7 @@ fn failed_probe(hresult: Hresult) -> OutputDeviceBuffer {
 static PROBE_OUTSTANDING: AtomicBool = AtomicBool::new(false);
 
 /// Clears the flag when the probe's thread is done with it, however it ends.
-struct ProbeSlot(&'static AtomicBool);
+pub(super) struct ProbeSlot(pub(super) &'static AtomicBool);
 
 impl Drop for ProbeSlot {
     fn drop(&mut self) {
@@ -854,9 +1003,11 @@ fn read_standard_buffer(
     if frames == 0 {
         return Err(E_FAIL);
     }
+    let stream_latency_us = query_stream_latency_us(&audio);
     Ok(OutputDeviceBuffer {
         frames,
         period_frames: hns_to_frames(default_period, sample_rate),
+        stream_latency_us,
         failure_code: 0,
     })
 }
@@ -871,6 +1022,12 @@ pub(crate) enum Opened {
     },
 }
 
+/// Result of attempting to open a low-period monitor stream.
+pub(crate) enum MonitorOpened {
+    Running(LowPeriodStream),
+    Declined { renderer: Box<MonitorRenderer> },
+}
+
 pub(crate) struct LowPeriodStream {
     started: Arc<Event>,
     stop: Arc<Event>,
@@ -878,22 +1035,33 @@ pub(crate) struct LowPeriodStream {
     device_buffer: OutputDeviceBuffer,
 }
 
-/// The renderer waits here while the render thread sets up, so that a setup that
+/// The target waits here while the render thread sets up, so that a setup that
 /// fails in any way, a panic included, still has it to give back. The thread
 /// takes it once it has reported ready.
-type RendererSlot = Mutex<Option<OutputRenderer>>;
+type TargetSlot = Mutex<Option<RenderTarget>>;
 type Ready = Result<OutputDeviceBuffer, u32>;
 pub(crate) type OpenClient = Box<dyn FnOnce() -> Result<Option<Client>, Hresult> + Send>;
 
-fn declined(renderer: OutputRenderer, failure_code: u32) -> Opened {
-    Opened::Declined {
-        renderer: Box::new(renderer),
+enum OpenedTarget {
+    Running(LowPeriodStream),
+    Declined {
+        target: Box<RenderTarget>,
+        failure_code: u32,
+    },
+}
+
+fn declined_target(target: RenderTarget, failure_code: u32) -> OpenedTarget {
+    OpenedTarget::Declined {
+        target: Box::new(target),
         failure_code,
     }
 }
 
 /// Whether a low-period WASAPI open thread is still blocked in the driver.
 static LOW_PERIOD_OPEN_OUTSTANDING: AtomicBool = AtomicBool::new(false);
+/// Separate guard slot for the secondary headphone monitor stream so it never
+/// contends with primary output opens.
+static LOW_PERIOD_MONITOR_OPEN_OUTSTANDING: AtomicBool = AtomicBool::new(false);
 /// How long Start waits for a low-period WASAPI open before falling back to cpal.
 const LOW_PERIOD_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// HRESULT_FROM_WIN32(ERROR_TIMEOUT): the low-period open did not answer in time.
@@ -902,19 +1070,81 @@ const LOW_PERIOD_OPEN_TIMED_OUT: Hresult = PROBE_TIMED_OUT;
 impl LowPeriodStream {
     pub(crate) fn open(
         endpoint_id: String,
+        device_name: String,
         sample_rate: u32,
         channels: u16,
         renderer: OutputRenderer,
         failure: OutputFailure,
     ) -> Opened {
         if let Some(failure_code) = refused_code(&endpoint_id) {
-            return declined(renderer, failure_code);
+            return Opened::Declined {
+                renderer: Box::new(renderer),
+                failure_code,
+            };
         }
         let open_client: OpenClient = {
             let endpoint_id = endpoint_id.clone();
-            Box::new(move || Client::open(&endpoint_id, sample_rate, channels))
+            Box::new(move || Client::open(&endpoint_id, &device_name, sample_rate, channels))
         };
         Self::open_with(endpoint_id, open_client, renderer, failure)
+    }
+
+    /// Open a low-period `IAudioClient3` stream for the secondary headphone
+    /// monitor without affecting primary output error/restart state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_monitor(
+        endpoint_id: String,
+        device_name: String,
+        sample_rate: u32,
+        channels: u16,
+        renderer: MonitorRenderer,
+        enabled: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+        error_code: Arc<AtomicU32>,
+        error_count: Arc<AtomicU64>,
+    ) -> MonitorOpened {
+        if refused_code(&endpoint_id).is_some() {
+            return MonitorOpened::Declined {
+                renderer: Box::new(renderer),
+            };
+        }
+        let open_client: OpenClient = {
+            let endpoint_id = endpoint_id.clone();
+            Box::new(move || Client::open(&endpoint_id, &device_name, sample_rate, channels))
+        };
+        let on_failure = Box::new(move |hresult: u32| {
+            error_count.fetch_add(1, Ordering::Relaxed);
+            if device_is_gone(hresult as Hresult) {
+                error_code.store(
+                    super::monitor::MONITOR_ERR_DEVICE_UNAVAILABLE,
+                    Ordering::Release,
+                );
+            } else {
+                error_code.store(
+                    super::monitor::MONITOR_ERR_STREAM_INVALIDATED,
+                    Ordering::Release,
+                );
+            }
+            enabled.store(false, Ordering::Release);
+            failed.store(true, Ordering::Release);
+        });
+        match Self::open_target_with_guard(
+            &LOW_PERIOD_MONITOR_OPEN_OUTSTANDING,
+            LOW_PERIOD_OPEN_TIMEOUT,
+            "audioforge-monitor",
+            endpoint_id,
+            open_client,
+            RenderTarget::Monitor(renderer),
+            on_failure,
+        ) {
+            OpenedTarget::Running(stream) => MonitorOpened::Running(stream),
+            OpenedTarget::Declined { target, .. } => match *target {
+                RenderTarget::Monitor(renderer) => MonitorOpened::Declined {
+                    renderer: Box::new(renderer),
+                },
+                RenderTarget::Output(_) => unreachable!("monitor open only wraps MonitorTarget"),
+            },
+        }
     }
 
     /// `open` with the render thread's client setup given. Anything that goes wrong
@@ -943,31 +1173,67 @@ impl LowPeriodStream {
         renderer: OutputRenderer,
         failure: OutputFailure,
     ) -> Opened {
+        let on_failure = Box::new(move |hresult: u32| failure.report(hresult));
+        match Self::open_target_with_guard(
+            outstanding,
+            timeout,
+            "audioforge-output",
+            endpoint_id,
+            open_client,
+            RenderTarget::Output(renderer),
+            on_failure,
+        ) {
+            OpenedTarget::Running(stream) => Opened::Running(stream),
+            OpenedTarget::Declined {
+                target,
+                failure_code,
+            } => match *target {
+                RenderTarget::Output(renderer) => Opened::Declined {
+                    renderer: Box::new(renderer),
+                    failure_code,
+                },
+                RenderTarget::Monitor(_) => unreachable!("output open only wraps OutputTarget"),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_target_with_guard(
+        outstanding: &'static AtomicBool,
+        timeout: Duration,
+        thread_name: &str,
+        endpoint_id: String,
+        open_client: OpenClient,
+        target: RenderTarget,
+        on_failure: Box<dyn FnOnce(u32) + Send>,
+    ) -> OpenedTarget {
         if outstanding
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return declined(renderer, LOW_PERIOD_OPEN_TIMED_OUT as u32);
+            return declined_target(target, LOW_PERIOD_OPEN_TIMED_OUT as u32);
         }
         let open_slot = ProbeSlot(outstanding);
         let (started, stop) = match (Event::new(), Event::new()) {
             (Ok(started), Ok(stop)) => (Arc::new(started), Arc::new(stop)),
-            (Err(hresult), _) | (_, Err(hresult)) => return declined(renderer, hresult as u32),
+            (Err(hresult), _) | (_, Err(hresult)) => {
+                return declined_target(target, hresult as u32);
+            }
         };
-        let slot = Arc::new(RendererSlot::new(Some(renderer)));
+        let slot = Arc::new(TargetSlot::new(Some(target)));
         let (ready_tx, ready_rx) = sync_channel::<Ready>(1);
         let spawned = {
             let (started, stop, slot) =
                 (Arc::clone(&started), Arc::clone(&stop), Arc::clone(&slot));
             std::thread::Builder::new()
-                .name("audioforge-output".into())
+                .name(thread_name.into())
                 .spawn(move || {
                     render_thread(
                         open_slot,
                         &endpoint_id,
                         open_client,
                         &slot,
-                        failure,
+                        on_failure,
                         &started,
                         &stop,
                         ready_tx,
@@ -976,10 +1242,12 @@ impl LowPeriodStream {
         };
         let thread = match spawned {
             Ok(thread) => thread,
-            Err(error) => return declined(take_renderer(&slot), win32_hresult(&error) as u32),
+            Err(error) => {
+                return declined_target(take_target(&slot), win32_hresult(&error) as u32);
+            }
         };
         match ready_rx.recv_timeout(timeout) {
-            Ok(Ok(device_buffer)) => Opened::Running(Self {
+            Ok(Ok(device_buffer)) => OpenedTarget::Running(Self {
                 started,
                 stop,
                 thread: Some(thread),
@@ -987,23 +1255,23 @@ impl LowPeriodStream {
             }),
             Ok(Err(failure_code)) => {
                 let _ = thread.join();
-                declined(take_renderer(&slot), failure_code)
+                declined_target(take_target(&slot), failure_code)
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // Take the renderer before signaling stop: if the slot still
+                // Take the target before signaling stop: if the slot still
                 // holds it, `render_thread` has not started running and will
                 // exit as soon as it checks the slot or dropped channel. If the
                 // slot is already empty, `render_thread` just reported ready
-                // right on the deadline and owns the renderer.
-                if let Some(renderer) = try_take_renderer(&slot) {
+                // right on the deadline and owns the target.
+                if let Some(target) = try_take_target(&slot) {
                     stop.set();
                     // Do not block forever joining a wedged COM/WASAPI driver call;
                     // `open_slot` remains held until the wedged open exits so
                     // repeated Starts cannot pile up blocked driver threads.
-                    declined(renderer, LOW_PERIOD_OPEN_TIMED_OUT as u32)
+                    declined_target(target, LOW_PERIOD_OPEN_TIMED_OUT as u32)
                 } else {
                     match ready_rx.recv() {
-                        Ok(Ok(device_buffer)) => Opened::Running(Self {
+                        Ok(Ok(device_buffer)) => OpenedTarget::Running(Self {
                             started,
                             stop,
                             thread: Some(thread),
@@ -1012,19 +1280,19 @@ impl LowPeriodStream {
                         Ok(Err(failure_code)) => {
                             stop.set();
                             let _ = thread.join();
-                            declined(take_renderer(&slot), failure_code)
+                            declined_target(take_target(&slot), failure_code)
                         }
                         Err(_) => {
                             stop.set();
                             let _ = thread.join();
-                            declined(take_renderer(&slot), LOW_PERIOD_OPEN_TIMED_OUT as u32)
+                            declined_target(take_target(&slot), LOW_PERIOD_OPEN_TIMED_OUT as u32)
                         }
                     }
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
-                declined(take_renderer(&slot), E_FAIL as u32)
+                declined_target(take_target(&slot), E_FAIL as u32)
             }
         }
     }
@@ -1047,15 +1315,14 @@ impl LowPeriodStream {
     }
 }
 
-/// Take the renderer from the slot if the render thread has not claimed it yet.
-fn try_take_renderer(slot: &RendererSlot) -> Option<OutputRenderer> {
+/// Take the target from the slot if the render thread has not claimed it yet.
+fn try_take_target(slot: &TargetSlot) -> Option<RenderTarget> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-/// The renderer a thread that never reported ready left in the slot.
-fn take_renderer(slot: &RendererSlot) -> OutputRenderer {
-    try_take_renderer(slot)
-        .expect("the render thread takes the renderer only after it reports ready")
+/// The target a thread that never reported ready left in the slot.
+fn take_target(slot: &TargetSlot) -> RenderTarget {
+    try_take_target(slot).expect("the render thread takes the target only after it reports ready")
 }
 
 impl Drop for LowPeriodStream {
@@ -1072,8 +1339,8 @@ fn render_thread(
     open_slot: ProbeSlot,
     endpoint_id: &str,
     open_client: OpenClient,
-    renderer: &RendererSlot,
-    failure: OutputFailure,
+    target: &TargetSlot,
+    on_failure: Box<dyn FnOnce(u32) + Send>,
     started: &Event,
     stop: &Event,
     ready: SyncSender<Ready>,
@@ -1101,23 +1368,20 @@ fn render_thread(
     let device_buffer = OutputDeviceBuffer {
         frames: client.buffer_frames,
         period_frames: client.period_frames,
+        stream_latency_us: client.stream_latency_us,
         failure_code: 0,
     };
     if ready.send(Ok(device_buffer)).is_err() {
         return;
     }
-    let Some(mut renderer) = renderer
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    else {
+    let Some(mut target) = target.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
     };
-    if let Err(run_failure) = client.run(&mut renderer, started, stop) {
+    if let Err(run_failure) = client.run(&mut target, started, stop) {
         if run_failure.is_refusal() {
             remember_refused(endpoint_id, run_failure.hresult);
         }
-        failure.report(run_failure.hresult as u32);
+        on_failure(run_failure.hresult as u32);
     }
     let _ = pro_audio.finish();
 }
@@ -1192,6 +1456,7 @@ mod tests {
             Ok(OutputDeviceBuffer {
                 frames: 480,
                 period_frames: 480,
+                stream_latency_us: 0,
                 failure_code: 0,
             })
         });
@@ -1209,6 +1474,7 @@ mod tests {
             Ok(OutputDeviceBuffer {
                 frames: 1056,
                 period_frames: 480,
+                stream_latency_us: 0,
                 failure_code: 0,
             })
         });
@@ -1247,6 +1513,7 @@ mod tests {
             Ok(OutputDeviceBuffer {
                 frames: 1056,
                 period_frames: 480,
+                stream_latency_us: 0,
                 failure_code: 0,
             })
         };
@@ -1304,16 +1571,107 @@ mod tests {
     }
 
     #[test]
-    fn short_period_is_tried_only_on_vb_audio() {
+    fn short_period_is_allowed_for_all_endpoints_with_safe_target_floor() {
         assert!(short_period_is_verified(
             "CABLE Input (VB-Audio Virtual Cable)"
         ));
-        assert!(!short_period_is_verified(
+        assert!(short_period_is_verified(
             "Realtek Digital Output (Realtek USB Audio)"
         ));
-        assert!(!short_period_is_verified(
-            "Speakers (High Definition Audio)"
-        ));
+        assert!(short_period_is_verified("Speakers (High Definition Audio)"));
+        assert_eq!(
+            target_low_period_frames("CABLE Input (VB-Audio Virtual Cable)", 48_000),
+            128
+        );
+        assert_eq!(
+            target_low_period_frames("Speakers (High Definition Audio)", 48_000),
+            160
+        );
+        assert_eq!(
+            target_low_period_frames("CABLE Input (VB-Audio Virtual Cable)", 44_100),
+            118
+        );
+        assert_eq!(
+            target_low_period_frames("CABLE Input (VB-Audio Virtual Cable)", 96_000),
+            256
+        );
+    }
+
+    #[test]
+    fn raw_render_period_selection_prefers_96_on_vbaudio_and_falls_back_to_128() {
+        // VB-Audio with RAW mode offering min=96 picks 96 (2.00 ms, exact 480/5).
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 1, 96, 480),
+                "CABLE Input (VB-Audio Virtual Cable)",
+                48_000
+            ),
+            Some(96)
+        );
+        // VB-Audio offering min=120 picks 120 (2.50 ms, exact 480/4).
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 1, 120, 480),
+                "CABLE Input (VB-Audio Virtual Cable)",
+                48_000
+            ),
+            Some(120)
+        );
+        // VB-Audio without RAW offering min=128 falls back to 128.
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 1, 128, 480),
+                "CABLE Input (VB-Audio Virtual Cable)",
+                48_000
+            ),
+            Some(128)
+        );
+        // General hardware prefers 160 for stability even when 96 is offered.
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 1, 96, 480),
+                "Speakers (Realtek Audio)",
+                48_000
+            ),
+            Some(160)
+        );
+        // General hardware skips 160 if fundamental is 120 and picks 120.
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 120, 120, 480),
+                "Speakers (Realtek Audio)",
+                48_000
+            ),
+            Some(120)
+        );
+        // General hardware picks 240 when min is 200.
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 1, 200, 480),
+                "Speakers (Realtek Audio)",
+                48_000
+            ),
+            Some(240)
+        );
+        // Only default offered returns None.
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 480, 480, 480),
+                "CABLE Input (VB-Audio Virtual Cable)",
+                48_000
+            ),
+            None
+        );
+        assert_eq!(std::mem::size_of::<AudioClientProperties>(), 16);
+        assert_eq!(hns_to_us(12_345), 1_234);
+        assert_eq!(hns_to_us(-1), 0);
+    }
+
+    #[test]
+    fn wasapi_render_step_is_rt_clean() {
+        let source = include_str!("wasapi_render.rs");
+        let region = crate::rt_scan::marked_region(source, "wasapi_render_step");
+        crate::rt_scan::assert_rt_clean("wasapi_render.rs:wasapi_render_step", region);
     }
 
     #[test]

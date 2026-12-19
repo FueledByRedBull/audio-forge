@@ -142,7 +142,7 @@ def test_joint_selection_evaluates_each_model_and_selects_lower_noise_model(
     assert result["apply_recommended"]
     assert result["suppressor_settings"]["model"] == "deepfilter-ll"
     assert result["selected_candidate"]["noise_model"] == "deepfilter-ll"
-    assert result["selected_candidate"]["metrics"]["suppressor_latency_ms"] == 10.0
+    assert result["selected_candidate"]["metrics"]["suppressor_latency_ms"] == 15.0
     assert result["max_suppressor_latency_ms"] == 15.0
     assert [entry["model"] for entry in result["model_evaluations"]] == [
         "rnnoise",
@@ -655,6 +655,79 @@ def test_latency_gate_accepts_the_configured_35_ms_boundary():
         "max_suppressor_latency_ms": 35.0,
     }
     assert joint_tuning._gates(metrics)["suppressor_latency"]
+
+
+def test_live_suppressor_latency_ms_matches_live_contract(monkeypatch):
+    monkeypatch.setattr(
+        joint_tuning,
+        "processing_constants",
+        lambda: {
+            "suppressor_latencies_ms": {
+                "rnnoise": 10.0,
+                "deepfilter-ll": 15.0,
+                "deepfilter": 35.0,
+            }
+        },
+    )
+    assert joint_tuning._live_suppressor_latency_ms("off", 30.0) == 0.0
+    assert joint_tuning._live_suppressor_latency_ms("deepfilter", 30.0, enabled=False) == 0.0
+    assert joint_tuning._live_suppressor_latency_ms("deepfilter", 30.0, strength=0.0) == 0.0
+    assert joint_tuning._live_suppressor_latency_ms("rnnoise", 10.0) == 10.0
+    assert joint_tuning._live_suppressor_latency_ms("deepfilter-ll", 10.0) == 15.0
+    assert joint_tuning._live_suppressor_latency_ms("deepfilter", 30.0) == 35.0
+    # Over-budget simulator report is preserved instead of clamped downward.
+    assert joint_tuning._live_suppressor_latency_ms("deepfilter", 50.0) == 50.0
+    # Unknown model keeps the reported offline latency.
+    assert joint_tuning._live_suppressor_latency_ms("future-model", 42.0) == 42.0
+
+    # Fallback matches live latencies when processing_constants is unavailable.
+    monkeypatch.setattr(joint_tuning, "processing_constants", lambda: {})
+    assert joint_tuning._live_suppressor_latency_ms("rnnoise", 10.0) == 10.0
+    assert joint_tuning._live_suppressor_latency_ms("deepfilter-ll", 10.0) == 15.0
+    assert joint_tuning._live_suppressor_latency_ms("deepfilter", 30.0) == 35.0
+
+
+@pytest.mark.parametrize("budget_ms, expected_pass", [(32.0, False), (35.0, True)])
+def test_deepfilter_standard_latency_budget_uses_live_35_ms(
+    monkeypatch, budget_ms, expected_pass
+):
+    def simulate(audio, _probabilities, _before_gate, _strength, settings):
+        model = settings["noise_model"]
+        latency = {"rnnoise": 480, "deepfilter-ll": 480, "deepfilter": 1_440}[model]
+        attenuation = {"rnnoise": 0.5, "deepfilter-ll": 0.25, "deepfilter": 0.05}[model]
+        values = np.asarray(audio, dtype=np.float32)
+        output = values * np.where(np.abs(values) < 0.01, attenuation, 0.98)
+        return {
+            "output_audio": output,
+            "dry_audio": output,
+            "suppressor_latency_samples": latency,
+            "runtime_ms": 0.0,
+            "auto_makeup_activity": _activity_tape(audio, settings),
+        }
+
+    monkeypatch.setattr(joint_tuning, "_load_native_simulator", lambda: simulate)
+    monkeypatch.setattr(joint_tuning, "simulate_candidate_chain", _downstream_metrics)
+    args = _tuning_args()
+    result = joint_tuning.tune_gate_suppression_dynamics(
+        *args,
+        vad_probabilities=np.ones(100, dtype=np.float32),
+        noise_vad_probabilities=np.zeros(100, dtype=np.float32),
+        incumbent_settings={
+            "gate": dict(args[3]),
+            "suppressor": {"model": "deepfilter", "enabled": True, "strength": 1.0},
+        },
+        max_suppressor_latency_ms=budget_ms,
+    )
+    deepfilter_candidates = [
+        c for c in result["candidates"] if c["noise_model"] == "deepfilter"
+    ]
+    assert deepfilter_candidates
+    assert all(
+        c["metrics"]["suppressor_latency_ms"] == 35.0 for c in deepfilter_candidates
+    )
+    assert all(
+        c["gates"]["suppressor_latency"] is expected_pass for c in deepfilter_candidates
+    )
 
 
 def test_training_noise_floor_does_not_use_heldout_noise(monkeypatch):

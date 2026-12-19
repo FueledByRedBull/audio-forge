@@ -18,19 +18,10 @@ from PySide6.QtGui import QWindow
 from mic_eq.app_logging import configure_app_logging, get_log_file
 from mic_eq.ui import app_bootstrap
 
-def _deepfilter_lib_name() -> str:
-    if app_bootstrap.os.name == "nt":
-        return "df.dll"
-    if app_bootstrap.sys.platform == "darwin":
-        return "libdf.dylib"
-    return "libdf.so"
-
-
 def _write_deepfilter_assets(root: Path, *, low_latency: bool = True) -> None:
-    (root / _deepfilter_lib_name()).write_bytes(b"x")
     models = root / "models"
     models.mkdir(parents=True, exist_ok=True)
-    name = "DeepFilterNet3_ll_onnx.tar.gz" if low_latency else "DeepFilterNet3_onnx.tar.gz"
+    name = "DeepFilterNet3_ll_ort.afdf" if low_latency else "DeepFilterNet3_ort.afdf"
     (models / name).write_bytes(b"x")
 
 
@@ -45,17 +36,20 @@ def restore_deepfilter_enable():
     """configure_deepfilter_env sets the variable for good; undo it and check that it is undone.
 
     delenv on an absent variable records nothing, so the value would outlive the test.
-    The own patch context ends before the check, whatever order the tests run in.
+    Never seed a placeholder value before ``monkeypatch`` captures its undo entry, because
+    autouse fixtures keep ``monkeypatch`` at the bottom of teardown (LIFO) where it would
+    overwrite whatever this fixture restored.
     """
     before = os.environ.get("AUDIOFORGE_ENABLE_DEEPFILTER")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("AUDIOFORGE_ENABLE_DEEPFILTER", "0")
-        yield
-    assert os.environ.get("AUDIOFORGE_ENABLE_DEEPFILTER") == before
+    yield
+    if before is None:
+        os.environ.pop("AUDIOFORGE_ENABLE_DEEPFILTER", None)
+    else:
+        os.environ["AUDIOFORGE_ENABLE_DEEPFILTER"] = before
 
 
-def _capture_deepfilter_registration(monkeypatch) -> list[tuple[str, str]]:
-    calls: list[tuple[str, str]] = []
+def _capture_deepfilter_registration(monkeypatch) -> list[tuple[str | None, str]]:
+    calls: list[tuple[str | None, str]] = []
     monkeypatch.setattr(
         app_bootstrap,
         "configure_deepfilter_runtime_paths",
@@ -86,7 +80,7 @@ def test_deepfilter_bootstrap_ignores_cwd_assets(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("low_latency", [True, False], ids=["low-latency-model", "standard-model-when-ll-absent"])
-def test_deepfilter_bootstrap_uses_trusted_runtime_root(tmp_path, monkeypatch, restore_deepfilter_enable, low_latency):
+def test_deepfilter_bootstrap_uses_trusted_runtime_root(tmp_path, restore_deepfilter_enable, monkeypatch, low_latency):
     cwd = tmp_path / "cwd"
     trusted = tmp_path / "trusted"
     cwd.mkdir()
@@ -105,24 +99,19 @@ def test_deepfilter_bootstrap_uses_trusted_runtime_root(tmp_path, monkeypatch, r
     assert app_bootstrap.os.environ["AUDIOFORGE_ENABLE_DEEPFILTER"] == "1"
     assert "DEEPFILTER_LIB_PATH" not in app_bootstrap.os.environ
     assert "DEEPFILTER_MODEL_PATH" not in app_bootstrap.os.environ
-    assert registrations == [
-        (str(trusted / _deepfilter_lib_name()), str(trusted / "models"))
-    ]
+    assert registrations == [(None, str(trusted / "models"))]
 
 
 def test_deepfilter_bootstrap_registers_bundled_assets_without_trusting_external_env(
     tmp_path, monkeypatch
 ):
     trusted = tmp_path / "trusted"
-    external = tmp_path / "external" / _deepfilter_lib_name()
-    external_model = tmp_path / "external" / "DeepFilterNet3_ll_onnx.tar.gz"
+    external_model = tmp_path / "external" / "DeepFilterNet3_ll_ort.afdf"
     trusted.mkdir()
-    external.parent.mkdir()
-    external.write_bytes(b"x")
+    external_model.parent.mkdir()
     external_model.write_bytes(b"x")
     _write_deepfilter_assets(trusted)
     monkeypatch.setenv("AUDIOFORGE_ENABLE_DEEPFILTER", "1")
-    monkeypatch.setenv("DEEPFILTER_LIB_PATH", str(external))
     monkeypatch.setenv("DEEPFILTER_MODEL_PATH", str(external_model))
     monkeypatch.delenv("AUDIOFORGE_ALLOW_EXTERNAL_DF", raising=False)
     monkeypatch.setattr(app_bootstrap, "_trusted_runtime_roots", lambda: [trusted])
@@ -130,11 +119,8 @@ def test_deepfilter_bootstrap_registers_bundled_assets_without_trusting_external
 
     app_bootstrap.configure_deepfilter_env()
 
-    assert app_bootstrap.os.environ["DEEPFILTER_LIB_PATH"] == str(external)
     assert app_bootstrap.os.environ["DEEPFILTER_MODEL_PATH"] == str(external_model)
-    assert registrations == [
-        (str(trusted / _deepfilter_lib_name()), str(trusted / "models"))
-    ]
+    assert registrations == [(None, str(trusted / "models"))]
 
 
 def test_vad_bootstrap_uses_trusted_runtime_model(tmp_path, monkeypatch):

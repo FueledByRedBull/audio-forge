@@ -59,7 +59,7 @@ _CONFIG_NUMBERS = (
     "voice_setup_custom_p95_db",
     "voice_setup_custom_peak_cap_db",
 )
-_CONFIG_BOOLS = ("use_measured_latency", "auto_apply_device_presets")
+_CONFIG_BOOLS = ("use_measured_latency", "auto_apply_device_presets", "input_exclusive_mode")
 
 _PROCESSING_FIELDS = {
     "gate": frozenset(
@@ -78,7 +78,7 @@ _PROCESSING_FIELDS = {
         }
     ),
     "eq": frozenset({"schema_version", "enabled", "bands", "layers"}),
-    "rnnoise": frozenset({"enabled", "strength", "model"}),
+    "rnnoise": frozenset({"enabled", "strength", "model", "attenuation_limit_db"}),
     "deesser": frozenset(
         {
             "enabled",
@@ -135,6 +135,15 @@ _EQ_BAND_FIELDS = frozenset(
         "enabled",
     }
 )
+_EQ_BAND_OPTIONAL_FIELDS = frozenset(
+    {
+        "dynamic_enabled",
+        "dynamic_threshold_db",
+        "dynamic_range_db",
+        "dynamic_attack_ms",
+        "dynamic_release_ms",
+    }
+)
 _EQ_BAND_ENUMS = {
     "filter_type": frozenset(
         {
@@ -156,7 +165,12 @@ _RUNTIME_NUMBERS = frozenset(
         "input_backlog_dropped_samples",
         "input_backlog_recovery_count",
         "input_callback_error_count",
+        "input_device_buffer_frames",
+        "input_device_latency_ms",
+        "input_device_period_frames",
+        "input_exclusive_mode_failure_code",
         "input_fixed_buffer_frames",
+        "input_low_period_frames",
         "input_peak_db",
         "input_rms_db",
         "input_phase_estimated_delay_samples",
@@ -174,6 +188,7 @@ _RUNTIME_NUMBERS = frozenset(
         "output_device_buffer_frames",
         "output_device_latency_ms",
         "output_device_period_frames",
+        "output_device_stream_latency_ms",
         "output_fixed_buffer_frames",
         "output_largest_callback_frames",
         "output_low_period_failure_code",
@@ -221,6 +236,8 @@ _RUNTIME_BOOLS = frozenset(
         "gate_auto_relax_active",
         "input_cleanup_hum_detected",
         "input_cleanup_rumble_detected",
+        "input_exclusive_mode_active",
+        "input_exclusive_mode_requested",
         "input_phase_polarity_flipped",
         "input_resampler_active",
         "input_spectrum_worker_failed",
@@ -427,6 +444,16 @@ def _sanitized_eq_bands(value: object) -> list[dict[str, object]] | None:
             if enum_values is not None:
                 band[key] = _safe_enum(band_value, enum_values)
             elif isinstance(band_value, bool) or band_value is None:
+                band[key] = band_value
+            else:
+                number = _finite_number(band_value)
+                if number is not None:
+                    band[key] = number
+        for key in sorted(_EQ_BAND_OPTIONAL_FIELDS):
+            if key not in raw_band:
+                continue
+            band_value = raw_band.get(key)
+            if isinstance(band_value, bool):
                 band[key] = band_value
             else:
                 number = _finite_number(band_value)

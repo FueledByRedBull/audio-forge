@@ -22,7 +22,6 @@ from typing import Literal
 from PySide6.QtCore import (
     Property,
     QCoreApplication,
-    QEventLoop,
     QMetaObject,
     QObject,
     QTimer,
@@ -44,7 +43,19 @@ from PySide6.QtWidgets import (
 )
 
 from .components import Glyph
-from .quick_scene import QML_DIR, add_import_paths, centre_over, quick_theme, track_theme
+from .quick_scene import (
+    QML_DIR,
+    _open_dialogs as _open_dialogs,
+    add_import_paths,
+    apply_window_icon,
+    centre_over,
+    close_all_dialogs,
+    quick_theme,
+    register_dialog,
+    run_modal_loop,
+    track_theme,
+    unregister_dialog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -154,9 +165,7 @@ def _wait(dialog: QDialog | _QuickDialog) -> int:
     if isinstance(dialog, QDialog):
         return dialog.exec()
     if not dialog.reply.done:
-        loop = QEventLoop()
-        dialog.reply.finished.connect(lambda: QTimer.singleShot(0, loop.quit))
-        loop.exec()
+        run_modal_loop(lambda loop: dialog.reply.finished.connect(lambda: QTimer.singleShot(0, loop.quit)))
     return 0
 
 
@@ -202,16 +211,22 @@ class _QuickDialog:
     def show(self) -> None:
         """Show the window without waiting for it; ``exec`` does this first."""
         window = self._ensure_window()
+        apply_window_icon(window)
         window.show()
+        apply_window_icon(window, native=True)
         window.requestActivate()
 
     def _remember(self) -> None:
-        if not self.reply.done and self not in _open_dialogs:
-            _open_dialogs.append(self)
+        if not self.reply.done:
+            register_dialog(self)
 
     def _forget(self) -> None:
-        if self in _open_dialogs:
-            _open_dialogs.remove(self)
+        unregister_dialog(self)
+
+    def _dismiss_immediately(self) -> None:
+        self.close()
+        # At once, not queued: the caller (a quit) goes on before the event loop runs again.
+        self._close_window()
 
     def close(self) -> None:
         """Close as if by Esc: a dialog closed by the code is not answered."""
@@ -455,15 +470,9 @@ class FilePicker(_QuickDialog):
             self.reply.dismiss()
 
 
-_open_dialogs: list[_QuickDialog] = []
-
-
 def close_all() -> None:
-    """Close every open dialog, Quick or plain, the newest first, as Esc does."""
-    for dialog in reversed(_open_dialogs[:]):
-        dialog.close()
-        # At once, not queued: the caller (a quit) goes on before the event loop runs again.
-        dialog._close_window()
+    """Close every open dialog, Quick, setup scene or plain, the newest first, as Esc does."""
+    close_all_dialogs()
 
 
 def information(parent: Parent, title: str, text: str, *, plain: bool = False) -> None:

@@ -975,34 +975,49 @@ def test_no_text_in_the_dialog_claims_to_adapt_to_the_voice(qapp):
 
 def test_the_quiet_verdict_waits_out_the_pauses_between_words(qapp):
     owner = _Owner()
+    now = [0.0]
+    clock = lambda: now[0]  # noqa: E731
     with _dialog_for(owner) as dialog:
-        for rms_db in [-25.0] * 3 + [-70.0] * 14:
+        dialog._recent_rms_db._clock = clock
+        dialog._recent_peak_db._clock = clock
+        for index, rms_db in enumerate([-25.0] * 3 + [-70.0] * 15):
+            now[0] = round(index * 0.1, 6)
             dialog._on_level_update(rms_db, -12.0)
         assert _warning_state(dialog) == "ok"  # the level is good
 
-        dialog._on_level_update(-70.0, -12.0)  # the last loud block has left the window
+        now[0] = 1.8  # the last loud block at 0.2 s has left the 1.5 s window
+        dialog._on_level_update(-70.0, -12.0)
         text = dialog.view_model.warning_text
         assert _warning_state(dialog) == "warn"
         assert "Little or no speech was heard" in text and "-70 dB" in text
         assert "Speak for the whole check" in text  # not the "voice is quiet, raise it" advice
         assert "Your voice is quiet" not in text
 
+        now[0] = 1.9
         dialog._on_level_update(-25.0, -12.0)
         assert _warning_state(dialog) == "ok"
 
 
 def test_the_level_verdict_waits_for_a_full_window_but_loudness_does_not(qapp):
     owner = _Owner()
+    now = [0.0]
+    clock = lambda: now[0]  # noqa: E731
     with _dialog_for(owner) as dialog:
+        dialog._recent_rms_db._clock = clock
+        dialog._recent_peak_db._clock = clock
         dialog.view_model.set_warning("Recording...")
-        for _ in range(14):  # a speaker who has not started yet
+        for index in range(15):  # 0.0..1.4 s, speaker has not started yet
+            now[0] = round(index * 0.1, 6)
             dialog._on_level_update(-70.0, -60.0)
         assert dialog.view_model.warning_text == "Recording..."
 
-        dialog._on_level_update(-70.0, -60.0)  # the 15th block makes a window
+        now[0] = 1.5  # full 1.5 s hold window elapsed
+        dialog._on_level_update(-70.0, -60.0)
         assert dialog.view_model.warning_text.startswith("Your voice is quiet: -70 dB")
 
         dialog._recent_rms_db.clear()
+        dialog._recent_peak_db.clear()
+        now[0] = 1.6
         dialog._on_level_update(-20.0, -1.0)  # too loud is said at once
         assert dialog.view_model.warning_text.startswith(
             "Your voice peaks at -1.0 dB, close to the limit: lower the microphone level by about 5 dB "

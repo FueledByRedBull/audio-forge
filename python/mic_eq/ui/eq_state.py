@@ -253,6 +253,11 @@ class EQState(RateLimitedStageState[EQSettings]):
             "q",
             "slope_db_per_octave",
             "enabled",
+            "dynamic_enabled",
+            "dynamic_threshold_db",
+            "dynamic_range_db",
+            "dynamic_attack_ms",
+            "dynamic_release_ms",
         }:
             raise ValueError(f"Unsupported EQ band setting: {name}")
         changes = {name: value}
@@ -261,7 +266,7 @@ class EQState(RateLimitedStageState[EQSettings]):
         candidate = replace(band, **changes)
         self.set_band(index, candidate, edited=edited)
         # Discrete edits previously applied inline, numeric drags were throttled.
-        if name in {"filter_type", "slope_db_per_octave", "enabled"}:
+        if name in {"filter_type", "slope_db_per_octave", "enabled", "dynamic_enabled"}:
             self.flush()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -291,6 +296,15 @@ class EQState(RateLimitedStageState[EQSettings]):
             [band.to_native() for band in correction],
             [band.to_native() for band in settings.bands],
         )
+        setter = getattr(self.processor, "set_eq_band_dynamic", None)
+        if callable(setter):
+            for index, band in enumerate(settings.bands):
+                setter(index, *band.dynamic_to_native())
+
+    @property
+    def has_dynamic_bands(self) -> bool:
+        """Whether any tone band has dynamic EQ enabled."""
+        return any(band.dynamic_enabled for band in self._settings.bands)
 
     def set_settings(self, settings: dict) -> None:
         if "bands" in settings:
@@ -385,6 +399,49 @@ class EQState(RateLimitedStageState[EQSettings]):
             self.flush()
         finally:
             self.configurationEditFinished.emit("Reset EQ band")
+
+    def apply_proximity_mud_tamer(self) -> int:
+        """Enable a gentle dynamic cut around 160 Hz without wiping other bands.
+
+        Returns the band index that was updated.
+        """
+        candidates = [
+            index
+            for index, band in enumerate(self._settings.bands)
+            if band.filter_type in GAIN_FILTER_TYPES
+        ]
+        if not candidates:
+            target_index = 1
+        else:
+            target_index = min(
+                candidates,
+                key=lambda index: (
+                    abs(math.log2(max(self._settings.bands[index].frequency_hz, 1.0) / 160.0)),
+                    index != 1,
+                    index,
+                ),
+            )
+        current = self.get_band(target_index)
+        self.configurationEditStarted.emit()
+        try:
+            self.set_band(
+                target_index,
+                replace(
+                    current,
+                    enabled=True,
+                    dynamic_enabled=True,
+                    dynamic_threshold_db=-22.0,
+                    dynamic_range_db=-4.5,
+                    dynamic_attack_ms=15.0,
+                    dynamic_release_ms=120.0,
+                ),
+                edited=False,
+            )
+            self.flush()
+        finally:
+            self.configurationEditFinished.emit("Tame proximity / mud")
+        self.select_band(target_index)
+        return target_index
 
     def clear_correction(self) -> None:
         if self._settings.correction_bands is None:
@@ -495,6 +552,7 @@ class EQState(RateLimitedStageState[EQSettings]):
                         band.filter_type in PASS_FILTER_TYPES
                         or band.filter_type == "notch"
                         or abs(band.gain_db) >= 0.25
+                        or (band.dynamic_enabled and abs(band.dynamic_range_db) >= 0.25)
                     )
                     for band in bands
                 )

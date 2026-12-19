@@ -45,8 +45,7 @@ wheels=("$wheel_dir"/mic_eq-*.whl)
 cp "$wheel_dir/wheel/mic_eq/mic_eq_core$suffix" python/mic_eq/ \
     || fail "mic_eq/mic_eq_core$suffix not found in the built wheel"
 
-[[ -f libdf.so ]] || fail "libdf.so not found; run python/tools/build_deepfilter.py and copy it here"
-for model in models/DeepFilterNet3_ll_onnx.tar.gz models/DeepFilterNet3_onnx.tar.gz models/silero_vad.onnx; do
+for model in models/DeepFilterNet3_ll_ort.afdf models/DeepFilterNet3_ort.afdf models/silero_vad.onnx; do
     [[ -f $model ]] || fail "missing model asset: $model"
 done
 

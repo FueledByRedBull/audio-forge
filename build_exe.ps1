@@ -87,16 +87,9 @@ if (-not $localPyd) {
 }
 Write-Host "Using local mic_eq_core: $($localPyd.FullName)" -ForegroundColor Cyan
 
-if (Test-Path "df.dll") {
-    Write-Host "DeepFilterNet support: df.dll will be bundled via AudioForge.spec" -ForegroundColor Green
-} else {
-    Write-Host "ERROR: df.dll not found. Release bundles require DeepFilterNet support." -ForegroundColor Red
-    exit 1
-}
-
 $requiredModels = @(
-    "models\DeepFilterNet3_ll_onnx.tar.gz",
-    "models\DeepFilterNet3_onnx.tar.gz",
+    "models\DeepFilterNet3_ll_ort.afdf",
+    "models\DeepFilterNet3_ort.afdf",
     "models\silero_vad.onnx"
 )
 $missingModels = @($requiredModels | Where-Object { -not (Test-Path $_) })

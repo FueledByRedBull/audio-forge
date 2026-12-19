@@ -5,7 +5,6 @@ DEBUG: Added terminal logging for the recording workflow
 """
 
 import logging
-from collections import deque
 from collections.abc import Mapping
 from copy import deepcopy
 from functools import partial
@@ -39,8 +38,9 @@ from .calibration_view import CalibrationView
 from .components import session_is_ending
 from .level_check import (
     LEVEL_CHECK_SECONDS,
-    LEVEL_HOLD_UPDATES,
+    LEVEL_HOLD_SECONDS,
     LevelVerdict,
+    TimedLevelWindow,
     clipped_message,
     level_choices,
     live_verdict,
@@ -180,8 +180,8 @@ class CalibrationDialog(SceneDialog):
         self._analysis_incumbent_preset: Preset | None = None
         self._analysis_headroom_chain: dict[str, Any] | None = None
         self._capture_context_key: str | None = None
-        self._recent_rms_db: deque[float] = deque(maxlen=LEVEL_HOLD_UPDATES)
-        self._recent_peak_db: deque[float] = deque(maxlen=LEVEL_HOLD_UPDATES)
+        self._recent_rms_db = TimedLevelWindow(LEVEL_HOLD_SECONDS)
+        self._recent_peak_db = TimedLevelWindow(LEVEL_HOLD_SECONDS)
         # The last result: the code that explains it and whether there was one to discard.
         self._outcome_code = "unknown"
         self._had_result = False

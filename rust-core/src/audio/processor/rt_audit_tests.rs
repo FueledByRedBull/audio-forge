@@ -99,6 +99,7 @@ fn limiter_consume_counts_an_unstable_snapshot_as_contention() {
     let control = AtomicLimiterControlState::new();
     let dirty = AtomicBool::new(true);
     let mut limiter = Limiter::default_settings(48_000.0);
+    let mut compressor = Compressor::default_voice(48_000.0);
     let release = Cell::new(50.0_f32);
     let ceiling = Cell::new(1.0_f32);
     let lookahead = AtomicU64::new(0);
@@ -108,6 +109,7 @@ fn limiter_consume_counts_an_unstable_snapshot_as_contention() {
             &dirty,
             &control,
             &mut limiter,
+            &mut compressor,
             &release,
             &ceiling,
             &lookahead,
@@ -849,8 +851,10 @@ fn output_rates_beyond_the_scratch_capacity_are_rejected_at_start() {
         (96_000, true),
         (192_000, true),
         (384_000, true),
-        (1_536_000, false),
-        (2_000_000, false),
+        // With `RESAMPLER_CHUNK_SIZE = 128`, output exceeds RT_OUTPUT_SCRATCH_CAPACITY
+        // (8672 samples) above ~3.2 MHz.
+        (3_500_000, false),
+        (4_000_000, false),
     ] {
         let resampler = build_sinc_resampler(48_000, rate, RESAMPLER_CHUNK_SIZE).unwrap();
         let checked =

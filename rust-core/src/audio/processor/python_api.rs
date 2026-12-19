@@ -274,6 +274,39 @@ fn py_dict_eq_bands_v2(
     py_dict_eq_bands_v2_key(settings, "eq_bands_v2", sample_rate)
 }
 
+fn py_dict_eq_dynamic_bands_key(
+    settings: Option<&Bound<'_, pyo3::types::PyDict>>,
+    key: &str,
+) -> PyResult<Option<Vec<crate::PyEqBandDynamic>>> {
+    let Some(settings) = settings else {
+        return Ok(None);
+    };
+    let Some(value) = settings.get_item(key)? else {
+        return Ok(None);
+    };
+    let bands = value.extract::<Vec<crate::PyEqBandDynamic>>()?;
+    Ok(Some(bands))
+}
+
+#[cfg_attr(not(all(feature = "vad", feature = "deepfilter")), allow(dead_code))]
+fn py_dict_attenuation_limit_db(
+    settings: Option<&Bound<'_, pyo3::types::PyDict>>,
+) -> PyResult<f32> {
+    let min_db = defaults::DEEPFILTER_ATTENUATION_LIMIT_MIN_DB;
+    let max_db = defaults::DEEPFILTER_ATTENUATION_LIMIT_MAX_DB;
+    let value = py_dict_f64(
+        settings,
+        "attenuation_limit_db",
+        defaults::DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB,
+    )?;
+    if !(min_db..=max_db).contains(&value) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "attenuation_limit_db must be finite and between {min_db} and {max_db} dB"
+        )));
+    }
+    Ok(value as f32)
+}
+
 fn linear_to_db(value: f32) -> f32 {
     20.0 * value.max(1.0e-12).log10()
 }
@@ -510,12 +543,14 @@ pub(super) fn simulate_input_frontend_with_activity(
             "unknown noise model {suppressor_model_id:?}"
         ))
     })?;
+    let attenuation_limit_db = py_dict_attenuation_limit_db(settings)?;
     let strength = Arc::new(AtomicU32::new((suppressor_strength as f32).to_bits()));
     let use_native_vad = vad_available && vad_probabilities.is_empty();
 
     let rendered = py.detach(move || -> Result<SimulatedInputFrontend, String> {
         let (mut suppressor, suppressor_latency) = if suppressor_enabled {
             let engine = new_noise_suppression_engine(suppressor_model, strength);
+            engine.set_attenuation_limit_db(attenuation_limit_db);
             if !engine.backend_available() {
                 return Err(engine
                     .backend_error()
@@ -975,6 +1010,7 @@ pub fn simulate_gate_suppressor_order(
                 "unknown noise model {model_id:?}"
             ))
         })?;
+        let attenuation_limit_db = py_dict_attenuation_limit_db(settings)?;
         let vad_available = py_dict_bool(settings, "vad_available", true)?;
         let return_dry_audio = py_dict_bool(settings, "return_dry_audio", false)?;
         let return_auto_makeup_activity =
@@ -997,6 +1033,7 @@ pub fn simulate_gate_suppressor_order(
         ) = py
             .detach(move || -> Result<_, String> {
                 let mut suppressor = new_noise_suppression_engine(model, strength);
+                suppressor.set_attenuation_limit_db(attenuation_limit_db);
                 if !suppressor.backend_available() {
                     return Err(suppressor
                         .backend_error()
@@ -1407,20 +1444,52 @@ pub fn simulate_auto_eq_chain(
                     .map(EqBandConfig::default_for_index)
                     .collect::<Vec<_>>()
             };
-            let correction_configs = correction_configs.unwrap_or_else(default_bands);
-            let tone_configs = tone_configs.unwrap_or_else(default_bands);
+            let mut correction_configs = correction_configs.unwrap_or_else(default_bands);
+            let mut tone_configs = tone_configs.unwrap_or_else(default_bands);
+            if let Some(dyn_corr) =
+                py_dict_eq_dynamic_bands_key(settings, "eq_correction_dynamic_bands")?
+            {
+                crate::apply_eq_dynamic_bands(&mut correction_configs, &dyn_corr, sample_rate)?;
+            }
+            if let Some(dyn_tone) = py_dict_eq_dynamic_bands_key(settings, "eq_tone_dynamic_bands")?
+                .or(py_dict_eq_dynamic_bands_key(settings, "eq_dynamic_bands")?)
+            {
+                crate::apply_eq_dynamic_bands(&mut tone_configs, &dyn_tone, sample_rate)?;
+            }
             let correction_bands = std::array::from_fn(|index| correction_configs[index]);
             let tone_bands = std::array::from_fn(|index| tone_configs[index]);
             processor.set_eq_layers(&correction_bands, &tone_bands);
-        } else if let Some(configs) = py_dict_eq_bands_v2(settings, sample_rate)? {
+        } else if let Some(mut configs) = py_dict_eq_bands_v2(settings, sample_rate)? {
+            if let Some(dyn_tone) = py_dict_eq_dynamic_bands_key(settings, "eq_tone_dynamic_bands")?
+                .or(py_dict_eq_dynamic_bands_key(settings, "eq_dynamic_bands")?)
+            {
+                crate::apply_eq_dynamic_bands(&mut configs, &dyn_tone, sample_rate)?;
+            }
             let correction_bands = std::array::from_fn(EqBandConfig::default_for_index);
             let tone_bands = std::array::from_fn(|index| configs[index]);
             processor.set_eq_layers(&correction_bands, &tone_bands);
         } else {
+            let mut tone_configs: Vec<EqBandConfig> = (0..NUM_BANDS)
+                .map(EqBandConfig::default_for_index)
+                .collect();
             for (index, (frequency, gain_db, q)) in bands.iter().copied().enumerate() {
-                processor.eq_mut().set_band_frequency(index, frequency);
-                processor.eq_mut().set_band_gain(index, gain_db);
-                processor.eq_mut().set_band_q(index, q);
+                tone_configs[index].frequency_hz = frequency;
+                tone_configs[index].gain_db = gain_db;
+                tone_configs[index].q = q;
+            }
+            if let Some(dyn_tone) = py_dict_eq_dynamic_bands_key(settings, "eq_tone_dynamic_bands")?
+                .or(py_dict_eq_dynamic_bands_key(settings, "eq_dynamic_bands")?)
+            {
+                crate::apply_eq_dynamic_bands(&mut tone_configs, &dyn_tone, sample_rate)?;
+                let correction_bands = std::array::from_fn(EqBandConfig::default_for_index);
+                let tone_bands = std::array::from_fn(|index| tone_configs[index]);
+                processor.set_eq_layers(&correction_bands, &tone_bands);
+            } else {
+                for (index, (frequency, gain_db, q)) in bands.iter().copied().enumerate() {
+                    processor.eq_mut().set_band_frequency(index, frequency);
+                    processor.eq_mut().set_band_gain(index, gain_db);
+                    processor.eq_mut().set_band_q(index, q);
+                }
             }
         }
 
@@ -2296,6 +2365,14 @@ impl PyAudioProcessor {
         self.processor.input_cleanup_mode().id().to_string()
     }
 
+    fn set_input_exclusive_mode(&self, enabled: bool) {
+        self.processor.set_input_exclusive_mode(enabled);
+    }
+
+    fn is_input_exclusive_mode(&self) -> bool {
+        self.processor.is_input_exclusive_mode()
+    }
+
     // === VAD Gate Controls ===
 
     /// Get VAD speech probability (0.0-1.0)
@@ -2360,6 +2437,20 @@ impl PyAudioProcessor {
         self.processor.get_rnnoise_strength() as f64
     }
 
+    /// Set DeepFilter attenuation limit in dB (6.0 to 30.0).
+    fn set_noise_suppression_attenuation_limit_db(&self, limit_db: f32) -> PyResult<()> {
+        crate::catch_panic(|| {
+            self.processor
+                .set_noise_suppression_attenuation_limit_db(limit_db)
+                .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
+        })
+    }
+
+    /// Get current DeepFilter attenuation limit in dB.
+    fn get_noise_suppression_attenuation_limit_db(&self) -> f32 {
+        self.processor.get_noise_suppression_attenuation_limit_db()
+    }
+
     /// Set noise suppression model by name ("rnnoise" or "deepfilter")
     fn set_noise_model(&self, py: Python<'_>, model: &str) -> PyResult<bool> {
         // Building a DeepFilter engine loads a DLL and a model; keep the GIL free.
@@ -2406,14 +2497,71 @@ impl PyAudioProcessor {
         })
     }
 
+    /// Return all 10 tone EQ band configs as dicts including dynamic EQ fields.
+    fn get_eq_band_configs(&self, py: Python<'_>) -> PyResult<Vec<Py<pyo3::types::PyDict>>> {
+        crate::catch_panic(|| {
+            let mut out = Vec::with_capacity(NUM_BANDS);
+            for config in self.processor.get_eq_band_configs() {
+                let dict = pyo3::types::PyDict::new(py);
+                dict.set_item("filter_type", config.filter_type.name())?;
+                dict.set_item("frequency_hz", config.frequency_hz)?;
+                dict.set_item("gain_db", config.gain_db)?;
+                dict.set_item("q", config.q)?;
+                dict.set_item("slope_db_per_octave", config.slope_db_per_octave)?;
+                dict.set_item("enabled", config.enabled)?;
+                dict.set_item("dynamic_enabled", config.dynamic_enabled)?;
+                dict.set_item("dynamic_threshold_db", config.dynamic_threshold_db)?;
+                dict.set_item("dynamic_range_db", config.dynamic_range_db)?;
+                dict.set_item("dynamic_attack_ms", config.dynamic_attack_ms)?;
+                dict.set_item("dynamic_release_ms", config.dynamic_release_ms)?;
+                out.push(dict.unbind());
+            }
+            Ok(out)
+        })
+    }
+
+    /// Configure dynamic EQ parameters for a single tone EQ band.
+    fn set_eq_band_dynamic(
+        &self,
+        band: usize,
+        enabled: bool,
+        threshold_db: f64,
+        range_db: f64,
+        attack_ms: f64,
+        release_ms: f64,
+    ) -> PyResult<()> {
+        crate::catch_panic(|| {
+            self.processor.set_eq_band_dynamic(
+                band,
+                enabled,
+                threshold_db,
+                range_db,
+                attack_ms,
+                release_ms,
+            )
+        })
+    }
+
+    /// Get dynamic EQ parameters for a single tone EQ band.
+    fn get_eq_band_dynamic(&self, band: usize) -> Option<(bool, f64, f64, f64, f64)> {
+        self.processor.get_eq_band_dynamic(band)
+    }
+
+    /// Get live per-band dynamic EQ gain offsets in dB.
+    fn get_eq_dynamic_gains_db(&self) -> Vec<f32> {
+        self.processor.get_eq_dynamic_gains_db()
+    }
+
     /// Apply complete typed EQ settings for all 10 bands.
     ///
     /// Each tuple is (filter_type, frequency_hz, gain_db, q,
-    /// slope_db_per_octave, enabled).
+    /// slope_db_per_octave, enabled). Existing per-band dynamic settings are
+    /// preserved.
     fn apply_eq_settings_v2(&self, bands: Vec<(String, f64, f64, f64, u8, bool)>) -> PyResult<()> {
         crate::catch_panic(|| {
             let parsed = crate::parse_eq_v2_bands(&bands, self.processor.sample_rate as f64)?;
-            self.processor.apply_eq_settings_v2(parsed)
+            self.processor
+                .apply_eq_settings_v2_preserving_dynamic(parsed)
         })
     }
 
@@ -2421,7 +2569,8 @@ impl PyAudioProcessor {
     ///
     /// Each tuple is (filter_type, frequency_hz, gain_db, q,
     /// slope_db_per_octave, enabled). Both lists must contain exactly ten
-    /// bands; validation completes before either layer is published.
+    /// bands; validation completes before either layer is published. Existing
+    /// per-band dynamic settings are preserved.
     fn apply_eq_layers(
         &self,
         correction_bands: Vec<(String, f64, f64, f64, u8, bool)>,
@@ -2431,7 +2580,8 @@ impl PyAudioProcessor {
             let sample_rate = self.processor.sample_rate as f64;
             let correction = crate::parse_eq_v2_bands(&correction_bands, sample_rate)?;
             let tone = crate::parse_eq_v2_bands(&tone_bands, sample_rate)?;
-            self.processor.apply_eq_layers(correction, tone)
+            self.processor
+                .apply_eq_layers_preserving_dynamic(correction, tone)
         })
     }
 
@@ -2702,8 +2852,16 @@ impl PyAudioProcessor {
         self.processor.get_gate_detector_db()
     }
 
+    fn get_gate_effective_threshold_db(&self) -> Option<f32> {
+        self.processor.get_gate_effective_threshold_db()
+    }
+
     fn get_latency_ms(&self) -> f32 {
         self.processor.get_latency_ms()
+    }
+
+    fn get_input_device_latency_ms(&self) -> f32 {
+        self.processor.get_input_device_latency_ms()
     }
 
     fn get_engine_latency_ms(&self) -> f32 {
@@ -2793,17 +2951,16 @@ impl PyAudioProcessor {
             diagnostics.set_item("noise_model", noise_model.id())?;
             #[cfg(feature = "deepfilter")]
             {
-                let deepfilter_config = if matches!(
+                let is_deepfilter = matches!(
                     noise_model,
                     NoiseModel::DeepFilterNetLL | NoiseModel::DeepFilterNet
-                ) {
-                    Some(crate::dsp::deepfilter_ffi::DeepFilterRuntimeConfig::default())
-                } else {
-                    None
-                };
+                );
+                let deepfilter_config = is_deepfilter
+                    .then(crate::dsp::deepfilter_ffi::DeepFilterRuntimeConfig::default);
                 diagnostics.set_item(
                     "noise_attenuation_limit_db",
-                    deepfilter_config.map(|config| config.attenuation_limit_db()),
+                    is_deepfilter
+                        .then(|| self.processor.get_noise_suppression_attenuation_limit_db()),
                 )?;
                 diagnostics.set_item(
                     "noise_post_filter_beta",
@@ -3193,6 +3350,10 @@ impl PyAudioProcessor {
             diagnostics.set_item("gate_gain_db", self.processor.get_gate_gain_db())?;
             diagnostics.set_item("gate_detector_db", self.processor.get_gate_detector_db())?;
             diagnostics.set_item(
+                "gate_effective_threshold_db",
+                self.processor.get_gate_effective_threshold_db(),
+            )?;
+            diagnostics.set_item(
                 "deesser_detector_confidence",
                 self.processor.get_deesser_detector_confidence(),
             )?;
@@ -3257,6 +3418,54 @@ impl PyAudioProcessor {
                 "input_fixed_buffer_frames",
                 self.processor.input_fixed_buffer_frames(),
             )?;
+            diagnostics.set_item(
+                "input_device_period_frames",
+                self.processor
+                    .shared
+                    .input
+                    .device_period_frames
+                    .load(Ordering::Relaxed),
+            )?;
+            diagnostics.set_item(
+                "input_device_buffer_frames",
+                self.processor
+                    .shared
+                    .input
+                    .device_buffer_frames
+                    .load(Ordering::Relaxed),
+            )?;
+            diagnostics.set_item(
+                "input_device_latency_ms",
+                self.processor.get_input_device_latency_ms(),
+            )?;
+            diagnostics.set_item(
+                "input_low_period_frames",
+                self.processor
+                    .shared
+                    .input
+                    .low_period_frames
+                    .load(Ordering::Relaxed),
+            )?;
+            diagnostics.set_item(
+                "input_exclusive_mode_requested",
+                self.processor.is_input_exclusive_mode(),
+            )?;
+            diagnostics.set_item(
+                "input_exclusive_mode_active",
+                self.processor
+                    .shared
+                    .input
+                    .exclusive_mode_active
+                    .load(Ordering::Relaxed),
+            )?;
+            diagnostics.set_item(
+                "input_exclusive_mode_failure_code",
+                self.processor
+                    .shared
+                    .input
+                    .exclusive_mode_failure_code
+                    .load(Ordering::Relaxed),
+            )?;
             diagnostics.set_item("engine_latency_ms", self.processor.get_engine_latency_ms())?;
             let device_buffer = self.processor.read_output_device_buffer();
             diagnostics.set_item(
@@ -3266,6 +3475,10 @@ impl PyAudioProcessor {
             diagnostics.set_item(
                 "output_device_latency_ms",
                 device_buffer.latency_us() as f32 / 1000.0,
+            )?;
+            diagnostics.set_item(
+                "output_device_stream_latency_ms",
+                device_buffer.stream_latency_us as f32 / 1000.0,
             )?;
             diagnostics.set_item("output_device_buffer_frames", device_buffer.frames)?;
             diagnostics.set_item("output_device_period_frames", device_buffer.period_frames)?;

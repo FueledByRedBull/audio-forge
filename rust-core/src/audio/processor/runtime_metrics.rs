@@ -14,6 +14,7 @@ use std::sync::atomic::Ordering;
 pub(super) struct OutputDeviceBufferReading {
     pub(super) frames: u32,
     pub(super) period_frames: u32,
+    pub(super) stream_latency_us: u32,
     pub(super) failure_code: u32,
     sample_rate: u32,
 }
@@ -131,8 +132,8 @@ impl AudioProcessor {
         self.latency_ms_with(&self.read_output_device_buffer())
     }
 
-    /// Device-side output latency in microseconds, including PipeWire's two
-    /// graph cycles only when the active output stream uses PipeWire.
+    /// Device-side output latency in microseconds, including driver-reported
+    /// stream latency and PipeWire's two graph cycles when running on PipeWire.
     fn output_device_latency_us_with(&self, device: &OutputDeviceBufferReading) -> u64 {
         let is_pipewire = self.shared.output.pipewire_backend.load(Ordering::Relaxed);
         let pipewire_stream_us = samples_to_micros(
@@ -145,7 +146,42 @@ impl AudioProcessor {
             ),
             device.sample_rate,
         );
-        device.latency_us().saturating_add(pipewire_stream_us)
+        device
+            .latency_us()
+            .saturating_add(u64::from(device.stream_latency_us))
+            .saturating_add(pipewire_stream_us)
+    }
+
+    /// Uncalibrated input capture latency estimate in microseconds: half the
+    /// capture engine period plus the smoothed input ring fill, plus any
+    /// driver-reported stream latency.
+    fn input_capture_latency_us(&self) -> u64 {
+        let input_period_frames = self
+            .shared
+            .input
+            .device_period_frames
+            .load(Ordering::Relaxed);
+        let input_smoothed_len = self
+            .shared
+            .input
+            .smoothed_buffer_len
+            .load(Ordering::Relaxed);
+        let input_stream_latency_us = self
+            .shared
+            .input
+            .device_stream_latency_us
+            .load(Ordering::Relaxed);
+        let input_rate = self.shared.input.sample_rate.load(Ordering::Relaxed);
+        samples_to_micros(
+            u64::from(input_period_frames / 2).saturating_add(u64::from(input_smoothed_len)),
+            input_rate,
+        )
+        .saturating_add(u64::from(input_stream_latency_us))
+    }
+
+    /// Input capture latency estimate in milliseconds.
+    pub fn get_input_device_latency_ms(&self) -> f32 {
+        self.input_capture_latency_us() as f32 / 1000.0
     }
 
     /// `get_latency_ms` with the device buffer given.
@@ -156,7 +192,13 @@ impl AudioProcessor {
             .dsp
             .latency_compensation_us
             .load(Ordering::Relaxed);
-        let device_us = self.output_device_latency_us_with(device);
+        let device_us =
+            self.output_device_latency_us_with(device)
+                .saturating_add(if compensation_us == 0 {
+                    self.input_capture_latency_us()
+                } else {
+                    0
+                });
         displayed_latency_us(engine_us, compensation_us, device_us) as f32 / 1000.0
     }
 
@@ -172,6 +214,7 @@ impl AudioProcessor {
         OutputDeviceBufferReading {
             frames: output.device_buffer_frames.load(Ordering::Relaxed),
             period_frames: output.device_period_frames.load(Ordering::Relaxed),
+            stream_latency_us: output.device_stream_latency_us.load(Ordering::Relaxed),
             failure_code: output.device_buffer_failure_code.load(Ordering::Relaxed),
             sample_rate: output.sample_rate.load(Ordering::Relaxed),
         }

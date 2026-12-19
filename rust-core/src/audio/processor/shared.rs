@@ -23,6 +23,7 @@ use crate::audio::buffer::{AudioConsumer, AudioProducer};
 use crate::audio::input::InputChannelMode;
 use crate::audio::rt::{RtCommandQueue, RtErrorCode};
 use crate::config_ranges as ranges;
+use crate::dsp::eq::NUM_BANDS;
 use crate::dsp::noise_suppressor::ControlledNoiseSuppressionEngine as NoiseSuppressionEngine;
 use crate::dsp::{Compressor, DeEsser, Limiter, ParametricEQ};
 use ringbuf::{HeapCons, HeapProd};
@@ -42,6 +43,8 @@ pub(super) struct GateShared {
     /// Latest gate noise-floor estimate in dB.
     #[cfg_attr(not(feature = "vad"), allow(dead_code))]
     pub(super) noise_floor_db: AtomicU32,
+    /// Exact live gate level threshold in dB (`f32::NAN` when VAD-only voice detection alone decides).
+    pub(super) effective_threshold_db: AtomicU32,
     /// Latest fused gate open score (0.0-1.0) for diagnostics.
     #[cfg_attr(not(feature = "vad"), allow(dead_code))]
     pub(super) fused_score: AtomicU32,
@@ -65,6 +68,8 @@ pub(super) struct SuppressorShared {
     pub(super) retired_rx: Mutex<Option<HeapCons<NoiseSuppressionEngine>>>,
     /// Wet/dry strength shared with every engine.
     pub(super) strength: Arc<AtomicU32>,
+    /// Live DeepFilter attenuation limit in dB (`f32` bits).
+    pub(super) attenuation_limit_db: AtomicU32,
     pub(super) current_model: AtomicU8,
     /// The model of the engine a started loop runs: published by `start` before
     /// the stream is marked running, and by the loop when it swaps engines.
@@ -99,6 +104,8 @@ pub(super) struct EqShared {
     pub(super) enabled: AtomicBool,
     pub(super) control: EqControlState,
     pub(super) dirty: AtomicBool,
+    /// Live dynamic EQ gain offsets in dB (`f32` bits) for each tone EQ band.
+    pub(super) dynamic_gains_db: [AtomicU32; NUM_BANDS],
 }
 
 /// Compressor controls and the state it publishes.
@@ -167,6 +174,22 @@ pub(super) struct InputShared {
     pub(super) cleanup_mode: AtomicU8,
     /// Negotiated fixed input callback buffer size, or zero for driver default.
     pub(super) fixed_buffer_frames: AtomicU32,
+    /// Capture engine period in frames (low-period WASAPI or probed CPAL period), or zero when unknown.
+    pub(super) device_period_frames: AtomicU32,
+    /// Capture device buffer size in frames, or zero when unknown.
+    pub(super) device_buffer_frames: AtomicU32,
+    /// Driver-reported capture stream latency in microseconds, or zero when unknown.
+    pub(super) device_stream_latency_us: AtomicU32,
+    /// Short capture engine period negotiated on `IAudioClient3`, or zero on CPAL.
+    pub(super) low_period_frames: AtomicU32,
+    /// User opt-in for Windows WASAPI exclusive capture mode.
+    pub(super) exclusive_mode_requested: AtomicBool,
+    /// Whether the active capture stream runs in WASAPI exclusive mode.
+    pub(super) exclusive_mode_active: AtomicBool,
+    /// HRESULT from a declined exclusive-mode open attempt; 0 if none.
+    pub(super) exclusive_mode_failure_code: AtomicU32,
+    /// Active input device sample rate in Hz.
+    pub(super) sample_rate: AtomicU32,
     /// Latest stereo input correlation reported by the input callback.
     pub(super) stereo_correlation: Arc<AtomicU32>,
     /// Number of stereo input blocks with strong negative correlation.
@@ -279,6 +302,8 @@ pub(super) struct OutputShared {
     pub(super) device_buffer_frames: AtomicU32,
     /// The output device's callback period in frames, read with the buffer size
     pub(super) device_period_frames: AtomicU32,
+    /// Driver-reported output stream latency in microseconds, or zero when unknown.
+    pub(super) device_stream_latency_us: AtomicU32,
     /// HRESULT of the failed device buffer read; 0 when it was read or not attempted
     pub(super) device_buffer_failure_code: AtomicU32,
     /// Whether the active output stream uses CPAL's PipeWire host on Linux
@@ -591,6 +616,7 @@ impl Shared {
                 gain_meter: AtomicU32::new(1.0_f32.to_bits()),
                 detector_db: AtomicU32::new((-120.0_f32).to_bits()),
                 noise_floor_db: AtomicU32::new((-60.0_f32).to_bits()),
+                effective_threshold_db: AtomicU32::new(f32::NAN.to_bits()),
                 fused_score: AtomicU32::new(0.0_f32.to_bits()),
                 auto_relax_active: AtomicBool::new(false),
                 chatter_event_count: AtomicU64::new(0),
@@ -604,6 +630,9 @@ impl Shared {
                 pending_tx: Mutex::new(None),
                 retired_rx: Mutex::new(None),
                 strength: suppressor_strength,
+                attenuation_limit_db: AtomicU32::new(
+                    (ranges::DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB as f32).to_bits(),
+                ),
                 current_model: AtomicU8::new(ranges::NOISE_MODEL_DEFAULT as u8),
                 engine_model: AtomicU8::new(ranges::NOISE_MODEL_DEFAULT as u8),
                 buffer_len: AtomicU32::new(0),
@@ -622,6 +651,7 @@ impl Shared {
                 enabled: AtomicBool::new(ranges::EQ_ENABLED_DEFAULT),
                 control: EqControlState::new(),
                 dirty: AtomicBool::new(false),
+                dynamic_gains_db: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             },
             compressor: CompressorShared {
                 shadow: {
@@ -669,6 +699,14 @@ impl Shared {
                 channel_mode: Arc::new(AtomicU8::new(InputChannelMode::PhaseSafeMono as u8)),
                 cleanup_mode: AtomicU8::new(InputCleanupMode::Off as u8),
                 fixed_buffer_frames: AtomicU32::new(0),
+                device_period_frames: AtomicU32::new(0),
+                device_buffer_frames: AtomicU32::new(0),
+                device_stream_latency_us: AtomicU32::new(0),
+                low_period_frames: AtomicU32::new(0),
+                exclusive_mode_requested: AtomicBool::new(false),
+                exclusive_mode_active: AtomicBool::new(false),
+                exclusive_mode_failure_code: AtomicU32::new(0),
+                sample_rate: AtomicU32::new(sample_rate),
                 stereo_correlation: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
                 phase_warning_count: Arc::new(AtomicU64::new(0)),
                 phase_rescue_strategy: Arc::new(AtomicU8::new(0)),
@@ -713,6 +751,7 @@ impl Shared {
                 low_period_failure_code: Arc::new(AtomicU32::new(0)),
                 device_buffer_frames: AtomicU32::new(0),
                 device_period_frames: AtomicU32::new(0),
+                device_stream_latency_us: AtomicU32::new(0),
                 device_buffer_failure_code: AtomicU32::new(0),
                 pipewire_backend: AtomicBool::new(false),
                 largest_callback_frames: Arc::new(AtomicU32::new(0)),
@@ -853,6 +892,12 @@ impl Shared {
         self.gate
             .detector_db
             .store((-120.0_f32).to_bits(), Ordering::Relaxed);
+        self.gate
+            .effective_threshold_db
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
+        for gain in &self.eq.dynamic_gains_db {
+            gain.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
         self.compressor
             .current_release_ms
             .store(COMPRESSOR_DEFAULT_RELEASE_TENTH_MS, Ordering::Relaxed);
@@ -894,6 +939,18 @@ impl Shared {
         self.input.rms.store(floor, Ordering::Relaxed);
         self.input.buffer_len.store(0, Ordering::Relaxed);
         self.input.smoothed_buffer_len.store(0, Ordering::Relaxed);
+        self.input.device_period_frames.store(0, Ordering::Relaxed);
+        self.input.device_buffer_frames.store(0, Ordering::Relaxed);
+        self.input
+            .device_stream_latency_us
+            .store(0, Ordering::Relaxed);
+        self.input.low_period_frames.store(0, Ordering::Relaxed);
+        self.input
+            .exclusive_mode_active
+            .store(false, Ordering::Relaxed);
+        self.input
+            .exclusive_mode_failure_code
+            .store(0, Ordering::Relaxed);
         self.output.peak.store(floor, Ordering::Relaxed);
         self.output.rms.store(floor, Ordering::Relaxed);
         self.output.buffer_len.store(0, Ordering::Relaxed);
@@ -1062,6 +1119,9 @@ impl Shared {
             .store(0, Ordering::Relaxed);
         self.output.device_buffer_frames.store(0, Ordering::Relaxed);
         self.output.device_period_frames.store(0, Ordering::Relaxed);
+        self.output
+            .device_stream_latency_us
+            .store(0, Ordering::Relaxed);
         self.output
             .device_buffer_failure_code
             .store(0, Ordering::Relaxed);

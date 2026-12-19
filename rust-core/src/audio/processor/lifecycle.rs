@@ -660,6 +660,11 @@ impl AudioProcessor {
         let sample_rate = setup.device_info.sample_rate;
 
         let (producer, ring, dropped) = self.input_ring(sample_rate);
+        let exclusive_requested = self
+            .shared
+            .input
+            .exclusive_mode_requested
+            .load(Ordering::Acquire);
         let stream = AudioInput::from_setup(
             setup,
             producer,
@@ -668,13 +673,49 @@ impl AudioProcessor {
             rt_error_code,
             Arc::clone(&self.shared.stream.restart_requested),
             options,
+            exclusive_requested,
         )
         .map_err(|e| format!("Failed to start audio input: {}", e))?;
 
+        let input_buffer = stream.device_buffer();
+        let input_low_period = stream.low_period_frames();
+        let input_period = if input_buffer.period_frames > 0 {
+            input_buffer.period_frames
+        } else {
+            input_low_period
+        };
         self.shared
             .input
             .fixed_buffer_frames
             .store(stream.fixed_buffer_frames().unwrap_or(0), Ordering::Relaxed);
+        self.shared
+            .input
+            .device_period_frames
+            .store(input_period, Ordering::Relaxed);
+        self.shared
+            .input
+            .device_buffer_frames
+            .store(input_buffer.frames, Ordering::Relaxed);
+        self.shared
+            .input
+            .device_stream_latency_us
+            .store(input_buffer.stream_latency_us, Ordering::Relaxed);
+        self.shared
+            .input
+            .low_period_frames
+            .store(input_low_period, Ordering::Relaxed);
+        self.shared
+            .input
+            .exclusive_mode_active
+            .store(stream.is_exclusive(), Ordering::Relaxed);
+        self.shared
+            .input
+            .exclusive_mode_failure_code
+            .store(stream.exclusive_failure_code(), Ordering::Relaxed);
+        self.shared
+            .input
+            .sample_rate
+            .store(sample_rate, Ordering::Relaxed);
         Ok(OpenedInput {
             stream,
             ring,
@@ -768,6 +809,9 @@ impl AudioProcessor {
             .device_period_frames
             .store(device_buffer.period_frames, Ordering::Relaxed);
         output
+            .device_stream_latency_us
+            .store(device_buffer.stream_latency_us, Ordering::Relaxed);
+        output
             .device_buffer_failure_code
             .store(device_buffer.failure_code, Ordering::Relaxed);
         output
@@ -839,6 +883,7 @@ impl AudioProcessor {
             control.model,
             Arc::clone(&self.shared.suppressor.strength),
         );
+        engine.set_attenuation_limit_db(control.attenuation_limit_db);
         // Before the stream is marked running: a model selected from now on has
         // to reach the loop as a queued engine, and one selected earlier has.
         self.shared
@@ -965,6 +1010,30 @@ impl AudioProcessor {
             .fixed_buffer_frames
             .store(0, Ordering::Relaxed);
         self.shared
+            .input
+            .device_period_frames
+            .store(0, Ordering::Relaxed);
+        self.shared
+            .input
+            .device_buffer_frames
+            .store(0, Ordering::Relaxed);
+        self.shared
+            .input
+            .device_stream_latency_us
+            .store(0, Ordering::Relaxed);
+        self.shared
+            .input
+            .low_period_frames
+            .store(0, Ordering::Relaxed);
+        self.shared
+            .input
+            .exclusive_mode_active
+            .store(false, Ordering::Relaxed);
+        self.shared
+            .input
+            .exclusive_mode_failure_code
+            .store(0, Ordering::Relaxed);
+        self.shared
             .output
             .fixed_buffer_frames
             .store(0, Ordering::Relaxed);
@@ -975,6 +1044,7 @@ impl AudioProcessor {
         let output = &self.shared.output;
         output.device_buffer_frames.store(0, Ordering::Relaxed);
         output.device_period_frames.store(0, Ordering::Relaxed);
+        output.device_stream_latency_us.store(0, Ordering::Relaxed);
         output
             .device_buffer_failure_code
             .store(0, Ordering::Relaxed);

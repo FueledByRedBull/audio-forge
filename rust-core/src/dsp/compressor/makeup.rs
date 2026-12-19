@@ -18,6 +18,10 @@ pub(super) const NO_LOUDNESS_LUFS: f64 = -100.0;
 // meter supports only the rates in `loudness::validate_sample_rate`. Reserve
 // the full 10 ms window at 192 kHz even when the meter (and so auto makeup) is
 // unavailable at the current rate.
+/// Nominal crest factor allowance (dB) between target LUFS and limiter ceiling.
+/// Matches a sinusoid's 3.01 dB peak-to-RMS ratio so auto-makeup keeps headroom
+/// without clipping steady speech/tones against the downstream ceiling.
+const EXPECTED_SPEECH_CREST_DB: f64 = 3.0;
 const AUTO_MAKEUP_SAMPLE_WINDOW_MAX_SAMPLES: usize = 1_920;
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +72,8 @@ pub(super) struct MakeupController {
     makeup_silence_relax_coeff: f64,
     /// Previous limiter pressure used to keep auto makeup inside headroom.
     limiter_feedback_gain_reduction_db: f64,
+    /// Downstream limiter ceiling in dBFS used to bound auto-makeup headroom.
+    limiter_ceiling_db: f64,
 }
 
 impl MakeupController {
@@ -91,7 +97,7 @@ impl MakeupController {
             auto_makeup_sample_window_samples,
             auto_makeup_enabled: false,
             auto_makeup_requested: false,
-            target_lufs: -18.0,
+            target_lufs: crate::config_ranges::COMPRESSOR_TARGET_LUFS_DEFAULT,
             smoothed_makeup_gain: makeup_gain_db,
             makeup_smoothing_coeff,
             auto_gain_target: makeup_gain_db,
@@ -109,6 +115,7 @@ impl MakeupController {
                 sample_rate,
             ),
             limiter_feedback_gain_reduction_db: 0.0,
+            limiter_ceiling_db: crate::config_ranges::LIMITER_CEILING_DEFAULT_DB,
         }
     }
 
@@ -156,7 +163,10 @@ impl MakeupController {
         if target.is_nan() {
             return;
         }
-        let target = target.clamp(-24.0, -12.0);
+        let target = target.clamp(
+            crate::config_ranges::COMPRESSOR_TARGET_LUFS_MIN,
+            crate::config_ranges::COMPRESSOR_TARGET_LUFS_MAX,
+        );
         if self.target_lufs != target {
             self.target_lufs = target;
         }
@@ -191,7 +201,20 @@ impl MakeupController {
         if gain_reduction_db.is_nan() {
             return;
         }
-        self.limiter_feedback_gain_reduction_db = gain_reduction_db.clamp(0.0, 24.0);
+        self.limiter_feedback_gain_reduction_db = gain_reduction_db.clamp(
+            crate::config_ranges::COMPRESSOR_MAKEUP_MIN_DB,
+            crate::config_ranges::COMPRESSOR_MAKEUP_MAX_DB,
+        );
+    }
+
+    pub(super) fn set_limiter_ceiling_db(&mut self, ceiling_db: f64) {
+        if !ceiling_db.is_finite() {
+            return;
+        }
+        self.limiter_ceiling_db = ceiling_db.clamp(
+            crate::config_ranges::LIMITER_CEILING_MIN_DB,
+            crate::config_ranges::LIMITER_CEILING_MAX_DB,
+        );
     }
 
     pub(super) fn speech_activity_from_rms_db(rms_db: f64) -> f64 {
@@ -272,7 +295,7 @@ impl MakeupController {
 
     pub(super) fn block_rms_db(buffer: &[f32]) -> f64 {
         if buffer.is_empty() {
-            return -120.0;
+            return util::AUDIO_FLOOR_DB as f64;
         }
         let power = buffer
             .iter()
@@ -282,7 +305,7 @@ impl MakeupController {
             })
             .sum::<f64>()
             / buffer.len() as f64;
-        util::linear_to_db(power.sqrt(), 1e-10)
+        util::linear_to_db(power.sqrt(), util::AUDIO_FLOOR_LINEAR as f64)
     }
 
     pub(super) fn update_auto_makeup_gain(
@@ -349,8 +372,12 @@ impl MakeupController {
             let pre_makeup_lufs = self.current_lufs - self.smoothed_makeup_gain;
             let required_gain = self.target_lufs - pre_makeup_lufs;
             let reliability_cap = (12.0 * self.auto_makeup_activity_reliability).clamp(3.0, 12.0);
-            let headroom_cap =
-                (12.0 - self.limiter_feedback_gain_reduction_db * 2.0).clamp(0.0, reliability_cap);
+            let ceiling_headroom_db =
+                (self.limiter_ceiling_db - self.target_lufs - EXPECTED_SPEECH_CREST_DB)
+                    .clamp(0.0, crate::config_ranges::COMPRESSOR_MAKEUP_MAX_DB);
+            let headroom_cap = (ceiling_headroom_db
+                - self.limiter_feedback_gain_reduction_db * 2.0)
+                .clamp(0.0, reliability_cap);
             let clamped_gain = required_gain.clamp(0.0, headroom_cap);
 
             self.auto_gain_target = clamped_gain;

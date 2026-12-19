@@ -206,6 +206,7 @@
       "release_ms": 50.0
     },
     "rnnoise": {
+      "attenuation_limit_db": 30.0,
       "enabled": true,
       "model": "rnnoise",
       "strength": 1.0
@@ -229,8 +230,15 @@
     "input_cleanup_hum_detected": true,
     "input_cleanup_mode": "strong",
     "input_cleanup_rumble_detected": false,
+    "input_device_buffer_frames": 960,
+    "input_device_latency_ms": 18.5,
+    "input_device_period_frames": 480,
     "input_dropped_samples": 12,
+    "input_exclusive_mode_active": false,
+    "input_exclusive_mode_failure_code": 0,
+    "input_exclusive_mode_requested": false,
     "input_fixed_buffer_frames": 0,
+    "input_low_period_frames": 128,
     "input_peak_db": null,
     "input_phase_estimated_delay_samples": 2.5,
     "input_phase_polarity_flipped": false,
@@ -259,6 +267,7 @@
     "output_device_buffer_known": true,
     "output_device_latency_ms": 27.0,
     "output_device_period_frames": 480,
+    "output_device_stream_latency_ms": 10.0,
     "output_fixed_buffer_frames": 480,
     "output_largest_callback_frames": 960,
     "output_low_period_failure_code": 0,

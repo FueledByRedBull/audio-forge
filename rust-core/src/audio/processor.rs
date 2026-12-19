@@ -67,7 +67,7 @@ const _: () = assert!(
 );
 const RT_SUPPRESSOR_COMMAND_CAPACITY: usize = 2;
 const RT_SUPPRESSOR_RETIRE_CAPACITY: usize = 8;
-const RESAMPLER_CHUNK_SIZE: usize = 256;
+const RESAMPLER_CHUNK_SIZE: usize = 128;
 const PRODUCT_RESAMPLER_SINC_LEN: usize = 128;
 const PRODUCT_RESAMPLER_WINDOW_NAME: &str = "blackman";
 const PROCESS_IDLE_SLEEP_US: u64 = 100;
@@ -82,23 +82,26 @@ const COMPRESSOR_DEFAULT_RELEASE_TENTH_MS: u64 =
 #[cfg(not(target_os = "linux"))]
 const OUTPUT_PRIME_MS: u32 = 30;
 #[cfg(not(target_os = "linux"))]
-const OUTPUT_STARTUP_PRIME_MS: u32 = 14;
+const OUTPUT_STARTUP_PRIME_MS: u32 = 11;
 #[cfg(not(target_os = "linux"))]
 const OUTPUT_TARGET_HIGH_MS: u32 = 40;
 #[cfg(not(target_os = "linux"))]
 const OUTPUT_HARD_BACKLOG_MS: u32 = 60;
-// While the device really calls back every 10 ms and no resampler writes in
-// `RESAMPLER_CHUNK_SIZE` chunks, the queue needs only one callback plus a reserve.
+// While the device really calls back every 10 ms, the short queue targets
+// 11 ms center (leaving 1 ms reserve after a 10 ms callback so DeepFilter
+// jitter never underruns).
 const OUTPUT_SHORT_CALLBACK_MAX_MS: u32 = 12;
 const OUTPUT_SHORT_TARGET_LOW_MS: u32 = 10;
-const OUTPUT_SHORT_TARGET_HIGH_MS: u32 = 20;
-const OUTPUT_SHORT_HARD_BACKLOG_MS: u32 = 40;
-// On a short engine period (see `wasapi_render.rs`) a callback takes a few ms of
-// audio, so the same reserve sits on a much smaller callback.
+const OUTPUT_SHORT_TARGET_HIGH_MS: u32 = 12;
+const OUTPUT_SHORT_HARD_BACKLOG_MS: u32 = 32;
+// On a short engine period (see `wasapi_render.rs`), target 4.0 ms when
+// suppressor is Off/RNNoise (and 5.5 ms when DeepFilter is active, aligned with
+// the 96-frame / 2.0 ms VB-Cable RAW period).
 const OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS: u32 = 6;
-const OUTPUT_LOW_PERIOD_TARGET_LOW_MS: u32 = 6;
-const OUTPUT_LOW_PERIOD_TARGET_HIGH_MS: u32 = 10;
-const OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS: u32 = 30;
+const OUTPUT_LOW_PERIOD_TARGET_LOW_MS: u32 = 4;
+const OUTPUT_LOW_PERIOD_TARGET_HIGH_MS: u32 = 4;
+const OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS: u32 = 55;
+const OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS: u32 = 24;
 // PipeWire runs the input and output callbacks in one graph cycle, so the queue
 // needs no callback-sized reserve. A 15 ms center was the smallest with no
 // underruns at quanta of both 256 and 1024; 10 ms already dropped audio at 256.
@@ -116,14 +119,19 @@ const OUTPUT_HARD_BACKLOG_RESERVE_MS: u32 = 5;
 // pw_stream delivers a capture buffer and takes a playback buffer one cycle later
 // each. The queues do not hold these two cycles; delay measured on the graph does.
 const PIPEWIRE_STREAM_DELAY_CYCLES: u64 = 2;
-const OUTPUT_DRIFT_MAX_RATIO_ADJUST: f32 = 0.008;
-const OUTPUT_DRIFT_MAX_EXPANSION_RATIO: f32 = 0.96;
+/// Normal PI drift-control catchup/expansion cap (+/-3000 ppm, ~5.2 cents, near pitch JND).
+const OUTPUT_DRIFT_NORMAL_MAX_RATIO_ADJUST: f32 = 0.003;
+/// Realistic crystal clock skew bound for the PI integrator (+/-500 ppm).
+const OUTPUT_DRIFT_MAX_INTEGRAL_RATIO: f64 = 500.0e-6;
+/// Queue-error EMA time constant matching legacy 0.85/0.15 at 10 ms blocks (~60 ms).
+const OUTPUT_DRIFT_EMA_TAU_MS: f32 = 60.0;
 const DSP_THREAD_READY_TIMEOUT_MS: u64 = 5_000;
 const MAX_RECORDING_SECONDS: usize = 30;
 const MAX_OUTPUT_PROBE_SECONDS: usize = 2;
-const INPUT_DC_BLOCK_COEFF: f32 = 0.995;
-const INPUT_PREFILTER_HZ: f64 = 80.0;
-const INPUT_PREFILTER_Q: f64 = 0.707;
+/// Exact bilinear 1st-order DC blocker corner matching legacy pole `0.995` at 48 kHz.
+const INPUT_DC_BLOCK_CUTOFF_HZ: f64 = 38.29;
+const INPUT_PREFILTER_HZ: f64 = ranges::INPUT_PREFILTER_HZ;
+const INPUT_PREFILTER_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 #[cfg(feature = "vad")]
 const VAD_WORKER_MAX_BUFFER_SAMPLES: usize = 48_000;
 #[cfg(feature = "vad")]

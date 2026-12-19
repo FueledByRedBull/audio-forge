@@ -38,7 +38,7 @@ included:
 
 | Bundled files | Project | License notice | Source |
 |---|---|---|---|
-| `df.dll`, `DeepFilterNet3_ll_onnx.tar.gz`, `DeepFilterNet3_onnx.tar.gz` | DeepFilterNet | `DeepFilterNet-LICENSE.txt` (MIT option) | https://github.com/Rikorose/DeepFilterNet |
+| `DeepFilterNet3_ll_ort.afdf`, `DeepFilterNet3_ort.afdf` | DeepFilterNet | `DeepFilterNet-LICENSE.txt` (MIT option) | https://github.com/Rikorose/DeepFilterNet |
 | `silero_vad.onnx` | Silero VAD | `Silero-VAD-LICENSE.txt` | https://github.com/snakers4/silero-vad |
 | `onnxruntime.dll`, `onnxruntime_providers_shared.dll` | ONNX Runtime 1.23.2 CPU package | `ONNXRuntime-LICENSE.txt` and complete `ONNXRuntime-ThirdPartyNotices.txt` | https://github.com/microsoft/onnxruntime/commit/a83fc4d58cb48eb68890dd689f94f28288cf2278 |
 | `libssl.so.3`, `libcrypto.so.3` (Linux only) | OpenSSL 3.x from the Linux build host, used by Python's `ssl` module for HTTPS update checks; the Windows builds use Schannel and ship no OpenSSL | Apache-2.0, `licenses/system/libssl3t64/copyright` | https://www.openssl.org/ |
@@ -183,8 +183,8 @@ Each AudioForge GitHub Release attaches `CORRESPONDING-SOURCE.json`, which lists
 every hosted file with its URL, its upstream URL and its SHA-256 digest,
 together with the AudioForge release tag, the build instructions
 (`RELEASING.md`), and the DeepFilterNet upstream commit, archive SHA-256 and
-patch and build recipes (`build-support/deepfilter/provenance.json`,
-`build_deepfilter.ps1`, `python/tools/build_deepfilter.py`, `build_linux.sh`).
+model derivation recipe (`python/tools/optimize_deepfilter_onnx.py`,
+`release-assets.json`).
 Before publication, `python/tools/license_inventory.py --verify-source-hashes`
 downloads each hosted file and checks it against that digest.
 

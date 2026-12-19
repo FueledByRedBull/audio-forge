@@ -50,7 +50,7 @@ from .eq_quick_compare import EQComparisonItem
 from .device_selection import VIRTUAL_OUTPUT_MARKERS
 from .eq_quick_graph import EQGraphItem, EQGraphPreview
 from .health import HEALTH_PEAK_WINDOW_SECONDS, advice_for
-from .level_meter import GateLevelMeter
+from .level_meter import GateLevelMeter, LevelMeter
 from .overview_presentation import (
     NO_MIC_REASON,
     SOUND_SETTINGS_FAILED,
@@ -73,9 +73,11 @@ from .theme import PALETTE, RADIUS_CONTROL, qcolor
 # Level history behind the noise suppression trace: 6 seconds at 20 Hz.
 TRACE_INTERVAL_MS = 50
 AGE_INTERVAL_MS = 1000
-TRACE_POINTS = 120
+TRACE_DURATION_S = 6.0
+RIBBON_DURATION_S = 10.0
+TRACE_POINTS = round(TRACE_DURATION_S * 1000 / TRACE_INTERVAL_MS)
 # The Overview ribbon shows 10 seconds; the history keeps one sample more, the one it scrolls in.
-RIBBON_POINTS = 200
+RIBBON_POINTS = round(RIBBON_DURATION_S * 1000 / TRACE_INTERVAL_MS)
 LEVEL_HISTORY = RIBBON_POINTS + 1
 # A shown window with no scene graph after this many checks has no renderer.
 RENDERER_CHECK_MS = 1000
@@ -131,8 +133,8 @@ class LevelTrace(QQuickPaintedItem):
 
 
 def _level_share(db: float) -> float:
-    """How far up a level sits on the -60 to 0 dB scale, from 0 to 1."""
-    return min(1.0, max(0.0, (db + 60) / 60))
+    """How far up a level sits on the LevelMeter dB scale, from 0 to 1."""
+    return min(1.0, max(0.0, (db - LevelMeter.DB_MIN) / (LevelMeter.DB_MAX - LevelMeter.DB_MIN)))
 
 
 class LevelRibbon(QQuickPaintedItem):
@@ -447,6 +449,7 @@ class QuickBridge(QObject):
         self._trace_timer.setInterval(TRACE_INTERVAL_MS)
         self._trace_timer.timeout.connect(self._sample_levels)
         self._trace_timer.timeout.connect(self._sample_gate)
+        self._trace_timer.timeout.connect(self._sample_eq_dynamic)
         # The age beside Undo counts whole seconds; like the meters, it runs only while the window shows.
         self._age_timer = QTimer(self)
         self._age_timer.setInterval(AGE_INTERVAL_MS)
@@ -558,9 +561,40 @@ class QuickBridge(QObject):
                 level = gain = None
         self._gate_meter.set_reading(level, gain)
 
+    @Slot()
+    def _sample_eq_dynamic(self) -> None:
+        """Poll per-band dynamic EQ gains only while the EQ page shows and a band is dynamic."""
+        window = self._window
+        eq_state = window.eq_state
+        graph_model = self._model["eq"]["curve"]
+        if not eq_state.has_dynamic_bands:
+            if any(graph_model.dynamic_gains_db):
+                graph_model.set_dynamic_gains(None)
+            return
+        page = getattr(window, "shell_page", None)
+        eq_index = getattr(window, "EQUALIZER_PAGE_INDEX", 1)
+        if page is not None:
+            current_index = getattr(page, "currentIndex", eq_index)
+            if callable(current_index):
+                current_index = current_index()
+            if current_index != eq_index:
+                return
+        getter = getattr(window.processor, "get_eq_dynamic_gains_db", None)
+        if not callable(getter):
+            return
+        try:
+            gains = getter()
+        except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
+            gains = None
+        graph_model.set_dynamic_gains(gains)
+
     @Slot(int)
     def stepBand(self, direction: int) -> None:
         self._window.eq_state.step_band(direction)
+
+    @Slot()
+    def tameProximityMud(self) -> None:
+        self._window.eq_state.apply_proximity_mud_tamer()
 
     @Slot()
     def resetDrops(self) -> None:
@@ -627,6 +661,7 @@ class QuickBridge(QObject):
         self._render_gate_line()
 
         strength = NoiseControl(w.noise_suppression_state, "strength", self)
+        attenuation = NoiseControl(w.noise_suppression_state, "attenuation_limit_db", self)
         stages = [
             {
                 "trace": True, "alert": text("backend_diag_label"),
@@ -643,6 +678,7 @@ class QuickBridge(QObject):
                         "proxy": NoiseControl(w.noise_suppression_state, "model", self, w._on_model_changed),
                     },
                     {"kind": "field", "label": "Strength", "proxy": strength, "display": strength},
+                    {"kind": "field", "label": control_label("rnnoise", "attenuation_limit_db"), "proxy": attenuation, "display": attenuation},
                     {"kind": "text", "label": "", "proxy": NoiseControl(w.noise_suppression_state, "latency", self)},
                 ],
                 "advanced": [],
@@ -756,6 +792,7 @@ class QuickBridge(QObject):
         bands = [
             {key: EQControl(w.eq_state, key, index, self) for key in (
                 "frequencyLabel", "enabled", "type", "gain", "gainLabel", "frequency", "q", "slope", "hint",
+                "dynamicEnabled", "dynamicThreshold", "dynamicRange", "dynamicAttack", "dynamicRelease",
             )}
             for index in range(10)
         ]

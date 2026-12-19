@@ -83,12 +83,16 @@ def result_to_profile(
 ) -> dict:
     """Convert analysis result into persisted profile dictionary."""
     route_latency_ms = float(result.route_latency_ms)
-    if route_latency_ms <= 0.0:
+    if (
+        route_latency_ms <= 0.0
+        and result.compensation_basis != "measured_live_qpc_route"
+    ):
         route_latency_ms = max(
             0.0,
             float(result.measured_round_trip_ms),
             float(result.applied_compensation_ms),
         )
+    route_latency_ms = max(0.0, route_latency_ms)
     engine_latency_ms = max(0.0, float(engine_latency_ms))
     return {
         "measured_round_trip_ms": float(result.measured_round_trip_ms),

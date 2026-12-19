@@ -4,7 +4,35 @@ import numpy as np
 
 from mic_eq.config import EQ_FREQUENCIES, TARGET_CURVES
 
-from ..signal_processing import band_mean as _band_mean
+from ..signal_processing import (
+    band_mean as _band_mean,
+    log_freq_quadrature_weights,
+)
+
+# Documented long-term average speech spectrum (LTASS) reference values from
+# evaluation/auto-eq-tone-layer-2026-10-report.json (~-6.0 dB/oct roll-off).
+LTASS_BODY_PRESENCE_DB = 14.5
+LTASS_SIBILANCE_PRESENCE_DB = -11.3
+LTASS_TILT_DB_PER_OCTAVE = -6.0
+
+
+def _weighted_band_mean(
+    freqs: np.ndarray,
+    values: np.ndarray,
+    low_hz: float,
+    high_hz: float,
+) -> float:
+    """Compute a log-frequency quadrature-weighted band mean with safe fallback."""
+    mask = (freqs >= low_hz) & (freqs <= high_hz) & np.isfinite(values)
+    if int(np.count_nonzero(mask)) < 2:
+        return _band_mean(freqs, values, low_hz, high_hz)
+    band_freqs = freqs[mask]
+    band_values = values[mask]
+    weights = log_freq_quadrature_weights(band_freqs)
+    total = float(np.sum(weights))
+    if weights.size != band_values.size or total <= 0.0 or not np.isfinite(total):
+        return _band_mean(freqs, values, low_hz, high_hz)
+    return float(np.dot(weights, band_values) / total)
 
 
 def _adaptive_voice_offsets(
@@ -15,26 +43,41 @@ def _adaptive_voice_offsets(
     if measured_db.size == 0:
         return np.zeros_like(freqs, dtype=float)
 
-    body_db = _band_mean(freqs, measured_db, 180.0, 800.0)
-    presence_db = _band_mean(freqs, measured_db, 1200.0, 3500.0)
-    sibilance_db = _band_mean(freqs, measured_db, 5500.0, 8500.0)
-    low_mid_balance = np.clip((body_db - presence_db) / 8.0, -1.0, 1.0)
-    sibilance_ratio = np.clip((sibilance_db - presence_db) / 7.0, -1.0, 1.0)
+    body_db = _weighted_band_mean(freqs, measured_db, 180.0, 800.0)
+    presence_db = _weighted_band_mean(freqs, measured_db, 1200.0, 3500.0)
+    sibilance_db = _weighted_band_mean(freqs, measured_db, 5500.0, 8500.0)
+    low_mid_balance = float(
+        np.tanh(((body_db - presence_db) - LTASS_BODY_PRESENCE_DB) / 8.0)
+    )
+    sibilance_ratio = float(
+        np.tanh(((sibilance_db - presence_db) - LTASS_SIBILANCE_PRESENCE_DB) / 7.0)
+    )
 
-    x = np.log10(np.clip(freqs, 20.0, None))
-    voice_mask = (freqs >= 100.0) & (freqs <= 8000.0)
-    tilt = 0.0
-    if np.count_nonzero(voice_mask) >= 2:
-        xv = x[voice_mask]
+    voice_mask = (
+        (freqs >= 100.0)
+        & (freqs <= 8000.0)
+        & np.isfinite(freqs)
+        & np.isfinite(measured_db)
+    )
+    tilt_db_per_octave = LTASS_TILT_DB_PER_OCTAVE
+    if int(np.count_nonzero(voice_mask)) >= 2:
+        voice_freqs = freqs[voice_mask]
+        xv = np.log2(np.clip(voice_freqs, 20.0, None))
         yv = measured_db[voice_mask]
-        xc = xv - float(np.mean(xv))
-        denom = float(np.sum(xc * xc))
-        if denom > 0.0:
-            tilt = float(np.dot(xc, yv - float(np.mean(yv))) / denom)
-    # The regression above is dB per log10-frequency decade. Convert it to
-    # dB/octave before normalizing against a documented broad-tilt range.
-    tilt_db_per_octave = tilt * np.log10(2.0)
-    tilt_norm = np.clip(tilt_db_per_octave / 4.0, -1.0, 1.0)
+        wv = log_freq_quadrature_weights(voice_freqs)
+        w_sum = float(np.sum(wv))
+        if w_sum > 0.0 and np.isfinite(w_sum):
+            wv = wv / w_sum
+            x_mean = float(np.dot(wv, xv))
+            y_mean = float(np.dot(wv, yv))
+            xc = xv - x_mean
+            yc = yv - y_mean
+            denom = float(np.dot(wv, xc * xc))
+            if denom > 0.0:
+                tilt_db_per_octave = float(np.dot(wv, xc * yc) / denom)
+    tilt_norm = float(
+        np.tanh((tilt_db_per_octave - LTASS_TILT_DB_PER_OCTAVE) / 4.0)
+    )
 
     offsets = np.zeros_like(freqs, dtype=float)
     # Preserve speaker identity by keeping adaptive offsets small and broad.

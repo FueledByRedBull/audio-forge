@@ -71,6 +71,40 @@ impl AudioProcessor {
         f32::from_bits(self.shared.suppressor.strength.load(Ordering::Relaxed))
     }
 
+    /// Set DeepFilter attenuation limit in dB (clamped/validated to [6.0, 30.0]).
+    pub fn set_noise_suppression_attenuation_limit_db(&self, limit_db: f32) -> Result<(), String> {
+        let min_db = crate::config_ranges::DEEPFILTER_ATTENUATION_LIMIT_MIN_DB as f32;
+        let max_db = crate::config_ranges::DEEPFILTER_ATTENUATION_LIMIT_MAX_DB as f32;
+        if !limit_db.is_finite() || !(min_db..=max_db).contains(&limit_db) {
+            return Err(format!(
+                "attenuation_limit_db must be finite and between {min_db} and {max_db} dB"
+            ));
+        }
+        self.shared
+            .suppressor
+            .attenuation_limit_db
+            .store(limit_db.to_bits(), Ordering::Relaxed);
+        if let Ok(mut control) = self.shared.suppressor.control.lock() {
+            control.attenuation_limit_db = limit_db;
+        }
+        self.shared
+            .suppressor
+            .rt_control
+            .set_attenuation_limit_db(limit_db);
+        self.shared.suppressor.dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Get current DeepFilter attenuation limit in dB.
+    pub fn get_noise_suppression_attenuation_limit_db(&self) -> f32 {
+        f32::from_bits(
+            self.shared
+                .suppressor
+                .attenuation_limit_db
+                .load(Ordering::Relaxed),
+        )
+    }
+
     /// Set noise suppression model
     /// Returns true if successful
     pub fn set_noise_model(&self, model: NoiseModel) -> bool {
@@ -103,11 +137,13 @@ impl AudioProcessor {
     ) -> impl Fn(NoiseModel, bool) -> NoiseSuppressionEngine + '_ {
         move |model, realtime| {
             let strength = Arc::clone(&self.shared.suppressor.strength);
-            if realtime {
+            let engine = if realtime {
                 new_realtime_noise_suppression_engine(model, strength)
             } else {
                 new_noise_suppression_engine(model, strength)
-            }
+            };
+            engine.set_attenuation_limit_db(self.get_noise_suppression_attenuation_limit_db());
+            engine
         }
     }
 

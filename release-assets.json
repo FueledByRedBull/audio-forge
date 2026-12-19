@@ -2,24 +2,6 @@
   "fallback_release_tag": "v1.11.4",
   "assets": [
     {
-      "path": "df.dll",
-      "platform": "windows",
-      "size": 18409984,
-      "sha256": "849310c4176a3726b6fac9bcb39018e9523711953cd0bdd16000d6116195ab93",
-      "source": "https://github.com/Rikorose/DeepFilterNet/tree/d375b2d8309e0935d165700c91da9de862a99c31",
-      "origin": {
-        "status": "verified-source-build",
-        "attestation_path": "target/deepfilter/df.dll.provenance.json",
-        "provenance": "build-support/deepfilter/provenance.json",
-        "repository": "https://github.com/Rikorose/DeepFilterNet.git",
-        "commit": "d375b2d8309e0935d165700c91da9de862a99c31",
-        "build_recipe": "build_deepfilter.ps1",
-        "abi": "Windows x64 DeepFilter C API; runtime export validation in deepfilter_ffi.rs",
-        "rebuild": "Run build_deepfilter.ps1. It verifies the complete pinned libDF tree, the recorded source patches, the locked Rust graph, model hashes, required exports, and writes a per-build output attestation. Native linker metadata may vary between approved toolchains, so the manifest sha256 is a reference build digest rather than a clean-build gate."
-      },
-      "license": "MIT option; bundled notice: licenses/DeepFilterNet-LICENSE.txt"
-    },
-    {
       "path": "target/onnxruntime-cpu/lib/onnxruntime.dll",
       "platform": "windows",
       "size": 14186016,
@@ -96,61 +78,51 @@
       "license": "MIT; bundled notices: licenses/ONNXRuntime-LICENSE.txt and licenses/ONNXRuntime-ThirdPartyNotices.txt"
     },
     {
-      "path": "libdf.so",
-      "platform": "linux",
-      "size": 18834808,
-      "sha256": "43bffb4c6c8eab7a2c6187e5a1375735d31a2544c32175a56414437c47032b0c",
-      "source": "https://github.com/Rikorose/DeepFilterNet/tree/d375b2d8309e0935d165700c91da9de862a99c31",
-      "origin": {
-        "status": "verified-source-build",
-        "attestation_path": "target/deepfilter/libdf.so.provenance.json",
-        "provenance": "build-support/deepfilter/provenance.json",
-        "repository": "https://github.com/Rikorose/DeepFilterNet.git",
-        "commit": "d375b2d8309e0935d165700c91da9de862a99c31",
-        "build_recipe": "python/tools/build_deepfilter.py",
-        "abi": "Linux x86_64 DeepFilter C API; runtime export validation in deepfilter_ffi.rs",
-        "rebuild": "Run python/tools/build_deepfilter.py. It applies the same recipe as build_deepfilter.ps1 for x86_64-unknown-linux-gnu and writes a per-build output attestation. Native linker metadata may vary between approved toolchains, so the manifest sha256 is a reference build digest rather than a clean-build gate."
-      },
-      "license": "MIT option; bundled notice: licenses/DeepFilterNet-LICENSE.txt"
-    },
-    {
-      "path": "models/DeepFilterNet3_ll_onnx.tar.gz",
-      "size": 36359660,
-      "sha256": "5998e58e8ba0e09bb76986ef97b84afa065a571ef282d4a1222f341e3251cf3a",
+      "path": "models/DeepFilterNet3_ll_ort.afdf",
+      "size": 15462772,
+      "sha256": "c950e41198c950854c28ec50ceb694135856c1884d27eebdd4492bdb8b15a075",
       "source": "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/d375b2d8309e0935d165700c91da9de862a99c31/models/DeepFilterNet3_ll_onnx.tar.gz",
       "origin": {
-        "status": "verified-upstream-git-blob",
+        "status": "derived-upstream-model",
         "commit": "d375b2d8309e0935d165700c91da9de862a99c31",
-        "git_blob_sha1": "f30e825f523c4ef52e54aa3706bbee100cd6f719",
-        "abi": "ONNX encoder/ERB decoder/DF decoder; 48000 Hz, 480-sample hop, zero lookahead",
-        "rebuild": "Use the checked-in upstream export at this commit. Retraining and bit-identical re-export are not claimed."
+        "upstream_size": 36359660,
+        "upstream_sha256": "5998e58e8ba0e09bb76986ef97b84afa065a571ef282d4a1222f341e3251cf3a",
+        "builder": "python/tools/optimize_deepfilter_onnx.py",
+        "variant": "ll",
+        "precision": "hybrid_qint8",
+        "quantize_decoders_qint8": true,
+        "rebuild": "Download the pinned upstream DeepFilterNet3_ll_onnx.tar.gz archive, verify its SHA-256, and run python/tools/optimize_deepfilter_onnx.py --quantize-decoders-qint8 to emit the deterministic AFDF v1 streaming bundle."
       },
       "license": "MIT option; bundled notice: licenses/DeepFilterNet-LICENSE.txt"
     },
     {
-      "path": "models/DeepFilterNet3_onnx.tar.gz",
-      "size": 7983136,
-      "sha256": "c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616",
+      "path": "models/DeepFilterNet3_ort.afdf",
+      "size": 8564985,
+      "sha256": "7aa37d55d2497e394e51a373090b14f02e5fbaf90500a72596e63b83415f9d43",
       "source": "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/d375b2d8309e0935d165700c91da9de862a99c31/models/DeepFilterNet3_onnx.tar.gz",
       "origin": {
-        "status": "verified-upstream-git-blob",
+        "status": "derived-upstream-model",
         "commit": "d375b2d8309e0935d165700c91da9de862a99c31",
-        "git_blob_sha1": "1c4f4ffe1015fbb4541433cf291234ca32338871",
-        "abi": "ONNX encoder/ERB decoder/DF decoder; 48000 Hz, 480-sample hop, two-frame lookahead",
-        "rebuild": "Use the checked-in upstream export at this commit. Retraining and bit-identical re-export are not claimed."
+        "upstream_size": 7983136,
+        "upstream_sha256": "c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616",
+        "builder": "python/tools/optimize_deepfilter_onnx.py",
+        "variant": "standard",
+        "precision": "fp32",
+        "quantize_decoders_qint8": false,
+        "rebuild": "Download the pinned upstream DeepFilterNet3_onnx.tar.gz archive, verify its SHA-256, and run python/tools/optimize_deepfilter_onnx.py to emit the deterministic AFDF v1 streaming bundle."
       },
       "license": "MIT option; bundled notice: licenses/DeepFilterNet-LICENSE.txt"
     },
     {
       "path": "models/silero_vad.onnx",
-      "size": 2327524,
-      "sha256": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
-      "source": "https://raw.githubusercontent.com/snakers4/silero-vad/7e30209a3e901f9842f81b225f3e93d8199902b1/src/silero_vad/data/silero_vad.onnx",
+      "size": 1250932,
+      "sha256": "59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b",
+      "source": "https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad_16k_op15.onnx",
       "origin": {
         "status": "pinned-upstream-model",
-        "version": "6.2.1",
-        "commit": "7e30209a3e901f9842f81b225f3e93d8199902b1",
-        "abi": "ONNX, 16000 Hz, 64 context plus 512 new samples, recurrent output stateN"
+        "version": "6.3",
+        "commit": "63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01",
+        "abi": "ONNX opset 15 (16 kHz specialized), 64 context plus 512 new samples, recurrent output stateN"
       },
       "license": "MIT; bundled notice: licenses/Silero-VAD-LICENSE.txt"
     }

@@ -644,11 +644,11 @@ fn a_retired_engine_ends_its_worker_before_it_is_dropped() {
     drop(engine);
 }
 
-/// The real library, where the DeepFilter assets are enabled
+/// The real model, where the DeepFilter assets are enabled
 /// (`AUDIOFORGE_ENABLE_DEEPFILTER`, `AUDIOFORGE_ALLOW_EXTERNAL_DF`,
-/// `DEEPFILTER_LIB_PATH`, `DEEPFILTER_MODEL_PATH`). The inline run uses the
-/// floating-point mode the worker does, as the DSP loop did for the inline
-/// model; with that, the two agree to the bit.
+/// `DEEPFILTER_MODEL_PATH`). The inline run uses the floating-point mode the
+/// worker does, as the DSP loop did for the inline model; with that, the two
+/// agree to the bit.
 #[test]
 fn the_real_model_gives_the_same_output_at_the_worker_as_inline() {
     const FRAMES: usize = 300;
@@ -769,7 +769,19 @@ fn frames_the_worker_is_late_with_are_counted_one_by_one() {
         worker.process_frames();
         link(&worker).owed_results() == 0
     });
-    assert_eq!(worker.reported_latency_samples(), base);
+    let settled_transit = link(&worker).transit_samples();
+    assert!(
+        (48..=2_400).contains(&settled_transit),
+        "transit EWMA out of bounds: {settled_transit}"
+    );
+    assert!(
+        settled_transit > WORKER_TRANSIT_SAMPLES,
+        "expected held frames (~60 ms) to raise transit EWMA above initial {WORKER_TRANSIT_SAMPLES}, got {settled_transit}"
+    );
+    assert_eq!(
+        worker.reported_latency_samples(),
+        LL.latency_samples() + settled_transit
+    );
 }
 
 #[test]
@@ -801,15 +813,15 @@ fn a_worker_that_falls_behind_pushes_the_published_latency_out_of_the_tools_wind
 
 #[test]
 fn idle_worker_looks_less_often_but_answers_within_a_frame() {
-    // Busy: every millisecond. Idle past `IDLE_AFTER`: less often, but never so
+    // Busy: every 500 us. Idle past `IDLE_AFTER`: less often, but never so
     // rarely that the first frame after a pause counts as late.
-    assert_eq!(poll_interval(Duration::ZERO), Duration::from_millis(1));
+    assert_eq!(poll_interval(Duration::ZERO), Duration::from_micros(500));
     assert_eq!(
         poll_interval(IDLE_AFTER - Duration::from_millis(1)),
-        Duration::from_millis(1)
+        Duration::from_micros(500)
     );
     assert_eq!(poll_interval(IDLE_AFTER), IDLE_POLL_INTERVAL);
-    assert!(IDLE_POLL_INTERVAL > Duration::from_millis(1));
+    assert!(IDLE_POLL_INTERVAL > Duration::from_micros(500));
     // The worst measured model time (6.2 ms, LL) plus the longer wait stays
     // under the late threshold.
     assert!(IDLE_POLL_INTERVAL + Duration::from_micros(6_200) < WORKER_LATE_AFTER);
@@ -856,4 +868,55 @@ fn a_worker_counts_as_degraded_until_granted_and_never_after_it_ends() {
     // RTKit answers after the worker ended: nothing to give back.
     super::worker::WorkerScheduling::answer(&late_state, &DEGRADED, true);
     assert_eq!(DEGRADED.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn attenuation_limit_defaults_to_30_and_propagates_lock_free_inline_and_to_worker() {
+    // Inline processor propagation & clamping.
+    let inline_fake = Fake::new();
+    let mut inline = inline_processor(&inline_fake, LL, 1.0);
+    assert_eq!(inline.get_attenuation_limit_db(), 30.0);
+    assert_eq!(
+        f32::from_bits(inline_fake.atten_lim_bits.load(Ordering::Acquire)),
+        30.0
+    );
+
+    inline.set_attenuation_limit_db(12.5);
+    assert_eq!(inline.get_attenuation_limit_db(), 12.5);
+    inline.push_samples(&[0.1; FRAME]);
+    inline.process_frames();
+    assert_eq!(
+        f32::from_bits(inline_fake.atten_lim_bits.load(Ordering::Acquire)),
+        12.5
+    );
+
+    inline.set_attenuation_limit_db(1.0);
+    assert_eq!(inline.get_attenuation_limit_db(), 6.0);
+    inline.set_attenuation_limit_db(99.0);
+    assert_eq!(inline.get_attenuation_limit_db(), 30.0);
+    inline.set_attenuation_limit_db(f32::NAN);
+    assert_eq!(inline.get_attenuation_limit_db(), 30.0);
+
+    // Worker processor live propagation without restarting worker.
+    let worker_fake = Fake::new();
+    let mut worker = worker_processor(&worker_fake, LL, 1.0);
+    assert_eq!(worker.get_attenuation_limit_db(), 30.0);
+    worker.set_attenuation_limit_db(15.0);
+    assert_eq!(worker.get_attenuation_limit_db(), 15.0);
+    push_level(&mut worker, 0);
+    let _ = collect_frames(&mut worker, 1);
+    assert_eq!(
+        f32::from_bits(worker_fake.atten_lim_bits.load(Ordering::Acquire)),
+        15.0
+    );
+    assert_eq!(worker_fake.created.load(Ordering::Acquire), 1);
+
+    worker.set_attenuation_limit_db(9.0);
+    push_level(&mut worker, 1);
+    let _ = collect_frames(&mut worker, 1);
+    assert_eq!(
+        f32::from_bits(worker_fake.atten_lim_bits.load(Ordering::Acquire)),
+        9.0
+    );
+    assert_eq!(worker_fake.created.load(Ordering::Acquire), 1);
 }

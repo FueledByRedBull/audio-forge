@@ -21,10 +21,14 @@ def test_level_meter_decays_without_any_widget_and_stops_by_itself(qapp):
     meter.set_levels(-20.0, 0.0)
     assert meter.decay_timer.isActive()
     assert meter.is_clipping
-    # One real timer firing shows the timeout drives the decay; the clock moves only when told to.
+    # During the dwell window the hold line stays at the peak.
     now[0] += 0.05
     _wait(125)
     assert len(ticks) >= 1
+    assert meter.peak_hold_db == meter.DB_MAX
+    # Once past PEAK_HOLD_DWELL_S the hold line decays without any widget.
+    now[0] += LevelMeter.PEAK_HOLD_DWELL_S
+    meter._decay_peak_hold()
     assert meter.peak_hold_db < meter.DB_MAX
 
     # The clip flash clears and the hold reaches the floor without any view.

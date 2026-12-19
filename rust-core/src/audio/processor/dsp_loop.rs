@@ -6,21 +6,22 @@
 use super::control::{
     apply_compressor_control, apply_deesser_control, apply_eq_control, apply_gate_control,
     apply_limiter_control, apply_suppressor_control, apply_true_peak_limiter_control,
-    release_ms_to_tenth_ms, AtomicLimiterControlState, CompressorControlState, DeesserControlState,
-    EqControlSnapshot, GateControlState, LimiterControlState, SuppressorControlState,
+    release_ms_to_tenth_ms, sync_compressor_limiter_ceiling, AtomicLimiterControlState,
+    CompressorControlState, DeesserControlState, EqControlSnapshot, GateControlState,
+    LimiterControlState, SuppressorControlState,
 };
 use super::diagnostics::{update_backend_status_rt, StreamRecoveryState};
 use super::downstream_stages::{
     process_downstream_stages, DownstreamStageConfig, DownstreamStages,
 };
 use super::output_writer::{
-    active_queue_limits, short_queue_for, OutputWriteContext, OutputWriteCounters,
-    OutputWriteLimits, ShortCallbackQueue, SuppressorRecoveryFade,
+    active_queue_limits_for_mode, peak_decay_db_for_block, short_queue_for, OutputWriteContext,
+    OutputWriteCounters, OutputWriteLimits, ShortCallbackQueue, SuppressorRecoveryFade,
 };
 use super::raw_recording::record_raw_recording_block;
 use super::resampling::{
     clear_resampler_output_samples, duration_samples, has_resampler_output_capacity,
-    next_process_idle_sleep_us_with_pending, signal_input_resampler_failure,
+    next_process_idle_sleep_us_with_prediction, signal_input_resampler_failure,
     smoothing_coeff_for_block, smoothing_coeff_for_time_constant, DriftRetimer, LatencyComponents,
 };
 use super::routing::{
@@ -47,6 +48,8 @@ use crate::audio::realtime::{ignore_sigxcpu, realtime_busy_limit};
 use crate::audio::rt::{
     store_rt_error, store_suppressor_error, FixedAudioBuffer, FixedAudioRing, RtErrorCode,
 };
+#[cfg(windows)]
+use crate::audio::scheduling::HighResWaitTimer;
 use crate::config_ranges as ranges;
 use crate::dsp::biquad::Biquad;
 use crate::dsp::noise_suppressor::{
@@ -114,10 +117,12 @@ pub(super) fn take_dirty<T>(
 /// path. Bypass and Raw monitor never run the lookahead limiter, but they still
 /// write through the output stage, which reads the ceiling and release
 /// published here. An unstable snapshot is re-armed and counted in `contention`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_pending_limiter_control(
     limiter_dirty: &AtomicBool,
     limiter_rt_control: &AtomicLimiterControlState,
     limiter_rt: &mut Limiter,
+    compressor_rt: &mut Compressor,
     output_limiter_release_ms: &Cell<f32>,
     output_ceiling_linear: &Cell<f32>,
     limiter_lookahead_samples: &AtomicU64,
@@ -125,6 +130,12 @@ pub(super) fn apply_pending_limiter_control(
 ) {
     if let Some(control) = take_dirty(limiter_dirty, || limiter_rt_control.snapshot(), contention) {
         apply_limiter_control(limiter_rt, &control);
+        let limiter_ceiling_db = if control.enabled || control.careful_output_enabled {
+            limiter_rt.ceiling_db()
+        } else {
+            ranges::LIMITER_CEILING_MAX_DB
+        };
+        sync_compressor_limiter_ceiling(compressor_rt, limiter_ceiling_db);
         output_limiter_release_ms.set(control.release_ms as f32);
         output_ceiling_linear.set(10.0_f32.powf(limiter_rt.ceiling_db() as f32 / 20.0));
         limiter_lookahead_samples.store(limiter_rt.lookahead_samples() as u64, Ordering::Relaxed);
@@ -409,6 +420,144 @@ struct InputStage {
     resampler_frame: [f64; RESAMPLER_CHUNK_SIZE],
 }
 
+/// Number of 100 ms gating blocks in the ITU-R BS.1770-4 short-term (3.0 s) window.
+const LUFS_SHORT_TERM_SLOTS: usize = 30;
+
+/// Single DF-II-transposed biquad stage for K-weighting.
+#[derive(Clone, Copy)]
+struct KWeightBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl KWeightBiquad {
+    #[inline]
+    fn process(&mut self, input: f64) -> f64 {
+        let output = self.z1 + self.b0 * input;
+        self.z1 = self.z2 + self.b1 * input - self.a1 * output;
+        self.z2 = self.b2 * input - self.a2 * output;
+        output
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// RT-safe ITU-R BS.1770-4 K-weighted 3.0 s Short-Term LUFS meter.
+/// Bilinear coefficients are computed at startup for any sample rate;
+/// runtime processing uses a fixed 30-slot circular buffer with zero allocations.
+struct KWeightShortTermMeter {
+    stage1: KWeightBiquad,
+    stage2: KWeightBiquad,
+    slots: [f64; LUFS_SHORT_TERM_SLOTS],
+    slot_idx: usize,
+    slots_filled: usize,
+    slot_energy: f64,
+    slot_samples: usize,
+    slot_target_samples: usize,
+}
+
+impl KWeightShortTermMeter {
+    fn new(sample_rate: u32) -> Self {
+        let fs = f64::from(sample_rate.max(1));
+        // Stage 1: +4 dB high-shelf head-model pre-filter.
+        let f0_1 = 1_681.974_450_955_533_f64;
+        let g_db = 3.999_843_853_973_347_f64;
+        let q_1 = 0.707_175_236_955_419_6_f64;
+        let k1 = (std::f64::consts::PI * f0_1 / fs).tan();
+        let vh = 10.0_f64.powf(g_db / 20.0);
+        let vb = vh.powf(0.499_666_774_154_541_6);
+        let a0_1 = 1.0 + k1 / q_1 + k1 * k1;
+        let stage1 = KWeightBiquad {
+            b0: (vh + vb * k1 / q_1 + k1 * k1) / a0_1,
+            b1: 2.0 * (k1 * k1 - vh) / a0_1,
+            b2: (vh - vb * k1 / q_1 + k1 * k1) / a0_1,
+            a1: 2.0 * (k1 * k1 - 1.0) / a0_1,
+            a2: (1.0 - k1 / q_1 + k1 * k1) / a0_1,
+            z1: 0.0,
+            z2: 0.0,
+        };
+        // Stage 2: RLB high-pass weighting filter.
+        let f0_2 = 38.135_470_876_024_44_f64;
+        let q_2 = 0.500_327_037_323_877_3_f64;
+        let k2 = (std::f64::consts::PI * f0_2 / fs).tan();
+        let a0_2 = 1.0 + k2 / q_2 + k2 * k2;
+        let stage2 = KWeightBiquad {
+            b0: 1.0,
+            b1: -2.0,
+            b2: 1.0,
+            a1: 2.0 * (k2 * k2 - 1.0) / a0_2,
+            a2: (1.0 - k2 / q_2 + k2 * k2) / a0_2,
+            z1: 0.0,
+            z2: 0.0,
+        };
+        Self {
+            stage1,
+            stage2,
+            slots: [0.0; LUFS_SHORT_TERM_SLOTS],
+            slot_idx: 0,
+            slots_filled: 0,
+            slot_energy: 0.0,
+            slot_samples: 0,
+            slot_target_samples: (sample_rate.max(1) / 10).max(1) as usize,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stage1.reset();
+        self.stage2.reset();
+        self.slots = [0.0; LUFS_SHORT_TERM_SLOTS];
+        self.slot_idx = 0;
+        self.slots_filled = 0;
+        self.slot_energy = 0.0;
+        self.slot_samples = 0;
+    }
+
+    fn process_block(&mut self, buffer: &[f32]) -> f32 {
+        for &sample in buffer {
+            let x = f64::from(sample);
+            let y1 = self.stage1.process(x);
+            let y2 = self.stage2.process(y1);
+            self.slot_energy += y2 * y2;
+            self.slot_samples += 1;
+            if self.slot_samples >= self.slot_target_samples {
+                self.slots[self.slot_idx] = self.slot_energy / self.slot_samples as f64;
+                self.slot_idx = (self.slot_idx + 1) % LUFS_SHORT_TERM_SLOTS;
+                self.slots_filled = (self.slots_filled + 1).min(LUFS_SHORT_TERM_SLOTS);
+                self.slot_energy = 0.0;
+                self.slot_samples = 0;
+            }
+        }
+        let mut weighted_sum = 0.0_f64;
+        let mut total_weight = 0.0_f64;
+        for i in 0..self.slots_filled {
+            weighted_sum += self.slots[i];
+            total_weight += 1.0;
+        }
+        if self.slot_samples > 0 {
+            let partial_weight = self.slot_samples as f64 / self.slot_target_samples as f64;
+            weighted_sum += (self.slot_energy / self.slot_samples as f64) * partial_weight;
+            total_weight += partial_weight;
+        }
+        if total_weight <= 0.0 {
+            return -120.0;
+        }
+        let mean_power = weighted_sum / total_weight;
+        if mean_power > 1.0e-12 {
+            (10.0 * mean_power.log10() - 0.691).max(-120.0) as f32
+        } else {
+            -120.0
+        }
+    }
+}
+
 /// Fill-level smoothing, latency publication and idle pacing.
 struct Pacing {
     last_latency_update: Instant,
@@ -416,6 +565,8 @@ struct Pacing {
     smoothed_input_len: f32,
     smoothed_output_queue_len: Option<f32>,
     consecutive_idle_wakeups: u32,
+    last_seen_input_callback_us: u64,
+    measured_input_period_us: u64,
     input_resampler_delay_samples: u64,
     output_resampler_delay_samples: u64,
     output_sample_rate: u32,
@@ -427,9 +578,8 @@ struct Pacing {
 struct LevelMeters {
     input: MeterState,
     output: MeterState,
-    output_short_term_power: f32,
+    output_lufs: KWeightShortTermMeter,
     coeff: f32,
-    sample_rate: u32,
 }
 
 /// De-esser, both EQ layers, compressor and the sample limiter.
@@ -498,8 +648,8 @@ struct OutputStage {
 /// Everything that processes one block, whichever path it takes.
 struct Pipeline {
     sample_rate: u32,
-    /// Alpha of the per-block metric EMAs (10 ms nominal block, `TAU_MS`).
-    metric_alpha: f32,
+    /// Alpha of the per-block metric EMAs for the most recent block length (`TAU_MS`).
+    last_metric_alpha: f32,
     pre_filter_state: InputPreFilterState,
     pre_filter: Biquad,
     adaptive_cleanup: AdaptiveInputCleanupState,
@@ -592,6 +742,10 @@ impl DspLoop {
         let output_ceiling_linear = Cell::new(10.0_f32.powf(limiter.ceiling_db() as f32 / 20.0));
         let limiter_lookahead_samples = AtomicU64::new(limiter.lookahead_samples() as u64);
         apply_gate_control(&mut gate, &gate_snapshot);
+        shared
+            .gate
+            .effective_threshold_db
+            .store(gate.effective_threshold_db().to_bits(), Ordering::Relaxed);
         #[cfg(feature = "vad")]
         {
             shared
@@ -640,6 +794,13 @@ impl DspLoop {
             &shared.dsp.lock_contention_count,
         );
         apply_limiter_control(&mut limiter, &limiter_snapshot);
+        let limiter_ceiling_db =
+            if limiter_snapshot.enabled || limiter_snapshot.careful_output_enabled {
+                limiter.ceiling_db()
+            } else {
+                ranges::LIMITER_CEILING_MAX_DB
+            };
+        sync_compressor_limiter_ceiling(&mut compressor, limiter_ceiling_db);
         output_ceiling_linear.set(10.0_f32.powf(limiter.ceiling_db() as f32 / 20.0));
 
         // Keep the existing priority policy outside Windows and Linux (see run()).
@@ -661,9 +822,9 @@ impl DspLoop {
         apply_true_peak_limiter_control(&mut true_peak_limiter, &limiter_snapshot);
         let true_peak_lookahead_samples = true_peak_limiter.lookahead_samples() as u64;
 
-        // Time-based EMA smoothing for metrics (200ms time constant). The
-        // per-block metrics assume one block per 10 ms (480 samples @ 48kHz).
-        let metric_alpha = 1.0 - (-10.0_f32 / TAU_MS).exp();
+        // Time-based EMA smoothing for metrics (200 ms time constant), scaled
+        // dynamically per block via `smoothing_coeff_for_block`.
+        let metric_alpha = 1.0 - smoothing_coeff_for_block(sample_rate as f32, TAU_MS, 480);
 
         let previous_path = select_processing_path(
             shared.mode.raw_monitor.load(Ordering::Acquire),
@@ -718,7 +879,7 @@ impl DspLoop {
             drift_error_ema: 0.0,
             block_clock: 0,
             drift_ema_block: 0,
-            drift_retimer: DriftRetimer::default(),
+            drift_retimer: DriftRetimer::with_sample_rate(output_sample_rate as f32),
             discontinuity_fade_remaining: Cell::new(0),
             discontinuity_fade_samples,
             output_fade_remaining: 0,
@@ -745,8 +906,8 @@ impl DspLoop {
         };
         let pipeline = Pipeline {
             sample_rate,
-            metric_alpha,
-            pre_filter_state: InputPreFilterState::default(),
+            last_metric_alpha: metric_alpha,
+            pre_filter_state: InputPreFilterState::new(sample_rate_hz),
             // Pre-filter at 80Hz to remove rumble before gate/suppressor stages.
             pre_filter: new_input_pre_filter(sample_rate_hz),
             adaptive_cleanup: AdaptiveInputCleanupState::new(sample_rate as f32),
@@ -775,13 +936,12 @@ impl DspLoop {
                 #[cfg(feature = "vad")]
                 sample_rate,
             },
-            // Metering state (IIR smoothing for RMS)
+            // Metering state (IIR smoothing for RMS + BS.1770 K-weighted LUFS)
             meters: LevelMeters {
                 input: MeterState::default(),
                 output: MeterState::default(),
-                output_short_term_power: 0.0,
+                output_lufs: KWeightShortTermMeter::new(sample_rate),
                 coeff: smoothing_coeff_for_time_constant(sample_rate as f32, 100.0),
-                sample_rate,
             },
             output: output_stage,
             limiter_lookahead_samples,
@@ -802,6 +962,8 @@ impl DspLoop {
                 smoothed_input_len: 0.0,
                 smoothed_output_queue_len: None,
                 consecutive_idle_wakeups: 0,
+                last_seen_input_callback_us: 0,
+                measured_input_period_us: 0,
                 input_resampler_delay_samples,
                 output_resampler_delay_samples,
                 output_sample_rate,
@@ -923,11 +1085,16 @@ impl DspLoop {
         // A realtime thread that runs the hard RLIMIT_RTTIME without blocking
         // is killed. An overloaded loop finds input on every pass and never
         // idles, so it still sleeps briefly well inside the limit.
+        #[cfg(windows)]
+        let wait_timer = HighResWaitTimer::new();
         #[cfg(target_os = "linux")]
         let mut busy_since = Instant::now();
         while self.shared.stream.running.load(Ordering::SeqCst) {
             match self.pass() {
                 Pass::Idle { sleep_us } => {
+                    #[cfg(windows)]
+                    wait_timer.wait(Duration::from_micros(sleep_us));
+                    #[cfg(not(windows))]
                     std::thread::sleep(Duration::from_micros(sleep_us));
                     #[cfg(target_os = "linux")]
                     {
@@ -1096,15 +1263,29 @@ impl Pacing {
     fn idle(&mut self, shared: &Shared, has_pending_work: bool) -> Pass {
         self.consecutive_idle_wakeups = self.consecutive_idle_wakeups.saturating_add(1);
         let last_input_callback = shared.input.callback_time_us.load(Ordering::Relaxed);
+        if last_input_callback > 0 && last_input_callback > self.last_seen_input_callback_us {
+            if self.last_seen_input_callback_us > 0 {
+                let delta = last_input_callback.saturating_sub(self.last_seen_input_callback_us);
+                if (500..=50_000).contains(&delta) {
+                    self.measured_input_period_us = if self.measured_input_period_us == 0 {
+                        delta
+                    } else {
+                        (self.measured_input_period_us * 7 + delta + 4) / 8
+                    };
+                }
+            }
+            self.last_seen_input_callback_us = last_input_callback;
+        }
         let input_callback_age_us = if last_input_callback == 0 {
             u64::MAX
         } else {
             now_micros().saturating_sub(last_input_callback)
         };
-        let idle_sleep_us = next_process_idle_sleep_us_with_pending(
+        let idle_sleep_us = next_process_idle_sleep_us_with_prediction(
             self.consecutive_idle_wakeups,
             input_callback_age_us,
             has_pending_work,
+            self.measured_input_period_us,
         );
         shared.dsp.idle_wakeup_count.fetch_add(1, Ordering::Relaxed);
         shared
@@ -1258,6 +1439,7 @@ impl Pipeline {
             &shared.limiter.dirty,
             &shared.limiter.rt_control,
             &mut self.chain.limiter,
+            &mut self.chain.compressor,
             &self.output.limiter_release_ms,
             &self.output.ceiling_linear,
             &self.limiter_lookahead_samples,
@@ -1347,10 +1529,12 @@ impl Pipeline {
     }
 
     /// Publish how long the block took, raw and smoothed.
-    fn record_dsp_time(&self, shared: &Shared, dsp_start: Instant) {
+    fn record_dsp_time(&mut self, shared: &Shared, dsp_start: Instant, block_len: usize) {
+        let alpha = 1.0 - smoothing_coeff_for_block(self.sample_rate as f32, TAU_MS, block_len);
+        self.last_metric_alpha = alpha;
         let raw_dsp_us = dsp_start.elapsed().as_micros() as u64;
         let prev_smoothed = shared.dsp.time_smoothed_us.load(Ordering::Relaxed);
-        let smoothed = smooth_dsp_time(self.metric_alpha, raw_dsp_us, prev_smoothed);
+        let smoothed = smooth_dsp_time(alpha, raw_dsp_us, prev_smoothed);
         shared.dsp.time_us.store(raw_dsp_us, Ordering::Relaxed);
         shared
             .dsp
@@ -1370,7 +1554,8 @@ impl Pipeline {
         }
         #[cfg(feature = "vad")]
         shared.vad.available.store(false, Ordering::Release);
-        self.pre_filter_state = InputPreFilterState::default();
+        self.pre_filter_state.reset();
+        self.output.true_peak_limiter.reset();
         self.adaptive_cleanup.reset_dynamic_state();
         publish_input_cleanup_bypassed(
             &shared.input.cleanup_hum_detected,
@@ -1449,25 +1634,23 @@ impl Pipeline {
         }
 
         self.meters.measure_output(shared, buffer);
+        let decay_db = peak_decay_db_for_block(buffer.len(), self.sample_rate as f32);
         shared
             .gate
             .gain_meter
             .store(1.0_f32.to_bits(), Ordering::Relaxed);
         shared.clear_stage_meters();
-        update_decaying_peak_db(0.0, &shared.limiter.gain_reduction_history_db, 0.15);
+        update_decaying_peak_db(0.0, &shared.limiter.gain_reduction_history_db, decay_db);
         update_decaying_peak_db(
             0.0,
             &shared.output.true_peak_gain_reduction_history_db,
-            0.15,
+            decay_db,
         );
         shared.clear_suppressor_meters();
 
-        self.output.write(
-            shared,
-            buffer,
-            uses_clean_write_path(ProcessingPath::RawMonitor),
-        );
-        self.record_dsp_time(shared, dsp_start);
+        self.output
+            .write_for_path(shared, buffer, ProcessingPath::RawMonitor, false);
+        self.record_dsp_time(shared, dsp_start, buffer.len());
     }
 
     /// Bypass: measure output = input and send it directly.
@@ -1477,22 +1660,24 @@ impl Pipeline {
             shared.vad.inference_needed.store(false, Ordering::Release);
             self.vad_was_skipped = true;
         }
+        let decay_db = peak_decay_db_for_block(buffer.len(), self.sample_rate as f32);
         self.meters.measure_output(shared, buffer);
         shared.clear_stage_meters();
-        update_decaying_peak_db(0.0, &shared.limiter.gain_reduction_history_db, 0.15);
+        update_decaying_peak_db(0.0, &shared.limiter.gain_reduction_history_db, decay_db);
         update_decaying_peak_db(
             0.0,
             &shared.output.true_peak_gain_reduction_history_db,
-            0.15,
+            decay_db,
         );
         shared.suppressor.buffer_len.store(0, Ordering::Relaxed);
+        shared
+            .suppressor
+            .latency_samples
+            .store(0, Ordering::Relaxed);
 
-        self.output.write(
-            shared,
-            buffer,
-            uses_clean_write_path(ProcessingPath::Bypass),
-        );
-        self.record_dsp_time(shared, dsp_start);
+        self.output
+            .write_for_path(shared, buffer, ProcessingPath::Bypass, false);
+        self.record_dsp_time(shared, dsp_start, buffer.len());
     }
 
     /// Full chain: gate, suppressor, then the downstream chain. Returns false
@@ -1603,6 +1788,10 @@ impl Pipeline {
                 self.gate.detector_level_db().clamp(-120.0, 0.0).to_bits(),
                 Ordering::Relaxed,
             );
+            shared.gate.effective_threshold_db.store(
+                self.gate.effective_threshold_db().to_bits(),
+                Ordering::Relaxed,
+            );
             shared
                 .gate
                 .chatter_event_count
@@ -1636,6 +1825,10 @@ impl Pipeline {
                 .gate
                 .detector_db
                 .store((-120.0_f32).to_bits(), Ordering::Relaxed);
+            shared
+                .gate
+                .effective_threshold_db
+                .store(f32::NAN.to_bits(), Ordering::Relaxed);
             shared
                 .gate
                 .auto_relax_active
@@ -1690,7 +1883,7 @@ impl Pipeline {
             self.suppressor.handed_over = handing_over && !self.suppressor.engine.is_handing_over();
 
             // Record DSP processing time
-            self.record_dsp_time(shared, dsp_start);
+            self.record_dsp_time(shared, dsp_start, buffer.len());
         } else {
             // Suppressor disabled: clear buffer counter
             self.suppressor.starvation.restart();
@@ -1741,9 +1934,10 @@ impl Pipeline {
             self.meters.measure_output(shared, buffer);
 
             // Send to output
-            self.output.write(shared, buffer, false);
+            self.output
+                .write_for_path(shared, buffer, ProcessingPath::Full, false);
             // Record DSP processing time
-            self.record_dsp_time(shared, dsp_start);
+            self.record_dsp_time(shared, dsp_start, buffer.len());
         }
         true
     }
@@ -1777,14 +1971,14 @@ impl Pipeline {
             .suppressor
             .latency_samples
             .store(suppressor_latency as u32, Ordering::Relaxed);
-        // The smoothing assumes one step per input block (its time constant is
-        // set for the block rate), so only a block that fed the engine steps it.
+        // The smoothing scales with the accepted block length.
         if accepted > 0 {
+            let alpha = 1.0 - smoothing_coeff_for_block(self.sample_rate as f32, TAU_MS, accepted);
             let prev_smoothed = shared
                 .suppressor
                 .smoothed_buffer_len
                 .load(Ordering::Relaxed);
-            let smoothed = smooth_buffer(self.metric_alpha, raw_buffer, prev_smoothed);
+            let smoothed = smooth_buffer(alpha, raw_buffer, prev_smoothed);
             shared
                 .suppressor
                 .smoothed_buffer_len
@@ -1855,7 +2049,21 @@ impl Pipeline {
             self.meters.measure_output(shared, output_slice);
 
             // Send processed samples to output
-            self.output.write(shared, output_slice, false);
+            #[cfg(feature = "deepfilter")]
+            let deepfilter_active = shared.suppressor.enabled.load(Ordering::Acquire)
+                && matches!(
+                    self.suppressor.engine.model_type(),
+                    crate::dsp::noise_suppressor::NoiseModel::DeepFilterNet
+                        | crate::dsp::noise_suppressor::NoiseModel::DeepFilterNetLL
+                );
+            #[cfg(not(feature = "deepfilter"))]
+            let deepfilter_active = false;
+            self.output.write_for_path(
+                shared,
+                output_slice,
+                ProcessingPath::Full,
+                deepfilter_active,
+            );
             true
         } else {
             if accepted > 0
@@ -1893,7 +2101,7 @@ impl Pipeline {
                 .time_us
                 .store(raw.saturating_add(extra_us), Ordering::Relaxed);
             shared.dsp.time_smoothed_us.store(
-                smoothed.saturating_add((self.metric_alpha * extra_us as f32) as u64),
+                smoothed.saturating_add((self.last_metric_alpha * extra_us as f32) as u64),
                 Ordering::Relaxed,
             );
             true
@@ -1912,8 +2120,11 @@ impl Pipeline {
             .suppressor
             .smoothed_buffer_len
             .store(0, Ordering::Relaxed);
+        let suppressor_active_path = !shared.mode.raw_monitor.load(Ordering::Acquire)
+            && !shared.mode.bypass.load(Ordering::SeqCst)
+            && shared.suppressor.enabled.load(Ordering::Acquire);
         shared.suppressor.latency_samples.store(
-            if shared.suppressor.enabled.load(Ordering::Acquire) {
+            if suppressor_active_path {
                 self.suppressor.engine.reported_latency_samples() as u32
             } else {
                 0
@@ -1932,6 +2143,10 @@ impl Pipeline {
             .gate
             .detector_db
             .store((-120.0_f32).to_bits(), Ordering::Relaxed);
+        shared
+            .gate
+            .effective_threshold_db
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
         shared
             .gate
             .auto_relax_active
@@ -2059,6 +2274,7 @@ impl LevelMeters {
     fn restart(&mut self) {
         self.input = MeterState::default();
         self.output = MeterState::default();
+        self.output_lufs.reset();
     }
 
     fn measure_input(&mut self, shared: &Shared, buffer: &[f32]) {
@@ -2094,14 +2310,7 @@ impl LevelMeters {
             .crest_factor_db
             .store(stats.crest_factor_db.to_bits(), Ordering::Relaxed);
 
-        let block_coeff = smoothing_coeff_for_block(self.sample_rate as f32, 3000.0, buffer.len());
-        self.output_short_term_power =
-            block_coeff * self.output_short_term_power + (1.0 - block_coeff) * stats.mean_power;
-        let loudness = if self.output_short_term_power > 1.0e-12 {
-            10.0 * self.output_short_term_power.log10() - 0.691
-        } else {
-            -120.0
-        };
+        let loudness = self.output_lufs.process_block(buffer);
         shared
             .output
             .short_term_lufs
@@ -2263,6 +2472,11 @@ impl DownstreamChain {
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
         }
 
+        let eq_dynamic_gains = self.tone_eq.dynamic_gains_db();
+        for (slot, gain_db) in shared.eq.dynamic_gains_db.iter().zip(eq_dynamic_gains) {
+            slot.store(gain_db.to_bits(), Ordering::Relaxed);
+        }
+
         if compressor_active {
             shared.compressor.gain_reduction.store(
                 (self.compressor.block_peak_gain_reduction() as f32).to_bits(),
@@ -2311,6 +2525,11 @@ impl DownstreamChain {
         // Read the peak every block so a disabled limiter's release
         // tail is not published when limiting is turned back on.
         let limiter_peak_gr = self.limiter.peak_gain_reduction_and_reset() as f32;
+        #[cfg(feature = "vad")]
+        let decay_sr = self.sample_rate as f32;
+        #[cfg(not(feature = "vad"))]
+        let decay_sr = 48_000.0_f32;
+        let limiter_decay_db = peak_decay_db_for_block(buffer.len(), decay_sr);
         if shared.limiter.enabled.load(Ordering::Acquire) {
             shared.limiter.gain_reduction_db.store(
                 (self.limiter.current_gain_reduction().abs() as f32).to_bits(),
@@ -2323,7 +2542,7 @@ impl DownstreamChain {
             update_decaying_peak_db(
                 limiter_peak_gr,
                 &shared.limiter.gain_reduction_history_db,
-                0.15,
+                limiter_decay_db,
             );
         } else {
             shared
@@ -2334,7 +2553,11 @@ impl DownstreamChain {
                 .limiter
                 .peak_gain_reduction_db
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
-            update_decaying_peak_db(0.0, &shared.limiter.gain_reduction_history_db, 0.15);
+            update_decaying_peak_db(
+                0.0,
+                &shared.limiter.gain_reduction_history_db,
+                limiter_decay_db,
+            );
         }
 
         // One non-finite sample would poison the meters and latch in the
@@ -2362,7 +2585,15 @@ impl DownstreamChain {
 impl OutputStage {
     /// Queue `samples` for the output device, resampling to the device rate
     /// when it differs from the engine rate.
-    fn write(&mut self, shared: &Shared, samples: &[f32], clean_path: bool) {
+    fn write_for_path(
+        &mut self,
+        shared: &Shared,
+        samples: &[f32],
+        path: ProcessingPath,
+        deepfilter_active: bool,
+    ) {
+        let clean_path = uses_clean_write_path(path);
+        let skip_true_peak_limiter = path != ProcessingPath::Full;
         let requested_release_ms = self.limiter_release_ms.get();
         if requested_release_ms != self.applied_limiter_release_ms {
             self.true_peak_limiter.set_release_ms(requested_release_ms);
@@ -2376,126 +2607,138 @@ impl OutputStage {
         if advance_drift {
             self.drift_ema_block = self.block_clock;
         }
+        let saved_integral = self.drift_retimer.integral_ratio;
         let mut tentative_drift = self.drift_error_ema;
         let drift_error_ema = if advance_drift {
             &mut self.drift_error_ema
         } else {
             &mut tentative_drift
         };
-        let mut writer = OutputWriteContext {
-            output_producer: &mut self.producer,
-            output_queue_control_scratch: &mut self.queue_control_scratch,
-            discontinuity_fade_scratch: &mut self.discontinuity_fade_scratch,
-            output_safety_scratch: &mut self.safety_scratch,
-            true_peak_detector: &mut self.true_peak_detector,
-            true_peak_limiter: &mut self.true_peak_limiter,
-            drift_error_ema,
-            drift_retimer: &mut self.drift_retimer,
-            discontinuity_fade_remaining: &self.discontinuity_fade_remaining,
-            output_fade_remaining: self.output_fade_remaining,
-            limiter_enabled: &shared.limiter.enabled,
-            output_ceiling_linear: &self.ceiling_linear,
-            counters: OutputWriteCounters::new(shared),
-            limits: active_queue_limits(
-                self.limits,
-                self.short_queue,
-                shared
-                    .output
-                    .sustained_callback_frames
-                    .load(Ordering::Relaxed) as usize,
-                shared.dsp.scheduling_degraded.load(Ordering::Relaxed),
-            ),
-        };
-        if let Some(output_resampler) = self.resampler.as_mut() {
-            for &sample in samples {
-                if !self.resample_queue.push(sample as f64) {
+        let next_fade_remaining = {
+            let mut writer = OutputWriteContext {
+                output_producer: &mut self.producer,
+                output_queue_control_scratch: &mut self.queue_control_scratch,
+                discontinuity_fade_scratch: &mut self.discontinuity_fade_scratch,
+                output_safety_scratch: &mut self.safety_scratch,
+                true_peak_detector: &mut self.true_peak_detector,
+                true_peak_limiter: &mut self.true_peak_limiter,
+                drift_error_ema,
+                drift_retimer: &mut self.drift_retimer,
+                discontinuity_fade_remaining: &self.discontinuity_fade_remaining,
+                output_fade_remaining: self.output_fade_remaining,
+                limiter_enabled: &shared.limiter.enabled,
+                output_ceiling_linear: &self.ceiling_linear,
+                counters: OutputWriteCounters::new(shared),
+                limits: active_queue_limits_for_mode(
+                    self.limits,
+                    self.short_queue,
                     shared
-                        .dsp
-                        .rt_buffer_overflow_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    store_rt_error(
-                        shared.dsp.rt_error_code.as_ref(),
-                        RtErrorCode::FixedBufferOverflow,
-                    );
-                    break;
+                        .output
+                        .sustained_callback_frames
+                        .load(Ordering::Relaxed) as usize,
+                    shared.dsp.scheduling_degraded.load(Ordering::Relaxed),
+                    deepfilter_active,
+                ),
+            };
+            if let Some(output_resampler) = self.resampler.as_mut() {
+                for &sample in samples {
+                    if !self.resample_queue.push(sample as f64) {
+                        shared
+                            .dsp
+                            .rt_buffer_overflow_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        store_rt_error(
+                            shared.dsp.rt_error_code.as_ref(),
+                            RtErrorCode::FixedBufferOverflow,
+                        );
+                        break;
+                    }
                 }
-            }
 
-            loop {
-                self.resampled_scratch.clear();
-                let input_frames_needed = output_resampler.input_frames_next();
-                while self.resample_queue.len() >= input_frames_needed
-                    && input_frames_needed <= self.resampler_frame.len()
-                {
-                    let Some(outbuf) = self.resampler_out.as_mut() else {
-                        break;
-                    };
-                    if !has_resampler_output_capacity(&self.resampled_scratch, outbuf) {
-                        break;
-                    }
-                    let read = self
-                        .resample_queue
-                        .pop_into(&mut self.resampler_frame[..input_frames_needed]);
-                    if read != input_frames_needed {
-                        break;
-                    }
-                    let in_slices = [&self.resampler_frame[..input_frames_needed]];
-                    match output_resampler.process_into_buffer(&in_slices, outbuf, None) {
-                        Ok((_nbr_in, nbr_out)) => {
-                            for &sample in outbuf[0].iter().take(nbr_out) {
-                                if !self.resampled_scratch.push(sample as f32) {
-                                    shared
-                                        .dsp
-                                        .rt_buffer_overflow_count
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    store_rt_error(
-                                        shared.dsp.rt_error_code.as_ref(),
-                                        RtErrorCode::FixedBufferOverflow,
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // The dropped chunk is a hole in the output;
-                            // count it and rebuild the stream like the
-                            // input side does.
-                            shared
-                                .output
-                                .resampler_error_count
-                                .fetch_add(1, Ordering::Relaxed);
-                            shared
-                                .stream
-                                .restart_requested
-                                .store(true, Ordering::Release);
-                            self.resample_queue.clear();
+                loop {
+                    self.resampled_scratch.clear();
+                    let input_frames_needed = output_resampler.input_frames_next();
+                    while self.resample_queue.len() >= input_frames_needed
+                        && input_frames_needed <= self.resampler_frame.len()
+                    {
+                        let Some(outbuf) = self.resampler_out.as_mut() else {
+                            break;
+                        };
+                        if !has_resampler_output_capacity(&self.resampled_scratch, outbuf) {
                             break;
                         }
+                        let read = self
+                            .resample_queue
+                            .pop_into(&mut self.resampler_frame[..input_frames_needed]);
+                        if read != input_frames_needed {
+                            break;
+                        }
+                        let in_slices = [&self.resampler_frame[..input_frames_needed]];
+                        match output_resampler.process_into_buffer(&in_slices, outbuf, None) {
+                            Ok((_nbr_in, nbr_out)) => {
+                                for &sample in outbuf[0].iter().take(nbr_out) {
+                                    if !self.resampled_scratch.push(sample as f32) {
+                                        shared
+                                            .dsp
+                                            .rt_buffer_overflow_count
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        store_rt_error(
+                                            shared.dsp.rt_error_code.as_ref(),
+                                            RtErrorCode::FixedBufferOverflow,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // The dropped chunk is a hole in the output;
+                                // count it and rebuild the stream like the
+                                // input side does.
+                                shared
+                                    .output
+                                    .resampler_error_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                shared
+                                    .stream
+                                    .restart_requested
+                                    .store(true, Ordering::Release);
+                                self.resample_queue.clear();
+                                break;
+                            }
+                        }
+                    }
+
+                    if !writer.write_chunk_with_limiter(
+                        self.resampled_scratch.as_slice(),
+                        clean_path,
+                        skip_true_peak_limiter,
+                    ) {
+                        break;
+                    }
+                    write_monitor_tap(
+                        &mut self.monitor,
+                        &mut self.monitor_was_suppressed,
+                        shared,
+                        writer.output_safety_scratch.as_slice(),
+                    );
+                    if self.resample_queue.len() < input_frames_needed {
+                        break;
                     }
                 }
-
-                if !writer.write_chunk(self.resampled_scratch.as_slice(), clean_path) {
-                    break;
-                }
+            } else if writer.write_chunk_with_limiter(samples, clean_path, skip_true_peak_limiter) {
                 write_monitor_tap(
                     &mut self.monitor,
                     &mut self.monitor_was_suppressed,
                     shared,
                     writer.output_safety_scratch.as_slice(),
                 );
-                if self.resample_queue.len() < input_frames_needed {
-                    break;
-                }
             }
-        } else if writer.write_chunk(samples, clean_path) {
-            write_monitor_tap(
-                &mut self.monitor,
-                &mut self.monitor_was_suppressed,
-                shared,
-                writer.output_safety_scratch.as_slice(),
-            );
+            writer.output_fade_remaining
+        };
+        if !advance_drift && !clean_path {
+            self.drift_retimer.integral_ratio = saved_integral;
         }
-        self.output_fade_remaining = writer.output_fade_remaining;
+        self.output_fade_remaining = next_fade_remaining;
     }
 }
 
@@ -2793,5 +3036,48 @@ mod realtime_tests {
         assert_eq!(shared.monitor.dropped_samples.load(Ordering::Relaxed), 0);
         write_monitor_tap(&mut producer, &mut was_suppressed, &shared, &[0.5; 6]);
         assert_eq!(shared.monitor.dropped_samples.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn k_weighted_short_term_lufs_matches_bs1770_response_without_allocating() {
+        let measure = |sample_rate: u32, freq_hz: f64, amplitude: f32| {
+            let mut meter = KWeightShortTermMeter::new(sample_rate);
+            let total = sample_rate as usize * 4;
+            let block_len = (sample_rate / 100) as usize;
+            let mut last = -120.0_f32;
+            let buf: Vec<f32> = (0..total)
+                .map(|n| {
+                    amplitude
+                        * (std::f64::consts::TAU * freq_hz * n as f64 / f64::from(sample_rate))
+                            .sin() as f32
+                })
+                .collect();
+            crate::test_alloc::assert_no_allocations("k-weight lufs", || {
+                for chunk in buf.chunks(block_len) {
+                    last = meter.process_block(chunk);
+                }
+            });
+            last
+        };
+
+        let silence = measure(48_000, 1_000.0, 0.0);
+        assert_eq!(silence, -120.0);
+
+        // Full-scale sine RMS is -3.01 dBFS; BS.1770 K-weighting at 1 kHz gives ~ -3.01 LUFS.
+        let one_khz = measure(48_000, 1_000.0, 1.0);
+        assert!((one_khz - (-3.01)).abs() < 0.2, "1 kHz LUFS = {one_khz}");
+
+        // High-shelf (+4 dB) lifts 4 kHz above 1 kHz; RLB high-pass attenuates 40 Hz.
+        let four_khz = measure(48_000, 4_000.0, 1.0);
+        let forty_hz = measure(48_000, 40.0, 1.0);
+        assert!(four_khz > one_khz + 2.5, "4k={four_khz} 1k={one_khz}");
+        assert!(forty_hz < one_khz - 2.0, "40={forty_hz} 1k={one_khz}");
+
+        // Scales cleanly across sample rates.
+        let one_khz_96k = measure(96_000, 1_000.0, 1.0);
+        assert!(
+            (one_khz_96k - one_khz).abs() < 0.2,
+            "96k={one_khz_96k} 48k={one_khz}"
+        );
     }
 }

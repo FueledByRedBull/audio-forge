@@ -17,7 +17,11 @@ use thiserror::Error;
 use super::buffer::AudioProducer;
 use super::clock::now_micros;
 use super::device::{device_for_endpoint_id, device_name, persisted_endpoint_id};
+#[cfg(windows)]
+use super::rt::store_rt_error;
 use super::rt::RtErrorCode;
+#[cfg(windows)]
+use super::wasapi_capture::{probe_standard_capture_buffer, CaptureOpened, LowPeriodCaptureStream};
 use super::{
     find_48khz_config, handle_stream_error, requested_fixed_buffer_frames, stream_config_arg,
     supported_fixed_buffer_frames, validate_stream_format,
@@ -26,12 +30,29 @@ use super::{
 /// Target sample rate for internal processing
 pub const TARGET_SAMPLE_RATE: u32 = 48000;
 pub const INPUT_PHASE_WARNING_CORRELATION: f32 = -0.75;
+/// Reference 48 kHz values; live streams scale with `device_sample_rate`.
+#[cfg(test)]
 const PHASE_SAFE_MAX_DELAY_SAMPLES: i32 = 8;
+const PHASE_SAFE_MAX_DELAY_CAPACITY: usize = 32;
 const PHASE_SAFE_MIN_CORRELATION: f32 = 0.35;
 const PHASE_SAFE_MIN_IMPROVEMENT: f32 = 0.04;
-const PHASE_SAFE_HISTORY_SAMPLES: usize = 16;
+/// Sized for `PHASE_SAFE_MAX_DELAY_CAPACITY + PHASE_SAFE_INTERPOLATION_LATENCY + 4`.
+const PHASE_SAFE_HISTORY_SAMPLES: usize = 40;
 const PHASE_SAFE_INTERPOLATION_LATENCY: f32 = 2.0;
-const PHASE_SAFE_TRANSITION_SAMPLES: usize = 48;
+
+/// Maximum fractional-delay search window (~167 us) scaled by device sample rate
+/// within fixed compile-time capacity.
+#[inline]
+fn phase_safe_max_delay_samples(sample_rate: u32) -> i32 {
+    ((f64::from(sample_rate.max(1)) * 167.0e-6).round() as i32)
+        .clamp(1, PHASE_SAFE_MAX_DELAY_CAPACITY as i32)
+}
+
+/// Strategy transition crossfade length (~1.0 ms) scaled by device sample rate.
+#[inline]
+fn phase_safe_transition_samples(sample_rate: u32) -> usize {
+    ((f64::from(sample_rate.max(1)) * 1.0e-3).round() as usize).max(1)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhaseRescueStrategy {
@@ -95,6 +116,8 @@ struct PhaseSafeMonoState {
     left_history: [f32; PHASE_SAFE_HISTORY_SAMPLES],
     right_history: [f32; PHASE_SAFE_HISTORY_SAMPLES],
     filled: usize,
+    max_delay_samples: i32,
+    transition_samples: usize,
     last_candidate: Option<PhaseAlignmentCandidate>,
     last_diagnostics: PhaseSafeMixDiagnostics,
     last_output: f32,
@@ -105,10 +128,18 @@ struct PhaseSafeMonoState {
 
 impl Default for PhaseSafeMonoState {
     fn default() -> Self {
+        Self::new(TARGET_SAMPLE_RATE)
+    }
+}
+
+impl PhaseSafeMonoState {
+    fn new(sample_rate: u32) -> Self {
         Self {
             left_history: [0.0; PHASE_SAFE_HISTORY_SAMPLES],
             right_history: [0.0; PHASE_SAFE_HISTORY_SAMPLES],
             filled: 0,
+            max_delay_samples: phase_safe_max_delay_samples(sample_rate),
+            transition_samples: phase_safe_transition_samples(sample_rate),
             last_candidate: None,
             last_diagnostics: PhaseSafeMixDiagnostics::default(),
             last_output: 0.0,
@@ -117,9 +148,7 @@ impl Default for PhaseSafeMonoState {
             transition_remaining: 0,
         }
     }
-}
 
-impl PhaseSafeMonoState {
     fn reset_alignment(&mut self) {
         self.left_history.fill(0.0);
         self.right_history.fill(0.0);
@@ -146,6 +175,7 @@ impl PhaseSafeMonoState {
         if mono.is_empty() {
             return;
         }
+        let transition_samples = self.transition_samples.max(1);
         let candidate_changed = diagnostics.strategy != self.last_diagnostics.strategy
             || (diagnostics.estimated_delay_samples
                 - self.last_diagnostics.estimated_delay_samples)
@@ -154,11 +184,11 @@ impl PhaseSafeMonoState {
             || diagnostics.polarity_flipped != self.last_diagnostics.polarity_flipped;
         if self.has_output && candidate_changed {
             self.transition_offset = self.last_output - mono[0];
-            self.transition_remaining = PHASE_SAFE_TRANSITION_SAMPLES;
+            self.transition_remaining = transition_samples;
         }
         for sample in mono.iter_mut() {
             if self.transition_remaining > 0 {
-                let mix = self.transition_remaining as f32 / PHASE_SAFE_TRANSITION_SAMPLES as f32;
+                let mix = self.transition_remaining as f32 / transition_samples as f32;
                 *sample += self.transition_offset * mix;
                 self.transition_remaining -= 1;
             }
@@ -271,29 +301,6 @@ impl Default for InputStreamOptions {
     }
 }
 
-struct InputCallbackMetrics {
-    last_callback_time_us: Arc<AtomicU64>,
-    error_count: Arc<AtomicU64>,
-    rt_error_code: Arc<AtomicU32>,
-    restart_requested: Arc<AtomicBool>,
-}
-
-impl InputCallbackMetrics {
-    fn new(
-        last_callback_time_us: Arc<AtomicU64>,
-        error_count: Arc<AtomicU64>,
-        rt_error_code: Arc<AtomicU32>,
-        restart_requested: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            last_callback_time_us,
-            error_count,
-            rt_error_code,
-            restart_requested,
-        }
-    }
-}
-
 #[derive(Error, Debug)]
 pub enum AudioError {
     #[error("No audio device found")]
@@ -337,11 +344,169 @@ pub(crate) struct InputStreamSetup {
     pub(crate) device_info: AudioDeviceInfo,
 }
 
+/// Where a running capture stream reports that it has died.
+#[derive(Clone)]
+pub(crate) struct InputFailure {
+    pub(crate) error_count: Arc<AtomicU64>,
+    pub(crate) rt_error_code: Arc<AtomicU32>,
+    pub(crate) restart_requested: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl InputFailure {
+    pub(crate) fn report(&self) {
+        self.error_count.fetch_add(1, Ordering::Relaxed);
+        store_rt_error(&self.rt_error_code, RtErrorCode::InputStreamError);
+        self.restart_requested.store(true, Ordering::Release);
+    }
+}
+
+/// Callback state shared by both CPAL and low-period WASAPI capture backends.
+pub(crate) struct InputCapturer {
+    producer: AudioProducer,
+    num_channels: usize,
+    mono_scratch: Vec<f32>,
+    phase_safe_state: PhaseSafeMonoState,
+    channel_mode: Arc<AtomicU8>,
+    stereo_correlation: Arc<AtomicU32>,
+    phase_warning_count: Arc<AtomicU64>,
+    phase_rescue_strategy: Arc<AtomicU8>,
+    phase_estimated_delay_samples: Arc<AtomicU32>,
+    phase_polarity_flipped: Arc<AtomicBool>,
+    last_callback_time_us: Arc<AtomicU64>,
+}
+
+impl InputCapturer {
+    fn new(
+        producer: AudioProducer,
+        num_channels: usize,
+        sample_rate: u32,
+        last_callback_time_us: Arc<AtomicU64>,
+        options: InputStreamOptions,
+    ) -> Self {
+        const INPUT_SCRATCH_CAPACITY: usize = 8192;
+        Self {
+            producer,
+            num_channels,
+            mono_scratch: vec![0.0; INPUT_SCRATCH_CAPACITY],
+            phase_safe_state: PhaseSafeMonoState::new(sample_rate),
+            channel_mode: options.channel_mode,
+            stereo_correlation: options.stereo_correlation,
+            phase_warning_count: options.phase_warning_count,
+            phase_rescue_strategy: options.phase_rescue_strategy,
+            phase_estimated_delay_samples: options.phase_estimated_delay_samples,
+            phase_polarity_flipped: options.phase_polarity_flipped,
+            last_callback_time_us,
+        }
+    }
+
+    pub(crate) fn capture<T>(&mut self, data: &[T])
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+    {
+        // RT_REGION_START: cpal_input_callback
+        self.last_callback_time_us
+            .store(now_micros(), Ordering::Relaxed);
+        let num_channels = self.num_channels;
+        let scratch_cap = self.mono_scratch.len();
+        if num_channels == 1 {
+            self.phase_rescue_strategy
+                .store(PhaseRescueStrategy::None as u8, Ordering::Relaxed);
+            self.phase_estimated_delay_samples
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.phase_polarity_flipped.store(false, Ordering::Relaxed);
+            let mut sample_idx = 0usize;
+            while sample_idx < data.len() {
+                let chunk_len = (data.len() - sample_idx).min(scratch_cap);
+                for (dst, src) in self.mono_scratch[..chunk_len]
+                    .iter_mut()
+                    .zip(data[sample_idx..sample_idx + chunk_len].iter().copied())
+                {
+                    *dst = AudioInput::normalize_input_sample(src);
+                }
+                self.producer.write(&self.mono_scratch[..chunk_len]);
+                sample_idx += chunk_len;
+            }
+        } else {
+            let frames = data.len() / num_channels;
+            let mut frame_idx = 0usize;
+            while frame_idx < frames {
+                let chunk_frames = (frames - frame_idx).min(scratch_cap);
+                let start = frame_idx * num_channels;
+                let end = start + chunk_frames * num_channels;
+                let interleaved = &data[start..end];
+                let mode = InputChannelMode::from_u8(self.channel_mode.load(Ordering::Relaxed))
+                    .unwrap_or(InputChannelMode::PhaseSafeMono);
+                let (written_frames, correlation, phase_diagnostics) =
+                    AudioInput::mix_interleaved_to_mono_with_mode_and_state(
+                        interleaved,
+                        num_channels,
+                        mode,
+                        &mut self.mono_scratch,
+                        &mut self.phase_safe_state,
+                    );
+                self.phase_rescue_strategy
+                    .store(phase_diagnostics.strategy as u8, Ordering::Relaxed);
+                self.phase_estimated_delay_samples.store(
+                    phase_diagnostics.estimated_delay_samples.to_bits(),
+                    Ordering::Relaxed,
+                );
+                self.phase_polarity_flipped
+                    .store(phase_diagnostics.polarity_flipped, Ordering::Relaxed);
+                if let Some(correlation) = correlation {
+                    self.stereo_correlation
+                        .store(correlation.to_bits(), Ordering::Relaxed);
+                    if correlation < INPUT_PHASE_WARNING_CORRELATION {
+                        self.phase_warning_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                self.producer.write(&self.mono_scratch[..written_frames]);
+                frame_idx += chunk_frames;
+            }
+        }
+        // RT_REGION_END: cpal_input_callback
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn capture_silence(&mut self, frames: usize) {
+        self.last_callback_time_us
+            .store(now_micros(), Ordering::Relaxed);
+        let scratch_cap = self.mono_scratch.len();
+        let mut remaining = frames;
+        while remaining > 0 {
+            let chunk = remaining.min(scratch_cap);
+            self.mono_scratch[..chunk].fill(0.0);
+            self.producer.write(&self.mono_scratch[..chunk]);
+            remaining -= chunk;
+        }
+    }
+}
+
+enum InputBackend {
+    Cpal(Stream),
+    #[cfg(windows)]
+    LowPeriod(LowPeriodCaptureStream),
+}
+
+/// What the input capture device's own buffering holds, read once when the
+/// stream opens. Frames are at the stream's sample rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputDeviceBuffer {
+    pub frames: u32,
+    pub period_frames: u32,
+    pub stream_latency_us: u32,
+    pub failure_code: u32,
+}
+
 /// Audio input stream with optional resampling
 pub struct AudioInput {
-    stream: Stream,
+    stream: InputBackend,
     device_info: AudioDeviceInfo,
     fixed_buffer_frames: Option<u32>,
+    device_buffer: InputDeviceBuffer,
+    exclusive_active: bool,
+    exclusive_failure_code: u32,
 }
 
 impl AudioInput {
@@ -609,6 +774,7 @@ impl AudioInput {
         interleaved: &[T],
         frame_count: usize,
         current_correlation: f32,
+        max_delay_samples: i32,
     ) -> Option<PhaseAlignmentCandidate>
     where
         T: Sample + Copy,
@@ -620,19 +786,20 @@ impl AudioInput {
             return None;
         }
 
+        let max_delay = max_delay_samples.clamp(1, PHASE_SAFE_MAX_DELAY_CAPACITY as i32);
         let mut best_delay = 0_i32;
         let mut best_polarity = 1.0_f32;
         let mut best_corr = f32::NEG_INFINITY;
-        let mut correlations = [None; PHASE_SAFE_MAX_DELAY_SAMPLES as usize * 2 + 1];
+        let mut correlations = [None; PHASE_SAFE_MAX_DELAY_CAPACITY * 2 + 1];
 
-        for delay in -PHASE_SAFE_MAX_DELAY_SAMPLES..=PHASE_SAFE_MAX_DELAY_SAMPLES {
-            let index = (delay + PHASE_SAFE_MAX_DELAY_SAMPLES) as usize;
+        for delay in -max_delay..=max_delay {
+            let index = (delay + max_delay) as usize;
             correlations[index] = Self::delayed_correlation(interleaved, frame_count, delay, 1.0);
         }
 
         for polarity in [1.0_f32, -1.0_f32] {
-            for delay in -PHASE_SAFE_MAX_DELAY_SAMPLES..=PHASE_SAFE_MAX_DELAY_SAMPLES {
-                let index = (delay + PHASE_SAFE_MAX_DELAY_SAMPLES) as usize;
+            for delay in -max_delay..=max_delay {
+                let index = (delay + max_delay) as usize;
                 if let Some(base_corr) = correlations[index] {
                     let corr = if polarity < 0.0 {
                         -base_corr
@@ -655,9 +822,9 @@ impl AudioInput {
         }
 
         let mut refined_delay = best_delay as f32;
-        if best_delay > -PHASE_SAFE_MAX_DELAY_SAMPLES && best_delay < PHASE_SAFE_MAX_DELAY_SAMPLES {
+        if best_delay > -max_delay && best_delay < max_delay {
             let correlation_for = |delay: i32| {
-                let index = (delay + PHASE_SAFE_MAX_DELAY_SAMPLES) as usize;
+                let index = (delay + max_delay) as usize;
                 correlations[index].map(|corr| if best_polarity < 0.0 { -corr } else { corr })
             };
             if let (Some(prev), Some(center), Some(next)) = (
@@ -722,8 +889,12 @@ impl AudioInput {
         }
 
         let current_correlation = stereo_correlation.unwrap_or(1.0);
-        let detected_candidate =
-            Self::best_phase_alignment(interleaved, frame_count, current_correlation);
+        let detected_candidate = Self::best_phase_alignment(
+            interleaved,
+            frame_count,
+            current_correlation,
+            state.max_delay_samples,
+        );
         if let Some(candidate) = detected_candidate {
             state.last_candidate = Some(candidate);
         } else if current_correlation >= INPUT_PHASE_WARNING_CORRELATION {
@@ -862,7 +1033,13 @@ impl AudioInput {
         f32: FromSample<T>,
     {
         if mode != InputChannelMode::PhaseSafeMono || num_channels != 2 {
-            *phase_state = PhaseSafeMonoState::default();
+            let max_delay = phase_state.max_delay_samples;
+            let transition = phase_state.transition_samples;
+            *phase_state = PhaseSafeMonoState {
+                max_delay_samples: max_delay,
+                transition_samples: transition,
+                ..PhaseSafeMonoState::default()
+            };
         }
         if num_channels == 0 || mono.is_empty() {
             return (0, None, PhaseSafeMixDiagnostics::default());
@@ -958,107 +1135,32 @@ impl AudioInput {
         .0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_stream<T>(
         device: Device,
         stream_config: StreamConfig,
-        producer: AudioProducer,
-        metrics: InputCallbackMetrics,
+        mut capturer: InputCapturer,
+        failure: InputFailure,
         device_info: AudioDeviceInfo,
-        options: InputStreamOptions,
         fixed_buffer_frames: Option<u32>,
+        device_buffer: InputDeviceBuffer,
+        exclusive_failure_code: u32,
     ) -> Result<Self, AudioError>
     where
         T: SizedSample,
         f32: FromSample<T>,
     {
-        let mut producer = producer;
-        let num_channels = device_info.channels as usize;
-        let channel_mode = options.channel_mode;
-        let stereo_correlation = options.stereo_correlation;
-        let phase_warning_count = options.phase_warning_count;
-        let phase_rescue_strategy = options.phase_rescue_strategy;
-        let phase_estimated_delay_samples = options.phase_estimated_delay_samples;
-        let phase_polarity_flipped = options.phase_polarity_flipped;
-        let last_callback_time_us = metrics.last_callback_time_us;
-        let error_count = metrics.error_count;
-        let rt_error_code = metrics.rt_error_code;
-        let restart_requested = metrics.restart_requested;
-
-        const INPUT_SCRATCH_CAPACITY: usize = 8192;
-        let mut mono_scratch: Vec<f32> = vec![0.0; INPUT_SCRATCH_CAPACITY];
-        let mut phase_safe_state = PhaseSafeMonoState::default();
-
         let stream = device
             .build_input_stream(
                 stream_config_arg(&stream_config),
-                move |data: &[T], _: &cpal::InputCallbackInfo| {
-                    // RT_REGION_START: cpal_input_callback
-                    last_callback_time_us.store(now_micros(), Ordering::Relaxed);
-
-                    if num_channels == 1 {
-                        phase_rescue_strategy
-                            .store(PhaseRescueStrategy::None as u8, Ordering::Relaxed);
-                        phase_estimated_delay_samples.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                        phase_polarity_flipped.store(false, Ordering::Relaxed);
-                        let mut sample_idx = 0usize;
-                        while sample_idx < data.len() {
-                            let chunk_len = (data.len() - sample_idx).min(INPUT_SCRATCH_CAPACITY);
-                            for (dst, src) in mono_scratch[..chunk_len]
-                                .iter_mut()
-                                .zip(data[sample_idx..sample_idx + chunk_len].iter().copied())
-                            {
-                                *dst = Self::normalize_input_sample(src);
-                            }
-                            producer.write(&mono_scratch[..chunk_len]);
-                            sample_idx += chunk_len;
-                        }
-                    } else {
-                        let frames = data.len() / num_channels;
-                        let mut frame_idx = 0usize;
-                        while frame_idx < frames {
-                            let chunk_frames = (frames - frame_idx).min(INPUT_SCRATCH_CAPACITY);
-                            let start = frame_idx * num_channels;
-                            let end = start + chunk_frames * num_channels;
-                            let interleaved = &data[start..end];
-                            let mode =
-                                InputChannelMode::from_u8(channel_mode.load(Ordering::Relaxed))
-                                    .unwrap_or(InputChannelMode::PhaseSafeMono);
-                            let (written_frames, correlation, phase_diagnostics) =
-                                Self::mix_interleaved_to_mono_with_mode_and_state(
-                                    interleaved,
-                                    num_channels,
-                                    mode,
-                                    &mut mono_scratch,
-                                    &mut phase_safe_state,
-                                );
-                            phase_rescue_strategy
-                                .store(phase_diagnostics.strategy as u8, Ordering::Relaxed);
-                            phase_estimated_delay_samples.store(
-                                phase_diagnostics.estimated_delay_samples.to_bits(),
-                                Ordering::Relaxed,
-                            );
-                            phase_polarity_flipped
-                                .store(phase_diagnostics.polarity_flipped, Ordering::Relaxed);
-                            if let Some(correlation) = correlation {
-                                stereo_correlation.store(correlation.to_bits(), Ordering::Relaxed);
-                                if correlation < INPUT_PHASE_WARNING_CORRELATION {
-                                    phase_warning_count.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-
-                            producer.write(&mono_scratch[..written_frames]);
-                            frame_idx += chunk_frames;
-                        }
-                    }
-                    // RT_REGION_END: cpal_input_callback
-                },
+                move |data: &[T], _: &cpal::InputCallbackInfo| capturer.capture(data),
                 move |err| {
                     handle_stream_error(
                         &err,
                         RtErrorCode::InputStreamError,
-                        &error_count,
-                        &rt_error_code,
-                        &restart_requested,
+                        &failure.error_count,
+                        &failure.rt_error_code,
+                        &failure.restart_requested,
                     );
                 },
                 None,
@@ -1066,9 +1168,12 @@ impl AudioInput {
             .map_err(|e| AudioError::BuildStream(e.to_string()))?;
 
         Ok(Self {
-            stream,
+            stream: InputBackend::Cpal(stream),
             device_info,
             fixed_buffer_frames,
+            device_buffer,
+            exclusive_active: false,
+            exclusive_failure_code,
         })
     }
 
@@ -1092,6 +1197,7 @@ impl AudioInput {
 
     /// Build the capture stream for a selected device. The caller sizes its
     /// capture ring from `setup.device_info` before the producer exists.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_setup(
         setup: InputStreamSetup,
         producer: AudioProducer,
@@ -1100,6 +1206,7 @@ impl AudioInput {
         rt_error_code: Arc<AtomicU32>,
         restart_requested: Arc<AtomicBool>,
         options: InputStreamOptions,
+        exclusive_requested: bool,
     ) -> Result<Self, AudioError> {
         let InputStreamSetup {
             device,
@@ -1122,12 +1229,109 @@ impl AudioInput {
                 }
             }
         }
-        let callback_metrics = InputCallbackMetrics::new(
-            last_callback_time_us,
+        let failure = InputFailure {
             error_count,
             rt_error_code,
             restart_requested,
+        };
+        let capturer = InputCapturer::new(
+            producer,
+            device_info.channels as usize,
+            device_sample_rate,
+            last_callback_time_us,
+            options,
         );
+
+        #[cfg(not(windows))]
+        let _ = exclusive_requested;
+        #[cfg(not(windows))]
+        let exclusive_failure_code = 0_u32;
+
+        #[cfg(windows)]
+        let (capturer, exclusive_failure_code) = {
+            let mut capturer = capturer;
+            let mut exclusive_failure_code = 0_u32;
+            let opted_out = std::env::var_os("AUDIOFORGE_FIXED_INPUT_BUFFER_FRAMES").is_some();
+            if let Some(endpoint_id) = device_info.endpoint_id.clone().filter(|_| !opted_out) {
+                if exclusive_requested {
+                    match LowPeriodCaptureStream::open_exclusive(
+                        endpoint_id.clone(),
+                        device_info.sample_rate,
+                        device_info.channels,
+                        capturer,
+                        failure.clone(),
+                    ) {
+                        CaptureOpened::Running(stream) => {
+                            if device_sample_rate != TARGET_SAMPLE_RATE {
+                                println!(
+                                    "Device sample rate {} Hz differs from target {} Hz - resampling in DSP thread",
+                                    device_sample_rate, TARGET_SAMPLE_RATE
+                                );
+                            }
+                            let device_buffer = stream.device_buffer();
+                            let exclusive_active = stream.is_exclusive();
+                            return Ok(Self {
+                                stream: InputBackend::LowPeriod(stream),
+                                device_info,
+                                fixed_buffer_frames: None,
+                                device_buffer,
+                                exclusive_active,
+                                exclusive_failure_code: 0,
+                            });
+                        }
+                        CaptureOpened::Declined {
+                            capturer: returned,
+                            failure_code,
+                        } => {
+                            capturer = *returned;
+                            exclusive_failure_code = failure_code;
+                        }
+                    }
+                }
+                match LowPeriodCaptureStream::open(
+                    endpoint_id,
+                    device_info.sample_rate,
+                    device_info.channels,
+                    capturer,
+                    failure.clone(),
+                ) {
+                    CaptureOpened::Running(stream) => {
+                        if device_sample_rate != TARGET_SAMPLE_RATE {
+                            println!(
+                                "Device sample rate {} Hz differs from target {} Hz - resampling in DSP thread",
+                                device_sample_rate, TARGET_SAMPLE_RATE
+                            );
+                        }
+                        let device_buffer = stream.device_buffer();
+                        return Ok(Self {
+                            stream: InputBackend::LowPeriod(stream),
+                            device_info,
+                            fixed_buffer_frames: None,
+                            device_buffer,
+                            exclusive_active: false,
+                            exclusive_failure_code,
+                        });
+                    }
+                    CaptureOpened::Declined {
+                        capturer: returned, ..
+                    } => {
+                        capturer = *returned;
+                    }
+                }
+            }
+            (capturer, exclusive_failure_code)
+        };
+
+        #[cfg(windows)]
+        let device_buffer = probe_standard_capture_buffer(
+            device_info.endpoint_id.as_deref(),
+            device_info.sample_rate,
+            device_info.channels,
+            sample_format,
+            fixed_buffer_frames,
+        );
+        #[cfg(not(windows))]
+        let device_buffer = InputDeviceBuffer::default();
 
         if device_sample_rate != TARGET_SAMPLE_RATE {
             println!(
@@ -1141,11 +1345,12 @@ impl AudioInput {
             S => Self::build_stream::<S>(
                 device,
                 stream_config,
-                producer,
-                callback_metrics,
+                capturer,
+                failure,
                 device_info,
-                options,
                 fixed_buffer_frames,
+                device_buffer,
+                exclusive_failure_code,
             ),
             _ => Err(AudioError::UnsupportedSampleFormat(sample_format.to_string()))
         )
@@ -1153,16 +1358,30 @@ impl AudioInput {
 
     /// Start capturing audio
     pub fn start(&self) -> Result<(), AudioError> {
-        self.stream
-            .play()
-            .map_err(|e| AudioError::PlayStream(e.to_string()))
+        match &self.stream {
+            InputBackend::Cpal(stream) => stream
+                .play()
+                .map_err(|e| AudioError::PlayStream(e.to_string())),
+            #[cfg(windows)]
+            InputBackend::LowPeriod(stream) => {
+                stream.start();
+                Ok(())
+            }
+        }
     }
 
     /// Pause audio capture
     pub fn pause(&self) -> Result<(), AudioError> {
-        self.stream
-            .pause()
-            .map_err(|e| AudioError::PlayStream(e.to_string()))
+        match &self.stream {
+            InputBackend::Cpal(stream) => stream
+                .pause()
+                .map_err(|e| AudioError::PlayStream(e.to_string())),
+            #[cfg(windows)]
+            InputBackend::LowPeriod(stream) => {
+                stream.pause();
+                Ok(())
+            }
+        }
     }
 
     /// Get device information
@@ -1172,6 +1391,30 @@ impl AudioInput {
 
     pub fn fixed_buffer_frames(&self) -> Option<u32> {
         self.fixed_buffer_frames
+    }
+
+    /// The capture device buffering read when the stream opened.
+    pub fn device_buffer(&self) -> InputDeviceBuffer {
+        self.device_buffer
+    }
+
+    /// Whether capture is running in WASAPI exclusive mode.
+    pub fn is_exclusive(&self) -> bool {
+        self.exclusive_active
+    }
+
+    /// HRESULT from a declined exclusive-mode open attempt; 0 if none.
+    pub fn exclusive_failure_code(&self) -> u32 {
+        self.exclusive_failure_code
+    }
+
+    /// The short capture engine period this stream runs on; 0 on the cpal path.
+    pub fn low_period_frames(&self) -> u32 {
+        match &self.stream {
+            InputBackend::Cpal(_) => 0,
+            #[cfg(windows)]
+            InputBackend::LowPeriod(stream) => stream.period_frames(),
+        }
     }
 }
 
@@ -1225,6 +1468,24 @@ mod tests {
     fn test_normalize_u16_input_sample() {
         let normalized = AudioInput::normalize_input_sample(0_u16);
         assert!(normalized <= -0.99);
+    }
+
+    #[test]
+    fn test_phase_safe_parameters_scale_with_device_sample_rate() {
+        assert_eq!(phase_safe_max_delay_samples(16_000), 3);
+        assert_eq!(phase_safe_max_delay_samples(44_100), 7);
+        assert_eq!(phase_safe_max_delay_samples(48_000), 8);
+        assert_eq!(phase_safe_max_delay_samples(96_000), 16);
+        assert_eq!(phase_safe_max_delay_samples(192_000), 32);
+        assert_eq!(phase_safe_max_delay_samples(384_000), 32);
+        assert_eq!(phase_safe_transition_samples(16_000), 16);
+        assert_eq!(phase_safe_transition_samples(44_100), 44);
+        assert_eq!(phase_safe_transition_samples(48_000), 48);
+        assert_eq!(phase_safe_transition_samples(96_000), 96);
+        assert_eq!(phase_safe_transition_samples(192_000), 192);
+        let state_96k = PhaseSafeMonoState::new(96_000);
+        assert_eq!(state_96k.max_delay_samples, 16);
+        assert_eq!(state_96k.transition_samples, 96);
     }
 
     #[test]
@@ -1922,8 +2183,12 @@ mod tests {
                 AudioInput::stereo_correlation(&interleaved, frame_count).unwrap_or(1.0);
             let expected =
                 reference_best_phase_alignment(&interleaved, frame_count, current_correlation);
-            let actual =
-                AudioInput::best_phase_alignment(&interleaved, frame_count, current_correlation);
+            let actual = AudioInput::best_phase_alignment(
+                &interleaved,
+                frame_count,
+                current_correlation,
+                PHASE_SAFE_MAX_DELAY_SAMPLES,
+            );
             assert_same_phase_candidate(actual, expected);
         }
     }

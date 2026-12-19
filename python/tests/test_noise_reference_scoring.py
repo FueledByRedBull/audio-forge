@@ -116,34 +116,85 @@ def test_a_single_analysis_window_has_no_spectral_flux():
     assert frames.octave_stability_db == 0.0
 
 
-def test_vad_interpolation_holds_the_last_probability_past_the_right_edge():
-    # Fewer probabilities than frames: the last frames lie past the last source point.
-    out = noise_reference._interpolate_vad(np.array([0.0, 0.5]), 10)
+def test_vad_interpolation_aligns_silero_windows_to_frame_centers():
+    # At 48 kHz a 32 ms Silero window is 1536 samples, so centers sit at 768, 2304, ...
+    # Analysis frames before the first center clamp to the first probability;
+    # frames past the last center hold the last probability.
+    frame_starts = np.arange(10, dtype=np.int64) * 1000
+    out = noise_reference._interpolate_vad(np.array([0.0, 0.5]), frame_starts, 2000, SAMPLE_RATE)
     assert out is not None
-    assert out[:2] == pytest.approx([0.0, 0.0])
-    assert out[-2:] == pytest.approx([0.5, 0.5])
-    out = noise_reference._interpolate_vad(np.array([1.0, 0.25]), 10)
+    assert out[0] == pytest.approx((1000.0 - 768.0) / 1536.0 * 0.5)
+    assert out[1] == pytest.approx((2000.0 - 768.0) / 1536.0 * 0.5)
+    assert out[2:] == pytest.approx([0.5] * 8)
+
+    early_starts = np.array([0, 200, 1000, 5000], dtype=np.int64)
+    out = noise_reference._interpolate_vad(np.array([1.0, 0.25]), early_starts, 500, SAMPLE_RATE)
     assert out is not None
-    assert out[:2] == pytest.approx([1.0, 1.0])
-    assert out[-2:] == pytest.approx([0.25, 0.25])
-    # The held values are clipped to a probability like everything between them.
-    out = noise_reference._interpolate_vad(np.array([-0.5, 2.0]), 10)
+    assert out[0] == pytest.approx(1.0)
+    assert out[1] == pytest.approx(1.0)
+    assert out[2] == pytest.approx(1.0 + (1250.0 - 768.0) / 1536.0 * (0.25 - 1.0))
+    assert out[3] == pytest.approx(0.25)
+
+    # Clamped values stay within [0, 1].
+    out = noise_reference._interpolate_vad(np.array([-0.5, 2.0]), early_starts, 500, SAMPLE_RATE)
     assert out is not None
     assert out[0] == 0.0
     assert out[-1] == 1.0
     assert np.all((out >= 0.0) & (out <= 1.0))
-    # In between, frames sit on the straight line through the probabilities' midpoints.
-    out = noise_reference._interpolate_vad(np.array([0.0, 1.0]), 4)
-    assert out is not None
-    assert out == pytest.approx([0.0, 0.25, 0.75, 1.0])
+
+
+def test_vad_interpolation_matches_44100_hz_and_48000_hz_cadence():
+    # At 44.1 kHz a 32 ms Silero window is 1411.2 samples (not rounded to 1411 or 1412).
+    count = 100
+    probabilities = np.linspace(0.0, 1.0, count)
+    frame_size = 2000
+    starts = np.array([10_000, 40_000, 70_000], dtype=np.int64)
+    centres = starts.astype(float) + frame_size * 0.5
+
+    out_44100 = noise_reference._interpolate_vad(probabilities, starts, frame_size, 44_100)
+    out_48000 = noise_reference._interpolate_vad(probabilities, starts, frame_size, 48_000)
+    assert out_44100 is not None
+    assert out_48000 is not None
+
+    expected_44100 = (centres / (44_100 * 512 / 16_000) - 0.5) / (count - 1)
+    expected_48000 = (centres / (48_000 * 512 / 16_000) - 0.5) / (count - 1)
+    np.testing.assert_allclose(out_44100, expected_44100, atol=1e-9)
+    np.testing.assert_allclose(out_48000, expected_48000, atol=1e-9)
+    assert np.all(np.abs(out_44100 - out_48000) > 0.005)
+    assert abs(out_44100[-1] - out_48000[-1]) > 0.04
+
+
+def test_short_noise_vad_holds_last_probability_through_the_tail():
+    # 3 s of noise at 48 kHz = 144,000 samples (29 analysis windows).
+    # 10 Silero windows cover only 320 ms; holding the final 0.9 marks all later windows.
+    vad = np.zeros(10)
+    vad[-1] = 0.9
+
+    result = analyze_noise_reference(
+        _white(0.01), None, SAMPLE_RATE, noise_vad_probabilities=vad
+    )
+
+    assert result.metrics["vad_contamination_ratio"] == pytest.approx(27 / 29)
+    assert result.status == "invalid"
 
 
 @pytest.mark.parametrize(
-    "probabilities, frame_count",
-    [(None, 4), (np.array([0.5]), 0), (np.empty(0), 4)],
+    "probabilities, frame_starts, frame_size, sample_rate",
+    [
+        (None, np.array([0, 4800], dtype=np.int64), 9600, SAMPLE_RATE),
+        (np.array([0.5]), np.empty(0, dtype=np.int64), 9600, SAMPLE_RATE),
+        (np.empty(0), np.array([0, 4800], dtype=np.int64), 9600, SAMPLE_RATE),
+        (np.array([0.5]), np.array([0, 4800], dtype=np.int64), 0, SAMPLE_RATE),
+        (np.array([0.5]), np.array([0, 4800], dtype=np.int64), 9600, 0),
+    ],
 )
-def test_vad_interpolation_needs_probabilities_and_frames(probabilities, frame_count):
-    assert noise_reference._interpolate_vad(probabilities, frame_count) is None
+def test_vad_interpolation_needs_probabilities_and_frames(
+    probabilities, frame_starts, frame_size, sample_rate
+):
+    assert (
+        noise_reference._interpolate_vad(probabilities, frame_starts, frame_size, sample_rate)
+        is None
+    )
 
 
 def test_quality_mean_is_a_weighted_geometric_mean_of_scores_clipped_to_the_unit_range():
@@ -249,9 +300,13 @@ def test_transient_score_falls_by_a_third_per_6_db_of_crest_above_12(
 def test_speech_contamination_bands_are_8_and_30_percent_of_frames(
     monkeypatch, active_frames, expected_status
 ):
-    # 3 s of noise is 29 analysis windows, so each active window is 3.4 % of them.
-    vad = np.zeros(29)
-    vad[:active_frames] = 0.9
+    # 3 s of noise is 29 analysis windows (centers at 4800, 9600, ... samples)
+    # and 94 Silero 32 ms windows (1536 samples each). Mark Silero windows before
+    # the midpoint between frame active_frames - 1 and frame active_frames.
+    vad_centres = (np.arange(94, dtype=float) + 0.5) * (SAMPLE_RATE * 512 / 16_000)
+    vad = np.zeros(94)
+    if active_frames > 0:
+        vad[vad_centres < active_frames * 4800 + 2400] = 0.9
 
     scores, result = _quality_inputs(
         monkeypatch, _white(0.01), None, SAMPLE_RATE, noise_vad_probabilities=vad
@@ -296,14 +351,18 @@ def test_age_score_falls_to_zero_over_ten_minutes(monkeypatch, age_s, score, rea
     assert stale == ([reason] if reason else [])
 
 
-def _tilted_noise(tilt_db: float, lo_hz: float, hi_hz: float) -> np.ndarray:
+def _tilted_noise(tilt_db: float, lo_hz: float, hi_hz: float, *, log_spaced: bool = False) -> np.ndarray:
     """Seconds of white noise whose spectrum slopes by +-tilt_db between lo_hz and hi_hz."""
     noise = _white(0.01, seconds=5.0, seed=9)
     spectrum = np.fft.rfft(noise)
     frequencies = np.fft.rfftfreq(noise.size, 1.0 / SAMPLE_RATE)
     inside = (frequencies >= lo_hz) & (frequencies <= hi_hz)
     gain_db = np.zeros(frequencies.shape)
-    gain_db[inside] = np.linspace(-tilt_db, tilt_db, int(inside.sum()))
+    if log_spaced and lo_hz > 0.0:
+        span = np.log2(hi_hz / lo_hz)
+        gain_db[inside] = -tilt_db + 2.0 * tilt_db * np.log2(frequencies[inside] / lo_hz) / span
+    else:
+        gain_db[inside] = np.linspace(-tilt_db, tilt_db, int(inside.sum()))
     return np.fft.irfft(spectrum * 10.0 ** (gain_db / 20.0), noise.size)
 
 
@@ -317,13 +376,13 @@ def _shape_distance(voice: np.ndarray) -> float:
 
 
 def test_spectral_shape_is_compared_between_80_and_8000_hz_only():
-    # A +-30 dB slope across the voice band is a typical 15 dB away from the flat reference.
-    assert 14.0 < _shape_distance(_tilted_noise(30.0, 80.0, 8_000.0)) < 15.5
+    # Log-frequency weighting makes a +-30 dB per-octave slope across 80-8000 Hz
+    # a typical 15 dB away from the flat reference.
+    assert 14.0 < _shape_distance(_tilted_noise(30.0, 80.0, 8_000.0, log_spaced=True)) < 15.5
     # The same slope above the voice band does not count.
     assert _shape_distance(_tilted_noise(30.0, 8_200.0, 24_000.0)) < 2.0
-    # A slope over the whole spectrum is read over the band only: 80-8000 Hz is a third of its
-    # +-30 dB, a 20 dB run whose typical distance from its middle is 5 dB.
-    assert 4.0 < _shape_distance(_tilted_noise(30.0, 0.0, 24_000.0)) < 6.0
+    # A linear-in-Hz slope across 0-24 kHz is much flatter per octave inside 80-8000 Hz.
+    assert 0.5 < _shape_distance(_tilted_noise(30.0, 0.0, 24_000.0)) < 6.0
 
 
 @pytest.mark.parametrize(

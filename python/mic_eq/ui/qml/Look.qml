@@ -8,6 +8,12 @@ QtObject {
     readonly property var t: theme
     readonly property bool hasIcons: t.iconFont !== ""
     readonly property bool reducedMotion: t.reducedMotion
+    // Opacity for disabled controls outside high-contrast mode (high contrast keeps full opacity
+    // and uses dedicated disabled palette tokens instead).
+    readonly property real disabledOpacity: 0.45
+    function controlOpacity(enabled: bool): real {
+        return enabled || t.highContrast ? 1 : disabledOpacity
+    }
     // The check drawn wherever something passed, on LineIcon's 12-unit grid.
     readonly property string checkPath: "M2.5 6.5L5 9l4.5-5.5"
     // The fill of a raised control in the top bar, lit from above; one object every such

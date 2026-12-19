@@ -20,7 +20,12 @@ from PySide6.QtGui import (
 )
 
 from mic_eq import eq_magnitude_response_v2, input_prefilter_response_db
-from mic_eq.analysis.eq_quality import EqInteractionWarning, evaluate_eq_quality
+from mic_eq.analysis.eq_quality import (
+    MAX_BOOST_WARNING_DB,
+    EqInteractionWarning,
+    evaluate_eq_quality,
+    max_boost_warning_severity,
+)
 from mic_eq.config import EQSettings
 from .chain_presentation import PREFILTER_HIGHPASS_HZ
 from .eq_state import EQ_FILTER_OPTIONS
@@ -334,6 +339,7 @@ class EQGraphModel(QObject):
         ]
         self.band_markers: list[float] = []
         self.correction_bands: list[tuple] = []
+        self.dynamic_gains_db: list[float] = [0.0] * len(self.bands)
         # response_db is what the EQ stage is set to do: the tone bands that
         # are on plus the Auto-EQ layer, whether or not the EQ switch is on.
         # The curves below are its parts; a band that is off has none, so it
@@ -825,7 +831,38 @@ class EQGraphModel(QObject):
         self.changed.emit()
         return frequency, gain
 
+    def set_dynamic_gains(self, gains_db) -> None:
+        """Apply live per-band dynamic gain offsets to the displayed curves without altering handles."""
+        normalized: list[float] = []
+        for index in range(len(self.bands)):
+            raw = gains_db[index] if gains_db is not None and index < len(gains_db) else 0.0
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                value = 0.0
+            normalized.append(value if math.isfinite(value) else 0.0)
+        if all(
+            abs(new - old) < 0.05
+            for new, old in zip(normalized, self.dynamic_gains_db, strict=True)
+        ) and any(normalized) == any(self.dynamic_gains_db):
+            return
+        self.dynamic_gains_db = normalized
+        self._update_response()
+        self.changed.emit()
+
+    def _effective_bands(self) -> list[tuple]:
+        if not any(self.dynamic_gains_db):
+            return self.bands
+        effective: list[tuple] = []
+        for band, offset in zip(self.bands, self.dynamic_gains_db, strict=True):
+            filter_type, freq, gain, q, slope, enabled = band
+            if enabled and filter_type in self.GAIN_FILTER_TYPES and abs(offset) >= 1e-6:
+                gain = max(-30.0, min(30.0, gain + offset))
+            effective.append((filter_type, freq, gain, q, slope, enabled))
+        return effective
+
     def _update_response(self) -> None:
+        effective_bands = self._effective_bands()
         # Each band's own frequency is sampled, so a narrow peak or notch is
         # drawn at its true height and not at the nearest of 100 points.
         self.freq_points = sorted(
@@ -833,13 +870,13 @@ class EQGraphModel(QObject):
                 *self._base_freq_points,
                 *(
                     band[1]
-                    for stage in (self.bands, self.correction_bands)
+                    for stage in (effective_bands, self.correction_bands)
                     for band in stage
                     if band[5]
                 ),
             }
         )
-        self.response_db = self._response(self.bands)
+        self.response_db = self._response(effective_bands)
         self.tone_response_db = self.response_db
         self.correction_response_db = (
             self._response(self.correction_bands) if self.correction_bands else []
@@ -852,8 +889,8 @@ class EQGraphModel(QObject):
                 )
             ]
         self.band_curves_db = [
-            self._response(self._band_alone(index)) if band[5] else []
-            for index, band in enumerate(self.bands)
+            self._response(self._band_alone(index, source=effective_bands)) if band[5] else []
+            for index, band in enumerate(effective_bands)
         ]
         self.handle_db = [
             min(
@@ -889,14 +926,14 @@ class EQGraphModel(QObject):
             )
         max_index = max(range(len(self.response_db)), key=self.response_db.__getitem__)
         max_boost_db = self.response_db[max_index]
-        if max_boost_db > 10.5 and not any(
+        if max_boost_db > MAX_BOOST_WARNING_DB and not any(
             warning.kind == "max_boost" for warning in warnings
         ):
             warnings.append(
                 EqInteractionWarning(
                     "max_boost",
                     float(self.freq_points[max_index]),
-                    min(1.0, (max_boost_db - 10.5) / 6.0),
+                    max_boost_warning_severity(max_boost_db),
                     "Combined boost is high",
                 )
             )
@@ -917,10 +954,13 @@ class EQGraphModel(QObject):
             eq_magnitude_response_v2(self.freq_points, bands, self.sample_rate)
         )
 
-    def _band_alone(self, index: int, *, enabled: bool | None = None) -> list[tuple]:
+    def _band_alone(
+        self, index: int, *, enabled: bool | None = None, source: list[tuple] | None = None
+    ) -> list[tuple]:
         """The tone stage with every other band off: one band's own response."""
-        bands = [OFF_BAND] * len(self.bands)
-        band = self.bands[index]
+        bands_source: list[tuple] = self.bands if source is None else source
+        bands: list[tuple] = [OFF_BAND] * len(bands_source)
+        band = bands_source[index]
         bands[index] = band if enabled is None else (*band[:5], enabled)
         return bands
 

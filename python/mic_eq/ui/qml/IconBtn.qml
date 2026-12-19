@@ -15,7 +15,7 @@ KeyButton {
     property bool current: false
     readonly property bool hcDisabled: !enabled && Look.t.highContrast
     enabled: proxy ? proxy.enabled : true
-    opacity: enabled || Look.t.highContrast ? 1 : 0.4
+    opacity: Look.controlOpacity(enabled)
     implicitWidth: Math.max(filled ? 32 : 30, face.implicitWidth + 16)
     implicitHeight: filled ? 32 : 30
     onClicked: if (proxy) Scene.press(this, proxy)

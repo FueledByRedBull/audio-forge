@@ -1,8 +1,18 @@
 //! Shared DSP utility math helpers.
 
+/// Canonical numerical silence floor in dBFS.
+pub(crate) const AUDIO_FLOOR_DB: f32 = -120.0;
+/// Canonical numerical silence floor in linear amplitude (`10^(AUDIO_FLOOR_DB / 20)`).
+pub(crate) const AUDIO_FLOOR_LINEAR: f32 = 1e-6;
+/// Canonical numerical silence floor in power (`AUDIO_FLOOR_LINEAR^2`).
+pub(crate) const AUDIO_FLOOR_POWER: f32 = 1e-12;
+
 /// Convert time constant in milliseconds to a single-pole smoothing coefficient.
 #[inline]
 pub fn time_constant_to_coeff(time_ms: f64, sample_rate: f64) -> f64 {
+    if time_ms <= 0.0 {
+        return 0.0;
+    }
     let tau = (time_ms.max(0.001)) / 1000.0;
     (-1.0 / (tau * sample_rate)).exp()
 }
@@ -17,6 +27,22 @@ pub fn db_to_linear(db: f64) -> f64 {
 #[inline]
 pub fn linear_to_db(linear: f64, min_linear: f64) -> f64 {
     20.0 * linear.abs().max(min_linear).log10()
+}
+
+/// Strictly monotonic linear-amplitude to dBFS conversion floored at [`AUDIO_FLOOR_LINEAR`].
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn linear_to_db_f32(x: f32) -> f32 {
+    let mag = if x.is_finite() { x.abs() } else { 0.0 };
+    20.0 * mag.max(AUDIO_FLOOR_LINEAR).log10()
+}
+
+/// Strictly monotonic power to dBFS conversion floored at [`AUDIO_FLOOR_POWER`].
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn power_to_db_f32(p: f32) -> f32 {
+    let power = if p.is_finite() { p } else { 0.0 };
+    10.0 * power.max(AUDIO_FLOOR_POWER).log10()
 }
 
 /// A finite `value` clamped to 0..=1; NaN and infinities keep `fallback`.

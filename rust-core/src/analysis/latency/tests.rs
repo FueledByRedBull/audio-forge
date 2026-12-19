@@ -296,3 +296,61 @@ fn a_rate_conversion_failure_surfaces_where_the_rate_is_first_used() {
     .unwrap_err();
     assert_eq!(error.to_string(), "not a number");
 }
+
+#[test]
+fn closed_form_fractional_lag_matches_dense_grid_reference() {
+    let cases = [
+        (0.9, 0.8, 1.0, 0.6),
+        (0.4, 0.95, 1.0, 0.7),
+        (0.95, 0.4, 1.0, 0.7),
+        (-0.8, -0.7, 1.0, 0.5),
+        (0.5, -0.5, 1.0, 0.4),
+        (0.8, 0.8, 1.0, 0.8),
+        (0.2, 0.9, 2.5, 1.2),
+        (0.7, 0.75, 1.0, 1.0),
+    ];
+    for (a, b, energy, r1) in cases {
+        let (f_opt, s_opt, corr_opt, e_opt) = optimal_fractional_lag(a, b, energy, r1);
+        assert!((0.0..=1.0).contains(&f_opt));
+        let expected_corr = (1.0 - f_opt) * a + f_opt * b;
+        let expected_energy = energy + 2.0 * f_opt * (1.0 - f_opt) * (r1 - energy);
+        assert!((corr_opt - expected_corr).abs() < 1e-12);
+        assert!((e_opt - expected_energy).abs() < 1e-12);
+
+        let mut grid_best_score = -1.0_f64;
+        for i in 0..=10_000 {
+            let f = i as f64 / 10_000.0;
+            let c = (1.0 - f) * a + f * b;
+            let e = energy + 2.0 * f * (1.0 - f) * (r1 - energy);
+            let s = c.abs() / e.sqrt();
+            if s > grid_best_score {
+                grid_best_score = s;
+            }
+        }
+        assert!(
+            s_opt + 1e-12 >= grid_best_score,
+            "case=({a},{b},{energy},{r1}): closed_form={s_opt} < grid={grid_best_score}"
+        );
+        assert!(
+            (s_opt - grid_best_score).abs() < 1e-7,
+            "case=({a},{b},{energy},{r1}): closed_form={s_opt} vs grid={grid_best_score}"
+        );
+    }
+}
+
+#[test]
+fn peak_exclusion_radius_ignores_mainlobe_sidelobes_and_finds_true_echo() {
+    let mut scores = vec![0.02_f64; 1000];
+    scores[200] = 1.0;
+    // Mainlobe shoulder inside exclusion radius 96 should be masked.
+    scores[250] = 0.7;
+    // Distant echo outside exclusion radius 96 must be reported.
+    scores[400] = 0.5;
+    let lags: Vec<i64> = (0..1000).collect();
+    let peak = pick_peak(&lags, &scores, 0.95, 96);
+    assert!(
+        (peak.ambiguity - 0.5).abs() < 1e-4,
+        "ambiguity={}",
+        peak.ambiguity
+    );
+}

@@ -18,9 +18,10 @@ from typing import Mapping, TypedDict
 
 from bounded_download import download
 from verify_release_assets import (
+    DERIVED_MODEL_STATUS,
     PINNED_ARCHIVE_HOSTS,
     PINNED_ARCHIVE_STATUS,
-    SOURCE_BUILD_STATUS,
+    RAW_GITHUB_HOSTS,
     AssetManifest,
     load_asset_manifest,
     verify_assets,
@@ -38,6 +39,7 @@ class AssetPlan(TypedDict):
     destination: Path
     archive_path: Path
     pinned_archive: bool
+    derived_model: bool
     direct_url: str | None
 
 
@@ -55,7 +57,11 @@ def _default_asset_source_tag() -> str:
 
 
 def _manifest_assets(
-    manifest: AssetManifest, *, only_cpu_runtime: bool, only_silero_model: bool = False
+    manifest: AssetManifest,
+    *,
+    only_cpu_runtime: bool,
+    only_silero_model: bool = False,
+    only_deepfilter_models: bool = False,
 ) -> list[AssetPlan]:
     assets: list[AssetPlan] = []
     for entry in manifest.assets:
@@ -64,9 +70,12 @@ def _manifest_assets(
         origin = entry.get("origin")
         status = origin.get("status") if isinstance(origin, dict) else None
         is_cpu_runtime = raw_path.startswith("target/onnxruntime-cpu/lib/")
+        is_derived_model = status == DERIVED_MODEL_STATUS
         if only_cpu_runtime and not is_cpu_runtime:
             continue
         if only_silero_model and raw_path != SILERO_MODEL_PATH:
+            continue
+        if only_deepfilter_models and not is_derived_model:
             continue
         destination = Path(raw_path)
         assets.append(
@@ -75,6 +84,7 @@ def _manifest_assets(
                 "destination": destination,
                 "archive_path": Path("_internal") / destination,
                 "pinned_archive": status == PINNED_ARCHIVE_STATUS,
+                "derived_model": is_derived_model,
                 "direct_url": (
                     entry.get("source")
                     if status == "pinned-upstream-model"
@@ -88,17 +98,21 @@ def _manifest_assets(
         )
     if only_silero_model and not assets:
         raise RuntimeError(f"release-assets.json contains no {SILERO_MODEL_PATH} entry")
+    if only_deepfilter_models and not assets:
+        raise RuntimeError(
+            "release-assets.json contains no derived DeepFilterNet model entries"
+        )
     return assets
 
 
-def _source_build_entry(
+def _derived_model_entry(
     asset: Mapping[str, object], entries: dict[str, dict[str, object]]
 ) -> dict[str, object] | None:
     manifest_entry = entries.get(str(asset["destination"]).replace("\\", "/"))
     if not manifest_entry:
         return None
     origin = manifest_entry.get("origin")
-    if isinstance(origin, dict) and origin.get("status") == SOURCE_BUILD_STATUS:
+    if isinstance(origin, dict) and origin.get("status") == DERIVED_MODEL_STATUS:
         return manifest_entry
     return None
 
@@ -166,9 +180,6 @@ def _download_asset(tag: str, repo: str, pattern: str, destination_dir: Path) ->
             "--clobber",
         ]
     )
-
-
-RAW_GITHUB_HOSTS = frozenset({"raw.githubusercontent.com"})
 
 
 def _download_direct_url(url: str, destination: Path) -> None:
@@ -327,56 +338,56 @@ def _extract_archive_asset(
     return extracted_asset
 
 
-def _build_source_asset(
+def _build_derived_model_asset(
     asset: Mapping[str, object], manifest_entry: dict[str, object], temporary: Path
 ) -> Path:
     origin = manifest_entry.get("origin")
     if not isinstance(origin, dict):
-        raise RuntimeError(f"{asset['name']} source-build manifest entry has no origin object")
-    raw_attestation = origin.get("attestation_path")
-    if not isinstance(raw_attestation, str) or not raw_attestation:
+        raise RuntimeError(f"{asset['name']} derived model manifest entry has no origin object")
+    raw_url = manifest_entry.get("source")
+    upstream_sha = origin.get("upstream_sha256")
+    upstream_size = origin.get("upstream_size")
+    quantize = origin.get("quantize_decoders_qint8")
+    if (
+        not isinstance(raw_url, str)
+        or not raw_url
+        or not isinstance(upstream_sha, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", upstream_sha)
+        or type(upstream_size) is not int
+        or upstream_size <= 0
+        or type(quantize) is not bool
+    ):
         raise RuntimeError(
-            f"{asset['name']} source-build manifest entry has no attestation_path"
+            f"{asset['name']} derived model entry has invalid source, upstream hash/size, or quantize flag"
         )
-    attestation_relative = Path(raw_attestation.replace("\\", "/"))
-    if attestation_relative.is_absolute() or ".." in attestation_relative.parts:
-        raise RuntimeError("source-build attestation_path must stay inside the repository")
-    attestation = temporary / attestation_relative
+
+    filename = Path(urllib.parse.urlsplit(raw_url).path).name
+    if not filename:
+        raise RuntimeError(f"{asset['name']} derived model source URL has no filename")
+    tmp_tar = temporary / f"{asset['name']}.{filename}"
+    byte_count, actual_sha = download(
+        raw_url,
+        tmp_tar,
+        hosts=RAW_GITHUB_HOSTS,
+        max_bytes=upstream_size,
+        timeout=120,
+        refusal="derived model upstream archives must use trusted raw.githubusercontent.com HTTPS",
+        too_large=f"derived model upstream archive exceeded {upstream_size} bytes",
+    )
+    if byte_count != upstream_size or actual_sha.lower() != upstream_sha.lower():
+        raise RuntimeError(
+            f"{asset['name']} upstream archive verification failed: expected "
+            f"{upstream_size} bytes/{upstream_sha}, got {byte_count} bytes/{actual_sha}"
+        )
+
+    import optimize_deepfilter_onnx
+
+    blob, _meta = optimize_deepfilter_onnx.build_afdf_from_tar(
+        tmp_tar, quantize_decoders_qint8=quantize
+    )
     output = temporary / str(asset["name"])
     output.parent.mkdir(parents=True, exist_ok=True)
-    if asset["name"] == "libdf.so":
-        _run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "python" / "tools" / "build_deepfilter.py"),
-                "--output",
-                str(output),
-                "--attestation",
-                str(attestation),
-            ]
-        )
-    else:
-        powershell = shutil.which("pwsh") or shutil.which("powershell")
-        if not powershell:
-            raise RuntimeError("PowerShell is required to build the pinned DeepFilter source asset.")
-        _run(
-            [
-                powershell,
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(REPO_ROOT / "build_deepfilter.ps1"),
-                "-OutputPath",
-                str(output),
-                "-AttestationPath",
-                str(attestation),
-            ]
-        )
-    if not output.is_file():
-        raise RuntimeError(f"Source build completed without producing {output}")
-    if not attestation.is_file():
-        raise RuntimeError(f"Source build completed without producing {raw_attestation}")
+    output.write_bytes(blob)
     return output
 
 
@@ -449,6 +460,11 @@ def main() -> int:
         action="store_true",
         help=f"Hydrate and verify only the pinned Silero VAD model ({SILERO_MODEL_PATH}).",
     )
+    only.add_argument(
+        "--only-deepfilter-models",
+        action="store_true",
+        help="Hydrate and verify only the derived DeepFilterNet3 AFDF models.",
+    )
     args = parser.parse_args()
 
     try:
@@ -459,6 +475,7 @@ def main() -> int:
         manifest,
         only_cpu_runtime=args.only_cpu_runtime,
         only_silero_model=args.only_silero_model,
+        only_deepfilter_models=args.only_deepfilter_models,
     )
     manifest_entries = manifest.entries
     kept = {
@@ -471,7 +488,7 @@ def main() -> int:
         for asset in assets
         if str(asset["destination"]) not in kept
         and not asset.get("direct_url")
-        and _source_build_entry(asset, manifest_entries) is None
+        and _derived_model_entry(asset, manifest_entries) is None
         and _manifest_pinned_archive_entry(asset, manifest_entries) is None
     ]
     if pending_release_assets and shutil.which("gh") is None:
@@ -491,26 +508,20 @@ def main() -> int:
         pinned_archive_paths: dict[str, Path] = {}
         pinned_extracted_root = temp_dir / "pinned-archive-extract"
 
-        ordered_assets = [
-            asset for asset in assets if _source_build_entry(asset, manifest_entries) is None
-        ] + [asset for asset in assets if _source_build_entry(asset, manifest_entries) is not None]
-        for asset in ordered_assets:
+        for asset in assets:
             destination = REPO_ROOT / asset["destination"]
             if str(asset["destination"]) in kept:
                 print(f"Keeping verified {destination.relative_to(REPO_ROOT)}")
                 continue
 
-            source_build_entry = _source_build_entry(asset, manifest_entries)
-            if source_build_entry is not None:
-                source = _build_source_asset(asset, source_build_entry, temp_dir)
-                origin = source_build_entry["origin"]
-                assert isinstance(origin, dict)
-                relative_receipt = Path(str(origin["attestation_path"]))
-                _install_verified_asset(
-                    source, destination,
-                    attestation=(temp_dir / relative_receipt, REPO_ROOT / relative_receipt),
+            derived_entry = _derived_model_entry(asset, manifest_entries)
+            if derived_entry is not None:
+                source = _build_derived_model_asset(asset, derived_entry, temp_dir)
+                _install_verified_asset(source, destination)
+                print(
+                    f"Built {asset['name']} from pinned upstream archive -> "
+                    f"{destination.relative_to(REPO_ROOT)}"
                 )
-                print(f"Built {asset['name']} from pinned source -> {destination.relative_to(REPO_ROOT)}")
                 continue
 
             pinned_archive_entry = _manifest_pinned_archive_entry(asset, manifest_entries)
@@ -558,7 +569,7 @@ def main() -> int:
 
     selected_paths = (
         {str(asset["destination"]).replace("\\", "/") for asset in assets}
-        if args.only_cpu_runtime or args.only_silero_model
+        if args.only_cpu_runtime or args.only_silero_model or args.only_deepfilter_models
         else None
     )
     verification_errors = verify_assets(MANIFEST_PATH, selected_paths=selected_paths)

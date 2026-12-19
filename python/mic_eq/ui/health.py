@@ -56,15 +56,21 @@ INPUT_PEAK_TARGET_DB = -6.0
 # With the limiter off, the advice leaves this much room below full scale.
 OUTPUT_PEAK_TARGET_DB = -1.0
 # The gate is holding the microphone down when it attenuates by about its whole
-# range (36 dB) while its detector reads a speech-loud level, for this long.
-# Only voice detection can do that: in level mode 30 dB of attenuation needs a
-# level 40 dB under the threshold, so below -50 dBFS. Between loud moments a
-# closed gate is normal, so a quiet spell shorter than the grace does not
-# restart the count; a gate that opens does.
-GATE_HOLD_ATTENUATION_DB = 30.0
+# active range (max(4 dB, 0.85 * range_db)) while its detector reads a speech-loud
+# level, for this long. Only voice detection can do that in level mode: a closed
+# gate needs a level well under the threshold. Between loud moments a closed gate
+# is normal, so a quiet spell shorter than the grace does not restart the count;
+# a gate that opens does.
+DEFAULT_GATE_RANGE_DB = 36.0
+DEFAULT_SAMPLE_RATE = 48_000
 GATE_HOLD_LOUD_DB = -40.0
 GATE_HOLD_SECONDS = 3.0
 GATE_HOLD_GRACE_SECONDS = 2.0
+
+
+def gate_hold_attenuation_db(gate_range_db: float = DEFAULT_GATE_RANGE_DB) -> float:
+    """Attenuation threshold above which the gate is considered holding the mic down."""
+    return max(4.0, 0.85 * float(gate_range_db))
 # Where the settings the advice names are in the window; they are all behind an Advanced section.
 _WHERE_MAKEUP = " Makeup gain is under Advanced in the Compressor panel."
 
@@ -427,6 +433,8 @@ class HealthReadings:
     output_muted: bool = False
     recovery_pending: bool = False
     processing: bool = False
+    sample_rate: int = DEFAULT_SAMPLE_RATE
+    gate_range_db: float = DEFAULT_GATE_RANGE_DB
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,10 +527,12 @@ def _ago_text(age_ms: int | None, *, output: bool = False) -> str:
     return f"{age_ms} ms ago"
 
 
-def _buffer_chip(pipeline_buf: int) -> Chip:
-    if pipeline_buf < 960:
+def _buffer_chip(pipeline_buf: int, sample_rate: int = DEFAULT_SAMPLE_RATE) -> Chip:
+    rate = float(sample_rate) if sample_rate > 0 else float(DEFAULT_SAMPLE_RATE)
+    buf_ms = pipeline_buf * 1000.0 / rate
+    if buf_ms < 20.0:
         status, state = "OK", "ok"
-    elif pipeline_buf < 1920:
+    elif buf_ms < 40.0:
         status, state = "FILLING UP", "warn"
     else:
         status, state = "BACKED UP", "bad"
@@ -559,7 +569,10 @@ def _device_activity(
 
 
 def _gate_hold(
-    snapshot: RuntimeSnapshot, memory: HealthMemory, now: float
+    snapshot: RuntimeSnapshot,
+    memory: HealthMemory,
+    now: float,
+    gate_range_db: float = DEFAULT_GATE_RANGE_DB,
 ) -> tuple[float | None, float | None, float | None]:
     """Since when the gate has held a loud input down, when it last saw it loud, and its attenuation (dB).
 
@@ -567,7 +580,8 @@ def _gate_hold(
     """
     gain_db = _float_or_none(snapshot.gate_gain_db)
     detector_db = _float_or_none(snapshot.gate_detector_db)
-    if gain_db is None or detector_db is None or -gain_db < GATE_HOLD_ATTENUATION_DB:
+    threshold_db = gate_hold_attenuation_db(gate_range_db)
+    if gain_db is None or detector_db is None or -gain_db < threshold_db:
         return None, None, None
     since, loud_at = memory.gate_hold_since, memory.gate_hold_loud_at
     if loud_at is not None and now - loud_at > GATE_HOLD_GRACE_SECONDS:
@@ -587,6 +601,8 @@ def runtime_health(
     recent_events: frozenset[str],
     memory: HealthMemory,
     now: float,
+    gate_range_db: float | None = None,
+    sample_rate: int | None = None,
 ) -> HealthReport:
     """The Health chips for one diagnostics tick.
 
@@ -596,6 +612,8 @@ def runtime_health(
     computes it from all the chips with :func:`health_summary`.
     """
     s, r = snapshot, readings
+    active_gate_range_db = r.gate_range_db if gate_range_db is None else gate_range_db
+    active_sample_rate = r.sample_rate if sample_rate is None else sample_rate
     chips: dict[str, Chip] = {}
 
     # A measured route holds everything after the engine; without one the
@@ -608,11 +626,22 @@ def runtime_health(
         latency_tip += (
             LATENCY_LOWER_BOUND_NOTE if s.output_device_buffer_known else LATENCY_LOWER_BOUND_NOTE_NO_BUFFER
         )
+    if s.input_device_latency_ms is not None and math.isfinite(float(s.input_device_latency_ms)):
+        latency_tip += f"\n\nInput device latency: {float(s.input_device_latency_ms):.1f} ms."
+    if s.input_exclusive_mode_active:
+        latency_tip += "\nExclusive capture active."
+    elif (
+        s.input_exclusive_mode_requested
+        and not s.input_exclusive_mode_active
+        and s.input_exclusive_mode_failure_code is not None
+        and s.input_exclusive_mode_failure_code != 0
+    ):
+        latency_tip += "\nExclusive capture was unavailable or disallowed; running in shared mode."
     chips["latency_label"] = Chip(
         f"Latency: {bound} {r.latency_ms:.0f} ms (processing {r.dsp_time_ms:.1f} ms)", "info", latency_tip
     )
     chips["latency_readout_label"] = Chip(f"{mark}{r.latency_ms:.0f} ms", "info", latency_tip)
-    chips["buffer_label"] = _buffer_chip(r.input_buf + r.rnnoise_buf)
+    chips["buffer_label"] = _buffer_chip(r.input_buf + r.rnnoise_buf, active_sample_rate)
 
     underruns = int(s.output_underrun_total)
     underrun_streak = int(s.output_underrun_streak)
@@ -663,7 +692,9 @@ def runtime_health(
         true_peak_limiter_history_db=true_peak_limiter_history_db,
     ))
 
-    gate_hold_since, gate_hold_loud_at, gate_hold_db = _gate_hold(s, memory, now)
+    gate_hold_since, gate_hold_loud_at, gate_hold_db = _gate_hold(
+        s, memory, now, gate_range_db=active_gate_range_db
+    )
     if s.gate_auto_relax_active:
         chips["gate_health_label"] = Chip(f"Gate: EASED ({plural(gate_chatter_count, 'time')})", "warn")
     elif new_gate_chatter_observed:
@@ -893,6 +924,8 @@ class HealthMonitor:
         limiter_enabled: bool,
         output_muted: bool,
         processing: bool,
+        gate_range_db: float = DEFAULT_GATE_RANGE_DB,
+        sample_rate: int | None = None,
     ) -> tuple[dict[str, Any], HealthReadings] | None:
         """The runtime diagnostics and live readings for one tick, or None when the engine cannot be read.
 
@@ -928,6 +961,20 @@ class HealthMonitor:
                     recovery_pending = recovery_pending or bool(getter())
                 except (OSError, RuntimeError, TypeError, ValueError):
                     recovery_pending = True
+        resolved_sample_rate = sample_rate
+        if resolved_sample_rate is None:
+            sr_getter = getattr(processor, "get_sample_rate", None)
+            if callable(sr_getter):
+                try:
+                    raw_val = sr_getter()
+                    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                        raw_sr = int(raw_val)
+                        if raw_sr > 0:
+                            resolved_sample_rate = raw_sr
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    pass
+        if not resolved_sample_rate or resolved_sample_rate <= 0:
+            resolved_sample_rate = DEFAULT_SAMPLE_RATE
         return diagnostics, HealthReadings(
             latency_ms=latency_ms,
             dsp_time_ms=dsp_time_ms,
@@ -945,6 +992,8 @@ class HealthMonitor:
             output_muted=output_muted,
             recovery_pending=recovery_pending,
             processing=processing,
+            sample_rate=int(resolved_sample_rate),
+            gate_range_db=float(gate_range_db),
         )
 
     def judge(self, diagnostics: dict[str, Any], readings: HealthReadings, *, now: float) -> HealthView:

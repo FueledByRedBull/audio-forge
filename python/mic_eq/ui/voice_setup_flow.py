@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from collections import deque
 from collections.abc import Callable, Mapping
 from functools import partial
 import json
@@ -66,8 +65,9 @@ from .calibration_support import (
 )
 from .level_check import (
     LEVEL_CHECK_SECONDS,
-    LEVEL_HOLD_UPDATES,
+    LEVEL_HOLD_SECONDS,
     LevelVerdict,
+    TimedLevelWindow,
     clipped_message,
     level_choices,
     level_text,
@@ -568,8 +568,9 @@ class VoiceSetupFlow(QObject):
         self._verification_adjustment_count = 0
         self._verification_bad_capture_count = 0
         self._verification_last_reduction_metrics: dict[str, float] | None = None
-        self._recent_rms_db: deque[float] = deque(maxlen=LEVEL_HOLD_UPDATES)
-        self._recent_peak_db: deque[float] = deque(maxlen=LEVEL_HOLD_UPDATES)
+        self._verification_last_limiter_excess_db: float | None = None
+        self._recent_rms_db = TimedLevelWindow(LEVEL_HOLD_SECONDS)
+        self._recent_peak_db = TimedLevelWindow(LEVEL_HOLD_SECONDS)
         # A result that did not pass every check: Apply is then the secondary action.
         self._advisory_only = False
         # The level check before the takes: its verdict and, if the user went on past it, which.
@@ -2115,6 +2116,7 @@ class VoiceSetupFlow(QObject):
         self._verification_adjustment_count = 0
         self._verification_bad_capture_count = 0
         self._verification_last_reduction_metrics = None
+        self._verification_last_limiter_excess_db = None
 
     def _verification_settings_snapshot(self) -> tuple[Any, ...]:
         if self.setup_result is None:
@@ -2149,10 +2151,19 @@ class VoiceSetupFlow(QObject):
         previous_adjusted_target = self.setup_result.get(
             "verification_adjusted_target_lufs"
         )
+        reduction_metrics_payload = (
+            dict(self._verification_last_reduction_metrics)
+            if self._verification_last_reduction_metrics is not None
+            else {}
+        )
+        last_limiter_excess = getattr(self, "_verification_last_limiter_excess_db", None)
+        if last_limiter_excess is not None:
+            reduction_metrics_payload["excess_limiter_gr_db"] = last_limiter_excess
         reduction = reduce_for_verification(
             self.setup_result.get("compressor_settings") or {},
             self.setup_result.get("deesser_settings") or {},
             reduction_targets,
+            verification_metrics=reduction_metrics_payload,
         )
         adjustment_notes = reduction.notes
         adjusted_target_lufs = reduction.adjusted_target_lufs
@@ -2495,6 +2506,23 @@ class VoiceSetupFlow(QObject):
                 return
             if current_metrics:
                 self._verification_last_reduction_metrics = current_metrics
+            limiter_pressure_val = result.get("limiter_pressure_db")
+            allowance_val = float(
+                (self.setup_result or {}).get("diagnostics", {}).get("limiter_allowance_db", 0.0)
+                if isinstance((self.setup_result or {}).get("diagnostics"), Mapping)
+                else 0.0
+            )
+            limiter_limit_val = allowance_val if allowance_val > 0.0 else 1.0
+            if (
+                isinstance(limiter_pressure_val, (int, float))
+                and np.isfinite(float(limiter_pressure_val))
+                and float(limiter_pressure_val) > limiter_limit_val
+            ):
+                self._verification_last_limiter_excess_db = (
+                    float(limiter_pressure_val) - limiter_limit_val
+                )
+            else:
+                self._verification_last_limiter_excess_db = None
             try:
                 changed, adjustment_note = self._apply_verification_reduction(
                     parent,

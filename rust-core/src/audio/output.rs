@@ -50,10 +50,21 @@ pub(crate) const OUTPUT_PRIMING_MAX_US: u64 = 1_000_000;
 /// override with `OUTPUT_LOW_PERIOD_START_RESERVE_MS`.
 const OUTPUT_START_RESERVE_MS: u32 = 10;
 #[cfg(windows)]
-const OUTPUT_LOW_PERIOD_START_RESERVE_MS: u32 = 6;
+const OUTPUT_LOW_PERIOD_START_RESERVE_MS: u32 = 5;
 
-/// Frames over which an underrun fades out to silence and the next audio fades back in.
-const UNDERRUN_FADE_FRAMES: usize = 64;
+/// Nominal fade duration (~1.5 ms) over which an underrun fades out to silence
+/// and the next audio fades back in, scaled by device sample rate.
+#[inline]
+fn underrun_fade_frames(sample_rate: u32) -> usize {
+    (((u64::from(sample_rate.max(1)) * 3) + 1000) / 2000).max(1) as usize
+}
+
+/// Frames required (~2.0 s) before stepping `sustained_request_frames` back
+/// down after a transient driver/CPU spike, independent of callback size.
+#[inline]
+fn request_decay_frames(sample_rate: u32) -> u64 {
+    u64::from(sample_rate.max(1)).saturating_mul(2)
+}
 
 /// Output-callback underrun accounting shared with the processor.
 pub(crate) struct OutputUnderruns {
@@ -80,10 +91,6 @@ pub(crate) struct OutputUnderruns {
 }
 
 const REQUEST_HISTORY_LEN: usize = 4;
-/// Consecutive smaller callbacks (~2 s at 10 ms) required before stepping
-/// `sustained_request_frames` back down after a transient driver/CPU spike,
-/// preventing tier flapping on jittery devices.
-const REQUEST_DECAY_CALLBACKS: u32 = 200;
 
 /// The last few output request sizes of one stream.
 #[derive(Default)]
@@ -91,7 +98,7 @@ struct RequestHistory {
     recent: [u32; REQUEST_HISTORY_LEN],
     filled: usize,
     next: usize,
-    smaller_streak: u32,
+    smaller_streak_frames: u64,
 }
 
 impl RequestHistory {
@@ -119,7 +126,7 @@ impl RequestHistory {
 }
 
 impl OutputUnderruns {
-    fn record_request(&self, history: &mut RequestHistory, frames: usize) {
+    fn record_request(&self, history: &mut RequestHistory, frames: usize, decay_frames: u64) {
         let frames = frames as u32;
         self.largest_request_frames
             .fetch_max(frames, Ordering::Relaxed);
@@ -130,17 +137,19 @@ impl OutputUnderruns {
         if sustained > current {
             self.sustained_request_frames
                 .store(sustained, Ordering::Relaxed);
-            history.smaller_streak = 0;
+            history.smaller_streak_frames = 0;
         } else if let Some(recent_max) = history.recent_max() {
             if recent_max < current {
-                history.smaller_streak = history.smaller_streak.saturating_add(1);
-                if history.smaller_streak >= REQUEST_DECAY_CALLBACKS {
+                history.smaller_streak_frames = history
+                    .smaller_streak_frames
+                    .saturating_add(u64::from(frames));
+                if history.smaller_streak_frames >= decay_frames {
                     self.sustained_request_frames
                         .store(recent_max, Ordering::Relaxed);
-                    history.smaller_streak = 0;
+                    history.smaller_streak_frames = 0;
                 }
             } else {
-                history.smaller_streak = 0;
+                history.smaller_streak_frames = 0;
             }
         }
     }
@@ -160,6 +169,8 @@ pub struct OutputDeviceBuffer {
     pub frames: u32,
     /// The callback period in frames.
     pub period_frames: u32,
+    /// Driver-reported stream latency in microseconds (`GetStreamLatency`); 0 when unknown.
+    pub stream_latency_us: u32,
     /// HRESULT of the failed read; 0 when it was read or not attempted.
     pub failure_code: u32,
 }
@@ -208,6 +219,8 @@ pub(crate) struct OutputRenderer {
     last_callback_time_us: Arc<AtomicU64>,
     underruns: OutputUnderruns,
     start_reserve_frames: usize,
+    underrun_fade_frames: usize,
+    request_decay_frames: u64,
 }
 
 impl OutputRenderer {
@@ -233,6 +246,8 @@ impl OutputRenderer {
                 sustained_request_frames: Arc::new(AtomicU32::new(0)),
             },
             start_reserve_frames: 0,
+            underrun_fade_frames: underrun_fade_frames(TARGET_SAMPLE_RATE),
+            request_decay_frames: request_decay_frames(TARGET_SAMPLE_RATE),
         }
     }
 
@@ -256,6 +271,7 @@ impl OutputRenderer {
                     &mut self.consumer,
                     frames_needed,
                     &mut self.mono_scratch,
+                    self.underrun_fade_frames,
                 );
                 self.underruns.streak.store(0, Ordering::Relaxed);
                 let complete =
@@ -276,6 +292,7 @@ impl OutputRenderer {
                 num_channels,
                 &mut self.consumer,
                 &mut self.mono_scratch,
+                self.underrun_fade_frames,
             );
             self.underruns.streak.store(0, Ordering::Relaxed);
             return;
@@ -288,13 +305,17 @@ impl OutputRenderer {
             now_us,
             &self.underruns,
             self.start_reserve_frames,
+            self.underrun_fade_frames,
         ) {
             return;
         }
 
         if self.underruns.primed.load(Ordering::Relaxed) {
-            self.underruns
-                .record_request(&mut self.request_history, data.len() / num_channels);
+            self.underruns.record_request(
+                &mut self.request_history,
+                data.len() / num_channels,
+                self.request_decay_frames,
+            );
         }
         AudioOutput::render_output(
             data,
@@ -303,6 +324,7 @@ impl OutputRenderer {
             &mut self.mono_scratch,
             now_us,
             &self.underruns,
+            self.underrun_fade_frames,
         );
         // RT_REGION_END: cpal_output_callback
     }
@@ -452,6 +474,7 @@ impl AudioOutput {
         copied_frames: usize,
         num_channels: usize,
         last_sample: f32,
+        underrun_fade_frames: usize,
     ) where
         T: SizedSample + FromSample<f32>,
     {
@@ -461,7 +484,7 @@ impl AudioOutput {
             return;
         }
 
-        let fade_frames = remaining_frames.min(UNDERRUN_FADE_FRAMES);
+        let fade_frames = remaining_frames.min(underrun_fade_frames.max(1));
         let tail = |i: usize| -> f32 {
             if i >= fade_frames {
                 0.0
@@ -491,15 +514,20 @@ impl AudioOutput {
 
     // RT_REGION_START: cpal_output_renderer
     /// Ramp up the first audio after an underrun, which ended in silence.
-    fn fade_in_after_underrun(samples: &mut [f32], consumer: &mut AudioConsumer) {
-        let remaining = consumer.resume_fade_remaining();
+    fn fade_in_after_underrun(
+        samples: &mut [f32],
+        consumer: &mut AudioConsumer,
+        underrun_fade_frames: usize,
+    ) {
+        let total_fade = underrun_fade_frames.max(1);
+        let remaining = consumer.resume_fade_remaining().min(total_fade);
         let count = remaining.min(samples.len());
         if count == 0 {
             return;
         }
-        let elapsed = UNDERRUN_FADE_FRAMES - remaining;
+        let elapsed = total_fade - remaining;
         for (i, sample) in samples[..count].iter_mut().enumerate() {
-            let t = (elapsed + i + 1) as f32 / UNDERRUN_FADE_FRAMES as f32;
+            let t = (elapsed + i + 1) as f32 / total_fade as f32;
             *sample *= (t * std::f32::consts::FRAC_PI_2).sin();
         }
         consumer.set_resume_fade_remaining(remaining - count);
@@ -531,6 +559,7 @@ impl AudioOutput {
         now_us: u64,
         underruns: &OutputUnderruns,
         reserve_frames: usize,
+        underrun_fade_frames: usize,
     ) -> bool
     where
         T: SizedSample + FromSample<f32>,
@@ -543,9 +572,9 @@ impl AudioOutput {
             return false;
         }
         underruns.priming_total.fetch_add(1, Ordering::Relaxed);
-        Self::fill_underrun_tail(data, 0, num_channels, 0.0);
+        Self::fill_underrun_tail(data, 0, num_channels, 0.0, underrun_fade_frames);
         consumer.set_last_sample(0.0);
-        consumer.set_resume_fade_remaining(UNDERRUN_FADE_FRAMES);
+        consumer.set_resume_fade_remaining(underrun_fade_frames);
         true
     }
 
@@ -556,6 +585,7 @@ impl AudioOutput {
         scratch: &mut [f32],
         now_us: u64,
         underruns: &OutputUnderruns,
+        underrun_fade_frames: usize,
     ) -> usize
     where
         T: SizedSample + FromSample<f32>,
@@ -575,7 +605,7 @@ impl AudioOutput {
             if count == 0 {
                 break;
             }
-            Self::fade_in_after_underrun(&mut scratch[..count], consumer);
+            Self::fade_in_after_underrun(&mut scratch[..count], consumer, underrun_fade_frames);
 
             for (i, &sample) in scratch[..count].iter().enumerate() {
                 let frame_idx = copied_frames + i;
@@ -611,9 +641,15 @@ impl AudioOutput {
                 underruns.streak.fetch_add(1, Ordering::Relaxed);
                 underruns.total.fetch_add(1, Ordering::Relaxed);
             }
-            Self::fill_underrun_tail(data, copied_frames, num_channels, consumer.last_sample());
+            Self::fill_underrun_tail(
+                data,
+                copied_frames,
+                num_channels,
+                consumer.last_sample(),
+                underrun_fade_frames,
+            );
             consumer.set_last_sample(0.0);
-            consumer.set_resume_fade_remaining(UNDERRUN_FADE_FRAMES);
+            consumer.set_resume_fade_remaining(underrun_fade_frames);
         } else {
             underruns.streak.store(0, Ordering::Relaxed);
             if queued_at_us != 0 {
@@ -629,6 +665,7 @@ impl AudioOutput {
         consumer: &mut AudioConsumer,
         frames_needed: usize,
         scratch: &mut [f32],
+        underrun_fade_frames: usize,
     ) -> usize {
         let mut drained = 0usize;
         while drained < frames_needed {
@@ -647,7 +684,7 @@ impl AudioOutput {
         }
         consumer.set_last_sample(0.0);
         // Unmute, the end of a recording and the end of a probe resume out of silence.
-        consumer.set_resume_fade_remaining(UNDERRUN_FADE_FRAMES);
+        consumer.set_resume_fade_remaining(underrun_fade_frames);
         drained
     }
 
@@ -658,13 +695,14 @@ impl AudioOutput {
         num_channels: usize,
         consumer: &mut AudioConsumer,
         scratch: &mut [f32],
+        underrun_fade_frames: usize,
     ) where
         T: SizedSample + FromSample<f32>,
     {
         let frames_needed = data.len() / num_channels;
         let last_played = consumer.last_sample();
-        Self::drain_muted_consumer(consumer, frames_needed, scratch);
-        Self::fill_underrun_tail(data, 0, num_channels, last_played);
+        Self::drain_muted_consumer(consumer, frames_needed, scratch, underrun_fade_frames);
+        Self::fill_underrun_tail(data, 0, num_channels, last_played, underrun_fade_frames);
     }
 
     fn render_probe<T>(
@@ -776,6 +814,8 @@ impl AudioOutput {
             underruns,
             start_reserve_frames: (setup.device_info.sample_rate * OUTPUT_START_RESERVE_MS / 1000)
                 as usize,
+            underrun_fade_frames: underrun_fade_frames(setup.device_info.sample_rate),
+            request_decay_frames: request_decay_frames(setup.device_info.sample_rate),
         };
 
         #[cfg(windows)]
@@ -795,6 +835,7 @@ impl AudioOutput {
                     / 1000) as usize;
                 match LowPeriodStream::open(
                     endpoint_id,
+                    setup.device_info.name.clone(),
                     setup.device_info.sample_rate,
                     setup.device_info.channels,
                     renderer,
@@ -981,8 +1022,9 @@ mod tests {
     fn test_record_request_keeps_largest_and_sustained_apart() {
         let underruns = queued_underruns(0, 0);
         let mut history = RequestHistory::default();
+        let decay_frames = request_decay_frames(TARGET_SAMPLE_RATE);
         for frames in [480, 480, 960, 480, 480] {
-            underruns.record_request(&mut history, frames);
+            underruns.record_request(&mut history, frames, decay_frames);
         }
         assert_eq!(
             underruns.largest_request_frames.load(Ordering::Relaxed),
@@ -998,9 +1040,11 @@ mod tests {
     fn test_record_request_decays_sustained_after_threshold_and_resets_on_larger_callback() {
         let underruns = queued_underruns(0, 0);
         let mut history = RequestHistory::default();
+        let decay_frames = request_decay_frames(TARGET_SAMPLE_RATE);
+        let decay_callbacks_at_480 = (decay_frames / 480) as usize;
         // Establish a 960-frame sustained high-water mark.
         for _ in 0..REQUEST_HISTORY_LEN {
-            underruns.record_request(&mut history, 960);
+            underruns.record_request(&mut history, 960, decay_frames);
         }
         assert_eq!(
             underruns.sustained_request_frames.load(Ordering::Relaxed),
@@ -1008,13 +1052,13 @@ mod tests {
         );
 
         // Flush the 4-entry window with smaller 480-frame requests; the 4th entry
-        // makes recent_max() == 480 < 960 and starts smaller_streak at 1.
+        // makes recent_max() == 480 < 960 and accumulates 480 frames.
         for _ in 0..REQUEST_HISTORY_LEN {
-            underruns.record_request(&mut history, 480);
+            underruns.record_request(&mut history, 480, decay_frames);
         }
-        // 198 more qualifying callbacks reach smaller_streak == 199 (not decayed yet).
-        for _ in 0..(REQUEST_DECAY_CALLBACKS - 2) {
-            underruns.record_request(&mut history, 480);
+        // Stay one callback short of 2.0 s of smaller audio.
+        for _ in 0..(decay_callbacks_at_480 - 2) {
+            underruns.record_request(&mut history, 480, decay_frames);
         }
         assert_eq!(
             underruns.sustained_request_frames.load(Ordering::Relaxed),
@@ -1022,25 +1066,25 @@ mod tests {
         );
 
         // A single larger request interrupts the streak and resets it.
-        underruns.record_request(&mut history, 960);
+        underruns.record_request(&mut history, 960, decay_frames);
         assert_eq!(
             underruns.sustained_request_frames.load(Ordering::Relaxed),
             960
         );
 
-        // Flushing the window again plus REQUEST_DECAY_CALLBACKS - 1 smaller callbacks
-        // reaches 199 (still 960), then the 200th decays sustained_request_frames to 480.
+        // Flushing the window again plus one callback short of 2.0 s stays at 960;
+        // the callback completing 2.0 s decays sustained_request_frames to 480.
         for _ in 0..REQUEST_HISTORY_LEN {
-            underruns.record_request(&mut history, 480);
+            underruns.record_request(&mut history, 480, decay_frames);
         }
-        for _ in 0..(REQUEST_DECAY_CALLBACKS - 2) {
-            underruns.record_request(&mut history, 480);
+        for _ in 0..(decay_callbacks_at_480 - 2) {
+            underruns.record_request(&mut history, 480, decay_frames);
         }
         assert_eq!(
             underruns.sustained_request_frames.load(Ordering::Relaxed),
             960
         );
-        underruns.record_request(&mut history, 480);
+        underruns.record_request(&mut history, 480, decay_frames);
         assert_eq!(
             underruns.sustained_request_frames.load(Ordering::Relaxed),
             480
@@ -1050,6 +1094,15 @@ mod tests {
             underruns.largest_request_frames.load(Ordering::Relaxed),
             960
         );
+    }
+
+    #[test]
+    fn test_underrun_fade_and_request_decay_scale_with_sample_rate() {
+        assert_eq!(underrun_fade_frames(48_000), 72);
+        assert_eq!(underrun_fade_frames(44_100), 66);
+        assert_eq!(underrun_fade_frames(96_000), 144);
+        assert_eq!(request_decay_frames(48_000), 96_000);
+        assert_eq!(request_decay_frames(96_000), 192_000);
     }
 
     /// State right after a start: nothing but the silent prime has been queued.
@@ -1072,10 +1125,12 @@ mod tests {
         assert_eq!(sample, u16::MAX / 2 + 1);
     }
 
+    const TEST_FADE_FRAMES: usize = 64;
+
     #[test]
     fn test_fill_underrun_tail_fades_then_silences_mono() {
         let mut data = vec![0_i16; 80];
-        AudioOutput::fill_underrun_tail(&mut data, 0, 1, 1.0);
+        AudioOutput::fill_underrun_tail(&mut data, 0, 1, 1.0, TEST_FADE_FRAMES);
         assert_ne!(data[0], 0);
         assert_eq!(data[63], 0);
         assert_eq!(data[79], 0);
@@ -1084,7 +1139,7 @@ mod tests {
     #[test]
     fn test_fill_underrun_tail_writes_all_channels() {
         let mut data = vec![0_i16; 12];
-        AudioOutput::fill_underrun_tail(&mut data, 1, 2, 0.5);
+        AudioOutput::fill_underrun_tail(&mut data, 1, 2, 0.5, TEST_FADE_FRAMES);
         assert_ne!(data[2], 0);
         assert_eq!(data[2], data[3]);
         assert_eq!(data[10], 0);
@@ -1111,6 +1166,7 @@ mod tests {
                 &mut scratch,
                 0,
                 &underruns,
+                TEST_FADE_FRAMES,
             );
         });
 
@@ -1140,6 +1196,7 @@ mod tests {
                 &mut scratch,
                 0,
                 &underruns,
+                TEST_FADE_FRAMES,
             );
         });
 
@@ -1171,6 +1228,7 @@ mod tests {
                 &mut scratch,
                 0,
                 &underruns,
+                TEST_FADE_FRAMES,
             );
         });
 
@@ -1198,6 +1256,7 @@ mod tests {
                 &mut scratch,
                 0,
                 &underruns,
+                TEST_FADE_FRAMES,
             );
         });
 
@@ -1226,7 +1285,15 @@ mod tests {
                 next += 480;
             }
             let mut output = [0.0_f32; 480];
-            AudioOutput::render_output(&mut output, 1, &mut consumer, &mut scratch, 0, &underruns);
+            AudioOutput::render_output(
+                &mut output,
+                1,
+                &mut consumer,
+                &mut scratch,
+                0,
+                &underruns,
+                TEST_FADE_FRAMES,
+            );
             rendered.extend_from_slice(&output);
         }
         rendered
@@ -1280,7 +1347,13 @@ mod tests {
             assert_eq!(producer.write(&block), 480);
             let mut output = [0.0_f32; 480];
             if Some(callback) == mute {
-                AudioOutput::render_muted(&mut output, 1, &mut consumer, &mut scratch);
+                AudioOutput::render_muted(
+                    &mut output,
+                    1,
+                    &mut consumer,
+                    &mut scratch,
+                    TEST_FADE_FRAMES,
+                );
             } else {
                 AudioOutput::render_output(
                     &mut output,
@@ -1289,6 +1362,7 @@ mod tests {
                     &mut scratch,
                     0,
                     &underruns,
+                    TEST_FADE_FRAMES,
                 );
             }
             rendered.extend_from_slice(&output);
@@ -1337,6 +1411,7 @@ mod tests {
                 &mut scratch,
                 now_us,
                 underruns,
+                TEST_FADE_FRAMES,
             );
         });
         assert_eq!(output, [0.0; 4]);
@@ -1348,7 +1423,15 @@ mod tests {
         producer.write(&[0.25_f32; 8][..queued]);
         let mut output = [9.0_f32; 4];
         let mut scratch = [0.0_f32; 2];
-        AudioOutput::render_output(&mut output, 2, &mut consumer, &mut scratch, 0, underruns)
+        AudioOutput::render_output(
+            &mut output,
+            2,
+            &mut consumer,
+            &mut scratch,
+            0,
+            underruns,
+            TEST_FADE_FRAMES,
+        )
     }
 
     fn counts(underruns: &OutputUnderruns) -> (u64, u64, u32) {
@@ -1456,6 +1539,7 @@ mod tests {
                 now_us,
                 underruns,
                 TEST_RESERVE,
+                TEST_FADE_FRAMES,
             );
         });
         (held, output, consumer.len())
@@ -1494,8 +1578,9 @@ mod tests {
             0,
             &underruns,
             TEST_RESERVE,
+            TEST_FADE_FRAMES,
         ));
-        assert_eq!(consumer.resume_fade_remaining(), UNDERRUN_FADE_FRAMES);
+        assert_eq!(consumer.resume_fade_remaining(), TEST_FADE_FRAMES);
     }
 
     #[test]
@@ -1543,6 +1628,7 @@ mod tests {
                 now_us,
                 &underruns,
                 reserve_frames,
+                TEST_FADE_FRAMES,
             ) {
                 AudioOutput::render_output(
                     &mut output,
@@ -1551,6 +1637,7 @@ mod tests {
                     &mut scratch,
                     now_us,
                     &underruns,
+                    TEST_FADE_FRAMES,
                 );
             }
             now_us += CALLBACK_US;
@@ -1576,6 +1663,8 @@ mod tests {
             last_callback_time_us: Arc::new(AtomicU64::new(0)),
             underruns,
             start_reserve_frames: TEST_RESERVE,
+            underrun_fade_frames: TEST_FADE_FRAMES,
+            request_decay_frames: request_decay_frames(TARGET_SAMPLE_RATE),
         }
     }
 
@@ -1658,6 +1747,7 @@ mod tests {
 
         let opened = LowPeriodStream::open(
             "no-such-endpoint".to_string(),
+            "No Such Device".to_string(),
             48_000,
             2,
             renderer_for_test(consumer, underruns),
@@ -1747,7 +1837,8 @@ mod tests {
         assert_eq!(producer.write(&[0.1, 0.2, 0.3, 0.4, 0.5]), 5);
 
         let mut scratch = vec![0.0_f32; 4];
-        let drained = AudioOutput::drain_muted_consumer(&mut consumer, 3, &mut scratch);
+        let drained =
+            AudioOutput::drain_muted_consumer(&mut consumer, 3, &mut scratch, TEST_FADE_FRAMES);
 
         assert_eq!(drained, 3);
         assert_eq!(consumer.len(), 2);
@@ -1850,6 +1941,7 @@ mod tests {
             &mut scratch,
             0,
             &underruns,
+            TEST_FADE_FRAMES,
         );
         assert_eq!(copied, 4);
         let signed: Vec<i32> = signed.iter().map(|sample| sample.inner()).collect();
@@ -1869,6 +1961,7 @@ mod tests {
             &mut scratch,
             0,
             &underruns,
+            TEST_FADE_FRAMES,
         );
         assert_eq!(copied, 4);
         let unsigned: Vec<i32> = unsigned.iter().map(|sample| sample.inner()).collect();

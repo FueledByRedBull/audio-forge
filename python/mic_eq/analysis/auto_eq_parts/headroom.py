@@ -390,23 +390,82 @@ def apply_headroom_validation(
     rendered = [(1.0, before, before_candidate)]
     flat_excess = None
     if not is_headroom_safe(before):
-        for scale in HEADROOM_SCALES[1:]:
+        def _try_scale(scale: float) -> tuple[dict[str, Any], Any]:
             check_analysis_cancelled(cancel_check)
+            simulation, candidate_eq = simulate_scale(scale)
+            rendered.append((scale, simulation, candidate_eq))
+            return simulation, candidate_eq
+
+        # Seeded bisection: probe the analytical estimate first so a safe candidate
+        # never depends on rendering scale 0.0 (which is only needed for advice).
+        excess_full = headroom_excess_db(before)
+        max_boost = max(float(np.max(original_gains)), 1.0)
+        seed_probe = float(np.clip(1.0 - excess_full / max_boost, 0.1, 0.95))
+        try:
+            seed_sim, seed_candidate = _try_scale(seed_probe)
+        except Exception as exc:
+            if typed_base_eq is None:
+                raise
+            return unavailable(exc)
+
+        if is_headroom_safe(seed_sim):
+            lo_safe, hi_unsafe = seed_probe, 1.0
+            selected = seed_sim
+            selected_candidate = seed_candidate
+            selected_scale = seed_probe
+            selected_gains = original_gains * seed_probe
+            probe = 0.5 * (lo_safe + hi_unsafe)
+            for _ in range(5):
+                if hi_unsafe - lo_safe <= 0.03:
+                    break
+                try:
+                    simulation, candidate_eq = _try_scale(probe)
+                except Exception as exc:
+                    if typed_base_eq is None:
+                        raise
+                    return unavailable(exc)
+                if is_headroom_safe(simulation):
+                    lo_safe = probe
+                    selected = simulation
+                    selected_candidate = candidate_eq
+                    selected_scale = probe
+                    selected_gains = original_gains * probe
+                else:
+                    hi_unsafe = probe
+                probe = 0.5 * (lo_safe + hi_unsafe)
+        else:
             try:
-                simulation, candidate_eq = simulate_scale(scale)
+                zero_sim, zero_candidate = _try_scale(0.0)
             except Exception as exc:
                 if typed_base_eq is None:
                     raise
                 return unavailable(exc)
-            rendered.append((scale, simulation, candidate_eq))
-            selected = simulation
-            selected_candidate = candidate_eq
-            selected_scale = scale
-            selected_gains = original_gains * scale
-            if scale == 0.0:
-                flat_excess = headroom_excess_db(simulation)
-            if is_headroom_safe(simulation):
-                break
+            selected = zero_sim
+            selected_candidate = zero_candidate
+            selected_scale = 0.0
+            selected_gains = original_gains * 0.0
+            flat_excess = headroom_excess_db(zero_sim)
+            if is_headroom_safe(zero_sim):
+                lo_safe, hi_unsafe = 0.0, seed_probe
+                probe = 0.5 * (lo_safe + hi_unsafe)
+                for _ in range(5):
+                    if hi_unsafe - lo_safe <= 0.03:
+                        break
+                    try:
+                        simulation, candidate_eq = _try_scale(probe)
+                    except Exception as exc:
+                        if typed_base_eq is None:
+                            raise
+                        return unavailable(exc)
+                    if is_headroom_safe(simulation):
+                        lo_safe = probe
+                        selected = simulation
+                        selected_candidate = candidate_eq
+                        selected_scale = probe
+                        selected_gains = original_gains * probe
+                    else:
+                        hi_unsafe = probe
+                    probe = 0.5 * (lo_safe + hi_unsafe)
 
     # No scale meets the rule, so ``selected`` is the render with no correction. A full-chain
     # candidate then gets in only if the user's current EQ, rendered as it is, is over the
@@ -439,15 +498,45 @@ def apply_headroom_validation(
                 if isinstance(peak, (int, float, np.number)) and np.isfinite(peak):
                     over_rule["incumbent_output_true_peak_db"] = float(peak)
                 # Every rendered scale is over the rule, so none is at or below an
-                # incumbent that meets it.
-                for scale, simulation, candidate_eq in rendered:
-                    if headroom_excess_db(simulation) <= incumbent_excess:
-                        selected = simulation
-                        selected_candidate = candidate_eq
-                        selected_scale = scale
-                        selected_gains = original_gains * scale
-                        accepted_over_rule, declined = True, False
-                        break
+                # incumbent that meets it. If a rendered scale meets the incumbent
+                # ceiling, refine upward by bisection to retain the largest safe share.
+                best_pair = max(
+                    (
+                        item
+                        for item in rendered
+                        if headroom_excess_db(item[1]) <= incumbent_excess
+                    ),
+                    key=lambda item: item[0],
+                    default=None,
+                )
+                if best_pair is not None:
+                    lo_ok, selected, selected_candidate = best_pair
+                    hi_over = min(
+                        (
+                            item[0]
+                            for item in rendered
+                            if item[0] > lo_ok
+                            and headroom_excess_db(item[1]) > incumbent_excess
+                        ),
+                        default=lo_ok,
+                    )
+                    for _ in range(5):
+                        if hi_over - lo_ok <= 0.03:
+                            break
+                        mid = 0.5 * (lo_ok + hi_over)
+                        check_analysis_cancelled(cancel_check)
+                        try:
+                            mid_sim, mid_cand = simulate_scale(mid)
+                        except Exception as exc:
+                            return unavailable(exc)
+                        rendered.append((mid, mid_sim, mid_cand))
+                        if headroom_excess_db(mid_sim) <= incumbent_excess:
+                            lo_ok, selected, selected_candidate = mid, mid_sim, mid_cand
+                        else:
+                            hi_over = mid
+                    selected_scale = lo_ok
+                    selected_gains = original_gains * lo_ok
+                    accepted_over_rule, declined = True, False
 
     if flat_excess is None and selected_scale < 0.70:
         # The advice tells the recording's excess from what the correction adds. A failed

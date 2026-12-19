@@ -8,7 +8,7 @@ from dataclasses import asdict
 from PySide6.QtCore import QObject
 
 from ..config import RNNoiseSettings
-from ..config_parts.validation import noise_model_ids, validation_ranges
+from ..config_parts.validation import noise_model_ids, processing_constants, validation_ranges
 from .stage_state import StageState, validated_settings
 
 
@@ -39,17 +39,30 @@ class NoiseSuppressionState(StageState[dict]):
 
     @property
     def latency_text(self) -> str:
-        if self._settings["model"] == "deepfilter":
+        latencies = processing_constants().get("suppressor_latencies_ms")
+        model_id = self._settings["model"]
+        if isinstance(latencies, dict) and model_id in latencies:
+            ms = int(round(float(latencies[model_id])))
+            label = {
+                "deepfilter": "DeepFilterNet",
+                "deepfilter-ll": "DeepFilterNet LL",
+            }.get(model_id, "RNNoise")
+            return f"Latency: ~{ms}ms ({label})"
+        if model_id == "deepfilter":
             return "Latency: ~35ms (DeepFilterNet)"
-        if self._settings["model"] == "deepfilter-ll":
+        if model_id == "deepfilter-ll":
             return "Latency: ~15ms (DeepFilterNet LL)"
         return "Latency: ~10ms (RNNoise)"
 
     def _validated(self, settings: dict) -> dict:
+        rnnoise_ranges = validation_ranges()["rnnoise"]
         return validated_settings(
             self._settings, settings, section="rnnoise", noun="noise suppression",
             booleans={"enabled"},
-            ranges={"strength": validation_ranges()["rnnoise"]["strength"]},
+            ranges={
+                "strength": rnnoise_ranges["strength"],
+                "attenuation_limit_db": rnnoise_ranges.get("attenuation_limit_db", (6.0, 30.0)),
+            },
             special={"model": _noise_model},
         )
 
@@ -67,7 +80,9 @@ class NoiseSuppressionState(StageState[dict]):
         self._apply(candidate)
 
     def _write(
-        self, settings: dict, names: tuple[str, ...] = ("model", "enabled", "strength"),
+        self,
+        settings: dict,
+        names: tuple[str, ...] = ("model", "enabled", "strength", "attenuation_limit_db"),
     ) -> None:
         for name in names:
             if name == "model":
@@ -78,5 +93,9 @@ class NoiseSuppressionState(StageState[dict]):
                     )
             elif name == "enabled":
                 self.processor.set_rnnoise_enabled(settings[name])
+            elif name == "attenuation_limit_db":
+                setter = getattr(self.processor, "set_noise_suppression_attenuation_limit_db", None)
+                if callable(setter):
+                    setter(float(settings[name]))
             else:
                 self.processor.set_rnnoise_strength(settings[name])

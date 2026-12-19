@@ -145,6 +145,7 @@ fn control_changes_reach_the_loop_through_the_processor_setters() {
         q: 1.0,
         slope_db_per_octave: 12,
         enabled: true,
+        ..EqBandConfig::default_for_index(5)
     };
     processor.apply_eq_settings_v2(bands).unwrap();
     let boosted = settled_level(&mut offline, &mut tone, 20);
@@ -1234,7 +1235,6 @@ mod worker_engine {
     use super::*;
     use crate::dsp::deepfilter_ffi::fake::{worker_engine, Fake};
     use crate::dsp::deepfilter_ffi::DeepFilterModel;
-    use crate::dsp::deepfilter_ffi::TEST_WORKER_TRANSIT_SAMPLES as WORKER_TRANSIT_SAMPLES;
     use ringbuf::traits::Observer;
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1314,13 +1314,18 @@ mod worker_engine {
                 >= 55
         );
         // The model's frame, nothing waiting for the next one (the blocks are
-        // whole frames) and the worker's transit: the same at every moment.
+        // whole frames) and the live EWMA worker transit clamped to [48, 2400].
         let latency = processor
             .shared
             .suppressor
             .latency_samples
             .load(Ordering::Relaxed) as usize;
-        assert_eq!(latency, BLOCK + WORKER_TRANSIT_SAMPLES);
+        assert!(
+            (BLOCK + 48..=BLOCK + 2_400).contains(&latency),
+            "expected worker latency in {}..={}, got {latency}",
+            BLOCK + 48,
+            BLOCK + 2_400,
+        );
     }
 
     #[test]
@@ -2148,4 +2153,105 @@ mod worker_engine {
             smoothed_after_block
         );
     }
+}
+
+#[test]
+fn processor_publishes_gate_effective_threshold_db_and_validates_new_controls() {
+    let processor = AudioProcessor::new();
+    plain_chain(&processor);
+    // Gate disabled yields None after pass.
+    let mut gate = GateControlState::new();
+    gate.enabled = false;
+    processor.apply_gate_settings(&gate);
+    let mut offline = OfflineLoop::new(&processor, OfflineLoopConfig::default());
+    let mut tone = Tone::new(200.0, 0.5);
+    assert_eq!(offline.push_input(&tone.block(BLOCK)), BLOCK);
+    let _ = offline.pass();
+    assert_eq!(processor.get_gate_effective_threshold_db(), None);
+
+    // ThresholdOnly publishes the configured manual threshold.
+    gate.enabled = true;
+    gate.threshold_db = -35.0;
+    #[cfg(feature = "vad")]
+    {
+        gate.gate_mode = crate::dsp::GateMode::ThresholdOnly;
+    }
+    processor.apply_gate_settings(&gate);
+    assert_eq!(offline.push_input(&tone.block(BLOCK)), BLOCK);
+    let _ = offline.pass();
+    assert_eq!(processor.get_gate_effective_threshold_db(), Some(-35.0));
+
+    // Attenuation limit defaults to 30 dB and rejects out-of-range / non-finite values.
+    assert_eq!(processor.get_noise_suppression_attenuation_limit_db(), 30.0);
+    assert!(processor
+        .set_noise_suppression_attenuation_limit_db(5.9)
+        .is_err());
+    assert!(processor
+        .set_noise_suppression_attenuation_limit_db(30.1)
+        .is_err());
+    assert!(processor
+        .set_noise_suppression_attenuation_limit_db(f32::NAN)
+        .is_err());
+    assert!(processor
+        .set_noise_suppression_attenuation_limit_db(f32::INFINITY)
+        .is_err());
+    processor
+        .set_noise_suppression_attenuation_limit_db(14.0)
+        .unwrap();
+    assert_eq!(processor.get_noise_suppression_attenuation_limit_db(), 14.0);
+
+    // Dynamic EQ setter/getter, validation, legacy 6-tuple preservation, and live metering.
+    processor.set_eq_enabled(true);
+    assert!(processor
+        .set_eq_band_dynamic(1, true, -65.0, -6.0, 10.0, 80.0)
+        .is_err());
+    assert!(processor
+        .set_eq_band_dynamic(1, true, -24.0, -24.0, 10.0, 80.0)
+        .is_err());
+    assert!(processor
+        .set_eq_band_dynamic(1, true, -24.0, -6.0, 0.5, 80.0)
+        .is_err());
+    assert!(processor
+        .set_eq_band_dynamic(1, true, -24.0, -6.0, 10.0, 600.0)
+        .is_err());
+    processor
+        .set_eq_band_dynamic(1, true, -24.0, -6.0, 5.0, 50.0)
+        .unwrap();
+    assert_eq!(
+        processor.get_eq_band_dynamic(1),
+        Some((true, -24.0, -6.0, 5.0, 50.0))
+    );
+
+    // Preserving helper keeps dynamic fields intact when static 6-tuples arrive.
+    let updated_static: Vec<EqBandConfig> = (0..NUM_BANDS)
+        .map(EqBandConfig::default_for_index)
+        .collect();
+    processor
+        .apply_eq_settings_v2_preserving_dynamic(updated_static)
+        .unwrap();
+    assert_eq!(
+        processor.get_eq_band_dynamic(1),
+        Some((true, -24.0, -6.0, 5.0, 50.0))
+    );
+
+    // Restore band 1 at 200 Hz and drive loud tone through the loop.
+    let mut bands: Vec<EqBandConfig> = (0..NUM_BANDS)
+        .map(EqBandConfig::default_for_index)
+        .collect();
+    bands[1].frequency_hz = 200.0;
+    bands[1].q = 2.0;
+    processor
+        .apply_eq_settings_v2_preserving_dynamic(bands)
+        .unwrap();
+    for _ in 0..30 {
+        assert_eq!(offline.push_input(&tone.block(BLOCK)), BLOCK);
+        let _ = offline.pass();
+    }
+    let dyn_gains = processor.get_eq_dynamic_gains_db();
+    assert_eq!(dyn_gains.len(), NUM_BANDS);
+    assert!(
+        dyn_gains[1] < -2.0,
+        "expected live dynamic cut on band 1, got {}",
+        dyn_gains[1]
+    );
 }

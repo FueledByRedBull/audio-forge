@@ -185,7 +185,7 @@ Dialog {
             width: parent.width - 24
             spacing: 8
 
-            TextField {
+            InputField {
                 id: field
                 objectName: "paletteSearch"
                 width: parent.width
@@ -193,10 +193,6 @@ Dialog {
                 leftPadding: 12
                 rightPadding: 12
                 placeholderText: "Search commands"
-                placeholderTextColor: Look.t.text_muted
-                color: Look.t.text_primary
-                selectionColor: Look.t.accent
-                selectedTextColor: Look.t.text_on_accent
                 font.pixelSize: Look.fsLead
                 Accessible.name: "Search commands"
                 Accessible.description: "Up and Down select a command, Enter runs it, Esc closes."
@@ -213,12 +209,6 @@ Dialog {
                 // Focus stays in the palette until it closes.
                 Keys.onTabPressed: event => event.accepted = true
                 Keys.onBacktabPressed: event => event.accepted = true
-                background: Rectangle {
-                    radius: Look.t.radiusControl
-                    color: Look.t.control_surface
-                    border.color: Look.t.control_edge
-                    FocusRing { visible: field.activeFocus }
-                }
             }
 
             ListView {

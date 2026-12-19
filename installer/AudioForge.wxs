@@ -26,6 +26,21 @@
     <MediaTemplate EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
 
     <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="DESKTOPSHORTCUTPROMPTED" Secure="yes" />
+    <Property Id="SAVEDDESKTOPSHORTCUT" Secure="yes">
+      <RegistrySearch
+        Id="SavedDesktopShortcutSearch"
+        Root="HKCU"
+        Key="Software\FueledByRedBull\AudioForge"
+        Name="DesktopShortcut"
+        Type="raw" />
+    </Property>
+    <SetProperty
+      Id="INSTALLDESKTOPSHORTCUT"
+      Value="1"
+      Sequence="both"
+      After="AppSearch"
+      Condition="NOT DESKTOPSHORTCUTPROMPTED AND NOT INSTALLDESKTOPSHORTCUT AND (SAVEDDESKTOPSHORTCUT = &quot;#1&quot; OR SAVEDDESKTOPSHORTCUT = &quot;1&quot;)" />
     <Property Id="ARPPRODUCTICON" Value="AudioForge.ico" />
     <Icon Id="AudioForge.ico" SourceFile="AudioForge.ico" />
     <Binary Id="AudioForgeIcon" SourceFile="AudioForge.ico" />
@@ -145,7 +160,8 @@
 
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Install" Type="PushButton" X="238" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Install">
-          <Publish Event="EndDialog" Value="Return" />
+          <Publish Property="DESKTOPSHORTCUTPROMPTED" Value="1" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
         </Control>
         <Control Id="Cancel" Type="PushButton" X="300" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
           <Publish Event="SpawnDialog" Value="CancelDlg" />

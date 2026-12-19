@@ -8,7 +8,7 @@
 - Added a DeepFilter **Attenuation limit (`6–30 dB`, default `30 dB`)** control across the DSP engine, UI, preset schema, and diagnostics so users can soften heavy suppression without leaving DeepFilterNet.
 - Upgraded Silero VAD to **6.3** for speech-aware gating and offline Voice Setup analysis.
 - Added real-time **Dynamic EQ** (threshold, range, attack, and release) built on Cytomic zero-delay-feedback state-variable filter (ZDF SVF) EQ sections with Vicanek Nyquist-matched filter design across all seven filter types (matching the Python Auto-EQ response model), a range-aware C2 soft knee, amplitude-calibrated power-envelope ballistics, live animated excursion curves and range brackets on the EQ graph, and a **Tame mud (160 Hz)** action for Bell, Low Shelf, and High Shelf bands.
-- Added an opt-in **Warmth** stage (off by default, placed between Compressor and Limiter) using a 2x oversampled polyphase half-band allpass IIR filter and 1st-order antiderivative anti-aliasing (ADAA1) biased triode saturation (`Drive` `0–18 dB`, `Character` `0–1`, `Mix` `0–1`), a 10 Hz DC blocker, phase-aligned dry/wet blending, and a 5 ms bypass crossfade (0 ms delay when off, ~0.04 ms minimum-phase group delay when on), wired across presets, undo history, headroom simulation, Voice Setup, listening comparison, and diagnostics.
+- Added an opt-in **Warmth** stage (off by default, placed between Compressor and Limiter) using a 2x oversampled polyphase half-band allpass IIR filter and 1st-order antiderivative anti-aliasing (ADAA1) biased triode saturation (`Drive` `0–18 dB`, `Character` `0–1`, `Mix` `0–1`), a 10 Hz DC blocker, phase-aligned dry/wet blending, and a 5 ms bypass crossfade (bit-exact 0 ms passthrough when off or at `Mix = 0`, ~0.04 ms minimum-phase group delay when active), wired across presets, undo history, headroom simulation, Voice Setup, listening comparison, and diagnostics.
 - Exposed the engine's live effective Noise Gate threshold directly to the gate level bar so auto-tracked threshold movement stays exact.
 
 ### Windows latency, Exclusive capture, and live route calibration
@@ -16,7 +16,7 @@
 - Enabled Windows WASAPI RAW audio mode on low-period shared render and capture paths, cutting VB-CABLE output periods down to 2 ms (96 frames at 48 kHz) and extending low-period shared mode to non-VB-CABLE endpoints with automatic fallback.
 - Added opt-in **Exclusive microphone capture** in **Settings > Audio** with zero-allocation real-time format conversion (32-bit float, 24-in-32, 32-bit integer, and 16-bit PCM). `config.json` moves to schema version 4 for this setting; existing configs carry over and older builds leave schema-4 files untouched.
 - Replaced fixed drift trimming with a PI drift controller and Hermite interpolation, added high-resolution Windows wait timers, and included capture/output stream buffer latency in engine latency reporting and diagnostics.
-- Added **Measure live route** in **Latency Calibration** on Windows to measure end-to-end mic-to-virtual-cable or mic-to-headphone delay from four to five claps or short words using WASAPI QPC timestamps, with no physical loopback cable required. When Exclusive microphone capture is on, AudioForge temporarily switches to shared mode for the measurement and restores Exclusive mode afterward. Analysis rejects echo-dominated peaks and outlier claps, reports ambiguity, and tags saved latency profiles by capture mode.
+- Added **Measure live route** in **Latency Calibration** on Windows to measure end-to-end mic-to-virtual-cable or mic-to-headphone delay from four to five claps or short words using WASAPI QPC timestamps, with no physical loopback cable required. The mic reference stream requests WASAPI RAW mode to match the live engine path (recording RAW vs fallback status). When Exclusive microphone capture is on, AudioForge temporarily switches to shared mode for the measurement and restores Exclusive mode afterward. Analysis rejects echo-dominated peaks and outlier claps, reports ambiguity, and tags saved latency profiles by capture mode.
 
 ### Voice Setup and Auto-EQ
 
@@ -27,7 +27,7 @@
 
 ### Installer, icons, and maintenance
 
-- Added an interactive setup wizard to the Windows MSI installer (Welcome with optional Desktop shortcut, Progress, Finish with Launch AudioForge checkbox, and Repair/Uninstall maintenance dialogs) while keeping `/qn` silent installs unattended.
+- Added an interactive setup wizard to the Windows MSI installer (Welcome with optional Desktop shortcut that persists across repairs and upgrades, Progress, Finish with Launch AudioForge checkbox, and Repair/Uninstall maintenance dialogs) while keeping `/qn` silent installs unattended.
 - Fixed missing window, dialog, compact-window, tray, and shortcut icons in packaged Windows builds by shipping `AudioForge.ico` inside the bundle and applying it across all secondary windows.
 - Compacted the Latency Calibration dialog layout so it opens cleanly without a vertical scrollbar and kept `Ctrl+M` mute available even if the main window falls back to the error screen.
 - Updated Rust and build dependencies (`ringbuf` 0.6.0, `thiserror` 2.0.21, `realfft` 3.5.1, `ebur128` 0.1.11, `maturin` 1.16.0, and the pinned `dtolnay/rust-toolchain` workflow SHA).

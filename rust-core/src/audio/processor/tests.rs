@@ -8748,3 +8748,581 @@ fn test_simulate_auto_eq_chain_respects_warmth_settings() {
         );
     });
 }
+
+struct DriftSimResult {
+    final_integral_ratio: f64,
+    max_abs_integral_ratio: f64,
+    min_fill: usize,
+    max_fill: usize,
+    settled_max_error: usize,
+    underrun_count: usize,
+    short_write_drops: u64,
+    buffer_overflows: u64,
+    recovery_events: u64,
+    retime_adjustments: u64,
+}
+
+fn run_pi_drift_closed_loop(
+    phases: &[(usize, f64)],
+    initial_fill: usize,
+    target_center: usize,
+    hard_backlog: usize,
+) -> DriftSimResult {
+    const SAMPLE_RATE: f32 = 48_000.0;
+    const BLOCK_LEN: usize = 480;
+    const RING_CAP: usize = 4_096;
+
+    let rb = AudioRingBuffer::new(RING_CAP);
+    let (mut producer, mut consumer) = rb.split();
+    if initial_fill > 0 {
+        let prefill = vec![0.0_f32; initial_fill];
+        assert_eq!(producer.write(&prefill), initial_fill);
+    }
+
+    let mut control_scratch = FixedAudioBuffer::<f32, 1024>::new();
+    let mut fade_scratch = FixedAudioBuffer::<f32, 1024>::new();
+    let mut safety_scratch = FixedAudioBuffer::<f32, 1024>::new();
+    let mut drift_error_ema = 0.0_f32;
+    let mut drift_retimer = DriftRetimer::with_sample_rate(SAMPLE_RATE);
+    let fade_remaining = Cell::new(0usize);
+    let limiter_enabled = AtomicBool::new(false);
+    let output_ceiling_linear = Cell::new(1.0_f32);
+    let jitter_dropped_samples = AtomicU64::new(0);
+    let output_retime_adjustment_count = AtomicU64::new(0);
+    let output_recovery_event_count = AtomicU64::new(0);
+    let output_short_write_dropped_samples = AtomicU64::new(0);
+    let rt_buffer_overflow_count = AtomicU64::new(0);
+    let rt_error_code = AtomicU32::new(RtErrorCode::None as u32);
+    let output_buffer_len = AtomicU32::new(initial_fill as u32);
+    let last_output_write_time = AtomicU64::new(0);
+    let mut true_peak_detector = TruePeakDetector::new();
+    let mut true_peak_limiter = TruePeakLimiter::default_settings(SAMPLE_RATE);
+    let mut writer = OutputWriteContext {
+        output_producer: &mut producer,
+        output_queue_control_scratch: &mut control_scratch,
+        discontinuity_fade_scratch: &mut fade_scratch,
+        output_safety_scratch: &mut safety_scratch,
+        true_peak_detector: &mut true_peak_detector,
+        true_peak_limiter: &mut true_peak_limiter,
+        drift_error_ema: &mut drift_error_ema,
+        drift_retimer: &mut drift_retimer,
+        discontinuity_fade_remaining: &fade_remaining,
+        output_fade_remaining: 0,
+        limiter_enabled: &limiter_enabled,
+        output_ceiling_linear: &output_ceiling_linear,
+        counters: output_writer_counters(
+            (
+                &jitter_dropped_samples,
+                &output_retime_adjustment_count,
+                &output_recovery_event_count,
+            ),
+            &output_short_write_dropped_samples,
+            &rt_buffer_overflow_count,
+            &rt_error_code,
+            &output_buffer_len,
+            &last_output_write_time,
+        ),
+        limits: test_output_writer_limits(target_center, hard_backlog, 288),
+    };
+
+    let total_blocks: usize = phases.iter().map(|(n, _)| *n).sum();
+    let settled_start = total_blocks.saturating_sub(200);
+    let mut input = [0.0_f32; BLOCK_LEN];
+    let mut drain_buf = [0.0_f32; 1024];
+    let mut consume_accum = 0.0_f64;
+    let mut sample_index = 0_usize;
+    let mut block_index = 0_usize;
+
+    let mut min_fill = usize::MAX;
+    let mut max_fill = 0_usize;
+    let mut settled_max_error = 0_usize;
+    let mut max_abs_integral_ratio = 0.0_f64;
+    let mut underrun_count = 0_usize;
+
+    for &(num_blocks, drift_ppm) in phases {
+        let consume_per_block = BLOCK_LEN as f64 / (1.0 + drift_ppm * 1.0e-6);
+        for _ in 0..num_blocks {
+            for sample in &mut input {
+                let phase = 2.0 * std::f64::consts::PI * 440.0 * sample_index as f64
+                    / f64::from(SAMPLE_RATE);
+                *sample = (0.4 * phase.sin()) as f32;
+                sample_index += 1;
+            }
+
+            assert!(writer.write_chunk(&input, false));
+            assert!(
+                writer.drift_retimer.integral_ratio.is_finite(),
+                "non-finite integral_ratio at block {block_index}"
+            );
+            max_abs_integral_ratio =
+                max_abs_integral_ratio.max(writer.drift_retimer.integral_ratio.abs());
+
+            consume_accum += consume_per_block;
+            let to_consume = consume_accum.floor() as usize;
+            consume_accum -= to_consume as f64;
+            let read = consumer.read(&mut drain_buf[..to_consume]);
+            if read < to_consume {
+                underrun_count += 1;
+            }
+            for &s in &drain_buf[..read] {
+                assert!(s.is_finite(), "non-finite output at block {block_index}");
+                assert!(
+                    s.abs() <= 1.0,
+                    "out-of-bounds output {s} at block {block_index}"
+                );
+            }
+
+            let fill = writer
+                .output_producer
+                .capacity()
+                .saturating_sub(writer.output_producer.free_len());
+            min_fill = min_fill.min(fill);
+            max_fill = max_fill.max(fill);
+            if block_index >= settled_start {
+                settled_max_error = settled_max_error.max(fill.abs_diff(target_center));
+            }
+            block_index += 1;
+        }
+    }
+
+    DriftSimResult {
+        final_integral_ratio: writer.drift_retimer.integral_ratio,
+        max_abs_integral_ratio,
+        min_fill,
+        max_fill,
+        settled_max_error,
+        underrun_count,
+        short_write_drops: output_short_write_dropped_samples.load(Ordering::Relaxed),
+        buffer_overflows: rt_buffer_overflow_count.load(Ordering::Relaxed),
+        recovery_events: output_recovery_event_count.load(Ordering::Relaxed),
+        retime_adjustments: output_retime_adjustment_count.load(Ordering::Relaxed),
+    }
+}
+
+#[test]
+fn test_pi_drift_controller_tracks_multiple_drift_rates() {
+    const TARGET_CENTER: usize = 528;
+    const HARD_BACKLOG: usize = 1_536;
+
+    for &drift_ppm in &[-1_000.0_f64, -200.0, -50.0, 0.0, 50.0, 200.0, 1_000.0] {
+        let res = run_pi_drift_closed_loop(
+            &[(1_000, drift_ppm)],
+            TARGET_CENTER,
+            TARGET_CENTER,
+            HARD_BACKLOG,
+        );
+        assert_eq!(
+            res.underrun_count, 0,
+            "drift_ppm={drift_ppm}: unexpected underruns"
+        );
+        assert_eq!(
+            res.short_write_drops, 0,
+            "drift_ppm={drift_ppm}: unexpected short-write drops"
+        );
+        assert_eq!(
+            res.buffer_overflows, 0,
+            "drift_ppm={drift_ppm}: unexpected buffer overflows"
+        );
+        assert!(
+            res.max_abs_integral_ratio <= OUTPUT_DRIFT_MAX_INTEGRAL_RATIO + 1.0e-12,
+            "drift_ppm={drift_ppm}: integrator exceeded cap: {}",
+            res.max_abs_integral_ratio
+        );
+        assert!(
+            res.max_fill < HARD_BACKLOG,
+            "drift_ppm={drift_ppm}: fill hit hard backlog ({})",
+            res.max_fill
+        );
+        assert!(
+            res.min_fill > 100,
+            "drift_ppm={drift_ppm}: fill dropped dangerously low ({})",
+            res.min_fill
+        );
+
+        let expected_ratio = drift_ppm * 1.0e-6;
+        if drift_ppm.abs() <= 200.0 {
+            assert!(
+                (res.final_integral_ratio - expected_ratio).abs() < 40.0e-6,
+                "drift_ppm={drift_ppm}: integral_ratio={} expected ~{expected_ratio}",
+                res.final_integral_ratio
+            );
+            assert!(
+                res.settled_max_error <= 35,
+                "drift_ppm={drift_ppm}: settled fill error too large: {}",
+                res.settled_max_error
+            );
+        } else {
+            // +/-1000 ppm exceeds the +/-500 ppm integrator cap; the integrator
+            // clamps cleanly and the proportional term holds bounded tracking.
+            assert!(
+                res.final_integral_ratio.signum() == expected_ratio.signum()
+                    && res.final_integral_ratio.abs() >= OUTPUT_DRIFT_MAX_INTEGRAL_RATIO - 25.0e-6,
+                "drift_ppm={drift_ppm}: expected clamped integrator near cap, got {}",
+                res.final_integral_ratio
+            );
+            assert!(
+                res.settled_max_error <= 60,
+                "drift_ppm={drift_ppm}: proportional tracking offset too large: {}",
+                res.settled_max_error
+            );
+        }
+    }
+}
+
+#[test]
+fn test_pi_drift_controller_survives_sudden_drift_reversal_step() {
+    const TARGET_CENTER: usize = 528;
+    const HARD_BACKLOG: usize = 1_536;
+
+    for &(first_ppm, second_ppm) in &[(500.0_f64, -500.0_f64), (-500.0_f64, 500.0_f64)] {
+        let phase1 = run_pi_drift_closed_loop(
+            &[(600, first_ppm)],
+            TARGET_CENTER,
+            TARGET_CENTER,
+            HARD_BACKLOG,
+        );
+        assert!(
+            phase1.final_integral_ratio.signum() == first_ppm.signum()
+                && phase1.final_integral_ratio.abs() > 300.0e-6,
+            "phase1 ({first_ppm} ppm) failed to lock: {}",
+            phase1.final_integral_ratio
+        );
+
+        let full = run_pi_drift_closed_loop(
+            &[(600, first_ppm), (800, second_ppm)],
+            TARGET_CENTER,
+            TARGET_CENTER,
+            HARD_BACKLOG,
+        );
+        assert_eq!(full.underrun_count, 0);
+        assert_eq!(full.short_write_drops, 0);
+        assert_eq!(full.buffer_overflows, 0);
+        assert!(full.max_abs_integral_ratio <= OUTPUT_DRIFT_MAX_INTEGRAL_RATIO + 1.0e-12);
+        assert!(
+            full.final_integral_ratio.signum() == second_ppm.signum()
+                && full.final_integral_ratio.abs() > 300.0e-6,
+            "step {first_ppm} -> {second_ppm}: integrator did not recover to new drift: {}",
+            full.final_integral_ratio
+        );
+        assert!(
+            full.settled_max_error <= 40,
+            "step {first_ppm} -> {second_ppm}: fill did not re-settle (max_err={})",
+            full.settled_max_error
+        );
+        assert!(full.max_fill < HARD_BACKLOG);
+        assert!(full.min_fill > 100);
+    }
+}
+
+#[test]
+fn test_pi_drift_controller_integrator_anti_windup_and_recovery() {
+    const SAMPLE_RATE: f32 = 48_000.0;
+    const BLOCK_LEN: usize = 480;
+    const TARGET_CENTER: usize = 528;
+    const HARD_BACKLOG: usize = 1_536;
+
+    for &pin_high in &[true, false] {
+        let rb = AudioRingBuffer::new(4_096);
+        let (mut producer, mut consumer) = rb.split();
+        let initial_fill = if pin_high { TARGET_CENTER + 400 } else { 0 };
+        if initial_fill > 0 {
+            assert_eq!(producer.write(&vec![0.0_f32; initial_fill]), initial_fill);
+        }
+
+        let mut control_scratch = FixedAudioBuffer::<f32, 1024>::new();
+        let mut fade_scratch = FixedAudioBuffer::<f32, 1024>::new();
+        let mut safety_scratch = FixedAudioBuffer::<f32, 1024>::new();
+        let mut drift_error_ema = 0.0_f32;
+        let mut drift_retimer = DriftRetimer::with_sample_rate(SAMPLE_RATE);
+        let fade_remaining = Cell::new(0usize);
+        let limiter_enabled = AtomicBool::new(false);
+        let output_ceiling_linear = Cell::new(1.0_f32);
+        let jitter_dropped_samples = AtomicU64::new(0);
+        let output_retime_adjustment_count = AtomicU64::new(0);
+        let output_recovery_event_count = AtomicU64::new(0);
+        let output_short_write_dropped_samples = AtomicU64::new(0);
+        let rt_buffer_overflow_count = AtomicU64::new(0);
+        let rt_error_code = AtomicU32::new(RtErrorCode::None as u32);
+        let output_buffer_len = AtomicU32::new(initial_fill as u32);
+        let last_output_write_time = AtomicU64::new(0);
+        let mut true_peak_detector = TruePeakDetector::new();
+        let mut true_peak_limiter = TruePeakLimiter::default_settings(SAMPLE_RATE);
+        let mut writer = OutputWriteContext {
+            output_producer: &mut producer,
+            output_queue_control_scratch: &mut control_scratch,
+            discontinuity_fade_scratch: &mut fade_scratch,
+            output_safety_scratch: &mut safety_scratch,
+            true_peak_detector: &mut true_peak_detector,
+            true_peak_limiter: &mut true_peak_limiter,
+            drift_error_ema: &mut drift_error_ema,
+            drift_retimer: &mut drift_retimer,
+            discontinuity_fade_remaining: &fade_remaining,
+            output_fade_remaining: 0,
+            limiter_enabled: &limiter_enabled,
+            output_ceiling_linear: &output_ceiling_linear,
+            counters: output_writer_counters(
+                (
+                    &jitter_dropped_samples,
+                    &output_retime_adjustment_count,
+                    &output_recovery_event_count,
+                ),
+                &output_short_write_dropped_samples,
+                &rt_buffer_overflow_count,
+                &rt_error_code,
+                &output_buffer_len,
+                &last_output_write_time,
+            ),
+            limits: test_output_writer_limits(TARGET_CENTER, HARD_BACKLOG, 288),
+        };
+
+        let input: Vec<f32> = (0..BLOCK_LEN)
+            .map(|i| {
+                (0.3 * (2.0 * std::f64::consts::PI * 330.0 * i as f64 / 48_000.0).sin()) as f32
+            })
+            .collect();
+        let mut drain = [0.0_f32; 2_048];
+
+        // Phase 1: Pin backlog high (or low) for 200 blocks so P+I saturates
+        // normal_cap; conditional anti-windup must halt integrator growth.
+        let mut integral_at_block_50 = 0.0_f64;
+        for block_idx in 0..200 {
+            let fill_before = writer
+                .output_producer
+                .capacity()
+                .saturating_sub(writer.output_producer.free_len());
+            assert!(writer.write_chunk(&input, false));
+            let fill_after = writer
+                .output_producer
+                .capacity()
+                .saturating_sub(writer.output_producer.free_len());
+            let written = fill_after.saturating_sub(fill_before);
+            if pin_high {
+                // Keep queue pinned at ~initial_fill by draining only what was written.
+                assert_eq!(consumer.read(&mut drain[..written]), written);
+            } else {
+                // Keep queue pinned at 0 by draining everything.
+                let read = consumer.read(&mut drain[..fill_after]);
+                assert_eq!(read, fill_after);
+            }
+            let integral = writer.drift_retimer.integral_ratio;
+            assert!(integral.is_finite());
+            assert!(
+                integral.abs() <= OUTPUT_DRIFT_MAX_INTEGRAL_RATIO + 1.0e-12,
+                "pin_high={pin_high}: integrator exceeded cap at block {block_idx}: {integral}"
+            );
+            if block_idx == 50 {
+                integral_at_block_50 = integral;
+            }
+        }
+        // Once saturated well past block 50, anti-windup must hold integral frozen
+        // (no windup growth between block 50 and block 199).
+        let integral_after_pin = writer.drift_retimer.integral_ratio;
+        assert!(
+            (integral_after_pin - integral_at_block_50).abs() < 1.0e-12,
+            "pin_high={pin_high}: integrator continued winding up under saturation: block50={integral_at_block_50}, block199={integral_after_pin}"
+        );
+
+        // Phase 2: Restore nominal 0 ppm consumption and verify smooth recovery
+        // back to target_center and integrator unwinding back toward 0.
+        if !pin_high {
+            // Re-prime slightly so consumer doesn't immediately underrun while PI builds fill.
+            assert_eq!(
+                writer.output_producer.write(&vec![0.0_f32; TARGET_CENTER]),
+                TARGET_CENTER
+            );
+        }
+        let mut final_max_err = 0_usize;
+        for block_idx in 0..800 {
+            assert!(writer.write_chunk(&input, false));
+            let read = consumer.read(&mut drain[..BLOCK_LEN]);
+            assert_eq!(read, BLOCK_LEN);
+            for &s in &drain[..read] {
+                assert!(s.is_finite() && s.abs() <= 1.0);
+            }
+            let fill = writer
+                .output_producer
+                .capacity()
+                .saturating_sub(writer.output_producer.free_len());
+            if block_idx >= 650 {
+                final_max_err = final_max_err.max(fill.abs_diff(TARGET_CENTER));
+            }
+        }
+        assert!(
+            writer.drift_retimer.integral_ratio.abs() < 50.0e-6,
+            "pin_high={pin_high}: integrator failed to unwind after recovery: {}",
+            writer.drift_retimer.integral_ratio
+        );
+        assert!(
+            final_max_err <= 30,
+            "pin_high={pin_high}: queue failed to re-center after recovery (max_err={final_max_err})"
+        );
+    }
+}
+
+#[test]
+fn test_pi_drift_controller_underrun_overrun_and_reset_recovery() {
+    const SAMPLE_RATE: f32 = 48_000.0;
+    const BLOCK_LEN: usize = 480;
+    const TARGET_CENTER: usize = 528;
+    const HARD_BACKLOG: usize = 1_536;
+
+    let rb = AudioRingBuffer::new(2_048);
+    let (mut producer, mut consumer) = rb.split();
+    assert_eq!(producer.write(&vec![0.0_f32; TARGET_CENTER]), TARGET_CENTER);
+
+    let mut control_scratch = FixedAudioBuffer::<f32, 1024>::new();
+    let mut fade_scratch = FixedAudioBuffer::<f32, 1024>::new();
+    let mut safety_scratch = FixedAudioBuffer::<f32, 1024>::new();
+    let mut drift_error_ema = 0.0_f32;
+    let mut drift_retimer = DriftRetimer::with_sample_rate(SAMPLE_RATE);
+    let fade_remaining = Cell::new(0usize);
+    let limiter_enabled = AtomicBool::new(false);
+    let output_ceiling_linear = Cell::new(1.0_f32);
+    let jitter_dropped_samples = AtomicU64::new(0);
+    let output_retime_adjustment_count = AtomicU64::new(0);
+    let output_recovery_event_count = AtomicU64::new(0);
+    let output_short_write_dropped_samples = AtomicU64::new(0);
+    let rt_buffer_overflow_count = AtomicU64::new(0);
+    let rt_error_code = AtomicU32::new(RtErrorCode::None as u32);
+    let output_buffer_len = AtomicU32::new(TARGET_CENTER as u32);
+    let last_output_write_time = AtomicU64::new(0);
+    let mut true_peak_detector = TruePeakDetector::new();
+    let mut true_peak_limiter = TruePeakLimiter::default_settings(SAMPLE_RATE);
+    let mut writer = OutputWriteContext {
+        output_producer: &mut producer,
+        output_queue_control_scratch: &mut control_scratch,
+        discontinuity_fade_scratch: &mut fade_scratch,
+        output_safety_scratch: &mut safety_scratch,
+        true_peak_detector: &mut true_peak_detector,
+        true_peak_limiter: &mut true_peak_limiter,
+        drift_error_ema: &mut drift_error_ema,
+        drift_retimer: &mut drift_retimer,
+        discontinuity_fade_remaining: &fade_remaining,
+        output_fade_remaining: 0,
+        limiter_enabled: &limiter_enabled,
+        output_ceiling_linear: &output_ceiling_linear,
+        counters: output_writer_counters(
+            (
+                &jitter_dropped_samples,
+                &output_retime_adjustment_count,
+                &output_recovery_event_count,
+            ),
+            &output_short_write_dropped_samples,
+            &rt_buffer_overflow_count,
+            &rt_error_code,
+            &output_buffer_len,
+            &last_output_write_time,
+        ),
+        limits: test_output_writer_limits(TARGET_CENTER, HARD_BACKLOG, 288),
+    };
+
+    let input: Vec<f32> = (0..BLOCK_LEN)
+        .map(|i| (0.35 * (2.0 * std::f64::consts::PI * 500.0 * i as f64 / 48_000.0).sin()) as f32)
+        .collect();
+    let mut drain = [0.0_f32; 2_048];
+
+    // 1. Overrun: pause consumer for 5 blocks -> triggers hard backlog emergency
+    //    catchup and ring-buffer short-write recovery.
+    for _ in 0..5 {
+        assert!(writer.write_chunk(&input, false));
+    }
+    assert!(output_short_write_dropped_samples.load(Ordering::Relaxed) > 0);
+    assert!(output_recovery_event_count.load(Ordering::Relaxed) > 0);
+
+    // Resume steady 480-sample consumption and verify recovery back to target_center.
+    for _ in 0..700 {
+        assert!(writer.write_chunk(&input, false));
+        let read = consumer.read(&mut drain[..BLOCK_LEN]);
+        assert_eq!(read, BLOCK_LEN);
+        for &s in &drain[..read] {
+            assert!(s.is_finite() && s.abs() <= 1.0);
+        }
+    }
+    let fill_after_overrun = writer
+        .output_producer
+        .capacity()
+        .saturating_sub(writer.output_producer.free_len());
+    assert!(
+        fill_after_overrun.abs_diff(TARGET_CENTER) <= 40,
+        "failed to recover from overrun: fill={fill_after_overrun}"
+    );
+
+    // 2. Underrun: completely drain the output ring buffer to 0, then resume
+    //    steady production/consumption and verify PI rebuilds queue toward target.
+    let drained_all = consumer.read(&mut drain);
+    assert!(drained_all > 0);
+    assert_eq!(
+        writer
+            .output_producer
+            .capacity()
+            .saturating_sub(writer.output_producer.free_len()),
+        0
+    );
+    // Run 800 blocks of steady write -> read; PI expands output to rebuild the
+    // starved queue smoothly from 0 back to TARGET_CENTER.
+    for _ in 0..800 {
+        assert!(writer.write_chunk(&input, false));
+        let read = consumer.read(&mut drain[..BLOCK_LEN]);
+        for &s in &drain[..read] {
+            assert!(s.is_finite() && s.abs() <= 1.0);
+        }
+    }
+    let fill_after_underrun = writer
+        .output_producer
+        .capacity()
+        .saturating_sub(writer.output_producer.free_len());
+    assert!(
+        fill_after_underrun.abs_diff(TARGET_CENTER) <= 40,
+        "failed to recover from underrun: fill={fill_after_underrun}"
+    );
+
+    // 3. Clean-path (RawMonitor) reset behavior when fill <= target_center.
+    writer.drift_retimer.integral_ratio = 250.0e-6;
+    let excess = fill_after_underrun.saturating_sub(TARGET_CENTER - 64);
+    if excess > 0 {
+        let _ = consumer.read(&mut drain[..excess]);
+    }
+    assert!(writer.write_chunk(&input, true));
+    assert_eq!(writer.drift_retimer.integral_ratio, 0.0);
+    assert!(!writer.drift_retimer.raw_trim_active);
+    let read = consumer.read(&mut drain[..BLOCK_LEN]);
+    for &s in &drain[..read] {
+        assert!(s.is_finite() && s.abs() <= 1.0);
+    }
+}
+
+#[test]
+fn test_pi_drift_controller_long_running_stream_stability() {
+    const TARGET_CENTER: usize = 528;
+    const HARD_BACKLOG: usize = 1_536;
+
+    // 5,000 blocks * 480 samples = 50 s (2.4M samples) at +125 ppm clock skew.
+    let res = run_pi_drift_closed_loop(
+        &[(5_000, 125.0)],
+        TARGET_CENTER,
+        TARGET_CENTER,
+        HARD_BACKLOG,
+    );
+    assert_eq!(res.underrun_count, 0);
+    assert_eq!(res.short_write_drops, 0);
+    assert_eq!(res.buffer_overflows, 0);
+    assert_eq!(res.recovery_events, 0);
+    assert!(res.retime_adjustments > 0);
+    assert!(res.max_abs_integral_ratio <= OUTPUT_DRIFT_MAX_INTEGRAL_RATIO + 1.0e-12);
+    assert!(
+        (res.final_integral_ratio - 125.0e-6).abs() < 40.0e-6,
+        "long-run integral_ratio drifted: {}",
+        res.final_integral_ratio
+    );
+    assert!(
+        res.min_fill >= TARGET_CENTER - 100 && res.max_fill <= TARGET_CENTER + 100,
+        "long-run fill drifted out of bounds: min={} max={}",
+        res.min_fill,
+        res.max_fill
+    );
+    assert!(
+        res.settled_max_error <= 30,
+        "long-run settled fill error too large: {}",
+        res.settled_max_error
+    );
+}

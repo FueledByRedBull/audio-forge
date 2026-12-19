@@ -63,8 +63,9 @@ VB-CABLE to feed Discord, OBS, or Zoom; setup steps are in the
   oversampled polyphase half-band IIR filter and 1st-order antiderivative
   anti-aliasing (`Drive`, `Character`, and `Mix`), followed by a 10 Hz DC
   blocker. Dry/wet blending is phase-aligned for zero comb filtering, turning
-  it off is bit-exact passthrough (0 ms delay), and turning it on adds roughly
-  0.04 ms of minimum-phase group delay with no lookahead buffering.
+  it off or setting `Mix` to `0` crossfades cleanly to bit-exact passthrough
+  (0 ms delay), and running it active adds roughly 0.04 ms of minimum-phase
+  group delay with no lookahead buffering.
 - **Lower Windows latency and Exclusive mic capture.** Windows low-period shared
   streams now request RAW audio processing, allowing 2 ms periods on VB-CABLE
   and opening low-period mode across general endpoints with automatic fallback.
@@ -75,11 +76,12 @@ VB-CABLE to feed Discord, OBS, or Zoom; setup steps are in the
 - **Cable-free live route calibration.** **Latency Calibration** adds **Measure
   live route** on Windows: clap or speak four to five short words while unmuted
   and AudioForge measures end-to-end mic-to-cable or mic-to-headphone delay
-  using WASAPI QPC timestamps, without needing a physical loopback cable. If
-  Exclusive microphone capture is on, AudioForge temporarily switches to shared
-  mode for the measurement and restores Exclusive mode afterward. Analysis
-  rejects echo-dominated peaks and outlier claps, and saved latency profiles
-  track capture mode cleanly.
+  using WASAPI QPC timestamps, without needing a physical loopback cable. The
+  microphone reference stream requests WASAPI RAW mode to match the live engine
+  path, and if Exclusive microphone capture is on, AudioForge temporarily
+  switches to shared mode for the measurement and restores Exclusive mode
+  afterward. Analysis rejects echo-dominated peaks and outlier claps, and saved
+  latency profiles track capture mode cleanly.
 - **Auto-EQ and Voice Setup accuracy.** Adaptive Auto-EQ now centers on speech
   reference medians with smooth saturation and log-frequency weighting so real
   voices stay in range instead of hitting ceilings, and can propose a
@@ -88,13 +90,14 @@ VB-CABLE to feed Discord, OBS, or Zoom; setup steps are in the
   log-frequency weighted tonal checks, crest-factor-aware compressor timing, and
   aligned speech-probability interpolation.
 - **Windows installer wizard and UI fixes.** The MSI installer now opens an
-  interactive setup wizard with an optional Desktop shortcut, live progress bar,
-  Launch AudioForge checkbox on completion, and Repair/Uninstall maintenance
-  screens (silent `/qn` installs continue to skip UI and auto-launch). Fixed
-  missing window, dialog, compact-window, tray, and shortcut icons in packaged
-  Windows builds, tightened the Latency Calibration dialog so it opens without
-  scrolling, and wired the Noise Gate threshold bar directly to the engine's
-  live effective threshold.
+  interactive setup wizard with an optional Desktop shortcut (persisted across
+  repairs and upgrades), live progress bar, Launch AudioForge checkbox on
+  completion, and Repair/Uninstall maintenance screens (silent `/qn` installs
+  continue to skip UI and auto-launch). Fixed missing window, dialog,
+  compact-window, tray, and shortcut icons in packaged Windows builds,
+  tightened the Latency Calibration dialog so it opens without scrolling, and
+  wired the Noise Gate threshold bar directly to the engine's live effective
+  threshold.
 
 ## Limits
 

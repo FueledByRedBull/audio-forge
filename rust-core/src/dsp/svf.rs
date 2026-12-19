@@ -1470,4 +1470,186 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn svf_vicanek_aggressive_per_block_modulation_across_sample_rates_and_types() {
+        let sample_rates: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
+        let types = [
+            BiquadType::Peaking,
+            BiquadType::LowShelf,
+            BiquadType::HighShelf,
+            BiquadType::LowPass,
+            BiquadType::HighPass,
+            BiquadType::BandPass,
+            BiquadType::Notch,
+        ];
+        const BLOCK_SIZE: usize = 16;
+        const TOTAL_SAMPLES: usize = 4_096;
+
+        for &sr in &sample_rates {
+            let max_freq = sr * 0.5 - 1.0;
+            let log_min = 20.0_f64.ln();
+            let log_max = max_freq.ln();
+
+            for &filter_type in &types {
+                let mut svf = SvfSection::new(filter_type, 1_000.0, 0.0, 1.0, sr);
+                let mut max_abs = 0.0_f32;
+                let mut max_step = 0.0_f32;
+                let mut prev = 0.0_f32;
+
+                for i in 0..TOTAL_SAMPLES {
+                    if i % BLOCK_SIZE == 0 {
+                        let block = (i / BLOCK_SIZE) as f64;
+                        // Sweep frequency log-space all the way to fs/2 - 1 Hz,
+                        // hitting both endpoints explicitly on alternating blocks.
+                        let freq_t = if (i / BLOCK_SIZE) % 16 == 15 {
+                            1.0
+                        } else if (i / BLOCK_SIZE) % 16 == 7 {
+                            0.0
+                        } else {
+                            0.5 + 0.5 * (block * 0.37).sin()
+                        };
+                        let freq = (log_min + freq_t * (log_max - log_min)).exp().min(max_freq);
+                        let gain_db = 18.0 * (block * 0.53).cos();
+                        let q = 0.5 + 9.5 * (0.5 + 0.5 * (block * 0.71).sin());
+                        svf.set_parameters(filter_type, freq, gain_db, q);
+                    }
+
+                    let t = i as f64 / sr;
+                    let x = (0.15 * (2.0 * PI * 150.0 * t).sin()
+                        + 0.12 * (2.0 * PI * 1_800.0 * t).sin()
+                        + 0.10 * (2.0 * PI * (0.35 * sr) * t).sin())
+                        as f32;
+                    let y = svf.process_sample(x);
+                    assert!(
+                        y.is_finite(),
+                        "non-finite output for {filter_type:?} at sr={sr} sample={i}"
+                    );
+                    max_abs = max_abs.max(y.abs());
+                    if i > 0 {
+                        max_step = max_step.max((y - prev).abs());
+                    }
+                    prev = y;
+                }
+
+                assert!(
+                    max_abs < 20.0,
+                    "amplitude blowup for {filter_type:?} at sr={sr}: max_abs={max_abs}"
+                );
+                assert!(
+                    max_step < 12.0,
+                    "step blowup for {filter_type:?} at sr={sr}: max_step={max_step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn svf_vicanek_continuous_near_nyquist_ramps_and_fast_gain_mod_are_step_bounded() {
+        let sample_rates: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
+        let all_types = [
+            BiquadType::Peaking,
+            BiquadType::LowShelf,
+            BiquadType::HighShelf,
+            BiquadType::LowPass,
+            BiquadType::HighPass,
+            BiquadType::BandPass,
+            BiquadType::Notch,
+        ];
+
+        // 1. Continuous parameter sweeps (freq 80 Hz <-> fs/2 - 1 Hz, gain -18 <-> +18 dB,
+        //    Q 0.5 <-> 10.0) on a 400 Hz tone across all sample rates and filter types.
+        for &sr in &sample_rates {
+            let max_freq = sr * 0.5 - 1.0;
+            let log_min = 80.0_f64.ln();
+            let log_max = max_freq.ln();
+
+            for &filter_type in &all_types {
+                let mut svf = SvfSection::new(filter_type, 80.0, -18.0, 0.5, sr);
+                let mut max_abs = 0.0_f32;
+                let mut max_step = 0.0_f32;
+                let mut prev = 0.0_f32;
+                let total = 3_200_usize;
+
+                for i in 0..total {
+                    if i % 32 == 0 {
+                        let phase = i as f64 / total as f64;
+                        let tri = 1.0 - (2.0 * phase - 1.0).abs();
+                        let freq = (log_min + tri * (log_max - log_min)).exp().min(max_freq);
+                        let gain_db = -18.0 + 36.0 * tri;
+                        let q = 0.5 + 9.5 * tri;
+                        svf.set_parameters(filter_type, freq, gain_db, q);
+                    }
+                    let x = (0.25 * (2.0 * PI * 400.0 * i as f64 / sr).sin()) as f32;
+                    let y = svf.process_sample(x);
+                    assert!(
+                        y.is_finite(),
+                        "non-finite output on continuous sweep for {filter_type:?} sr={sr} i={i}"
+                    );
+                    max_abs = max_abs.max(y.abs());
+                    if i > 0 {
+                        max_step = max_step.max((y - prev).abs());
+                    }
+                    prev = y;
+                }
+
+                assert!(
+                    max_abs < 12.0,
+                    "continuous sweep blowup for {filter_type:?} sr={sr}: max_abs={max_abs}"
+                );
+                assert!(
+                    max_step < 1.5,
+                    "continuous sweep step discontinuity for {filter_type:?} sr={sr}: max_step={max_step}"
+                );
+            }
+        }
+
+        // 2. Fast 16-sample dynamic gain modulation (-18 dB <-> +18 dB) at Q=10.0
+        //    including near-Nyquist center frequencies across all sample rates.
+        for &sr in &sample_rates {
+            for filter_type in [
+                BiquadType::Peaking,
+                BiquadType::LowShelf,
+                BiquadType::HighShelf,
+            ] {
+                for &fc in &[400.0, sr * 0.4, sr * 0.5 - 1.0] {
+                    let mut svf = SvfSection::new(filter_type, fc, 0.0, 10.0, sr);
+                    let mut max_abs = 0.0_f32;
+                    let mut max_step = 0.0_f32;
+                    let mut prev = 0.0_f32;
+                    let tone_hz = fc.min(4_000.0);
+
+                    for i in 0..4_800 {
+                        if i % 16 == 0 {
+                            let gain_db = 18.0 * (i as f64 * 0.015).sin();
+                            svf.ramp_gain_db_over(gain_db, 16);
+                        }
+                        let x = (0.2 * (2.0 * PI * tone_hz * i as f64 / sr).sin()) as f32;
+                        let y = svf.process_sample(x);
+                        assert!(
+                            y.is_finite(),
+                            "non-finite fast gain mod {filter_type:?} sr={sr} fc={fc} i={i}"
+                        );
+                        max_abs = max_abs.max(y.abs());
+                        if i > 0 {
+                            max_step = max_step.max((y - prev).abs());
+                        }
+                        prev = y;
+                    }
+
+                    // For a Q=10, +18 dB resonant shelf the static analog corner peak
+                    // reaches ~32x (~6.4 for 0.2 input), so 12.0 bounds true resonance
+                    // with margin while still catching any filter instability/blowup.
+                    assert!(
+                        max_abs < 12.0,
+                        "fast gain mod blowup {filter_type:?} sr={sr} fc={fc}: max_abs={max_abs}"
+                    );
+                    assert!(
+                        max_step < 1.5,
+                        "fast gain mod click {filter_type:?} sr={sr} fc={fc}: max_step={max_step}"
+                    );
+                }
+            }
+        }
+    }
 }

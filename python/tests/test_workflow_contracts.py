@@ -49,6 +49,34 @@ def test_ci_workflow_enforces_master_isolation_audits_and_windows_fail_fast() ->
                 )
 
 
+def test_ci_test_jobs_hydrate_deepfilter_models_on_every_os() -> None:
+    """Real-model DeepFilter tests must run in CI rather than skip on missing AFDF files."""
+    ci = _load_yaml(CI_WORKFLOW)
+    for job_name in ("rust-tests", "python-tests"):
+        job = ci["jobs"][job_name]
+        assert job["strategy"]["matrix"]["os"] == ["windows-2025", "ubuntu-24.04"]
+        for os_name in ("Windows", "Linux"):
+            hydrate_runs = [
+                step["run"]
+                for step in job["steps"]
+                if f"runner.os == '{os_name}'" in str(step.get("if", ""))
+                and "fetch_release_assets.py" in step.get("run", "")
+            ]
+            assert len(hydrate_runs) == 1, f"{job_name} must hydrate assets once on {os_name}"
+            run = hydrate_runs[0]
+            for flag in ("--only-cpu-runtime", "--only-silero-model", "--only-deepfilter-models"):
+                assert f"fetch_release_assets.py {flag}" in run, f"{job_name}/{os_name} must run {flag}"
+            if os_name == "Windows":
+                deepfilter_line = next(
+                    line for line in run.splitlines() if "--only-deepfilter-models" in line
+                )
+                lines = [line.strip() for line in run.splitlines()]
+                exit_check = lines[lines.index(deepfilter_line.strip()) + 1]
+                assert exit_check == "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", (
+                    f"{job_name}/{os_name} must fail fast when DeepFilter hydration fails"
+                )
+
+
 def test_release_workflow_smokes_extracted_archives_upgrades_and_exact_checksums() -> None:
     rel = _load_yaml(RELEASE_WORKFLOW)
     assert rel["jobs"]["build-windows"]["timeout-minutes"] >= 90

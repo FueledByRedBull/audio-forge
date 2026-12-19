@@ -17,7 +17,8 @@
 //!    delayed dry signal `0.5 * (u_n + u_{n-1})` for zero comb filtering.
 //! 3. **1st-Order 10 Hz DC Blocker** (post-downsampler, 1x rate) to strip
 //!    asymmetric even-harmonic rectification offset, followed by a 5 ms linear
-//!    bypass crossfade with true bit-exact passthrough when idle.
+//!    bypass crossfade with true bit-exact passthrough when idle (disabled or
+//!    `mix == 0.0`).
 
 use crate::config_ranges::{
     WARMTH_CHARACTER_DEFAULT as DEFAULT_CHARACTER, WARMTH_CHARACTER_MAX as CHARACTER_MAX,
@@ -283,6 +284,11 @@ impl WarmthProcessor {
     }
 
     #[inline]
+    fn is_active(&self) -> bool {
+        self.enabled && self.mix_target > 0.0
+    }
+
+    #[inline]
     fn reset_dsp_state(&mut self) {
         self.upsampler.reset();
         self.downsampler.reset();
@@ -301,11 +307,12 @@ impl WarmthProcessor {
 
     /// Enable or disable warmth processing with a click-free 5 ms crossfade.
     pub fn set_enabled(&mut self, enabled: bool) {
-        if enabled && !self.enabled && self.fade_pos == 0 {
+        let was_active = self.is_active();
+        self.enabled = enabled;
+        if self.is_active() && !was_active && self.fade_pos == 0 {
             self.reset_dsp_state();
             self.snap_smoothers();
         }
-        self.enabled = enabled;
     }
 
     /// Whether warmth processing is enabled.
@@ -343,8 +350,16 @@ impl WarmthProcessor {
     }
 
     /// Set wet/dry mix (`0.0..=1.0`). Non-finite values are ignored.
+    ///
+    /// When `mix == 0.0`, processing crossfades out over 5 ms to bit-exact dry
+    /// passthrough with zero DSP overhead once settled.
     pub fn set_mix(&mut self, mix: f64) {
+        let was_active = self.is_active();
         self.mix_target = sanitize_clamped(mix, self.mix_target, MIX_MIN, MIX_MAX);
+        if self.is_active() && !was_active && self.fade_pos == 0 {
+            self.reset_dsp_state();
+            self.snap_smoothers();
+        }
     }
 
     /// Current target mix (`0.0..=1.0`).
@@ -355,10 +370,21 @@ impl WarmthProcessor {
 
     /// Update all parameters in one click-safe call.
     pub fn set_parameters(&mut self, enabled: bool, drive_db: f64, character: f64, mix: f64) {
-        self.set_drive_db(drive_db);
-        self.set_character(character);
-        self.set_mix(mix);
-        self.set_enabled(enabled);
+        let was_active = self.is_active();
+        self.drive_db_target =
+            sanitize_clamped(drive_db, self.drive_db_target, DRIVE_MIN_DB, DRIVE_MAX_DB);
+        self.character_target = sanitize_clamped(
+            character,
+            self.character_target,
+            CHARACTER_MIN,
+            CHARACTER_MAX,
+        );
+        self.mix_target = sanitize_clamped(mix, self.mix_target, MIX_MIN, MIX_MAX);
+        self.enabled = enabled;
+        if self.is_active() && !was_active && self.fade_pos == 0 {
+            self.reset_dsp_state();
+            self.snap_smoothers();
+        }
     }
 
     /// Update all parameters immediately without smoothing or bypass crossfade.
@@ -369,23 +395,39 @@ impl WarmthProcessor {
         character: f64,
         mix: f64,
     ) {
-        self.set_drive_db(drive_db);
-        self.set_character(character);
-        self.set_mix(mix);
-        if enabled && !self.enabled && self.fade_pos == 0 {
+        let was_active = self.is_active();
+        self.drive_db_target =
+            sanitize_clamped(drive_db, self.drive_db_target, DRIVE_MIN_DB, DRIVE_MAX_DB);
+        self.character_target = sanitize_clamped(
+            character,
+            self.character_target,
+            CHARACTER_MIN,
+            CHARACTER_MAX,
+        );
+        self.mix_target = sanitize_clamped(mix, self.mix_target, MIX_MIN, MIX_MAX);
+        self.enabled = enabled;
+        if self.is_active() && !was_active && self.fade_pos == 0 {
             self.reset_dsp_state();
         }
-        self.enabled = enabled;
         self.snap_smoothers();
-        self.fade_pos = if self.enabled { self.fade_samples } else { 0 };
+        self.fade_pos = if self.is_active() {
+            self.fade_samples
+        } else {
+            0
+        };
     }
 
     /// Clear all filter, ADAA, and DC blocker states, snap parameter smoothers
-    /// to targets, and snap the bypass crossfade to the current `enabled` state.
+    /// to targets, and snap the bypass crossfade to the current active state
+    /// (`enabled && mix > 0.0`).
     pub fn reset(&mut self) {
         self.reset_dsp_state();
         self.snap_smoothers();
-        self.fade_pos = if self.enabled { self.fade_samples } else { 0 };
+        self.fade_pos = if self.is_active() {
+            self.fade_samples
+        } else {
+            0
+        };
     }
 
     #[inline]
@@ -458,11 +500,12 @@ impl WarmthProcessor {
 
     /// Process one audio sample.
     ///
-    /// When disabled and the bypass crossfade has finished, returns `input`
-    /// bit-for-bit with zero DSP overhead.
+    /// When disabled (or `mix == 0.0`) and the bypass crossfade has finished,
+    /// returns `input` bit-for-bit with zero DSP overhead.
     #[inline]
     pub fn process_sample(&mut self, input: f32) -> f32 {
-        if !self.enabled && self.fade_pos == 0 {
+        let active = self.is_active();
+        if !active && self.fade_pos == 0 {
             return input;
         }
 
@@ -480,7 +523,7 @@ impl WarmthProcessor {
         let down = self.downsampler.process(y0, y1);
         let wet_1x = self.dc_block(down);
 
-        let out_1x = if self.enabled {
+        let out_1x = if active {
             if self.fade_pos < self.fade_samples {
                 self.fade_pos += 1;
                 let alpha = self.fade_pos as f64 / self.fade_samples as f64;
@@ -508,7 +551,7 @@ impl WarmthProcessor {
 
     /// Process an audio block in-place.
     pub fn process_block_inplace(&mut self, buffer: &mut [f32]) {
-        if !self.enabled && self.fade_pos == 0 {
+        if !self.is_active() && self.fade_pos == 0 {
             return;
         }
         for sample in buffer.iter_mut() {
@@ -856,9 +899,14 @@ mod tests {
         let freqs = [
             80.0, 200.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0, 16_000.0,
         ];
+        // `mix == 0.0` bypasses the 2x path completely for bit-exact dry
+        // passthrough; use a tiny positive mix to measure the 2x dry branch
+        // reference without triggering bypass.
+        const DRY_2X_REF_MIX: f64 = 1e-6;
 
-        // 1. Small signal: mix=0.5 must match mix=0.0 and mix=1.0 within < 0.05 dB
-        //    across 80 Hz .. 16 kHz (proves exact phase alignment, zero comb notches).
+        // 1. Small signal: mix=0.5 must match the 2x dry reference and mix=1.0
+        //    within < 0.05 dB across 80 Hz .. 16 kHz (proves exact phase
+        //    alignment in the 2x domain, zero comb notches).
         let amp_small = 1e-3_f64;
         for &freq in &freqs {
             let measure_mix = |mix: f64| -> f64 {
@@ -875,7 +923,7 @@ mod tests {
                 db(tone_peak_amplitude(&out, freq, fs) / amp_small)
             };
 
-            let g0 = measure_mix(0.0);
+            let g0 = measure_mix(DRY_2X_REF_MIX);
             let g50 = measure_mix(0.5);
             let g100 = measure_mix(1.0);
             assert!(
@@ -884,8 +932,9 @@ mod tests {
             );
         }
 
-        // 2. Driven signal: mix=0.5 must remain smoothly in-phase between mix=0.0 and mix=1.0
-        //    across 80 Hz .. 16 kHz (within 0.25 dB of linear average of dry & wet magnitudes).
+        // 2. Driven signal: mix=0.5 must remain smoothly in-phase between the
+        //    2x dry reference and mix=1.0 across 80 Hz .. 16 kHz (within
+        //    0.25 dB of linear average of dry & wet magnitudes).
         let amp_driven = 0.2_f64;
         for &freq in &freqs {
             let measure_linear = |mix: f64| -> f64 {
@@ -902,7 +951,7 @@ mod tests {
                 tone_peak_amplitude(&out, freq, fs)
             };
 
-            let m0 = measure_linear(0.0);
+            let m0 = measure_linear(DRY_2X_REF_MIX);
             let m50 = measure_linear(0.5);
             let m100 = measure_linear(1.0);
             let expected_mid = 0.5 * (m0 + m100);
@@ -912,6 +961,158 @@ mod tests {
                 "phase cancellation / comb error at {freq} Hz: err={err_db:.4} dB"
             );
         }
+    }
+
+    #[test]
+    fn mix_zero_is_bit_exact_transparent_passthrough() {
+        let fs = 48_000.0;
+
+        // 1. Immediate enabled=true, mix=0.0 must bypass 2x HIIR and 10 Hz DC
+        //    blocker completely, returning bit-exact dry samples even on a DC
+        //    offset + sub-10 Hz sine + high-frequency sine + special float bits.
+        let mut proc = WarmthProcessor::new(fs);
+        proc.set_parameters_immediate(true, 18.0, 1.0, 0.0);
+        assert!(proc.is_enabled());
+        assert_eq!(proc.mix(), 0.0);
+        assert_eq!(proc.fade_pos, 0);
+
+        let special_inputs = [
+            0.0_f32,
+            -0.0_f32,
+            1e-40_f32,
+            f32::MIN_POSITIVE,
+            0.35_f32,
+            -0.42_f32,
+            1.0_f32,
+            -1.0_f32,
+        ];
+        for &x in &special_inputs {
+            assert_eq!(proc.process_sample(x).to_bits(), x.to_bits());
+        }
+
+        let dc_plus_low_and_high: Vec<f32> = (0..1_024)
+            .map(|n| {
+                let t = n as f64 / fs;
+                let s = 0.35
+                    + 0.25 * (2.0 * PI * 5.0 * t).sin()
+                    + 0.20 * (2.0 * PI * 16_000.0 * t).sin();
+                s as f32
+            })
+            .collect();
+        for &x in &dc_plus_low_and_high {
+            assert_eq!(
+                proc.process_sample(x).to_bits(),
+                x.to_bits(),
+                "mix=0.0 must not apply DC blocker or allpass phase shift"
+            );
+        }
+        let mut block = dc_plus_low_and_high.clone();
+        proc.process_block_inplace(&mut block);
+        for (&expected, &actual) in dc_plus_low_and_high.iter().zip(block.iter()) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+
+        // 2. reset() while enabled=true, mix=0.0 keeps fade_pos == 0 (bit-exact).
+        proc.set_parameters_immediate(true, 15.0, 0.8, 0.75);
+        assert_eq!(proc.fade_pos, proc.fade_samples);
+        proc.set_mix(0.0);
+        proc.reset();
+        assert_eq!(proc.fade_pos, 0);
+        for &x in &dc_plus_low_and_high[..128] {
+            assert_eq!(proc.process_sample(x).to_bits(), x.to_bits());
+        }
+
+        // 3. Settling from active (mix=0.5) to mix=0.0 via set_mix(0.0) reaches
+        //    bit-exact dry passthrough after the 5 ms crossfade completes.
+        proc.set_parameters_immediate(true, 15.0, 0.8, 0.5);
+        for &x in &dc_plus_low_and_high[..256] {
+            let _ = proc.process_sample(x);
+        }
+        proc.set_mix(0.0);
+        for &x in &dc_plus_low_and_high[..proc.fade_samples] {
+            let y = proc.process_sample(x);
+            assert!(y.is_finite());
+        }
+        assert_eq!(proc.fade_pos, 0);
+        for &x in &dc_plus_low_and_high {
+            assert_eq!(
+                proc.process_sample(x).to_bits(),
+                x.to_bits(),
+                "settled mix=0.0 must be bit-exact passthrough"
+            );
+        }
+    }
+
+    #[test]
+    fn mix_zero_transitions_and_mid_fade_toggles_are_click_free() {
+        let fs = 48_000.0;
+        let f0 = 440.0;
+        let amp = 0.25_f64;
+        let natural_step = (amp * 2.0 * PI * f0 / fs) as f32;
+
+        // 1. Clean mix 0.0 -> 0.5 -> 0.0 transitions while enabled=true.
+        let mut proc = WarmthProcessor::new(fs);
+        proc.set_parameters_immediate(true, 15.0, 0.75, 0.0);
+
+        let mut prev = 0.0_f32;
+        let mut max_step = 0.0_f32;
+        for n in 0..4_800 {
+            match n {
+                480 => proc.set_mix(0.5),   // idle -> active crossfade
+                1_920 => proc.set_mix(0.0), // active -> idle crossfade
+                3_000 => proc.set_parameters(true, 18.0, 1.0, 0.6),
+                3_900 => proc.set_parameters(true, 18.0, 1.0, 0.0),
+                _ => {}
+            }
+            let x = (amp * (2.0 * PI * f0 * n as f64 / fs).sin()) as f32;
+            let y = proc.process_sample(x);
+            assert!(y.is_finite(), "non-finite output at sample {n}");
+            if n > 0 {
+                max_step = max_step.max((y - prev).abs());
+            }
+            prev = y;
+        }
+        assert!(
+            max_step < natural_step * 3.0 + 0.02,
+            "click detected during mix 0.0 <-> 0.5 transition: max_step={max_step} (natural_step={natural_step})"
+        );
+        // Settled back at mix=0.0 (3900 + 240 < 4800): must be bit-exact dry.
+        assert_eq!(proc.fade_pos, 0);
+        let probe = -0.271_828_18_f32;
+        assert_eq!(proc.process_sample(probe).to_bits(), probe.to_bits());
+
+        // 2. Rapid mid-crossfade toggles between mix=0.0 and mix=0.5 (shorter
+        //    than the 240-sample fade) plus DC offset + 120 Hz stimulus.
+        let mut rapid = WarmthProcessor::new(fs);
+        rapid.set_parameters_immediate(true, 14.0, 0.6, 0.0);
+        let mut prev_rapid = 0.0_f32;
+        let mut max_rapid_step = 0.0_f32;
+        for n in 0..4_800 {
+            if (240..3_600).contains(&n) && n % 55 == 0 {
+                let target_mix = if (n / 55) % 2 == 0 { 0.5 } else { 0.0 };
+                rapid.set_mix(target_mix);
+            } else if n == 3_600 {
+                rapid.set_mix(0.0);
+            }
+            let x = (0.15 + 0.25 * (2.0 * PI * 120.0 * n as f64 / fs).sin()) as f32;
+            let y = rapid.process_sample(x);
+            assert!(
+                y.is_finite(),
+                "non-finite output during rapid mix toggle at {n}"
+            );
+            assert!(y.abs() < 2.0, "output blew up during rapid mix toggle: {y}");
+            if n > 0 {
+                max_rapid_step = max_rapid_step.max((y - prev_rapid).abs());
+            }
+            prev_rapid = y;
+        }
+        assert!(
+            max_rapid_step < 0.03,
+            "click detected during rapid mid-crossfade mix toggles: max_rapid_step={max_rapid_step}"
+        );
+        assert_eq!(rapid.fade_pos, 0);
+        let dc_probe = 0.35_f32;
+        assert_eq!(rapid.process_sample(dc_probe).to_bits(), dc_probe.to_bits());
     }
 
     #[test]
@@ -1080,8 +1281,12 @@ mod tests {
             proc.set_enabled(true);
             proc.process_block_inplace(&mut buffer);
 
-            // Live parameter ramps
+            // Live parameter ramps including mix -> 0.0 fade-out and back
             proc.set_parameters(true, 14.0, 0.8, 0.75);
+            proc.process_block_inplace(&mut buffer);
+            proc.set_mix(0.0);
+            proc.process_block_inplace(&mut buffer);
+            proc.set_mix(0.5);
             proc.process_block_inplace(&mut buffer);
 
             // Fade-out + reset

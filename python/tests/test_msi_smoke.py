@@ -84,12 +84,16 @@ def test_validate_msi_accepts_distinct_upgrade_payload_and_checks_current_tree(
     current_msi.write_bytes(b"current-msi")
     local_appdata = tmp_path / "local-appdata"
     appdata = tmp_path / "appdata"
+    desktop_shortcut = tmp_path / "desktop" / "AudioForge.lnk"
     monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
     monkeypatch.setenv("APPDATA", str(appdata))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(appdata))
     monkeypatch.setattr(msi_smoke, "_msiexec", lambda: "fake-msiexec")
+    monkeypatch.setattr(msi_smoke, "_desktop_shortcut_path", lambda: desktop_shortcut)
+    monkeypatch.setattr(msi_smoke, "_msi_has_component", lambda _msi, _comp: True)
     comparisons: list[tuple[Path, Path, bytes]] = []
     original_compare = msi_smoke._compare_payload
+    reg_desktop_shortcut = False
 
     def record_compare(expected: Path, actual: Path) -> None:
         marker = (actual / "_internal" / "asset.bin").read_bytes()
@@ -104,6 +108,7 @@ def test_validate_msi_accepts_distinct_upgrade_payload_and_checks_current_tree(
         *,
         allowed_exit_codes: tuple[int, ...] = (0, 3010),
     ) -> int:
+        nonlocal reg_desktop_shortcut
         del allowed_exit_codes
         action = args[0]
         if action == "/a":
@@ -126,10 +131,32 @@ def test_validate_msi_accepts_distinct_upgrade_payload_and_checks_current_tree(
             shortcut = msi_smoke._shortcut_path()
             shortcut.parent.mkdir(parents=True, exist_ok=True)
             shortcut.write_bytes(b"shortcut")
+            explicit_desktop = next(
+                (value.split("=", 1)[1] for value in args if value.startswith("INSTALLDESKTOPSHORTCUT=")),
+                None,
+            )
+            want_desktop = (
+                explicit_desktop == "1"
+                if explicit_desktop is not None
+                else reg_desktop_shortcut
+            )
+            reg_desktop_shortcut = want_desktop
+            if want_desktop:
+                desktop_shortcut.parent.mkdir(parents=True, exist_ok=True)
+                desktop_shortcut.write_bytes(b"desktop-shortcut")
+            else:
+                desktop_shortcut.unlink(missing_ok=True)
+            return 0
+        if action == "/fomus":
+            if reg_desktop_shortcut:
+                desktop_shortcut.parent.mkdir(parents=True, exist_ok=True)
+                desktop_shortcut.write_bytes(b"desktop-shortcut")
             return 0
         if action == "/x":
             shutil.rmtree(local_appdata / "AudioForge", ignore_errors=True)
             msi_smoke._shortcut_path().unlink(missing_ok=True)
+            desktop_shortcut.unlink(missing_ok=True)
+            reg_desktop_shortcut = False
             return 0
         raise AssertionError(f"unexpected fake msiexec action: {args}")
 
@@ -362,3 +389,47 @@ def test_msi_ui_wizard_and_optional_desktop_shortcut() -> None:
     assert ui_seq.find("w:Show[@Dialog='WelcomeDlg'][@Condition='NOT Installed']", ns) is not None
     assert ui_seq.find("w:Show[@Dialog='MaintenanceDlg']", ns) is not None
     assert ui_seq.find("w:Show[@Dialog='ProgressDlg'][@Before='ExecuteAction']", ns) is not None
+
+
+def test_msi_persists_desktop_shortcut_preference_across_repair_and_upgrade() -> None:
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(Path(__file__).parents[2] / "installer" / "AudioForge.wxs").getroot()
+    ns = {"w": "http://wixtoolset.org/schemas/v4/wxs"}
+
+    # RegistrySearch reads the same HKCU DesktopShortcut DWORD written by the component.
+    saved_prop = root.find(".//w:Property[@Id='SAVEDDESKTOPSHORTCUT']", ns)
+    assert saved_prop is not None
+    assert saved_prop.attrib.get("Secure") == "yes"
+    reg_search = saved_prop.find("w:RegistrySearch", ns)
+    assert reg_search is not None
+    assert reg_search.attrib.get("Root") == "HKCU"
+    assert reg_search.attrib.get("Key") == r"Software\FueledByRedBull\AudioForge"
+    assert reg_search.attrib.get("Name") == "DesktopShortcut"
+    assert reg_search.attrib.get("Type") == "raw"
+
+    # Prompt flag prevents execute sequence from overwriting an interactive uncheck.
+    prompted_prop = root.find(".//w:Property[@Id='DESKTOPSHORTCUTPROMPTED']", ns)
+    assert prompted_prop is not None
+    assert prompted_prop.attrib.get("Secure") == "yes"
+
+    # SetProperty restores INSTALLDESKTOPSHORTCUT in both UI and silent execute
+    # after AppSearch (before CostFinalize and WelcomeDlg), handling DWORD '#1'.
+    set_desktop = root.find(".//w:SetProperty[@Id='INSTALLDESKTOPSHORTCUT']", ns)
+    assert set_desktop is not None
+    assert set_desktop.attrib.get("Value") == "1"
+    assert set_desktop.attrib.get("Sequence") == "both"
+    assert set_desktop.attrib.get("After") == "AppSearch"
+    cond = set_desktop.attrib.get("Condition", "")
+    assert "NOT DESKTOPSHORTCUTPROMPTED" in cond
+    assert "NOT INSTALLDESKTOPSHORTCUT" in cond
+    assert 'SAVEDDESKTOPSHORTCUT = "#1"' in cond
+
+    # WelcomeDlg Install button marks DESKTOPSHORTCUTPROMPTED before closing.
+    install_btn = root.find(
+        ".//w:Dialog[@Id='WelcomeDlg']/w:Control[@Id='Install']", ns
+    )
+    assert install_btn is not None
+    pub_prompt = install_btn.find("w:Publish[@Property='DESKTOPSHORTCUTPROMPTED']", ns)
+    assert pub_prompt is not None
+    assert pub_prompt.attrib.get("Value") == "1"

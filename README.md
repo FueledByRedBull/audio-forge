@@ -290,8 +290,8 @@ Sound processing:
   and declines to correct when a safe correction isn't supported.
 - Dynamic-EQ de-esser, compressor with speech-aware automatic makeup gain,
   opt-in Warmth stage (2x oversampled ADAA1 tube or console saturation with
-  Drive, Character, and Mix; bit-exact 0 ms passthrough when off), and
-  lookahead limiter.
+  Drive, Character, and Mix; bit-exact 0 ms passthrough when off or at Mix 0),
+  and lookahead limiter.
 - True-peak protection with 96 samples of lookahead (2.0 ms at 48 kHz), in
   addition to other processing and device delays. Turning the limiter off
   keeps that delay, so toggling it never shifts your timing, while skipping
@@ -371,9 +371,10 @@ and 35 ms for standard DeepFilterNet) and, on Windows, the output device's
 buffer. Until you measure your route it reads as a lower bound; with a measured
 route it adds that route in place of the device buffer. End-to-end latency
 still depends on your devices, driver, buffer sizes, and routing. On Windows,
-output to VB-CABLE and other VB-Audio devices runs on a shorter audio engine
-period when the device offers one, and the period applies to every app using
-that device. Other outputs keep the standard period.
+low-period shared streams request WASAPI RAW mode and a shorter audio engine
+period when the device offers one (down to 2 ms on VB-CABLE, with automatic
+fallback on other endpoints), and that shared period applies to every app using
+that device.
 
 ## Help and Contributing
 

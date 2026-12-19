@@ -546,4 +546,80 @@ mod product_window_tests {
 
         assert!(gain_db.abs() < 0.25, "20 kHz gain {gain_db:.3} dB");
     }
+
+    #[test]
+    fn drift_retimer_reset_clears_all_state_and_preserves_sample_rate() {
+        let mut retimer = DriftRetimer::with_sample_rate(44_100.0);
+        let mut scratch = FixedAudioBuffer::<f32, 512>::new();
+        let block: Vec<f32> = (0..256)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin() * 0.5)
+            .collect();
+
+        for _ in 0..5 {
+            let _ = retime_audio_block(&block, 1.0017, 512, &mut scratch, &mut retimer);
+        }
+        retimer.integral_ratio = 320.0e-6;
+        retimer.raw_trim_active = true;
+        assert!(retimer.has_history);
+
+        retimer.reset();
+        assert_eq!(retimer.sample_rate_hz, 44_100.0);
+        assert_eq!(retimer.integral_ratio, 0.0);
+        assert!(!retimer.raw_trim_active);
+        assert!(!retimer.has_history);
+        assert_eq!(retimer.next_source_position, 0.0);
+        assert_eq!(retimer.prev_samples, [0.0; 3]);
+
+        // Output after reset must be bit-identical to a fresh DriftRetimer.
+        let mut fresh = DriftRetimer::with_sample_rate(44_100.0);
+        let mut fresh_scratch = FixedAudioBuffer::<f32, 512>::new();
+        let after_reset = retime_audio_block(&block, 1.0005, 512, &mut scratch, &mut retimer);
+        let from_fresh = retime_audio_block(&block, 1.0005, 512, &mut fresh_scratch, &mut fresh);
+        assert_eq!(after_reset.len(), from_fresh.len());
+        for (&a, &b) in after_reset.iter().zip(from_fresh.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn drift_retimer_long_running_stream_has_no_runaway_phase_accumulation() {
+        const BLOCK_LEN: usize = 480;
+        const NUM_BLOCKS: usize = 5_000; // 50 s at 48 kHz (2.4M samples)
+
+        for &speed_ratio in &[0.999_f32, 0.9998, 1.0, 1.0002, 1.001] {
+            let mut state = DriftRetimer::with_sample_rate(48_000.0);
+            let mut scratch = FixedAudioBuffer::<f32, 1024>::new();
+            let mut input = [0.0_f32; BLOCK_LEN];
+            let mut total_output = 0_usize;
+
+            for block_idx in 0..NUM_BLOCKS {
+                let base = block_idx * BLOCK_LEN;
+                for (i, sample) in input.iter_mut().enumerate() {
+                    let phase = 2.0 * std::f64::consts::PI * 440.0 * (base + i) as f64 / 48_000.0;
+                    *sample = (0.5 * phase.sin()) as f32;
+                }
+                let out = retime_audio_block(&input, speed_ratio, 1024, &mut scratch, &mut state);
+                assert!(
+                    state.next_source_position.is_finite()
+                        && (-2.5..=2.5).contains(&state.next_source_position),
+                    "phase accumulated out of bounds for ratio={speed_ratio} at block={block_idx}: pos={}",
+                    state.next_source_position
+                );
+                for &s in out {
+                    assert!(s.is_finite(), "non-finite sample for ratio={speed_ratio}");
+                    assert!(
+                        s.abs() <= 0.6,
+                        "amplitude blowup for ratio={speed_ratio}: {s}"
+                    );
+                }
+                total_output += out.len();
+            }
+
+            let expected = (NUM_BLOCKS * BLOCK_LEN) as f64 / f64::from(speed_ratio);
+            assert!(
+                (total_output as f64 - expected).abs() <= 4.0,
+                "long-run output count drifted for ratio={speed_ratio}: got {total_output}, expected ~{expected:.1}"
+            );
+        }
+    }
 }

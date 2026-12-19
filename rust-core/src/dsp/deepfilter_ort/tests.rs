@@ -7,7 +7,7 @@ use super::stft::{
 use super::{
     apply_stages, apply_stages_with_hysteresis, parse_afdf, StageState, AFDF_MAGIC,
     DEFAULT_LSNR_HYSTERESIS_DB, DEFAULT_MAX_DB_DF_THRESH, DEFAULT_MAX_DB_ERB_THRESH,
-    DEFAULT_MIN_DB_THRESH,
+    DEFAULT_MIN_DB_THRESH, SILENCE_SKIP_FRAMES,
 };
 
 fn build_synthetic_afdf(meta_json: &str, enc: &[u8], erb_dec: &[u8], df_dec: &[u8]) -> Vec<u8> {
@@ -387,8 +387,7 @@ fn apply_stages_with_hysteresis_matches_steady_state_and_prevents_chatter() {
 
 #[test]
 fn deepfilter_ort_reset_clears_stage_hysteresis_state() {
-    let Some(model_path) = find_ll_afdf_model() else {
-        eprintln!("SKIPPED: DeepFilterNet3_ll_ort.afdf not found");
+    let Some(model_path) = require_afdf_model(LOW_LATENCY_AFDF) else {
         return;
     };
     let mut engine =
@@ -404,16 +403,111 @@ fn deepfilter_ort_reset_clears_stage_hysteresis_state() {
     assert_eq!(engine.stage_state, StageState::default());
 }
 
-fn find_ll_afdf_model() -> Option<std::path::PathBuf> {
+const STANDARD_AFDF: &str = "DeepFilterNet3_ort.afdf";
+const LOW_LATENCY_AFDF: &str = "DeepFilterNet3_ll_ort.afdf";
+
+/// (file name, expected precision, expected variant) for both shipped models.
+const REAL_AFDF_MODELS: [(&str, &str, &str); 2] = [
+    (STANDARD_AFDF, "fp32", "standard"),
+    (LOW_LATENCY_AFDF, "hybrid_qint8", "ll"),
+];
+
+fn afdf_model_path(file_name: &str) -> Option<std::path::PathBuf> {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
-    let primary = repo_root.join("models").join("DeepFilterNet3_ll_ort.afdf");
+    let primary = repo_root.join("models").join(file_name);
     primary.is_file().then_some(primary)
+}
+
+fn find_ll_afdf_model() -> Option<std::path::PathBuf> {
+    afdf_model_path(LOW_LATENCY_AFDF)
+}
+
+fn running_in_ci() -> bool {
+    matches!(std::env::var("CI").as_deref(), Ok(v) if !v.is_empty() && v != "false" && v != "0")
+}
+
+/// Locate a real AFDF model for a qualification test.
+///
+/// Locally a missing model skips the test; under CI it fails, so DeepFilter
+/// qualification can never silently skip because asset hydration regressed.
+fn require_afdf_model(file_name: &str) -> Option<std::path::PathBuf> {
+    if let Some(path) = afdf_model_path(file_name) {
+        return Some(path);
+    }
+    assert!(
+        !running_in_ci(),
+        "models/{file_name} is missing under CI; hydrate it with \
+         `python python/tools/fetch_release_assets.py --only-deepfilter-models` \
+         so real-model DeepFilter tests cannot silently skip"
+    );
+    eprintln!("SKIPPED: models/{file_name} not found");
+    None
+}
+
+/// Deterministic speech-like source: a gliding harmonic voice (f0 ~140 Hz,
+/// 1/k harmonic roll-off below 5 kHz) with 5 Hz syllabic amplitude modulation,
+/// plus a seeded broadband noise generator.
+struct TestSignal {
+    sample_index: usize,
+    phase: f32,
+    lcg: u32,
+}
+
+impl TestSignal {
+    const VOICE_PEAK: f32 = 0.25;
+
+    fn new(seed: u32) -> Self {
+        Self {
+            sample_index: 0,
+            phase: 0.0,
+            lcg: seed,
+        }
+    }
+
+    fn noise_sample(&mut self) -> f32 {
+        self.lcg = self.lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((self.lcg >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    }
+
+    fn voiced_sample(&mut self) -> f32 {
+        use std::f32::consts::TAU;
+        let t = self.sample_index as f32 / SAMPLE_RATE as f32;
+        let f0 = 140.0 + 20.0 * (TAU * 2.5 * t).sin();
+        self.phase = (self.phase + TAU * f0 / SAMPLE_RATE as f32) % TAU;
+        let mut voice = 0.0f32;
+        let mut k = 1usize;
+        while (k as f32) * f0 < 5_000.0 {
+            voice += (k as f32 * self.phase).sin() / k as f32;
+            k += 1;
+        }
+        let envelope = 0.6 + 0.4 * (TAU * 5.0 * t).sin();
+        // The 1/k series peaks near pi/2 (sawtooth); normalize to VOICE_PEAK.
+        voice * envelope * Self::VOICE_PEAK / std::f32::consts::FRAC_PI_2
+    }
+
+    /// Fill one hop with `voice_gain * voice + noise_gain * noise`. Time keeps
+    /// advancing through silent hops so windows stay phase-aligned to the AM.
+    fn fill(&mut self, frame: &mut [f32; HOP_SIZE], voice_gain: f32, noise_gain: f32) {
+        for sample in frame.iter_mut() {
+            let voice = self.voiced_sample();
+            let noise = self.noise_sample();
+            *sample = voice_gain * voice + noise_gain * noise;
+            self.sample_index += 1;
+        }
+    }
+}
+
+fn frame_energy(frame: &[f32]) -> f64 {
+    frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum()
+}
+
+fn frame_peak(frame: &[f32]) -> f32 {
+    frame.iter().fold(0.0f32, |peak, &s| peak.max(s.abs()))
 }
 
 #[test]
 fn quiet_50_dbfs_sine_is_not_gated_to_silence() {
-    let Some(model_path) = find_ll_afdf_model() else {
-        eprintln!("SKIPPED: DeepFilterNet3_ll_ort.afdf not found");
+    let Some(model_path) = require_afdf_model(LOW_LATENCY_AFDF) else {
         return;
     };
     let mut engine =
@@ -535,8 +629,7 @@ fn deepfilter_ort_and_silero_vad_share_init_in_either_order() {
         return;
     }
 
-    if find_ll_afdf_model().is_none() {
-        eprintln!("SKIPPED: DeepFilterNet3_ll_ort.afdf not found");
+    if require_afdf_model(LOW_LATENCY_AFDF).is_none() {
         return;
     }
 
@@ -558,5 +651,425 @@ fn deepfilter_ort_and_silero_vad_share_init_in_either_order() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+/// Noise floor under the synthetic voice (-60 dBFS peak), so the input is
+/// never digitally clean.
+const VOICE_NOISE_FLOOR: f32 = 0.001;
+
+fn load_real_engine(
+    file_name: &str,
+    precision: &str,
+    variant: &str,
+) -> Option<super::DeepFilterOrt> {
+    let path = require_afdf_model(file_name)?;
+    let engine = super::DeepFilterOrt::from_file(&path)
+        .unwrap_or_else(|err| panic!("{file_name} must load: {err}"));
+    assert_eq!(engine.precision(), precision, "{file_name} precision");
+    assert_eq!(engine.variant(), variant, "{file_name} variant");
+    Some(engine)
+}
+
+fn process_checked(
+    engine: &mut super::DeepFilterOrt,
+    label: &str,
+    frame: usize,
+    input: &[f32; HOP_SIZE],
+    output: &mut [f32; HOP_SIZE],
+) -> f32 {
+    let lsnr = engine
+        .process_frame(input, output)
+        .unwrap_or_else(|err| panic!("{label}: process_frame failed on frame {frame}: {err}"));
+    assert!(
+        lsnr.is_finite(),
+        "{label}: non-finite lsnr on frame {frame}"
+    );
+    assert!(
+        output.iter().all(|s| s.is_finite()),
+        "{label}: non-finite output on frame {frame}"
+    );
+    lsnr
+}
+
+fn assert_post_silence_reentry_is_stable(file_name: &str, precision: &str, variant: &str) {
+    // Lead-in spans 1.2 s so DeepFilterNet3's norm_alpha = 0.99 running-mean
+    // feature normalizer (tau ~= 100 frames = 1.0 s) converges before silence.
+    const VOICED_FRAMES: usize = 120;
+    const SILENCE_FRAMES: usize = 80;
+    const RETURN_FRAMES: usize = 40;
+    /// One full 5 Hz syllabic AM period at 10 ms hops.
+    const STEADY_FRAMES: usize = 20;
+    const ONSET_FRAMES: usize = 10;
+
+    let Some(mut engine) = load_real_engine(file_name, precision, variant) else {
+        return;
+    };
+    let mut signal = TestSignal::new(0x5EED_0001);
+    let mut input = [0.0f32; HOP_SIZE];
+    let mut output = [0.0f32; HOP_SIZE];
+
+    // 1. Voiced lead-in.
+    let (mut pre_in, mut pre_out) = (0.0f64, 0.0f64);
+    let mut steady_peak = 0.0f32;
+    for frame in 0..VOICED_FRAMES {
+        signal.fill(&mut input, 1.0, VOICE_NOISE_FLOOR);
+        process_checked(&mut engine, file_name, frame, &input, &mut output);
+        if frame >= VOICED_FRAMES - STEADY_FRAMES {
+            pre_in += frame_energy(&input);
+            pre_out += frame_energy(&output);
+            steady_peak = steady_peak.max(frame_peak(&output));
+        }
+    }
+
+    // 2. Long digital silence, well past SILENCE_SKIP_FRAMES.
+    for frame in 0..SILENCE_FRAMES {
+        signal.fill(&mut input, 0.0, 0.0);
+        let lsnr = process_checked(
+            &mut engine,
+            file_name,
+            VOICED_FRAMES + frame,
+            &input,
+            &mut output,
+        );
+        if frame >= SILENCE_SKIP_FRAMES {
+            assert!(
+                engine.skip_counter > SILENCE_SKIP_FRAMES,
+                "{file_name}: silence skip must be active on silent frame {frame}"
+            );
+            assert!(
+                output.iter().all(|&s| s == 0.0),
+                "{file_name}: skipped silent frame {frame} must output digital silence"
+            );
+            assert_eq!(lsnr, engine.min_db_thresh);
+        }
+    }
+    assert_eq!(engine.skip_counter, SILENCE_FRAMES);
+
+    // 3. Sudden return of the same voice; keep the inputs for a cold-start reference.
+    let mut return_inputs = Vec::with_capacity(RETURN_FRAMES);
+    let (mut post_in, mut post_out) = (0.0f64, 0.0f64);
+    let mut reentry_peak = 0.0f32;
+    let mut input_peak = 0.0f32;
+    for frame in 0..RETURN_FRAMES {
+        signal.fill(&mut input, 1.0, VOICE_NOISE_FLOOR);
+        return_inputs.push(input);
+        input_peak = input_peak.max(frame_peak(&input));
+        let global = VOICED_FRAMES + SILENCE_FRAMES + frame;
+        process_checked(&mut engine, file_name, global, &input, &mut output);
+        assert_eq!(
+            engine.skip_counter, 0,
+            "{file_name}: skip must release on frame {frame}"
+        );
+        if frame < ONSET_FRAMES {
+            reentry_peak = reentry_peak.max(frame_peak(&output));
+        }
+        if frame >= RETURN_FRAMES - STEADY_FRAMES {
+            post_in += frame_energy(&input);
+            post_out += frame_energy(&output);
+            steady_peak = steady_peak.max(frame_peak(&output));
+        }
+    }
+
+    // Mode B (continuous inference through silence): disable silence-skip so
+    // the recurrent state keeps advancing on digital zero frames.
+    let Some(mut continuous) = load_real_engine(file_name, precision, variant) else {
+        return;
+    };
+    continuous.set_silence_skip_power_floor(0.0);
+    let mut cont_signal = TestSignal::new(0x5EED_0001);
+    for frame in 0..VOICED_FRAMES {
+        cont_signal.fill(&mut input, 1.0, VOICE_NOISE_FLOOR);
+        process_checked(&mut continuous, file_name, frame, &input, &mut output);
+    }
+    for frame in 0..SILENCE_FRAMES {
+        cont_signal.fill(&mut input, 0.0, 0.0);
+        process_checked(
+            &mut continuous,
+            file_name,
+            VOICED_FRAMES + frame,
+            &input,
+            &mut output,
+        );
+        assert_eq!(
+            continuous.skip_counter, 0,
+            "{file_name}: continuous reference must not silence-skip on frame {frame}"
+        );
+    }
+    let (mut cont_in, mut cont_out) = (0.0f64, 0.0f64);
+    let mut cont_onset_peak = 0.0f32;
+    for (frame, ret_input) in return_inputs.iter().enumerate() {
+        process_checked(
+            &mut continuous,
+            file_name,
+            VOICED_FRAMES + SILENCE_FRAMES + frame,
+            ret_input,
+            &mut output,
+        );
+        if frame < ONSET_FRAMES {
+            cont_onset_peak = cont_onset_peak.max(frame_peak(&output));
+        }
+        if frame >= RETURN_FRAMES - STEADY_FRAMES {
+            cont_in += frame_energy(ret_input);
+            cont_out += frame_energy(&output);
+        }
+    }
+
+    // Mode C (paused with recurrent state reset before resuming): a fresh
+    // engine fed only the return segment.
+    let Some(mut cold) = load_real_engine(file_name, precision, variant) else {
+        return;
+    };
+    let (mut cold_in, mut cold_out) = (0.0f64, 0.0f64);
+    let mut cold_onset_peak = 0.0f32;
+    for (frame, cold_input) in return_inputs.iter().enumerate() {
+        process_checked(&mut cold, file_name, frame, cold_input, &mut output);
+        if frame < ONSET_FRAMES {
+            cold_onset_peak = cold_onset_peak.max(frame_peak(&output));
+        }
+        if frame >= RETURN_FRAMES - STEADY_FRAMES {
+            cold_in += frame_energy(cold_input);
+            cold_out += frame_energy(&output);
+        }
+    }
+
+    let pre_gain_db = 10.0 * (pre_out / pre_in).log10();
+    let post_gain_db = 10.0 * (post_out / post_in).log10();
+    let cont_gain_db = 10.0 * (cont_out / cont_in).log10();
+    let cold_gain_db = 10.0 * (cold_out / cold_in).log10();
+    eprintln!(
+        "{file_name}: 3-way silence re-entry: pre={pre_gain_db:.2} dB \
+         paused_frozen={post_gain_db:.2} dB (onset={reentry_peak:.4}) \
+         continuous={cont_gain_db:.2} dB (onset={cont_onset_peak:.4}) \
+         paused_reset={cold_gain_db:.2} dB (onset={cold_onset_peak:.4}) \
+         steady_peak={steady_peak:.4} input_peak={input_peak:.4}"
+    );
+
+    assert!(
+        pre_out > 0.0 && post_out > 0.0 && cont_out > 0.0 && cold_out > 0.0,
+        "{file_name}: voice must not be muted in any re-entry mode"
+    );
+    // Freezing state during digital silence must neither collapse/mute below
+    // pre-silence gain nor amplify the signal, and must settle close to a
+    // clean-reset re-entry without an onset spike exceeding the input peak.
+    assert!(
+        post_gain_db >= pre_gain_db - 3.0 && post_gain_db <= 3.0,
+        "{file_name}: voice gain after silence re-entry ({post_gain_db:.2} dB) must stay \
+         >= pre-silence - 3 dB ({:.2} dB) and <= +3 dB",
+        pre_gain_db - 3.0
+    );
+    assert!(
+        (post_gain_db - cold_gain_db).abs() <= 4.0,
+        "{file_name}: paused-frozen re-entry gain ({post_gain_db:.2} dB) diverged > 4 dB from \
+         paused-reset reference ({cold_gain_db:.2} dB)"
+    );
+    let onset_reference = steady_peak.max(cold_onset_peak).max(cont_onset_peak);
+    assert!(
+        reentry_peak <= 1.5 * onset_reference,
+        "{file_name}: re-entry transient peak {reentry_peak:.4} exceeds 1.5x the steady/cold/cont \
+         reference {onset_reference:.4}"
+    );
+    assert!(
+        reentry_peak <= input_peak,
+        "{file_name}: re-entry peak {reentry_peak:.4} exceeds input peak {input_peak:.4}"
+    );
+    assert!(
+        cont_onset_peak <= 2.0 * input_peak && cold_onset_peak <= 2.0 * input_peak,
+        "{file_name}: reference onset peaks must stay bounded (cont={cont_onset_peak:.4}, cold={cold_onset_peak:.4})"
+    );
+}
+
+#[test]
+fn real_models_recover_cleanly_after_silence_skip() {
+    for (file_name, precision, variant) in REAL_AFDF_MODELS {
+        assert_post_silence_reentry_is_stable(file_name, precision, variant);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Segment {
+    Voiced,
+    Noise,
+    Mixed,
+    Quiet,
+    Silence,
+}
+
+impl Segment {
+    /// (voice gain, noise gain). Uniform noise at 0.05 peak is about -31 dBFS RMS.
+    fn gains(self) -> (f32, f32) {
+        match self {
+            Segment::Voiced => (1.0, VOICE_NOISE_FLOOR),
+            Segment::Noise => (0.0, 0.05),
+            Segment::Mixed => (1.0, 0.05),
+            Segment::Quiet => (0.01, VOICE_NOISE_FLOOR * 0.1),
+            Segment::Silence => (0.0, 0.0),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct SegmentStats {
+    input_energy: f64,
+    output_energy: f64,
+    lsnr_sum: f64,
+    frames: usize,
+}
+
+fn assert_multi_second_streaming_is_stable(file_name: &str, precision: &str, variant: &str) {
+    use Segment::{Mixed, Noise, Quiet, Silence, Voiced};
+    const SEGMENT_FRAMES: usize = 25;
+    /// Frames at the start of every segment excluded from steady-state stats.
+    const SETTLE_FRAMES: usize = 5;
+    const WARMUP_FRAMES: usize = 10;
+    const SCHEDULE: [Segment; 12] = [
+        Voiced, Noise, Mixed, Quiet, Silence, Voiced, Noise, Silence, Quiet, Mixed, Noise, Voiced,
+    ];
+    const TOTAL_FRAMES: usize = SEGMENT_FRAMES * SCHEDULE.len();
+
+    let Some(mut engine) = load_real_engine(file_name, precision, variant) else {
+        return;
+    };
+    let mut signal = TestSignal::new(0xD1F7_0002);
+    let mut inputs = Vec::with_capacity(TOTAL_FRAMES);
+    for segment in SCHEDULE {
+        let (voice_gain, noise_gain) = segment.gains();
+        for _ in 0..SEGMENT_FRAMES {
+            let mut frame = [0.0f32; HOP_SIZE];
+            signal.fill(&mut frame, voice_gain, noise_gain);
+            inputs.push(frame);
+        }
+    }
+    let input_peak = inputs.iter().fold(0.0f32, |p, f| p.max(frame_peak(f)));
+
+    let mut output = [0.0f32; HOP_SIZE];
+    let mut outputs = Vec::with_capacity(TOTAL_FRAMES);
+    let mut stats = [SegmentStats::default(); SCHEDULE.len()];
+    let mut inference_times = Vec::with_capacity(TOTAL_FRAMES);
+    let mut output_peak = 0.0f32;
+    for (frame, input) in inputs.iter().enumerate() {
+        let segment_index = frame / SEGMENT_FRAMES;
+        let in_segment = frame % SEGMENT_FRAMES;
+        let segment = SCHEDULE[segment_index];
+        let started = std::time::Instant::now();
+        let lsnr = process_checked(&mut engine, file_name, frame, input, &mut output);
+        let elapsed = started.elapsed();
+        let skipped = engine.skip_counter > SILENCE_SKIP_FRAMES;
+        if !skipped && frame >= WARMUP_FRAMES {
+            inference_times.push(elapsed.as_secs_f64());
+        }
+        assert!(
+            (-15.5..=35.5).contains(&lsnr),
+            "{file_name}: lsnr {lsnr} outside the model's [-15, 35] dB range on frame {frame}"
+        );
+        if segment == Silence && in_segment >= SILENCE_SKIP_FRAMES {
+            assert!(
+                skipped,
+                "{file_name}: silence skip must engage on frame {frame}"
+            );
+            assert!(output.iter().all(|&s| s == 0.0));
+        }
+        output_peak = output_peak.max(frame_peak(&output));
+        if in_segment >= SETTLE_FRAMES {
+            let entry = &mut stats[segment_index];
+            entry.input_energy += frame_energy(input);
+            entry.output_energy += frame_energy(&output);
+            entry.lsnr_sum += f64::from(lsnr);
+            entry.frames += 1;
+        }
+        outputs.push(output);
+    }
+
+    let gain_db = |s: &SegmentStats| 10.0 * (s.output_energy / s.input_energy).log10();
+    let mean_lsnr = |kind: Segment| {
+        let (sum, n) = SCHEDULE
+            .iter()
+            .zip(stats.iter())
+            .filter(|(seg, _)| **seg == kind)
+            .fold((0.0, 0usize), |(sum, n), (_, s)| {
+                (sum + s.lsnr_sum, n + s.frames)
+            });
+        sum / n as f64
+    };
+    for (segment, s) in SCHEDULE.iter().zip(stats.iter()) {
+        if *segment != Silence {
+            eprintln!(
+                "{file_name}: {segment:?} gain={:.2} dB mean_lsnr={:.2}",
+                gain_db(s),
+                s.lsnr_sum / s.frames as f64
+            );
+        }
+    }
+
+    // Bounded output: never louder than twice the loudest input sample.
+    assert!(
+        output_peak <= 2.0 * input_peak,
+        "{file_name}: output peak {output_peak:.4} exceeds 2x input peak {input_peak:.4}"
+    );
+    // Stage behaviour: broadband noise is attenuated, never amplified.
+    for (segment, s) in SCHEDULE.iter().zip(stats.iter()) {
+        if *segment == Noise {
+            assert!(
+                gain_db(s) <= 0.0,
+                "{file_name}: noise-only segment gain {:.2} dB must not amplify",
+                gain_db(s)
+            );
+        }
+    }
+    assert!(
+        mean_lsnr(Voiced) > mean_lsnr(Noise),
+        "{file_name}: voiced segments must score a higher lsnr than noise-only segments"
+    );
+    // No state degradation/collapse across the 3-second mixed stream: after
+    // the cold-start normalizer (tau ~= 1.0 s) warms up, later voiced segments
+    // must not collapse below earlier ones and must stay non-explosive.
+    let first_voiced = gain_db(&stats[0]);
+    let mid_voiced = gain_db(&stats[5]);
+    let last_voiced = gain_db(&stats[SCHEDULE.len() - 1]);
+    assert!(
+        last_voiced >= first_voiced - 3.0 && last_voiced <= 3.0,
+        "{file_name}: voiced gain out of steady bounds (first={first_voiced:.2} dB, \
+         mid={mid_voiced:.2} dB, last={last_voiced:.2} dB)"
+    );
+
+    // reset() must restore the exact initial state: a replay reproduces the run.
+    engine.reset();
+    let mut max_replay_diff = 0.0f32;
+    for (frame, (input, expected)) in inputs.iter().zip(outputs.iter()).enumerate() {
+        process_checked(&mut engine, file_name, frame, input, &mut output);
+        for (&a, &b) in output.iter().zip(expected.iter()) {
+            max_replay_diff = max_replay_diff.max((a - b).abs());
+        }
+    }
+    eprintln!("{file_name}: max_replay_diff={max_replay_diff:e}");
+    assert!(
+        max_replay_diff <= 1e-4,
+        "{file_name}: replay after reset() diverged by {max_replay_diff:e}"
+    );
+
+    // Real-time factor sanity check on inference frames (median is robust to
+    // scheduler preemption on shared CI runners).
+    inference_times.sort_by(f64::total_cmp);
+    let median = inference_times[inference_times.len() / 2];
+    let hop_seconds = HOP_SIZE as f64 / SAMPLE_RATE as f64;
+    let median_rtf = median / hop_seconds;
+    eprintln!(
+        "{file_name}: median frame {:.3} ms, median RTF {median_rtf:.3} over {} frames",
+        median * 1e3,
+        inference_times.len()
+    );
+    // Generous regression bounds so variable shared CI runners never flake while
+    // catastrophic slowdowns still fail; exact median ms/RTF is logged above.
+    let max_median_rtf = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
+    assert!(
+        median_rtf < max_median_rtf,
+        "{file_name}: median RTF {median_rtf:.3} must stay below {max_median_rtf}"
+    );
+}
+
+#[test]
+fn real_models_stream_multi_second_mixed_content_stably() {
+    for (file_name, precision, variant) in REAL_AFDF_MODELS {
+        assert_multi_second_streaming_is_stable(file_name, precision, variant);
     }
 }

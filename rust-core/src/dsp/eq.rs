@@ -1860,4 +1860,130 @@ mod tests {
         assert_eq!(eq.bands[1].env_sq, 0.0);
         assert!(eq.bands[1].sections[0].magnitude_response_db(200.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn dynamic_eq_low_frequency_voiced_transient_bursts_are_click_free() {
+        let sample_rate = 48_000.0;
+        let total_samples = 24_000_usize; // 0.5 s
+
+        // Build a 120 Hz voiced fundamental combined with sharp periodic
+        // low-frequency transient bursts (2 ms raised-cosine rise/fall edges).
+        let input: Vec<f32> = (0..total_samples)
+            .map(|n| {
+                let t = n as f64 / sample_rate;
+                let voiced_120 = 0.12 * (2.0 * PI * 120.0 * t).sin();
+                let phase_in_cycle = n % 4_000;
+                let burst_env = if (600..1_800).contains(&phase_in_cycle) {
+                    let local = phase_in_cycle - 600;
+                    if local < 96 {
+                        0.5 * (1.0 - (PI * local as f64 / 96.0).cos())
+                    } else if local >= 1_200 - 96 {
+                        let tail = 1_200 - local;
+                        0.5 * (1.0 - (PI * tail as f64 / 96.0).cos())
+                    } else {
+                        1.0
+                    }
+                } else {
+                    0.0
+                };
+                let burst = burst_env
+                    * (0.50 * (2.0 * PI * 120.0 * t).sin() + 0.12 * (2.0 * PI * 240.0 * t).sin());
+                (voiced_120 + burst) as f32
+            })
+            .collect();
+
+        let max_input_step = input
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+
+        for (band_index, filter_type, freq_hz, q, range_db, min_expected_cut_db) in [
+            (1, EqFilterType::Bell, 120.0, 1.8, -12.0, -8.0),
+            (0, EqFilterType::LowShelf, 150.0, 0.707, -9.0, -6.5),
+        ] {
+            let mut eq = ParametricEQ::new(sample_rate);
+            let mut cfg = eq.get_band_config(band_index).unwrap();
+            cfg.filter_type = filter_type;
+            cfg.frequency_hz = freq_hz;
+            cfg.gain_db = 0.0;
+            cfg.q = q;
+            cfg.dynamic_enabled = true;
+            cfg.dynamic_threshold_db = -18.0;
+            cfg.dynamic_range_db = range_db;
+            cfg.dynamic_attack_ms = 2.0;
+            cfg.dynamic_release_ms = 25.0;
+            eq.set_band_config(band_index, cfg);
+            eq.reset();
+
+            let mut prev = [0.0_f32; 2];
+            let mut max_abs = 0.0_f32;
+            let mut max_output_step = 0.0_f32;
+            let mut max_boundary_step = 0.0_f32;
+            let mut max_interior_step = 0.0_f32;
+            let mut max_boundary_d2 = 0.0_f32;
+            let mut max_interior_d2 = 0.0_f32;
+            let mut deepest_cut_db = 0.0_f32;
+            let mut highest_released_db = f32::NEG_INFINITY;
+
+            for (n, &x) in input.iter().enumerate() {
+                let y = eq.process_sample(x);
+                assert!(
+                    y.is_finite(),
+                    "non-finite output for {filter_type:?} at sample {n}"
+                );
+                max_abs = max_abs.max(y.abs());
+
+                let dyn_db = eq.dynamic_gains_db()[band_index];
+                deepest_cut_db = deepest_cut_db.min(dyn_db);
+                if n >= 3_800 && n % 4_000 == 3_800 {
+                    highest_released_db = highest_released_db.max(dyn_db);
+                }
+
+                if n >= 1 {
+                    let step = (y - prev[0]).abs();
+                    max_output_step = max_output_step.max(step);
+                    let is_update_boundary = n % DYNAMIC_UPDATE_INTERVAL as usize <= 1;
+                    if is_update_boundary {
+                        max_boundary_step = max_boundary_step.max(step);
+                    } else {
+                        max_interior_step = max_interior_step.max(step);
+                    }
+                    if n >= 2 {
+                        let d2 = (y - 2.0 * prev[0] + prev[1]).abs();
+                        if is_update_boundary {
+                            max_boundary_d2 = max_boundary_d2.max(d2);
+                        } else {
+                            max_interior_d2 = max_interior_d2.max(d2);
+                        }
+                    }
+                }
+                prev = [y, prev[0]];
+            }
+
+            assert!(
+                deepest_cut_db < min_expected_cut_db,
+                "{filter_type:?}: expected deep dynamic cut < {min_expected_cut_db} dB, got {deepest_cut_db:.2} dB"
+            );
+            assert!(
+                highest_released_db > -3.5,
+                "{filter_type:?}: expected dynamic cut to release between bursts, got {highest_released_db:.2} dB"
+            );
+            assert!(
+                max_abs < 1.0,
+                "{filter_type:?}: output exceeded bound: {max_abs}"
+            );
+            assert!(
+                max_output_step <= max_input_step * 1.5 + 0.005,
+                "{filter_type:?}: output step {max_output_step} exceeded input slope bound (max_input_step={max_input_step})"
+            );
+            assert!(
+                max_boundary_step <= max_interior_step * 1.25 + 0.002,
+                "{filter_type:?}: 16-sample boundary stair-step detected: boundary={max_boundary_step}, interior={max_interior_step}"
+            );
+            assert!(
+                max_boundary_d2 < 0.015 && max_boundary_d2 <= max_interior_d2 * 4.0 + 1.0e-3,
+                "{filter_type:?}: 16-sample boundary curvature click detected: boundary_d2={max_boundary_d2}, interior_d2={max_interior_d2}"
+            );
+        }
+    }
 }

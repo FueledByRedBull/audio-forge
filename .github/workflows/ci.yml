@@ -114,12 +114,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python python/tools/fetch_release_assets.py --only-silero-model
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python python/tools/fetch_release_assets.py --only-deepfilter-models
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install runtime packages & hydrate assets (Linux)
         if: runner.os == 'Linux'
         run: |
           python -m pip install --require-hashes -r requirements/runtime.txt
           python python/tools/fetch_release_assets.py --only-cpu-runtime
           python python/tools/fetch_release_assets.py --only-silero-model
+          python python/tools/fetch_release_assets.py --only-deepfilter-models
       - name: Clippy & Rust unit/stress tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -181,6 +184,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py --only-silero-model
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe python/tools/fetch_release_assets.py --only-deepfilter-models
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:VIRTUAL_ENV = (Resolve-Path .venv).Path
           $env:PYO3_PYTHON = (Resolve-Path .venv\Scripts\python.exe).Path
           .\.venv\Scripts\maturin.exe develop --release --locked
@@ -194,6 +199,7 @@ jobs:
           .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
           .venv/bin/python python/tools/fetch_release_assets.py --only-cpu-runtime
           .venv/bin/python python/tools/fetch_release_assets.py --only-silero-model
+          .venv/bin/python python/tools/fetch_release_assets.py --only-deepfilter-models
           VIRTUAL_ENV="$PWD/.venv" PYO3_PYTHON="$PWD/.venv/bin/python" .venv/bin/maturin develop --release --locked
           .venv/bin/python -c "import mic_eq; assert mic_eq.CORE_AVAILABLE, 'native core missing'"
       - name: Run pytest (Windows)

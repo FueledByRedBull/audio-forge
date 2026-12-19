@@ -535,6 +535,8 @@ _STGM_READ = 0
 _AUDCLNT_SHAREMODE_SHARED = 0
 _AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000
 _AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
+_AUDCLNT_STREAMOPTIONS_RAW = 1
+_AUDIO_CATEGORY_OTHER = 0
 _AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY = 0x1
 _AUDCLNT_BUFFERFLAGS_SILENT = 0x2
 _AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 0x4
@@ -543,6 +545,12 @@ _VT_LPWSTR = 31
 _FORMAT_PCM = 1
 _FORMAT_FLOAT = 3
 _FORMAT_EXTENSIBLE = 0xFFFE
+
+RAW_MODE_ACCEPTED = "raw_accepted"
+RAW_MODE_REJECTED_FALLBACK = "raw_rejected_fallback"
+RAW_MODE_INTERFACE_UNAVAILABLE = "raw_interface_unavailable"
+RAW_MODE_NOT_REQUESTED = "not_requested"
+RAW_MODE_FAILED = "failed"
 
 
 class _GUID(ctypes.Structure):
@@ -592,6 +600,17 @@ class _WAVEFORMATEXTENSIBLE(ctypes.Structure):
     ]
 
 
+class _AudioClientProperties(ctypes.Structure):
+    """Matches Windows ``AudioClientProperties`` passed to ``IAudioClient2::SetClientProperties``."""
+
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("bIsOffload", ctypes.c_int32),
+        ("eCategory", ctypes.c_uint32),
+        ("Options", ctypes.c_uint32),
+    ]
+
+
 def _make_guid(text: str) -> _GUID:
     return _GUID.from_buffer_copy(uuid.UUID(text).bytes_le)
 
@@ -599,6 +618,7 @@ def _make_guid(text: str) -> _GUID:
 _CLSID_MMDeviceEnumerator = _make_guid("BCDE0395-E52F-467C-8E3D-C4579291692E")
 _IID_IMMDeviceEnumerator = _make_guid("A95664D2-9614-4F35-A746-DE8DB63617E6")
 _IID_IAudioClient = _make_guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2")
+_IID_IAudioClient2 = _make_guid("726778CD-F60A-4EDA-82DE-E47610CD78AA")
 _IID_IAudioCaptureClient = _make_guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317")
 _PKEY_Device_FriendlyName = _PROPERTYKEY(
     _make_guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14
@@ -843,12 +863,59 @@ def _decode_mono(raw: bytes, fmt: _MixFormat) -> np.ndarray:
     return data.reshape(-1, fmt.channels).mean(axis=1, dtype=np.float32)
 
 
+def _try_enable_raw_mode(client: _Com) -> tuple[str, int]:
+    """Best-effort opt into ``AUDCLNT_STREAMOPTIONS_RAW`` before ``GetMixFormat``/``Initialize``.
+
+    Mirrors ``rust-core/src/audio/wasapi_render.rs::try_enable_raw_mode`` so the
+    calibration microphone reference stream matches the engine's capture path
+    when Windows endpoint APOs are active. Returns ``(status, hresult)``.
+    """
+    client2_ptr = ctypes.c_void_p()
+    hr_qi = client.raw(
+        0,
+        [ctypes.c_void_p, ctypes.c_void_p],
+        ctypes.byref(_IID_IAudioClient2),
+        ctypes.byref(client2_ptr),
+    )
+    if hr_qi < 0 or not client2_ptr.value:
+        return RAW_MODE_INTERFACE_UNAVAILABLE, hr_qi
+
+    client2 = _Com(client2_ptr.value)
+    try:
+        props = _AudioClientProperties(
+            cbSize=ctypes.sizeof(_AudioClientProperties),
+            bIsOffload=0,
+            eCategory=_AUDIO_CATEGORY_OTHER,
+            Options=_AUDCLNT_STREAMOPTIONS_RAW,
+        )
+        # IAudioClient2::SetClientProperties is vtable slot 16 (IUnknown 0..2,
+        # IAudioClient 3..14, IsOffloadCapable 15, SetClientProperties 16).
+        hr_props = client2.raw(16, [ctypes.c_void_p], ctypes.byref(props))
+    finally:
+        client2.release()
+
+    if hr_props >= 0:
+        return RAW_MODE_ACCEPTED, hr_props
+    return RAW_MODE_REJECTED_FALLBACK, hr_props
+
+
 class _CaptureWorker(threading.Thread):
-    def __init__(self, label: str, dev_id: str, *, loopback: bool):
+    def __init__(
+        self,
+        label: str,
+        dev_id: str,
+        *,
+        loopback: bool,
+        request_raw: bool = False,
+    ):
         super().__init__(name=f"qpc-capture-{label}", daemon=True)
         self.label = label
         self.dev_id = dev_id
         self.loopback = loopback
+        self.request_raw = bool(request_raw and not loopback)
+        self.raw_mode_status = RAW_MODE_NOT_REQUESTED
+        self.raw_mode_hresult: int | None = None
+        self.capture_format: dict[str, Any] | None = None
         self.ready = threading.Event()
         self.stop_event = threading.Event()
         self.error: BaseException | None = None
@@ -866,6 +933,8 @@ class _CaptureWorker(threading.Thread):
         try:
             self._capture(kernel32, ole32)
         except BaseException as exc:
+            if self.request_raw and not self.ready.is_set():
+                self.raw_mode_status = RAW_MODE_FAILED
             self.error = exc
             self.ready.set()
         finally:
@@ -895,10 +964,18 @@ class _CaptureWorker(threading.Thread):
                 _CLSCTX_ALL,
                 None,
             )
+            if self.request_raw:
+                self.raw_mode_status, self.raw_mode_hresult = _try_enable_raw_mode(client)
             fmt_ptr = ctypes.c_void_p()
             client.call(8, "IAudioClient::GetMixFormat", [ctypes.c_void_p], ctypes.byref(fmt_ptr))
             fmt = _MixFormat(int(fmt_ptr.value or 0), ole32)
             self.rate = fmt.rate
+            self.capture_format = {
+                "sample_rate_hz": fmt.rate,
+                "channels": fmt.channels,
+                "bits_per_sample": fmt.bits,
+                "is_float": fmt.is_float,
+            }
             event = kernel32.CreateEventW(None, 0, 0, None)
             if not event:
                 raise OSError("CreateEventW failed for WASAPI capture")
@@ -1099,8 +1176,8 @@ def measure_live_route_qpc(
         if uninit:
             ole32.CoUninitialize()
 
-    worker_a = _CaptureWorker("a", str(ep_a["id"]), loopback=False)
-    worker_b = _CaptureWorker("b", str(ep_b["id"]), loopback=loopback)
+    worker_a = _CaptureWorker("a", str(ep_a["id"]), loopback=False, request_raw=True)
+    worker_b = _CaptureWorker("b", str(ep_b["id"]), loopback=loopback, request_raw=False)
     engine_samples: list[float] = []
     if math.isfinite(engine_latency_ms) and engine_latency_ms >= 0.0:
         engine_samples.append(float(engine_latency_ms))
@@ -1158,6 +1235,10 @@ def measure_live_route_qpc(
         max_delay_ms=max_delay_ms,
         route_kind=route_kind,
     )
+    analysis["input_raw_mode_status"] = worker_a.raw_mode_status
+    analysis["input_raw_mode_hresult"] = worker_a.raw_mode_hresult
+    analysis["input_capture_format"] = worker_a.capture_format
+    analysis["output_capture_format"] = worker_b.capture_format
     resolved_engine_ms = (
         float(statistics.median(engine_samples)) if engine_samples else max(0.0, float(engine_latency_ms))
     )
@@ -1175,6 +1256,11 @@ __all__ = [
     "DEFAULT_MIN_DELAY_MS",
     "DEVICE_IN_USE_MESSAGE",
     "INSUFFICIENT_EVENTS_MESSAGE",
+    "RAW_MODE_ACCEPTED",
+    "RAW_MODE_FAILED",
+    "RAW_MODE_INTERFACE_UNAVAILABLE",
+    "RAW_MODE_NOT_REQUESTED",
+    "RAW_MODE_REJECTED_FALLBACK",
     "QpcStream",
     "analyze_qpc_streams",
     "detect_onset_events",

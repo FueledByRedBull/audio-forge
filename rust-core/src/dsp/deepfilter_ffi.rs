@@ -253,7 +253,7 @@ impl DeepFilterModel {
         match self {
             DeepFilterModel::LowLatency => identity::ModelIdentity {
                 size: 15_462_772,
-                sha256: "c950e41198c950854c28ec50ceb694135856c1884d27eebdd4492bdb8b15a075",
+                sha256: "2c2ff7ccd9eb4736951507f9d5c407189ecb6c6fb51686d638884796ff2ab701",
             },
             DeepFilterModel::Standard => identity::ModelIdentity {
                 size: 8_564_985,

@@ -1535,10 +1535,15 @@ def _quantize_matmuls_qint8(
         if w_arr.ndim != 2:
             raise ValueError(f"Expected 2D weight for QInt8 quantization on {node.name}, got {w_arr.shape}")
 
-        # Symmetric per-column quantization into int8 [-127, 127]
+        # Symmetric per-column 7-bit ("reduce_range") quantization into int8 [-63, 63].
+        # DynamicQuantizeLinear emits uint8 [0, 255] activations; on x86_64 CPUs without
+        # AVX-512/AVX2 VNNI, ORT MLAS executes MatMulInteger(u8, s8) with vpmaddubsw,
+        # which accumulates adjacent product pairs in saturated int16 [-32768, 32767].
+        # Bounding weights to [-63, 63] guarantees |255*w0 + 255*w1| <= 32130 < 32767,
+        # eliminating silent 16-bit saturation and making VNNI and non-VNNI CPUs bit-exact.
         max_abs = np.max(np.abs(w_arr), axis=0, keepdims=True)  # [1, N]
-        w_scale = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
-        w_q = np.clip(np.rint(w_arr / w_scale), -127, 127).astype(np.int8)
+        w_scale = np.where(max_abs > 0.0, max_abs / 63.0, 1.0).astype(np.float32)
+        w_q = np.clip(np.rint(w_arr / w_scale), -63, 63).astype(np.int8)
 
         prefix = f"{node.name}_q8"
         w_q_name = add_init(f"{prefix}_W_i8", w_q)

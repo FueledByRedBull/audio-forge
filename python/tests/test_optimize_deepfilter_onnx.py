@@ -611,6 +611,16 @@ def test_streaming_rewrite_numerical_equivalence_fp32_and_qint8_in_ort() -> None
             quantize_gru_qint8=True,
         )
         assert q8_states == states
+        # Guard against x86_64 non-VNNI vpmaddubsw int16 saturation: symmetric int8 weights
+        # paired with uint8 DynamicQuantizeLinear activations must stay within [-63, 63].
+        q8_inits = [
+            init.to_numpy()
+            for init in opt.ModelProto.parse(q8_bytes).graph.initializer
+            if init.name.endswith("_W_i8")
+        ]
+        assert q8_inits, "expected quantized int8 GRU weights"
+        for w_q in q8_inits:
+            assert int(w_q.min()) >= -63 and int(w_q.max()) <= 63
 
         seq_x = rng.normal(size=(1, 1, num_frames, 2)).astype(np.float32)
         (ref_y,) = rt.run_model(raw_bytes, {"x": seq_x}, ["gru_y"])

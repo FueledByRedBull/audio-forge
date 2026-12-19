@@ -49,6 +49,15 @@ ABSOLUTE_TOLERANCE = 5e-5
 # EQ fields while all decisions, booleans, counts, and other stages stay within 1e-4.
 EQ_FIT_RELATIVE_TOLERANCE = 2e-3
 EQ_FIT_ABSOLUTE_TOLERANCE = 5e-4
+# Downstream full-chain validation/calibration dB summaries evaluate the TRF-fitted EQ curve,
+# so a ~1e-4 dB cross-CPU OpenBLAS shift in fitted EQ gains ripples by ~7e-5 dB into them.
+EQ_DOWNSTREAM_DB_PATHS = frozenset({
+    "$.diagnostics.offline_validation.active_output_gain_db",
+    "$.diagnostics.offline_validation.silence_level_delta_db",
+    "$.diagnostics.compressor_calibration.active_output_gain_db",
+    "$.diagnostics.compressor_calibration.silence_level_delta_db",
+})
+EQ_DOWNSTREAM_DB_ABSOLUTE_TOLERANCE = 2e-4
 # (case name, bench mix, Silero VAD, strength of the user's noise suppression). The energy cases run without a
 # model. A nearly-off suppressor is the incumbent a candidate beats, so that case reaches the held-out check
 # and applies; the others keep the factory settings, which the search leaves alone.
@@ -109,7 +118,12 @@ def _differences(stored: Any, actual: Any, path: str = "$") -> list[str]:
     if _is_number(stored) and _is_number(actual):
         is_eq_fit = path.startswith("$.eq_settings.") or path == "$.diagnostics.eq_confidence"
         rel_tol = EQ_FIT_RELATIVE_TOLERANCE if is_eq_fit else RELATIVE_TOLERANCE
-        abs_tol = EQ_FIT_ABSOLUTE_TOLERANCE if is_eq_fit else ABSOLUTE_TOLERANCE
+        if is_eq_fit:
+            abs_tol = EQ_FIT_ABSOLUTE_TOLERANCE
+        elif path in EQ_DOWNSTREAM_DB_PATHS:
+            abs_tol = EQ_DOWNSTREAM_DB_ABSOLUTE_TOLERANCE
+        else:
+            abs_tol = ABSOLUTE_TOLERANCE
         close = stored == actual or math.isclose(stored, actual, rel_tol=rel_tol, abs_tol=abs_tol)
         return [] if close else [f"{path}: stored {stored!r}, now {actual!r}"]
     return [] if type(stored) is type(actual) and stored == actual else [f"{path}: stored {stored!r}, now {actual!r}"]

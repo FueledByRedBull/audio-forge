@@ -910,6 +910,9 @@ def calculate_eq_bands(
         return wrapped
 
     # Stage 1: stable gain-only solve with fixed Q prior.
+    # Tighter tolerances than Stage 2 keep the unregularized 10-band initializer from
+    # stopping mid-oscillation on platform BLAS/libm last-bit differences before
+    # _confidence_q_upper_bounds evaluates the 0.25 dB band-activity cutoff.
     stage1 = bounded_least_squares(
         cancellable_residual(_gain_only_residuals),
         gains_initial,
@@ -923,8 +926,8 @@ def calculate_eq_bands(
             sample_rate,
         ),
         bounds=(dynamic_gain_lower, dynamic_gain_upper),
-        ftol=1e-4,
-        xtol=1e-4,
+        ftol=1e-6,
+        xtol=1e-6,
         gtol=1e-6,
         max_nfev=120,
     )

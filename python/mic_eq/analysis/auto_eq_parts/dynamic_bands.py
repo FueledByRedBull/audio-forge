@@ -1,8 +1,12 @@
 """Dynamic band selection and reliability helpers for Auto-EQ."""
 
+import math
+
 import numpy as np
 
 from mic_eq.config import EQ_FREQUENCIES
+from mic_eq.config_parts.settings import q_from_bandwidth_octaves
+from ..signal_processing import snr_reliability_weight
 
 from .constants import (
     DENSE_GRID_POINTS,
@@ -21,7 +25,7 @@ from .constants import (
     Q_MAX,
     Q_MIN,
     Q_PRIOR,
-    SNR_FULL_DB,
+    SAMPLE_RATE,
     SNR_LOW_RELIABILITY_MAX_BOOST_DB,
     SNR_LOW_RELIABILITY_WEIGHT,
     SNR_MIN_DB,
@@ -55,16 +59,25 @@ def _q_bounds(center_freqs: list[float]) -> tuple[np.ndarray, np.ndarray]:
     return q_low, q_high
 
 
-def _role_center_limits() -> tuple[np.ndarray, np.ndarray]:
+def _high_shelf_range_hz(sample_rate: float = SAMPLE_RATE) -> tuple[float, float]:
+    lo_hz, hi_hz = DYNAMIC_HIGH_SHELF_RANGE_HZ
+    capped_hi = min(float(hi_hz), 0.42 * float(sample_rate))
+    return float(lo_hz), max(float(lo_hz), capped_hi)
+
+
+def _role_center_limits(sample_rate: float = SAMPLE_RATE) -> tuple[np.ndarray, np.ndarray]:
     lower = np.full(NUM_EQ_BANDS, DYNAMIC_PEAK_RANGE_HZ[0], dtype=float)
     upper = np.full(NUM_EQ_BANDS, DYNAMIC_PEAK_RANGE_HZ[1], dtype=float)
     lower[0], upper[0] = DYNAMIC_LOW_SHELF_RANGE_HZ
-    lower[-1], upper[-1] = DYNAMIC_HIGH_SHELF_RANGE_HZ
+    lower[-1], upper[-1] = _high_shelf_range_hz(sample_rate)
     return lower, upper
 
 
-def _center_bounds(base_centers_hz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    role_low, role_high = _role_center_limits()
+def _center_bounds(
+    base_centers_hz: np.ndarray,
+    sample_rate: float = SAMPLE_RATE,
+) -> tuple[np.ndarray, np.ndarray]:
+    role_low, role_high = _role_center_limits(sample_rate)
     refine_pct = np.full(NUM_EQ_BANDS, DYNAMIC_CENTER_REFINE_PCT, dtype=float)
     refine_pct[0] = DYNAMIC_SHELF_CENTER_REFINE_PCT
     refine_pct[-1] = DYNAMIC_SHELF_CENTER_REFINE_PCT
@@ -154,6 +167,7 @@ def _estimate_q_from_residual(
     q_min: float,
     q_max: float,
     fallback_q: float,
+    sample_rate: float = SAMPLE_RATE,
 ) -> float:
     idx = int(np.argmin(np.abs(dense_freqs - center_hz)))
     peak = float(residual_db[idx])
@@ -178,10 +192,37 @@ def _estimate_q_from_residual(
             break
         right += 1
 
-    f_left = float(dense_freqs[left])
-    f_right = float(dense_freqs[right])
-    bandwidth_hz = max(f_right - f_left, center_hz * 0.04)
-    estimated_q = center_hz / bandwidth_hz
+    def _crossing_log2(in_idx: int, out_idx: int) -> float:
+        f_in = max(float(dense_freqs[in_idx]), 1e-6)
+        log_in = math.log2(f_in)
+        if out_idx < 0 or out_idx >= dense_freqs.size:
+            return log_in
+        y_in = abs(float(residual_db[in_idx]))
+        y_out_raw = float(residual_db[out_idx])
+        y_out = abs(y_out_raw) if y_out_raw * sign > 0.0 else 0.0
+        denom = y_in - y_out
+        if denom <= 1e-12:
+            return log_in
+        t = float(np.clip((y_in - threshold) / denom, 0.0, 1.0))
+        log_out = math.log2(max(float(dense_freqs[out_idx]), 1e-6))
+        return log_in * (1.0 - t) + log_out * t
+
+    log_f_left = _crossing_log2(left, left - 1) if left > 0 else math.log2(max(float(dense_freqs[left]), 1e-6))
+    log_f_right = (
+        _crossing_log2(right, right + 1)
+        if right < dense_freqs.size - 1
+        else math.log2(max(float(dense_freqs[right]), 1e-6))
+    )
+    f_left = 2.0 ** log_f_left
+    f_right = 2.0 ** log_f_right
+    bw_oct = max(math.log2(max(f_right, 1e-6) / max(f_left, 1e-6)), 0.05)
+    nyquist = float(sample_rate) / 2.0
+    if 0.0 < center_hz < nyquist:
+        estimated_q = q_from_bandwidth_octaves(center_hz, bw_oct, sample_rate)
+        if estimated_q <= 0.0 or not math.isfinite(estimated_q):
+            estimated_q = fallback_q
+    else:
+        estimated_q = fallback_q
     return float(np.clip(estimated_q, q_min, q_max))
 
 
@@ -189,6 +230,7 @@ def _select_dynamic_band_layout(
     dense_freqs: np.ndarray,
     residual_db: np.ndarray,
     weights: np.ndarray,
+    sample_rate: float = SAMPLE_RATE,
 ) -> tuple[np.ndarray, np.ndarray]:
     scores = np.abs(residual_db) * weights
     low_center = _max_score_frequency(
@@ -198,12 +240,13 @@ def _select_dynamic_band_layout(
         DYNAMIC_LOW_SHELF_RANGE_HZ[1],
         EQ_FREQUENCIES[0],
     )
+    high_lo_hz, high_hi_hz = _high_shelf_range_hz(sample_rate)
     high_center = _max_score_frequency(
         dense_freqs,
         scores,
-        DYNAMIC_HIGH_SHELF_RANGE_HZ[0],
-        DYNAMIC_HIGH_SHELF_RANGE_HZ[1],
-        EQ_FREQUENCIES[-1],
+        high_lo_hz,
+        high_hi_hz,
+        min(EQ_FREQUENCIES[-1], high_hi_hz),
     )
 
     peak_mask = _mask_range(dense_freqs, DYNAMIC_PEAK_RANGE_HZ[0], DYNAMIC_PEAK_RANGE_HZ[1])
@@ -251,7 +294,7 @@ def _select_dynamic_band_layout(
     selected_peaks = sorted(selected_peaks[:NUM_EQ_BANDS - 2])
     centers = np.asarray([low_center, *selected_peaks, high_center], dtype=float)
 
-    role_low, role_high = _role_center_limits()
+    role_low, role_high = _role_center_limits(sample_rate)
     centers = np.clip(centers, role_low, role_high)
     centers[1:-1] = np.sort(centers[1:-1])
 
@@ -266,6 +309,7 @@ def _select_dynamic_band_layout(
                 float(q_low[i]),
                 float(q_high[i]),
                 float(fallback_q[i]),
+                sample_rate=sample_rate,
             )
             for i, center in enumerate(centers)
         ],
@@ -308,12 +352,20 @@ def _spectral_tilt_fit(
 
 
 def _snr_reliability(snr_db: np.ndarray) -> np.ndarray:
-    reliability = (snr_db - SNR_MIN_DB) / (SNR_FULL_DB - SNR_MIN_DB)
-    return np.clip(reliability, 0.0, 1.0)
+    return np.asarray(snr_reliability_weight(snr_db), dtype=float)
 
 
 def _snr_aware_gain_upper_bounds(snr_db: np.ndarray) -> np.ndarray:
-    reliability = _snr_reliability(snr_db)
+    """Boost cap derived from the shared Wiener reliability anchored at ``SNR_MIN_DB``."""
+    arr = np.asarray(snr_db, dtype=float)
+    r = _snr_reliability(arr)
+    r_min = float(snr_reliability_weight(SNR_MIN_DB))
+    reliability = np.where(
+        np.isfinite(arr) & (arr > SNR_MIN_DB),
+        (r - r_min) / max(1.0 - r_min, 1e-6),
+        0.0,
+    )
+    reliability = np.clip(reliability, 0.0, 1.0)
     return (
         SNR_LOW_RELIABILITY_MAX_BOOST_DB
         + reliability * (GAIN_MAX_DB - SNR_LOW_RELIABILITY_MAX_BOOST_DB)

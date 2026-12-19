@@ -12,8 +12,8 @@ from mic_eq.ui.app_bootstrap import configure_deepfilter_env
 def test_cached_mix_matches_native_with_partial_frame(model, monkeypatch):
     if model != "rnnoise":
         root = Path(__file__).resolve().parents[2]
-        archive = "DeepFilterNet3_ll_onnx.tar.gz" if model == "deepfilter-ll" else "DeepFilterNet3_onnx.tar.gz"
-        if not (root / "df.dll").is_file() or not (root / "models" / archive).is_file():
+        bundle = "DeepFilterNet3_ll_ort.afdf" if model == "deepfilter-ll" else "DeepFilterNet3_ort.afdf"
+        if not (root / "models" / bundle).is_file():
             pytest.skip("local DeepFilter runtime assets are unavailable")
     # monkeypatch restores the variable that configure_deepfilter_env() would otherwise leak.
     monkeypatch.setenv("AUDIOFORGE_ENABLE_DEEPFILTER", "1")

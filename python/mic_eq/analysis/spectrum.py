@@ -4,11 +4,17 @@ Uses Welch/Hamming spectra for voice measurements and smoothing.
 """
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 from typing import NamedTuple
 
 import numpy as np
 
-from .signal_processing import find_peaks_distance_prominence, welch_hamming_density
+from .signal_processing import (
+    find_peaks_distance_prominence,
+    log_freq_quadrature_weights,
+    snr_reliability_weight,
+    welch_hamming_density,
+)
 from .vad import VAD_SPEECH_EVIDENCE_THRESHOLD, VAD_STRONG_SPEECH_THRESHOLD
 
 VOICE_FRAME_RMS_GATE_DB = -48.0
@@ -91,17 +97,22 @@ def _select_voiced_samples(audio: np.ndarray, frame_size: int, hop_size: int) ->
     return voiced
 
 
-def compute_voice_spectrum(audio, fs=48000, nperseg=4096):
+def default_nperseg(sample_rate: float) -> int:
+    """Power-of-two FFT length targeting ~85.3 ms (4096 at 48 kHz, 8192 at 96 kHz)."""
+    return max(512, 1 << round(math.log2(0.0853 * max(float(sample_rate), 1.0))))
+
+
+def compute_voice_spectrum(audio, fs=48000, nperseg=None):
     """
     Compute voice spectrum with optimal Hamming windowing.
 
     Uses Welch's method with Hamming window for stable spectral estimation.
-    Optimized for voice analysis with 4096-sample FFT (85ms at 48kHz).
+    Optimized for voice analysis with ~85 ms FFT (4096 at 48kHz, 8192 at 96kHz).
 
     Args:
         audio: Input audio samples (float32 NumPy array)
         fs: Sample rate in Hz (default: 48000)
-        nperseg: FFT segment size (default: 4096)
+        nperseg: FFT segment size (default: scaled from sample rate)
 
     Returns:
         freqs: Frequency array in Hz (same length as spectrum_db)
@@ -113,6 +124,8 @@ def compute_voice_spectrum(audio, fs=48000, nperseg=4096):
         >>> print(f"Frequency range: {freqs[0]:.1f} - {freqs[-1]:.1f} Hz")
         >>> print(f"Spectrum range: {spectrum_db.min():.1f} to {spectrum_db.max():.1f} dB")
     """
+    if nperseg is None:
+        nperseg = default_nperseg(fs)
     # Validate input
     if len(audio) < nperseg:
         raise ValueError(
@@ -247,12 +260,14 @@ def _robust_median_spectrum(
     centre = np.median(normalized, axis=0)
     shape_error = normalized[:, voice_mask] - centre[voice_mask]
     # A frequency-wise median would hide a narrow but severe resonance because
-    # most bins remain unchanged. RMS error preserves that diagnostic signal
-    # while the later MAD cutoff remains robust across windows.
-    distances = np.sqrt(np.mean(np.square(shape_error), axis=1))
+    # most bins remain unchanged. Log-frequency weighted RMS error preserves that
+    # diagnostic signal uniformly per octave while the MAD cutoff remains robust.
+    quad_weights = log_freq_quadrature_weights(freqs[voice_mask])
+    distances = np.sqrt(np.sum(quad_weights[np.newaxis, :] * np.square(shape_error), axis=1))
     median_distance = float(np.median(distances))
     mad = float(np.median(np.abs(distances - median_distance)))
-    cutoff = median_distance + 4.0 * max(mad, 0.25)
+    sigma = 1.4826 * mad
+    cutoff = median_distance + 4.0 * max(sigma, 0.25)
     inliers = distances <= cutoff
 
     minimum_inliers = max(3, int(np.ceil(spectra_db.shape[0] * 0.50)))
@@ -494,7 +509,7 @@ def _measurement_reliability(
 def analyze_voice_spectrum(
     audio,
     fs=48000,
-    nperseg=4096,
+    nperseg=None,
     *,
     vad_probabilities: np.ndarray | None = None,
     noise_audio: np.ndarray | None = None,
@@ -512,6 +527,8 @@ def analyze_voice_spectrum(
     frames. Without either reference, sufficiently quiet non-speech frames
     from this capture are used; otherwise SNR remains explicitly unavailable.
     """
+    if nperseg is None:
+        nperseg = default_nperseg(fs)
     if len(audio) < nperseg:
         raise ValueError(
             f"Audio too short for FFT: need {nperseg} samples, "
@@ -686,7 +703,7 @@ def analyze_voice_spectrum(
         noise_spectrum_db,
     )
     snr_confidence = (
-        float(np.clip((snr_db - 3.0) / 15.0, 0.0, 1.0))
+        float(snr_reliability_weight(snr_db))
         if noise_spectrum_db is not None
         else None
     )
@@ -956,6 +973,21 @@ def _smooth_octave_rows(
     return smoothed
 
 
+def _raised_cosine_blend(
+    freqs: np.ndarray,
+    center_hz: float,
+    half_width_oct: float = 0.25,
+) -> np.ndarray:
+    """Smooth 0 -> 1 raised-cosine crossfade spanning ``center_hz * 2^(±half_width_oct)``."""
+    safe_freqs = np.maximum(np.asarray(freqs, dtype=float), 1e-6)
+    t = np.clip(
+        (np.log2(safe_freqs / float(center_hz)) + half_width_oct) / (2.0 * half_width_oct),
+        0.0,
+        1.0,
+    )
+    return 0.5 * (1.0 - np.cos(np.pi * t))
+
+
 def _smooth_perceptual_rows(
     freqs: np.ndarray,
     spectra_db: np.ndarray,
@@ -963,7 +995,9 @@ def _smooth_perceptual_rows(
 ) -> np.ndarray:
     """``smooth_spectrum_perceptual`` for each row of ``spectra_db``.
 
-    ``strength`` is already validated and not "off".
+    ``strength`` is already validated and not "off". Uses raised-cosine
+    crossfades (±0.25 octave transition bands around 180, 3500, and 9000 Hz)
+    to avoid step discontinuities that could create artificial EQ extrema.
     """
     # Reduction order follows memory layout, so rows must be C-contiguous.
     spectra_db = np.ascontiguousarray(spectra_db)
@@ -973,23 +1007,23 @@ def _smooth_perceptual_rows(
     fine = _smooth_octave_rows(freqs, spectra_db, power, 12)
     very_wide = _smooth_octave_rows(freqs, spectra_db, power, 2)
 
-    smoothed = medium.copy()
-    low_mask = freqs < 180.0
-    mid_mask = (freqs >= 180.0) & (freqs < 3500.0)
-    sibilance_mask = (freqs >= 3500.0) & (freqs <= 9000.0)
-    high_mask = freqs > 9000.0
-    smoothed[:, low_mask] = wide[:, low_mask]
-    smoothed[:, mid_mask] = medium[:, mid_mask]
-    smoothed[:, sibilance_mask] = fine[:, sibilance_mask]
-    smoothed[:, high_mask] = wide[:, high_mask]
+    b_low_mid = _raised_cosine_blend(freqs, 180.0, 0.25)
+    b_mid_sib = _raised_cosine_blend(freqs, 3500.0, 0.25)
+    b_sib_high = _raised_cosine_blend(freqs, 9000.0, 0.25)
+    w_mid = b_low_mid * (1.0 - b_mid_sib)
+    w_sib = b_mid_sib * (1.0 - b_sib_high)
+    w_wide = np.maximum(0.0, 1.0 - w_mid - w_sib)
+
     if strength == "conservative":
-        smoothed[:, mid_mask] = 0.65 * medium[:, mid_mask] + 0.35 * wide[:, mid_mask]
-        smoothed[:, sibilance_mask] = (
-            0.60 * fine[:, sibilance_mask] + 0.40 * medium[:, sibilance_mask]
-        )
+        mid_layer = 0.65 * medium + 0.35 * wide
+        sib_layer = 0.60 * fine + 0.40 * medium
+        smoothed = w_wide * wide + w_mid * mid_layer + w_sib * sib_layer
         smoothed = 0.85 * smoothed + 0.15 * very_wide
     elif strength == "broad":
+        smoothed = w_wide * wide + w_mid * medium + w_sib * fine
         smoothed = 0.50 * smoothed + 0.50 * very_wide
+    else:
+        smoothed = w_wide * wide + w_mid * medium + w_sib * fine
     return smoothed
 
 

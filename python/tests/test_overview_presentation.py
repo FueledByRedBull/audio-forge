@@ -196,6 +196,7 @@ def test_chain_rows_name_each_stage_setting() -> None:
         "deesser": "Cut 24 dB",
         "eq": "10 bands",
         "compressor": "Cut 2.1 dB",
+        "warmth": "Off",
         "limiter": "Idle",
     }
     assert lines["deesser"].activity == 1.0
@@ -206,7 +207,7 @@ def test_chain_rows_name_each_stage_setting() -> None:
     ))
     assert off["cleanup"].line == "HP 80 Hz · Gentle"
     assert {key: line.line for key, line in off.items() if key != "cleanup"} == dict.fromkeys(
-        ("gate", "suppression", "deesser", "eq", "compressor", "limiter"), "Off"
+        ("gate", "suppression", "deesser", "eq", "compressor", "warmth", "limiter"), "Off"
     )
     # Short enough to sit beside the activity bar: one decimal below 10 dB, none from 10.
     for reduction_db, line in ((0.04, "Cut 0.0 dB"), (9.94, "Cut 9.9 dB"), (9.96, "Cut 10 dB"), (24.4, "Cut 24 dB")):

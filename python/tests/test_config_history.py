@@ -249,6 +249,7 @@ def test_changed_paths_and_snapshot_schema_exclude_audio_and_runtime_state() -> 
         "rnnoise",
         "deesser",
         "compressor",
+        "warmth",
         "limiter",
         "bypass",
         "value_provenance",

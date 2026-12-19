@@ -45,7 +45,7 @@ def test_the_new_settings_default_and_round_trip():
     )
     old.monitor_volume = 0.65
     saved = old.to_dict()
-    assert saved["schema_version"] == 3
+    assert saved["schema_version"] == 4
     again = AppConfig.from_dict(saved)
     assert again.mute_hotkey_mode == "hold" and again.start_audio_on_open is False
     assert again.monitor_device_identity == old.monitor_device_identity

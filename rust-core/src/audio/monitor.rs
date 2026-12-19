@@ -15,19 +15,39 @@ use super::output::{AudioOutput, OutputStreamSetup};
 use super::{stream_config_arg, StreamError};
 
 /// Maximum queued audio kept in the monitor ring before excess oldest frames
-/// are trimmed back to `MONITOR_TARGET_BACKLOG_MS` to hold sidetone latency low
+/// are trimmed back to the active target backlog to hold sidetone latency low
 /// across mismatched hardware clocks.
-const MONITOR_MAX_BACKLOG_MS: usize = 55;
-const MONITOR_TARGET_BACKLOG_MS: usize = 18;
+const MONITOR_MAX_BACKLOG_MS: usize = 40;
+const MONITOR_TARGET_BACKLOG_MS: usize = 10;
+#[cfg(windows)]
+const MONITOR_LOW_PERIOD_MAX_BACKLOG_MS: usize = 32;
+#[cfg(windows)]
+const MONITOR_LOW_PERIOD_TARGET_BACKLOG_MS: usize = 8;
 /// Gentle fractional rate trim ceiling (+/-0.25%, <4 cents) to absorb USB
 /// crystal clock skew continuously without clicks or hard drops.
 const MONITOR_MAX_DRIFT_RATIO: f64 = 0.0025;
-/// Per-frame gain smoothing factor (~4 ms at 48 kHz) to keep toggle and volume
-/// changes click-free.
-const MONITOR_GAIN_SMOOTH_ALPHA: f32 = 0.005;
-/// Per-frame decay factor when the monitor ring underruns.
-const MONITOR_UNDERRUN_DECAY: f32 = 0.985;
+/// Critically damped PI gains ($\zeta = 1/\sqrt{2}$, $\omega_n = 1.5\text{ rad/s}$).
+const MONITOR_PI_OMEGA_N: f64 = 1.5;
+const MONITOR_PI_KP: f64 = std::f64::consts::SQRT_2 * MONITOR_PI_OMEGA_N;
+const MONITOR_PI_KI: f64 = MONITOR_PI_OMEGA_N * MONITOR_PI_OMEGA_N;
+/// Realistic crystal clock skew bound for the PI integrator (+/-500 ppm).
+const MONITOR_PI_MAX_INTEGRAL: f64 = 500.0e-6;
+/// Queue error smoothing time constant in milliseconds.
+const MONITOR_DRIFT_EMA_TAU_MS: f64 = 60.0;
+/// Gain smoothing time constant (4 ms) and underrun decay time constant (1.4 ms).
+const MONITOR_GAIN_SMOOTH_TAU_S: f64 = 0.004;
+const MONITOR_UNDERRUN_DECAY_TAU_S: f64 = 0.0014;
 const MONITOR_SCRATCH_CAPACITY: usize = 4096;
+
+/// 4-point cubic Hermite (Catmull-Rom) interpolation between `y1` (t=0) and `y2` (t=1).
+#[inline]
+fn cubic_hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
 
 pub(crate) const MONITOR_ERR_NONE: u32 = 0;
 pub(crate) const MONITOR_ERR_DEVICE_UNAVAILABLE: u32 = 1;
@@ -127,11 +147,17 @@ pub(crate) struct MonitorRenderer {
     consumer: ReclaimableConsumer,
     num_channels: usize,
     source_sample_rate: u32,
+    target_sample_rate: u32,
     rate_step: f64,
     phase: f64,
-    prev_sample: f32,
-    curr_sample: f32,
-    has_curr: bool,
+    history: [f32; 4],
+    history_filled: u8,
+    drift_error_ema: f64,
+    drift_integral_ratio: f64,
+    gain_alpha: f32,
+    underrun_decay: f32,
+    target_backlog_ms: usize,
+    max_backlog_ms: usize,
     current_gain: f32,
     last_output: f32,
     scratch: Vec<f32>,
@@ -158,16 +184,23 @@ impl MonitorRenderer {
     ) -> Self {
         let src = source_sample_rate.max(1);
         let dst = target_sample_rate.max(1);
+        let dst_f = f64::from(dst);
         let seen_flush_epoch = flush_epoch.load(Ordering::Acquire);
         Self {
             consumer,
             num_channels: num_channels.max(1),
             source_sample_rate: src,
-            rate_step: f64::from(src) / f64::from(dst),
+            target_sample_rate: dst,
+            rate_step: f64::from(src) / dst_f,
             phase: 0.0,
-            prev_sample: 0.0,
-            curr_sample: 0.0,
-            has_curr: false,
+            history: [0.0; 4],
+            history_filled: 0,
+            drift_error_ema: 0.0,
+            drift_integral_ratio: 0.0,
+            gain_alpha: (1.0 - (-1.0 / (MONITOR_GAIN_SMOOTH_TAU_S * dst_f)).exp()) as f32,
+            underrun_decay: (-1.0 / (MONITOR_UNDERRUN_DECAY_TAU_S * dst_f)).exp() as f32,
+            target_backlog_ms: MONITOR_TARGET_BACKLOG_MS,
+            max_backlog_ms: MONITOR_MAX_BACKLOG_MS,
             current_gain: 0.0,
             last_output: 0.0,
             scratch: vec![0.0; MONITOR_SCRATCH_CAPACITY],
@@ -177,6 +210,36 @@ impl MonitorRenderer {
             enabled,
             flush_epoch,
             seen_flush_epoch,
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_backlog_window_ms(&mut self, target_ms: usize, max_ms: usize) {
+        self.target_backlog_ms = target_ms;
+        self.max_backlog_ms = max_ms;
+    }
+
+    #[inline]
+    fn reset_resampler_state(&mut self) {
+        self.phase = 0.0;
+        self.history = [0.0; 4];
+        self.history_filled = 0;
+        self.drift_error_ema = 0.0;
+        self.drift_integral_ratio = 0.0;
+    }
+
+    #[inline]
+    fn push_history(&mut self, sample: f32) {
+        let s = if sample.is_finite() { sample } else { 0.0 };
+        if self.history_filled == 0 {
+            self.history = [s; 4];
+            self.history_filled = 1;
+        } else {
+            self.history[0] = self.history[1];
+            self.history[1] = self.history[2];
+            self.history[2] = self.history[3];
+            self.history[3] = s;
+            self.history_filled = self.history_filled.saturating_add(1).min(4);
         }
     }
 
@@ -239,10 +302,7 @@ impl MonitorRenderer {
             if stale > 0 {
                 self.drain_consumer(stale);
             }
-            self.has_curr = false;
-            self.phase = 0.0;
-            self.prev_sample = 0.0;
-            self.curr_sample = 0.0;
+            self.reset_resampler_state();
             self.current_gain = 0.0;
             self.last_output = 0.0;
         }
@@ -258,10 +318,7 @@ impl MonitorRenderer {
             if avail > 0 {
                 self.drain_consumer(avail);
             }
-            self.has_curr = false;
-            self.phase = 0.0;
-            self.prev_sample = 0.0;
-            self.curr_sample = 0.0;
+            self.reset_resampler_state();
             self.current_gain = 0.0;
             self.last_output = 0.0;
             let silence = Self::convert_sample::<T>(0.0);
@@ -271,8 +328,8 @@ impl MonitorRenderer {
             return;
         }
 
-        let max_backlog = (self.source_sample_rate as usize * MONITOR_MAX_BACKLOG_MS) / 1000;
-        let target_backlog = (self.source_sample_rate as usize * MONITOR_TARGET_BACKLOG_MS) / 1000;
+        let max_backlog = (self.source_sample_rate as usize * self.max_backlog_ms) / 1000;
+        let target_backlog = (self.source_sample_rate as usize * self.target_backlog_ms) / 1000;
         let mut avail = self
             .consumer
             .consumer_mut()
@@ -280,18 +337,32 @@ impl MonitorRenderer {
         if avail > max_backlog.max(target_backlog + 1) {
             self.drain_consumer(avail - target_backlog);
             avail = target_backlog;
-            self.has_curr = false;
-            self.phase = 0.0;
+            self.reset_resampler_state();
             // Smoothly ramp back in over ~4 ms so an emergency trim never clicks.
             self.current_gain = 0.0;
         }
 
-        // Gently adjust the playback rate from queue fill (+/-0.25% max) so
-        // sustained crystal clock drift between capture and headphone clocks
-        // converges smoothly instead of periodically clicking or dropping.
-        let drift_error = avail as f64 - target_backlog as f64;
-        let drift_ratio = (drift_error / (f64::from(self.source_sample_rate) * 0.5))
-            .clamp(-MONITOR_MAX_DRIFT_RATIO, MONITOR_MAX_DRIFT_RATIO);
+        // Critically damped PI controller on smoothed queue fill error absorbs
+        // sustained crystal clock skew with zero steady-state lag while staying
+        // bounded to +/-0.25% (<4 cents).
+        let dt_s = frames as f64 / f64::from(self.target_sample_rate);
+        let raw_error_samples = avail as f64 - target_backlog as f64;
+        let ema_alpha = 1.0 - (-(dt_s * 1000.0) / MONITOR_DRIFT_EMA_TAU_MS).exp();
+        self.drift_error_ema += ema_alpha * (raw_error_samples - self.drift_error_ema);
+        let error_sec = self.drift_error_ema / f64::from(self.source_sample_rate);
+        let raw_p = MONITOR_PI_KP * error_sec;
+        let candidate_i = (self.drift_integral_ratio + MONITOR_PI_KI * error_sec * dt_s)
+            .clamp(-MONITOR_PI_MAX_INTEGRAL, MONITOR_PI_MAX_INTEGRAL);
+        let combined = raw_p + candidate_i;
+        let drift_ratio = if combined.abs() <= MONITOR_MAX_DRIFT_RATIO
+            || combined.signum() != error_sec.signum()
+        {
+            self.drift_integral_ratio = candidate_i;
+            combined
+        } else {
+            (raw_p + self.drift_integral_ratio)
+                .clamp(-MONITOR_MAX_DRIFT_RATIO, MONITOR_MAX_DRIFT_RATIO)
+        };
         let effective_step = self.rate_step * (1.0 + drift_ratio);
 
         let raw_gain = f32::from_bits(self.gain_bits.load(Ordering::Relaxed));
@@ -302,21 +373,22 @@ impl MonitorRenderer {
         };
 
         for frame in 0..frames {
-            self.current_gain += MONITOR_GAIN_SMOOTH_ALPHA * (target_gain - self.current_gain);
+            self.current_gain += self.gain_alpha * (target_gain - self.current_gain);
             let mut produced = None;
-            if let Some(consumer) = self.consumer.consumer_mut() {
-                if !self.has_curr {
-                    if let Some(first) = Self::pop_one(consumer) {
-                        self.prev_sample = self.curr_sample;
-                        self.curr_sample = if first.is_finite() { first } else { 0.0 };
-                        self.has_curr = true;
+            if self.consumer.consumer_mut().is_some() {
+                while self.history_filled < 4 {
+                    let popped = self.consumer.consumer_mut().and_then(Self::pop_one);
+                    if let Some(first) = popped {
+                        self.push_history(first);
+                    } else {
+                        break;
                     }
                 }
-                if self.has_curr {
+                if self.history_filled > 0 {
                     while self.phase >= 1.0 {
-                        if let Some(next) = Self::pop_one(consumer) {
-                            self.prev_sample = self.curr_sample;
-                            self.curr_sample = if next.is_finite() { next } else { 0.0 };
+                        let popped = self.consumer.consumer_mut().and_then(Self::pop_one);
+                        if let Some(next) = popped {
+                            self.push_history(next);
                             self.phase -= 1.0;
                         } else {
                             break;
@@ -324,8 +396,13 @@ impl MonitorRenderer {
                     }
                     if self.phase < 1.0 {
                         let frac = self.phase as f32;
-                        let interp =
-                            self.prev_sample + frac * (self.curr_sample - self.prev_sample);
+                        let interp = cubic_hermite(
+                            self.history[0],
+                            self.history[1],
+                            self.history[2],
+                            self.history[3],
+                            frac,
+                        );
                         self.phase += effective_step;
                         let out = interp * self.current_gain;
                         self.last_output = out;
@@ -336,7 +413,7 @@ impl MonitorRenderer {
             let mono = match produced {
                 Some(out) => out,
                 None => {
-                    self.last_output *= MONITOR_UNDERRUN_DECAY;
+                    self.last_output *= self.underrun_decay;
                     self.last_output
                 }
             };
@@ -351,9 +428,15 @@ impl MonitorRenderer {
     }
 }
 
+enum MonitorBackend {
+    Cpal(Stream),
+    #[cfg(windows)]
+    LowPeriod(super::wasapi_render::LowPeriodStream),
+}
+
 /// Active headphone monitor playback stream.
 pub(crate) struct MonitorStream {
-    stream: Stream,
+    stream: MonitorBackend,
     device_info: AudioDeviceInfo,
 }
 
@@ -398,6 +481,47 @@ impl MonitorStream {
             Arc::clone(&enabled),
             flush_epoch,
         );
+
+        #[cfg(windows)]
+        let renderer = {
+            let mut renderer = renderer;
+            let opted_out = std::env::var_os("AUDIOFORGE_FIXED_OUTPUT_BUFFER_FRAMES").is_some();
+            if let Some(endpoint_id) = setup.device_info.endpoint_id.clone().filter(|_| !opted_out)
+            {
+                renderer.set_backlog_window_ms(
+                    MONITOR_LOW_PERIOD_TARGET_BACKLOG_MS,
+                    MONITOR_LOW_PERIOD_MAX_BACKLOG_MS,
+                );
+                match super::wasapi_render::LowPeriodStream::open_monitor(
+                    endpoint_id,
+                    setup.device_info.name.clone(),
+                    setup.device_info.sample_rate,
+                    setup.device_info.channels,
+                    renderer,
+                    Arc::clone(&enabled),
+                    Arc::clone(&failed),
+                    Arc::clone(&error_code),
+                    Arc::clone(&error_count),
+                ) {
+                    super::wasapi_render::MonitorOpened::Running(stream) => {
+                        stream.start();
+                        return Ok(Self {
+                            stream: MonitorBackend::LowPeriod(stream),
+                            device_info: setup.device_info,
+                        });
+                    }
+                    super::wasapi_render::MonitorOpened::Declined { renderer: returned } => {
+                        renderer = *returned;
+                        renderer.set_backlog_window_ms(
+                            MONITOR_TARGET_BACKLOG_MS,
+                            MONITOR_MAX_BACKLOG_MS,
+                        );
+                    }
+                }
+            }
+            renderer
+        };
+
         let stream = dispatch_sample_format!(
             sample_format,
             S => Self::build_stream::<S>(
@@ -415,7 +539,7 @@ impl MonitorStream {
             .play()
             .map_err(|e| AudioError::PlayStream(e.to_string()))?;
         Ok(Self {
-            stream,
+            stream: MonitorBackend::Cpal(stream),
             device_info: setup.device_info,
         })
     }
@@ -449,7 +573,15 @@ impl MonitorStream {
     }
 
     pub(crate) fn pause(&self) {
-        let _ = self.stream.pause();
+        match &self.stream {
+            MonitorBackend::Cpal(stream) => {
+                let _ = stream.pause();
+            }
+            #[cfg(windows)]
+            MonitorBackend::LowPeriod(stream) => {
+                stream.pause();
+            }
+        }
     }
 }
 
@@ -504,15 +636,16 @@ mod tests {
     #[test]
     fn monitor_renderer_plays_stereo_with_gain_and_reclaims_consumer_on_drop() {
         let mut h = make_renderer(48_000, 48_000, 2, 0.5);
-        // Provide slight headroom above 2048 frames since drift trim (+0.25% max)
-        // advances slightly faster than 1:1 when the queue is above target backlog.
-        let input = vec![0.8_f32; 2100];
-        h.producer.write(&input);
-
-        let mut out = vec![0.0_f32; 2048 * 2];
-        crate::test_alloc::assert_no_allocations("monitor render 1:1", || {
-            h.renderer.render(&mut out);
-        });
+        // Feed in realistic 512-frame callbacks so the queue stays inside the
+        // 40 ms max backlog window while settling past the 4 ms gain ramp.
+        let input = vec![0.8_f32; 520];
+        let mut out = vec![0.0_f32; 512 * 2];
+        for _ in 0..4 {
+            h.producer.write(&input);
+            crate::test_alloc::assert_no_allocations("monitor render 1:1", || {
+                h.renderer.render(&mut out);
+            });
+        }
         // After smooth gain ramp (~4 ms = ~192 frames), output settles near 0.8 * 0.5 = 0.4.
         let tail_left = out[out.len() - 2];
         let tail_right = out[out.len() - 1];
@@ -582,8 +715,8 @@ mod tests {
     #[test]
     fn monitor_renderer_absorbs_sustained_clock_drift_without_dropping() {
         let mut h = make_renderer(48_000, 48_000, 1, 1.0);
-        // Pre-fill target backlog (~18 ms = 864 samples).
-        h.producer.write(&vec![0.5_f32; 864]);
+        // Pre-fill target backlog (10 ms = 480 samples).
+        h.producer.write(&vec![0.5_f32; 480]);
         // Simulate a 200 ppm slower headphone clock: producer delivers 480 samples
         // every 10 ms while headphone consumes 479 samples every ~10 ms for 3 seconds.
         let mut out = vec![0.0_f32; 479];
@@ -596,7 +729,32 @@ mod tests {
         }
         assert!(
             max_seen_backlog < (48_000 * MONITOR_MAX_BACKLOG_MS) / 1000,
-            "proportional drift control should stay well below hard trim: max={max_seen_backlog}"
+            "PI drift control should stay well below hard trim: max={max_seen_backlog}"
+        );
+    }
+
+    #[test]
+    fn monitor_renderer_cubic_hermite_beats_linear_on_high_frequency_sine() {
+        let sample_rate = 48_000.0_f32;
+        let freq = 10_000.0_f32;
+        let n = 480;
+        let sig = |i: f32| (2.0 * std::f32::consts::PI * freq * i / sample_rate).sin();
+        let mut hermite_err = 0.0_f32;
+        let mut linear_err = 0.0_f32;
+        for i in 2..(n - 2) {
+            let y0 = sig((i - 1) as f32);
+            let y1 = sig(i as f32);
+            let y2 = sig((i + 1) as f32);
+            let y3 = sig((i + 2) as f32);
+            let exact = sig(i as f32 + 0.5);
+            let h = cubic_hermite(y0, y1, y2, y3, 0.5);
+            let l = 0.5 * (y1 + y2);
+            hermite_err = hermite_err.max((h - exact).abs());
+            linear_err = linear_err.max((l - exact).abs());
+        }
+        assert!(
+            hermite_err < linear_err * 0.35,
+            "hermite_err={hermite_err} linear_err={linear_err}"
         );
     }
 

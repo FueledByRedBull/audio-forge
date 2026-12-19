@@ -22,7 +22,7 @@ class MuteHotkeyMixin:
     """The Settings switch, key field and mode menu of the global mute shortcut."""
 
     def _on_mute_hotkey_toggled(self: "MainWindow", checked: bool) -> None:
-        configured_hotkey = self._mute_hotkey_key if checked else ""
+        configured_hotkey = str(self.mute_hotkey_field.shortcut) if checked else ""
         setattr(self.config, "mute_hotkey", configured_hotkey)
         if checked:
             registered = self._register_mute_hotkey(configured_hotkey)
@@ -91,7 +91,6 @@ class MuteHotkeyMixin:
 
     def _show_mute_hotkey_key(self: "MainWindow", shortcut: str) -> None:
         """Make ``shortcut`` the key the switch turns on, in the menu and on the Settings row."""
-        self._mute_hotkey_key = shortcut
         self.mute_hotkey_field.set_shortcut(shortcut)
         self._describe_mute_hotkey("")
 
@@ -146,7 +145,7 @@ class MuteHotkeyMixin:
         action = self._mute_hotkey_action
         if action is None:
             return
-        key = self._mute_hotkey_key
+        key = str(self.mute_hotkey_field.shortcut)
         action.setText(
             f"Global mute shortcut ({key}): unavailable"
             if unavailable

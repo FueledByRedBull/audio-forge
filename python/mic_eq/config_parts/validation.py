@@ -6,10 +6,57 @@ import math
 from collections.abc import Mapping
 from functools import cache
 from types import MappingProxyType
+from typing import Any
 
 from .. import noise_model_ids as _noise_model_ids
 from .. import processing_ranges as _processing_ranges
 from .shared import PresetValidationError
+
+
+@cache
+def processing_constants() -> Mapping[str, Any]:
+    """Optional native constants exported by ``mic_eq_core.processing_constants``.
+
+    Returns an empty mapping when running against an older extension build so
+    Python callers can read newly exported constants with Rust-matching defaults.
+    """
+    try:
+        from .. import mic_eq_core
+    except (ImportError, OSError):
+        return MappingProxyType({})
+    getter = getattr(mic_eq_core, "processing_constants", None)
+    if not callable(getter):
+        return MappingProxyType({})
+    try:
+        raw = getter()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return MappingProxyType({})
+    return MappingProxyType(dict(raw)) if isinstance(raw, Mapping) else MappingProxyType({})
+
+
+@cache
+def native_processing_defaults() -> Mapping[str, Mapping[str, Any]]:
+    """Optional native defaults exported by ``mic_eq_core.processing_defaults``."""
+    try:
+        from .. import mic_eq_core
+    except (ImportError, OSError):
+        return MappingProxyType({})
+    getter = getattr(mic_eq_core, "processing_defaults", None)
+    if not callable(getter):
+        return MappingProxyType({})
+    try:
+        raw = getter()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return MappingProxyType({})
+    if not isinstance(raw, Mapping):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            str(section): MappingProxyType(dict(values))
+            for section, values in raw.items()
+            if isinstance(values, Mapping)
+        }
+    )
 
 
 @cache
@@ -136,6 +183,8 @@ __all__ = [
     "_coerce_window_geometry",
     "_validate_bool",
     "_validate_range",
+    "native_processing_defaults",
     "noise_model_ids",
+    "processing_constants",
     "validation_ranges",
 ]

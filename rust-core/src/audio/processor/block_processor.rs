@@ -6,7 +6,7 @@ use crate::audio::rt::FixedAudioBuffer;
 use crate::dsp::eq::{EqBandConfig, NUM_BANDS};
 use crate::dsp::{
     AutoMakeupActivityInput, Compressor, DeEsser, Limiter, ParametricEQ, TruePeakDetector,
-    TruePeakLimiter,
+    TruePeakLimiter, WarmthProcessor,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +46,7 @@ pub struct OfflineDspBlockProcessor {
     correction_eq: ParametricEQ,
     tone_eq: ParametricEQ,
     compressor: Compressor,
+    warmth: WarmthProcessor,
     limiter: Limiter,
     true_peak_limiter: TruePeakLimiter,
     true_peak_detector: TruePeakDetector,
@@ -62,15 +63,18 @@ pub struct OfflineDspBlockProcessor {
 
 impl OfflineDspBlockProcessor {
     pub fn new(sample_rate: f64) -> Self {
+        let limiter = Limiter::default_settings(sample_rate);
         let mut compressor = Compressor::new(-18.0, 3.0, 5.0, 100.0, 0.0, 6.0, sample_rate);
         compressor.set_enabled(false);
         compressor.finish_enable_transition();
+        super::control::sync_compressor_limiter_ceiling(&mut compressor, limiter.ceiling_db());
         Self {
             deesser: DeEsser::new(sample_rate),
             correction_eq: ParametricEQ::new(sample_rate),
             tone_eq: ParametricEQ::new(sample_rate),
             compressor,
-            limiter: Limiter::default_settings(sample_rate),
+            warmth: WarmthProcessor::new(sample_rate),
+            limiter,
             true_peak_limiter: TruePeakLimiter::default_settings(sample_rate as f32),
             true_peak_detector: TruePeakDetector::new(),
             pre_limiter_true_peak_detector: TruePeakDetector::new(),
@@ -97,6 +101,13 @@ impl OfflineDspBlockProcessor {
         self.compressor.set_enabled(enabled);
         if !self.started {
             self.compressor.finish_enable_transition();
+        }
+    }
+
+    pub fn set_warmth_enabled(&mut self, enabled: bool) {
+        self.warmth.set_enabled(enabled);
+        if !self.started {
+            self.warmth.reset();
         }
     }
 
@@ -151,6 +162,10 @@ impl OfflineDspBlockProcessor {
 
     pub fn compressor_mut(&mut self) -> &mut Compressor {
         &mut self.compressor
+    }
+
+    pub fn warmth_mut(&mut self) -> &mut WarmthProcessor {
+        &mut self.warmth
     }
 
     pub fn limiter_mut(&mut self) -> &mut Limiter {
@@ -222,6 +237,12 @@ impl OfflineDspBlockProcessor {
         } else {
             None
         };
+        let limiter_ceiling_db = if self.normal_limiter_enabled || self.output_protection_enabled {
+            self.limiter.ceiling_db()
+        } else {
+            crate::config_ranges::LIMITER_CEILING_MAX_DB
+        };
+        super::control::sync_compressor_limiter_ceiling(&mut self.compressor, limiter_ceiling_db);
         let pre_limiter_detector = &mut self.pre_limiter_true_peak_detector;
         let pre_limiter_true_peak = &mut stats.pre_limiter_true_peak;
         process_downstream_stages(
@@ -230,6 +251,7 @@ impl OfflineDspBlockProcessor {
                 correction_eq: &mut self.correction_eq,
                 tone_eq: &mut self.tone_eq,
                 compressor: &mut self.compressor,
+                warmth: &mut self.warmth,
                 limiter: &mut self.limiter,
             },
             DownstreamStageConfig {
@@ -518,6 +540,40 @@ mod block_processor_tests {
         assert!(
             with_evidence.compressor.current_makeup_gain()
                 > without_evidence.compressor.current_makeup_gain() + 0.1
+        );
+    }
+
+    #[test]
+    fn offline_processor_syncs_limiter_ceiling_into_compressor_auto_makeup() {
+        let run = |ceiling_db: f64| {
+            let mut processor = OfflineDspBlockProcessor::new(48_000.0);
+            processor.set_eq_enabled(false);
+            processor.set_compressor_enabled(true);
+            processor.set_limiter_enabled(true);
+            processor.compressor_mut().set_threshold(-20.0);
+            processor.compressor_mut().set_ratio(2.0);
+            processor.compressor_mut().set_auto_makeup_enabled(true);
+            processor.compressor_mut().set_target_lufs(-12.0);
+            processor.limiter_mut().set_ceiling(ceiling_db);
+
+            let mut output = FixedAudioBuffer::<f32, 480>::new();
+            for _ in 0..80 {
+                let mut block = [0.02_f32; 480];
+                processor.process_block_with_stats(&mut block, &mut output);
+            }
+            processor.compressor.current_makeup_gain()
+        };
+
+        let open_gain = run(0.0);
+        let careful_gain = run(crate::config_ranges::CAREFUL_OUTPUT_CEILING_DB);
+        let low_gain = run(-6.0);
+        assert!(
+            careful_gain < open_gain,
+            "expected careful ceiling to lower offline auto-makeup: careful={careful_gain}, open={open_gain}"
+        );
+        assert!(
+            low_gain < careful_gain,
+            "expected -6 dB ceiling to lower offline auto-makeup: low={low_gain}, careful={careful_gain}"
         );
     }
 }

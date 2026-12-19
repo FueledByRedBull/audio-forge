@@ -67,37 +67,20 @@ def _trusted_runtime_roots() -> list[Path]:
 def configure_deepfilter_env() -> None:
     """Register canonical bundled assets without rewriting external overrides."""
 
-    if os.name == "nt":
-        lib_names = ["df.dll"]
-    elif sys.platform == "darwin":
-        lib_names = ["libdf.dylib"]
-    else:
-        lib_names = ["libdf.so"]
-
     search_dirs = _trusted_runtime_roots()
-    lib_path = None
-    for lib_name in lib_names:
-        for base in search_dirs:
-            candidate = base / lib_name
-            if candidate.is_file():
-                lib_path = candidate
-                break
-        if lib_path:
-            break
-
     model_dirs = [root / "models" for root in search_dirs]
     model_dir_with_model = None
     for model_dir in model_dirs:
         if not model_dir.is_dir():
             continue
-        ll_model = model_dir / "DeepFilterNet3_ll_onnx.tar.gz"
-        std_model = model_dir / "DeepFilterNet3_onnx.tar.gz"
+        ll_model = model_dir / "DeepFilterNet3_ll_ort.afdf"
+        std_model = model_dir / "DeepFilterNet3_ort.afdf"
         if ll_model.is_file() or std_model.is_file():
             model_dir_with_model = model_dir
             break
 
-    if lib_path and model_dir_with_model:
-        configure_deepfilter_runtime_paths(str(lib_path), str(model_dir_with_model))
+    if model_dir_with_model:
+        configure_deepfilter_runtime_paths(None, str(model_dir_with_model))
         os.environ.setdefault("AUDIOFORGE_ENABLE_DEEPFILTER", "1")
 
 
@@ -213,17 +196,17 @@ def configure_windows_app_id() -> None:
 
 
 def _application_icon() -> QIcon:
-    if getattr(sys, "frozen", False):
-        icon = QIcon(str(Path(sys.executable).resolve()))
-        if not icon.isNull():
-            return icon
-
     for root in _trusted_runtime_roots():
         icon_path = root / "AudioForge.ico"
         if icon_path.is_file():
             icon = QIcon(str(icon_path))
             if not icon.isNull():
                 return icon
+
+    if getattr(sys, "frozen", False):
+        icon = QIcon(str(Path(sys.executable).resolve()))
+        if not icon.isNull():
+            return icon
 
     return QIcon()
 
@@ -242,6 +225,8 @@ def _send_message_w() -> Callable[..., int]:
 def apply_windows_window_icon(window: QWindow) -> None:
     """Set native small/large window icons from the frozen executable resource."""
     if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    if getattr(window, "_audioforge_native_icons", None) is not None:
         return
 
     hicon_large = ctypes.c_void_p()

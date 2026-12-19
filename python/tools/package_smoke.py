@@ -20,6 +20,21 @@ from verify_release_assets import load_asset_manifest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def qml_bundle_files(repo_root: Path = REPO_ROOT) -> tuple[str, ...]:
+    """Every QML component declared in ``qmldir``, root scene QML files, and ``qmldir`` itself."""
+    qml_dir = repo_root / "python" / "mic_eq" / "ui" / "qml"
+    qmldir_path = qml_dir / "qmldir"
+    declared = {
+        parts[-1]
+        for line in qmldir_path.read_text(encoding="utf-8").splitlines()
+        if (parts := line.split()) and parts[-1].endswith(".qml")
+    }
+    scenes = {path.name for path in qml_dir.glob("*.qml")}
+    return tuple(sorted((*declared.union(scenes), "qmldir"), key=str.casefold))
+
+
 REQUIRED_BUNDLE_FILES = (
     "AudioForge.exe",
     "_internal/PySide6/QtMultimedia.pyd",
@@ -29,87 +44,8 @@ REQUIRED_BUNDLE_FILES = (
     # Update checks reach GitHub through Qt Network over Windows' Schannel.
     "_internal/PySide6/plugins/tls/qschannelbackend.dll",
     # The main window, the setup dialogs, Auto-EQ, Voice Setup and the listening comparison are Qt Quick scenes
-    # using the Basic controls style; the shared types beside them need their qmldir.
-    "_internal/mic_eq/ui/qml/ActionMenuPopup.qml",
-    "_internal/mic_eq/ui/qml/AutoEqCalibration.qml",
-    "_internal/mic_eq/ui/qml/BodyText.qml",
-    "_internal/mic_eq/ui/qml/Btn.qml",
-    "_internal/mic_eq/ui/qml/Caption.qml",
-    "_internal/mic_eq/ui/qml/ChainSwitch.qml",
-    "_internal/mic_eq/ui/qml/CheckMark.qml",
-    "_internal/mic_eq/ui/qml/Chevron.qml",
-    "_internal/mic_eq/ui/qml/Chip.qml",
-    "_internal/mic_eq/ui/qml/ChoiceBox.qml",
-    "_internal/mic_eq/ui/qml/CloseCross.qml",
-    "_internal/mic_eq/ui/qml/CommandPalette.qml",
-    "_internal/mic_eq/ui/qml/CompactWindow.qml",
-    "_internal/mic_eq/ui/qml/ControlRow.qml",
-    "_internal/mic_eq/ui/qml/DialogHeader.qml",
-    "_internal/mic_eq/ui/qml/Disclosure.qml",
-    "_internal/mic_eq/ui/qml/EqualizerPage.qml",
-    "_internal/mic_eq/ui/qml/EscChip.qml",
-    "_internal/mic_eq/ui/qml/FadeIn.qml",
-    "_internal/mic_eq/ui/qml/Fader.qml",
-    "_internal/mic_eq/ui/qml/FilePickerWindow.qml",
-    "_internal/mic_eq/ui/qml/FirstRunSetup.qml",
-    "_internal/mic_eq/ui/qml/FocusRing.qml",
-    "_internal/mic_eq/ui/qml/GlassPanel.qml",
-    "_internal/mic_eq/ui/qml/GlideY.qml",
-    "_internal/mic_eq/ui/qml/Heading.qml",
-    "_internal/mic_eq/ui/qml/HealthChip.qml",
-    "_internal/mic_eq/ui/qml/HealthPage.qml",
-    "_internal/mic_eq/ui/qml/HealthRow.qml",
-    "_internal/mic_eq/ui/qml/Hint.qml",
-    "_internal/mic_eq/ui/qml/HoldBtn.qml",
-    "_internal/mic_eq/ui/qml/IconBtn.qml",
-    "_internal/mic_eq/ui/qml/Inspector.qml",
-    "_internal/mic_eq/ui/qml/InspectorPanel.qml",
-    "_internal/mic_eq/ui/qml/KeyButton.qml",
-    "_internal/mic_eq/ui/qml/LatencyCalibration.qml",
-    "_internal/mic_eq/ui/qml/LevelReadout.qml",
-    "_internal/mic_eq/ui/qml/LineIcon.qml",
-    "_internal/mic_eq/ui/qml/LinkBtn.qml",
-    "_internal/mic_eq/ui/qml/ListeningComparison.qml",
-    "_internal/mic_eq/ui/qml/Look.qml",
-    "_internal/mic_eq/ui/qml/Main.qml",
-    "_internal/mic_eq/ui/qml/MessageWindow.qml",
-    "_internal/mic_eq/ui/qml/ModelButton.qml",
-    "_internal/mic_eq/ui/qml/MuteBanner.qml",
-    "_internal/mic_eq/ui/qml/MuteBtn.qml",
-    "_internal/mic_eq/ui/qml/MuteButton.qml",
-    "_internal/mic_eq/ui/qml/MutedText.qml",
-    "_internal/mic_eq/ui/qml/NavRow.qml",
-    "_internal/mic_eq/ui/qml/NumberBox.qml",
-    "_internal/mic_eq/ui/qml/OverviewPage.qml",
-    "_internal/mic_eq/ui/qml/Page.qml",
-    "_internal/mic_eq/ui/qml/Panel.qml",
-    "_internal/mic_eq/ui/qml/Picker.qml",
-    "_internal/mic_eq/ui/qml/ProgressTrack.qml",
-    "_internal/mic_eq/ui/qml/PushButton.qml",
-    "_internal/mic_eq/ui/qml/qmldir",
-    "_internal/mic_eq/ui/qml/RecordingProgress.qml",
-    "_internal/mic_eq/ui/qml/Scene.qml",
-    "_internal/mic_eq/ui/qml/ScrollArea.qml",
-    "_internal/mic_eq/ui/qml/ScrollPage.qml",
-    "_internal/mic_eq/ui/qml/SectionLabel.qml",
-    "_internal/mic_eq/ui/qml/SettingRow.qml",
-    "_internal/mic_eq/ui/qml/SettingsPage.qml",
-    "_internal/mic_eq/ui/qml/Sidebar.qml",
-    "_internal/mic_eq/ui/qml/StateMark.qml",
-    "_internal/mic_eq/ui/qml/StatusChip.qml",
-    "_internal/mic_eq/ui/qml/StatusMark.qml",
-    "_internal/mic_eq/ui/qml/StatusText.qml",
-    "_internal/mic_eq/ui/qml/StepMark.qml",
-    "_internal/mic_eq/ui/qml/StepStrip.qml",
-    "_internal/mic_eq/ui/qml/Surface.qml",
-    "_internal/mic_eq/ui/qml/SwitchButton.qml",
-    "_internal/mic_eq/ui/qml/TextPromptWindow.qml",
-    "_internal/mic_eq/ui/qml/Tip.qml",
-    "_internal/mic_eq/ui/qml/Title.qml",
-    "_internal/mic_eq/ui/qml/Toggle.qml",
-    "_internal/mic_eq/ui/qml/Toolbar.qml",
-    "_internal/mic_eq/ui/qml/ValueBox.qml",
-    "_internal/mic_eq/ui/qml/VoiceSetup.qml",
+    # using the Basic controls style; the shared types beside them come from qmldir plus root scene files.
+    *(f"_internal/mic_eq/ui/qml/{name}" for name in qml_bundle_files()),
     "_internal/PySide6/Qt6Quick.dll",
     # Qt6Quick.dll links Qt6OpenGL.dll at load time, and libshiboken imports the
     # QtOpenGL binding when the Qt Quick bindings load: the frozen app fails without both.
@@ -117,12 +53,12 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/PySide6/QtOpenGL.pyd",
     # Qt loads AudioForge.ico through it; a missing plugin silently drops the icon.
     "_internal/PySide6/plugins/imageformats/qico.dll",
+    "_internal/AudioForge.ico",
     "_internal/PySide6/qml/QtQuick/Controls/Basic/qmldir",
-    "_internal/df.dll",
     "_internal/onnxruntime.dll",
     "_internal/onnxruntime_providers_shared.dll",
-    "_internal/models/DeepFilterNet3_ll_onnx.tar.gz",
-    "_internal/models/DeepFilterNet3_onnx.tar.gz",
+    "_internal/models/DeepFilterNet3_ll_ort.afdf",
+    "_internal/models/DeepFilterNet3_ort.afdf",
     "_internal/models/silero_vad.onnx",
     "_internal/audioforge-build.json",
     "_internal/licenses/LICENSE",
@@ -139,12 +75,11 @@ REQUIRED_BUNDLE_FILES = (
 # it, and neither SciPy package directory may appear in the bundle.
 SCIPY_BUNDLE_DIRS = ("_internal/scipy", "_internal/scipy.libs")
 REQUIRED_MANIFEST_ASSETS = (
-    "df.dll",
     "target/onnxruntime-cpu/lib/onnxruntime.dll",
     "target/onnxruntime-cpu/lib/onnxruntime.lib",
     "target/onnxruntime-cpu/lib/onnxruntime_providers_shared.dll",
-    "models/DeepFilterNet3_ll_onnx.tar.gz",
-    "models/DeepFilterNet3_onnx.tar.gz",
+    "models/DeepFilterNet3_ll_ort.afdf",
+    "models/DeepFilterNet3_ort.afdf",
     "models/silero_vad.onnx",
 )
 
@@ -223,7 +158,8 @@ def check_source_packaging() -> list[str]:
 
     spec_expectations = [
         ("AudioForge.spec", "onnxruntime.dll"),
-        ("AudioForge.spec", "df.dll"),
+        ("AudioForge.spec", "DeepFilterNet3_ll_ort.afdf"),
+        ("AudioForge.spec", "DeepFilterNet3_ort.afdf"),
         ("AudioForge.spec", "models"),
         ("AudioForge.spec", "licenses"),
         ("AudioForge.spec", "AudioForge.ico"),
@@ -235,8 +171,8 @@ def check_source_packaging() -> list[str]:
         ("build_exe.ps1", "EXT_SUFFIX"),
         ("build_exe.ps1", "onnxruntime.dll"),
         ("build_exe.ps1", "ORT_PREFER_DYNAMIC_LINK"),
-        ("build_exe.ps1", "DeepFilterNet3_ll_onnx.tar.gz"),
-        ("build_exe.ps1", "DeepFilterNet3_onnx.tar.gz"),
+        ("build_exe.ps1", "DeepFilterNet3_ll_ort.afdf"),
+        ("build_exe.ps1", "DeepFilterNet3_ort.afdf"),
         ("build_exe.ps1", "silero_vad.onnx"),
         ("build_exe.ps1", "verify_release_assets.py"),
         ("build_exe.ps1", "license_inventory.py"),
@@ -249,7 +185,7 @@ def check_source_packaging() -> list[str]:
     runtime_expectations = [
         (
             "python/mic_eq/ui/app_bootstrap.py",
-            "configure_deepfilter_runtime_paths(str(lib_path), str(model_dir_with_model))",
+            "configure_deepfilter_runtime_paths(None, str(model_dir_with_model))",
         ),
         (
             "rust-core/src/dsp/deepfilter_ffi.rs",

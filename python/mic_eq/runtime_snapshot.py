@@ -111,6 +111,13 @@ class RuntimeSnapshot:
     input_sample_rate: float | None = None
     output_sample_rate: float | None = None
     input_fixed_buffer_frames: float = 0
+    input_low_period_frames: float | None = None
+    input_device_period_frames: float | None = None
+    input_device_buffer_frames: float | None = None
+    input_device_latency_ms: float | None = None
+    input_exclusive_mode_requested: bool = False
+    input_exclusive_mode_active: bool = False
+    input_exclusive_mode_failure_code: float | None = None
     output_fixed_buffer_frames: float = 0
     output_low_period_frames: float | None = None
     output_low_period_failure_code: float | None = None
@@ -121,6 +128,7 @@ class RuntimeSnapshot:
     total_latency_ms: float | None = None
     route_latency_ms: float | None = None
     output_device_latency_ms: float | None = None
+    output_device_stream_latency_ms: float | None = None
     output_device_buffer_frames: float | None = None
     output_device_period_frames: float | None = None
     output_device_buffer_known: bool = False

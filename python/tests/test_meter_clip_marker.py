@@ -364,6 +364,9 @@ def test_the_hold_line_falls_by_the_time_that_passed_not_by_the_number_of_ticks(
     meter.set_levels(-30.0, -10.0)
     meter._decay_peak_hold()
     assert meter.peak_hold_db == -10.0  # no time has passed
+    clock.now += LevelMeter.PEAK_HOLD_DWELL_S
+    meter._decay_peak_hold()
+    assert meter.peak_hold_db == -10.0  # still dwelling
     clock.now += 0.05
     meter._decay_peak_hold()
     assert abs(meter.peak_hold_db - (-10.0 - LevelMeter.PEAK_DECAY_RATE * 0.05)) < 1e-9

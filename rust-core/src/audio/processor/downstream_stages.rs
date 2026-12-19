@@ -1,10 +1,12 @@
-//! Shared downstream DSP stage sequence (`de-esser -> correction EQ -> tone EQ -> compressor -> limiter`).
+//! Shared downstream DSP stage sequence (`de-esser -> correction EQ -> tone EQ -> compressor -> warmth -> limiter`).
 //!
 //! Both the live loop (`DownstreamChain`) and the offline simulator
 //! (`OfflineDspBlockProcessor`) run this sequence verbatim so stage order,
 //! limiter feedback wiring, and activity-aware compressor entry never drift.
 
-use crate::dsp::{AutoMakeupActivityInput, Compressor, DeEsser, Limiter, ParametricEQ};
+use crate::dsp::{
+    AutoMakeupActivityInput, Compressor, DeEsser, Limiter, ParametricEQ, WarmthProcessor,
+};
 
 // RT_REGION_START: downstream_stages
 pub(super) struct DownstreamStages<'a> {
@@ -12,6 +14,7 @@ pub(super) struct DownstreamStages<'a> {
     pub(super) correction_eq: &'a mut ParametricEQ,
     pub(super) tone_eq: &'a mut ParametricEQ,
     pub(super) compressor: &'a mut Compressor,
+    pub(super) warmth: &'a mut WarmthProcessor,
     pub(super) limiter: &'a mut Limiter,
 }
 
@@ -80,6 +83,7 @@ pub(super) fn process_downstream_stages<F>(
         config.compressor_activity,
         buffer,
     );
+    stages.warmth.process_block_inplace(buffer);
     before_limiter(buffer);
     if config.limiter_enabled {
         stages.limiter.process_block_inplace(buffer);

@@ -32,6 +32,9 @@ pub(crate) const GATE_MARGIN_MIN_DB: f64 = 0.0;
 pub(crate) const GATE_MARGIN_MAX_DB: f64 = 20.0;
 pub(crate) const RNNOISE_STRENGTH_MIN: f64 = 0.0;
 pub(crate) const RNNOISE_STRENGTH_MAX: f64 = 1.0;
+pub(crate) const DEEPFILTER_ATTENUATION_LIMIT_MIN_DB: f64 = 6.0;
+pub(crate) const DEEPFILTER_ATTENUATION_LIMIT_MAX_DB: f64 = 30.0;
+pub(crate) const DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB: f64 = 30.0;
 pub(crate) const DEESSER_AUTO_AMOUNT_MIN: f64 = 0.0;
 pub(crate) const DEESSER_AUTO_AMOUNT_MAX: f64 = 1.0;
 pub(crate) const DEESSER_LOW_CUT_MIN_HZ: f64 = 2000.0;
@@ -62,6 +65,12 @@ pub(crate) const COMPRESSOR_MAKEUP_MIN_DB: f64 = 0.0;
 pub(crate) const COMPRESSOR_MAKEUP_MAX_DB: f64 = 24.0;
 pub(crate) const COMPRESSOR_TARGET_LUFS_MIN: f64 = -24.0;
 pub(crate) const COMPRESSOR_TARGET_LUFS_MAX: f64 = -12.0;
+pub(crate) const WARMTH_DRIVE_MIN_DB: f64 = 0.0;
+pub(crate) const WARMTH_DRIVE_MAX_DB: f64 = 18.0;
+pub(crate) const WARMTH_CHARACTER_MIN: f64 = 0.0;
+pub(crate) const WARMTH_CHARACTER_MAX: f64 = 1.0;
+pub(crate) const WARMTH_MIX_MIN: f64 = 0.0;
+pub(crate) const WARMTH_MIX_MAX: f64 = 1.0;
 pub(crate) const LIMITER_CEILING_MIN_DB: f64 = -12.0;
 pub(crate) const LIMITER_CEILING_MAX_DB: f64 = 0.0;
 pub(crate) const LIMITER_RELEASE_MIN_MS: f64 = 10.0;
@@ -109,10 +118,86 @@ pub(crate) const COMPRESSOR_TARGET_LUFS_DEFAULT: f64 = -18.0;
 pub(crate) const COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT: bool = true;
 /// Not a preset setting: the live control and the offline parsers start from it.
 pub(crate) const COMPRESSOR_NOISE_REFERENCE_RELIABILITY_DEFAULT: f64 = 0.0;
+pub(crate) const WARMTH_ENABLED_DEFAULT: bool = false;
+pub(crate) const WARMTH_DRIVE_DEFAULT_DB: f64 = 6.0;
+pub(crate) const WARMTH_CHARACTER_DEFAULT: f64 = 0.35;
+pub(crate) const WARMTH_MIX_DEFAULT: f64 = 0.50;
 pub(crate) const LIMITER_ENABLED_DEFAULT: bool = true;
 pub(crate) const LIMITER_CEILING_DEFAULT_DB: f64 = -0.5;
 pub(crate) const LIMITER_RELEASE_DEFAULT_MS: f64 = 50.0;
 pub(crate) const LIMITER_CAREFUL_OUTPUT_DEFAULT: bool = true;
+
+/// Canonical DSP constants outside the persisted preset range/default tables.
+/// Kept separate from `PROCESSING_RANGES` / `PROCESSING_DEFAULTS` so Python's
+/// exact-key parity tests remain untouched.
+pub(crate) const DEESSER_MIN_BANDWIDTH_HZ: f64 = 200.0;
+pub(crate) const INPUT_PREFILTER_HZ: f64 = 80.0;
+pub(crate) const CAREFUL_OUTPUT_CEILING_DB: f64 = -1.5;
+
+pub(crate) const EQ_NUM_BANDS: usize = 10;
+pub(crate) const EQ_GAIN_MIN_DB: f64 = -12.0;
+pub(crate) const EQ_GAIN_MAX_DB: f64 = 12.0;
+pub(crate) const EQ_Q_MIN: f64 = 0.1;
+pub(crate) const EQ_Q_MAX: f64 = 10.0;
+pub(crate) const EQ_FREQ_MIN_HZ: f64 = 20.0;
+pub(crate) const EQ_FREQ_MAX_HZ: f64 = 20_000.0;
+pub(crate) const EQ_DEFAULT_Q: f64 = 1.41;
+pub(crate) const EQ_DEFAULT_FREQUENCIES: [f64; EQ_NUM_BANDS] = [
+    80.0,    // Band 0: Low shelf
+    160.0,   // Band 1: Peaking
+    320.0,   // Band 2: Peaking
+    640.0,   // Band 3: Peaking
+    1280.0,  // Band 4: Peaking
+    2500.0,  // Band 5: Peaking
+    5000.0,  // Band 6: Peaking
+    8000.0,  // Band 7: Peaking
+    12000.0, // Band 8: Peaking
+    16000.0, // Band 9: High shelf
+];
+pub(crate) const EQ_SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE: [u8; 4] = [12, 24, 36, 48];
+pub(crate) const EQ_DYNAMIC_ENABLED_DEFAULT: bool = false;
+pub(crate) const EQ_DYNAMIC_THRESHOLD_MIN_DB: f64 = -60.0;
+pub(crate) const EQ_DYNAMIC_THRESHOLD_MAX_DB: f64 = 0.0;
+pub(crate) const EQ_DYNAMIC_THRESHOLD_DEFAULT_DB: f64 = -24.0;
+pub(crate) const EQ_DYNAMIC_RANGE_MIN_DB: f64 = -18.0;
+pub(crate) const EQ_DYNAMIC_RANGE_MAX_DB: f64 = 18.0;
+pub(crate) const EQ_DYNAMIC_RANGE_DEFAULT_DB: f64 = 0.0;
+pub(crate) const EQ_DYNAMIC_ATTACK_MIN_MS: f64 = 1.0;
+pub(crate) const EQ_DYNAMIC_ATTACK_MAX_MS: f64 = 100.0;
+pub(crate) const EQ_DYNAMIC_ATTACK_DEFAULT_MS: f64 = 15.0;
+pub(crate) const EQ_DYNAMIC_RELEASE_MIN_MS: f64 = 10.0;
+pub(crate) const EQ_DYNAMIC_RELEASE_MAX_MS: f64 = 500.0;
+pub(crate) const EQ_DYNAMIC_RELEASE_DEFAULT_MS: f64 = 120.0;
+
+/// Nominal algorithmic latency of each noise suppression model at 48 kHz,
+/// derived from the model implementations.
+#[cfg_attr(not(feature = "deepfilter"), allow(dead_code))]
+pub(crate) fn noise_model_nominal_latency_samples(model: NoiseModel) -> usize {
+    match model {
+        NoiseModel::RNNoise => crate::dsp::rnnoise::RNNOISE_FRAME_SIZE,
+        #[cfg(feature = "deepfilter")]
+        NoiseModel::DeepFilterNetLL => {
+            crate::dsp::deepfilter_ffi::DeepFilterModel::LowLatency.latency_samples()
+        }
+        #[cfg(feature = "deepfilter")]
+        NoiseModel::DeepFilterNet => {
+            crate::dsp::deepfilter_ffi::DeepFilterModel::Standard.latency_samples()
+        }
+    }
+}
+
+/// Live nominal latency of each noise suppression model at 48 kHz, matching
+/// the initial value returned by `reported_latency_samples()`.
+pub(crate) fn noise_model_live_latency_samples(model: NoiseModel) -> usize {
+    match model {
+        NoiseModel::RNNoise => crate::dsp::rnnoise::RNNOISE_FRAME_SIZE,
+        #[cfg(feature = "deepfilter")]
+        NoiseModel::DeepFilterNetLL | NoiseModel::DeepFilterNet => {
+            noise_model_nominal_latency_samples(model)
+                + crate::dsp::deepfilter_ffi::WORKER_TRANSIT_SAMPLES
+        }
+    }
+}
 
 /// One section's settings as `(name, min, max)`, named as in a saved preset.
 type SectionRanges = &'static [(&'static str, f64, f64)];
@@ -134,7 +219,14 @@ const PROCESSING_RANGES: &[(&str, SectionRanges)] = &[
     ),
     (
         "rnnoise",
-        &[("strength", RNNOISE_STRENGTH_MIN, RNNOISE_STRENGTH_MAX)],
+        &[
+            ("strength", RNNOISE_STRENGTH_MIN, RNNOISE_STRENGTH_MAX),
+            (
+                "attenuation_limit_db",
+                DEEPFILTER_ATTENUATION_LIMIT_MIN_DB,
+                DEEPFILTER_ATTENUATION_LIMIT_MAX_DB,
+            ),
+        ],
     ),
     (
         "deesser",
@@ -202,6 +294,14 @@ const PROCESSING_RANGES: &[(&str, SectionRanges)] = &[
         ],
     ),
     (
+        "warmth",
+        &[
+            ("drive_db", WARMTH_DRIVE_MIN_DB, WARMTH_DRIVE_MAX_DB),
+            ("character", WARMTH_CHARACTER_MIN, WARMTH_CHARACTER_MAX),
+            ("mix", WARMTH_MIX_MIN, WARMTH_MIX_MAX),
+        ],
+    ),
+    (
         "limiter",
         &[
             ("ceiling_db", LIMITER_CEILING_MIN_DB, LIMITER_CEILING_MAX_DB),
@@ -258,6 +358,10 @@ const PROCESSING_DEFAULTS: &[(&str, SectionDefaults)] = &[
             ("enabled", DefaultValue::Bool(RNNOISE_ENABLED_DEFAULT)),
             ("strength", DefaultValue::Number(RNNOISE_STRENGTH_DEFAULT)),
             ("model", DefaultValue::Model(NOISE_MODEL_DEFAULT)),
+            (
+                "attenuation_limit_db",
+                DefaultValue::Number(DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB),
+            ),
         ],
     ),
     (
@@ -340,6 +444,15 @@ const PROCESSING_DEFAULTS: &[(&str, SectionDefaults)] = &[
         ],
     ),
     (
+        "warmth",
+        &[
+            ("enabled", DefaultValue::Bool(WARMTH_ENABLED_DEFAULT)),
+            ("drive_db", DefaultValue::Number(WARMTH_DRIVE_DEFAULT_DB)),
+            ("character", DefaultValue::Number(WARMTH_CHARACTER_DEFAULT)),
+            ("mix", DefaultValue::Number(WARMTH_MIX_DEFAULT)),
+        ],
+    ),
+    (
         "limiter",
         &[
             ("enabled", DefaultValue::Bool(LIMITER_ENABLED_DEFAULT)),
@@ -391,6 +504,74 @@ pub(crate) fn processing_defaults(py: Python<'_>) -> PyResult<Bound<'_, PyDict>>
         sections.set_item(section, settings)?;
     }
     Ok(sections)
+}
+
+/// Canonical DSP constants outside the persisted preset range/default tables.
+#[pyfunction]
+pub fn processing_constants(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let constants = PyDict::new(py);
+    constants.set_item("deesser_min_bandwidth_hz", DEESSER_MIN_BANDWIDTH_HZ)?;
+    constants.set_item("prefilter_hz", INPUT_PREFILTER_HZ)?;
+    constants.set_item("careful_output_ceiling_db", CAREFUL_OUTPUT_CEILING_DB)?;
+
+    let latencies = PyDict::new(py);
+    latencies.set_item(
+        NoiseModel::RNNoise.id(),
+        noise_model_live_latency_samples(NoiseModel::RNNoise) as f64 / 48.0,
+    )?;
+    #[cfg(feature = "deepfilter")]
+    {
+        latencies.set_item(
+            NoiseModel::DeepFilterNetLL.id(),
+            noise_model_live_latency_samples(NoiseModel::DeepFilterNetLL) as f64 / 48.0,
+        )?;
+        latencies.set_item(
+            NoiseModel::DeepFilterNet.id(),
+            noise_model_live_latency_samples(NoiseModel::DeepFilterNet) as f64 / 48.0,
+        )?;
+    }
+    constants.set_item("suppressor_latencies_ms", latencies)?;
+
+    let eq = PyDict::new(py);
+    eq.set_item("band_count", EQ_NUM_BANDS)?;
+    eq.set_item("frequency_hz", (EQ_FREQ_MIN_HZ, EQ_FREQ_MAX_HZ))?;
+    eq.set_item("gain_db", (EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB))?;
+    eq.set_item("q", (EQ_Q_MIN, EQ_Q_MAX))?;
+    eq.set_item("default_q", EQ_DEFAULT_Q)?;
+    eq.set_item("default_frequencies", EQ_DEFAULT_FREQUENCIES.to_vec())?;
+    eq.set_item(
+        "supported_pass_slopes_db_per_octave",
+        EQ_SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE
+            .iter()
+            .map(|&v| u32::from(v))
+            .collect::<Vec<u32>>(),
+    )?;
+    eq.set_item(
+        "dynamic_threshold_db",
+        (EQ_DYNAMIC_THRESHOLD_MIN_DB, EQ_DYNAMIC_THRESHOLD_MAX_DB),
+    )?;
+    eq.set_item(
+        "dynamic_range_db",
+        (EQ_DYNAMIC_RANGE_MIN_DB, EQ_DYNAMIC_RANGE_MAX_DB),
+    )?;
+    eq.set_item(
+        "dynamic_attack_ms",
+        (EQ_DYNAMIC_ATTACK_MIN_MS, EQ_DYNAMIC_ATTACK_MAX_MS),
+    )?;
+    eq.set_item(
+        "dynamic_release_ms",
+        (EQ_DYNAMIC_RELEASE_MIN_MS, EQ_DYNAMIC_RELEASE_MAX_MS),
+    )?;
+    let dynamic_defaults = PyDict::new(py);
+    dynamic_defaults.set_item("enabled", EQ_DYNAMIC_ENABLED_DEFAULT)?;
+    dynamic_defaults.set_item("threshold_db", EQ_DYNAMIC_THRESHOLD_DEFAULT_DB)?;
+    dynamic_defaults.set_item("range_db", EQ_DYNAMIC_RANGE_DEFAULT_DB)?;
+    dynamic_defaults.set_item("attack_ms", EQ_DYNAMIC_ATTACK_DEFAULT_MS)?;
+    dynamic_defaults.set_item("release_ms", EQ_DYNAMIC_RELEASE_DEFAULT_MS)?;
+    eq.set_item("dynamic_defaults", dynamic_defaults)?;
+    constants.set_item("eq", eq)?;
+
+    Ok(constants.unbind())
 }
 
 /// The noise model ids a saved preset may name, in the order the UI lists them.
@@ -521,5 +702,212 @@ mod tests {
             GateMode::from_u8(GATE_MODE_DEFAULT),
             Some(GateMode::ThresholdOnly)
         );
+    }
+
+    #[test]
+    fn processing_constants_matches_canonical_values() {
+        Python::initialize();
+        Python::attach(|py| {
+            let constants = processing_constants(py).expect("processing_constants");
+            let dict = constants.bind(py);
+            assert_eq!(
+                dict.get_item("deesser_min_bandwidth_hz")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                DEESSER_MIN_BANDWIDTH_HZ
+            );
+            assert_eq!(
+                dict.get_item("prefilter_hz")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                INPUT_PREFILTER_HZ
+            );
+            assert_eq!(
+                dict.get_item("careful_output_ceiling_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                CAREFUL_OUTPUT_CEILING_DB
+            );
+
+            let latencies_any = dict.get_item("suppressor_latencies_ms").unwrap().unwrap();
+            let latencies = latencies_any.cast::<PyDict>().unwrap();
+            assert_eq!(
+                latencies
+                    .get_item(NoiseModel::RNNoise.id())
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                noise_model_live_latency_samples(NoiseModel::RNNoise) as f64 / 48.0
+            );
+            #[cfg(feature = "deepfilter")]
+            {
+                assert_eq!(
+                    latencies
+                        .get_item(NoiseModel::DeepFilterNetLL.id())
+                        .unwrap()
+                        .unwrap()
+                        .extract::<f64>()
+                        .unwrap(),
+                    noise_model_live_latency_samples(NoiseModel::DeepFilterNetLL) as f64 / 48.0
+                );
+                assert_eq!(
+                    latencies
+                        .get_item(NoiseModel::DeepFilterNet.id())
+                        .unwrap()
+                        .unwrap()
+                        .extract::<f64>()
+                        .unwrap(),
+                    noise_model_live_latency_samples(NoiseModel::DeepFilterNet) as f64 / 48.0
+                );
+            }
+
+            let eq_any = dict.get_item("eq").unwrap().unwrap();
+            let eq = eq_any.cast::<PyDict>().unwrap();
+            assert_eq!(
+                eq.get_item("band_count")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                EQ_NUM_BANDS
+            );
+            assert_eq!(
+                eq.get_item("frequency_hz")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<(f64, f64)>()
+                    .unwrap(),
+                (EQ_FREQ_MIN_HZ, EQ_FREQ_MAX_HZ)
+            );
+            assert_eq!(
+                eq.get_item("gain_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<(f64, f64)>()
+                    .unwrap(),
+                (EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB)
+            );
+            assert_eq!(
+                eq.get_item("q")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<(f64, f64)>()
+                    .unwrap(),
+                (EQ_Q_MIN, EQ_Q_MAX)
+            );
+            assert_eq!(
+                eq.get_item("default_q")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                EQ_DEFAULT_Q
+            );
+            assert_eq!(
+                eq.get_item("default_frequencies")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Vec<f64>>()
+                    .unwrap(),
+                EQ_DEFAULT_FREQUENCIES.to_vec()
+            );
+            assert_eq!(
+                eq.get_item("supported_pass_slopes_db_per_octave")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Vec<u32>>()
+                    .unwrap(),
+                EQ_SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE
+                    .iter()
+                    .map(|&v| u32::from(v))
+                    .collect::<Vec<u32>>()
+            );
+            assert_eq!(
+                eq.get_item("dynamic_threshold_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<(f64, f64)>()
+                    .unwrap(),
+                (EQ_DYNAMIC_THRESHOLD_MIN_DB, EQ_DYNAMIC_THRESHOLD_MAX_DB)
+            );
+            assert_eq!(
+                eq.get_item("dynamic_range_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<(f64, f64)>()
+                    .unwrap(),
+                (EQ_DYNAMIC_RANGE_MIN_DB, EQ_DYNAMIC_RANGE_MAX_DB)
+            );
+            assert_eq!(
+                eq.get_item("dynamic_attack_ms")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<(f64, f64)>()
+                    .unwrap(),
+                (EQ_DYNAMIC_ATTACK_MIN_MS, EQ_DYNAMIC_ATTACK_MAX_MS)
+            );
+            assert_eq!(
+                eq.get_item("dynamic_release_ms")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<(f64, f64)>()
+                    .unwrap(),
+                (EQ_DYNAMIC_RELEASE_MIN_MS, EQ_DYNAMIC_RELEASE_MAX_MS)
+            );
+            let dyn_defaults_any = eq.get_item("dynamic_defaults").unwrap().unwrap();
+            let dyn_defaults = dyn_defaults_any.cast::<PyDict>().unwrap();
+            assert_eq!(
+                dyn_defaults
+                    .get_item("enabled")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                EQ_DYNAMIC_ENABLED_DEFAULT
+            );
+            assert_eq!(
+                dyn_defaults
+                    .get_item("threshold_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                EQ_DYNAMIC_THRESHOLD_DEFAULT_DB
+            );
+            assert_eq!(
+                dyn_defaults
+                    .get_item("range_db")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                EQ_DYNAMIC_RANGE_DEFAULT_DB
+            );
+            assert_eq!(
+                dyn_defaults
+                    .get_item("attack_ms")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                EQ_DYNAMIC_ATTACK_DEFAULT_MS
+            );
+            assert_eq!(
+                dyn_defaults
+                    .get_item("release_ms")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<f64>()
+                    .unwrap(),
+                EQ_DYNAMIC_RELEASE_DEFAULT_MS
+            );
+        });
     }
 }

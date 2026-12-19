@@ -111,10 +111,15 @@ def show_quick_error(
 ) -> None:
     """Put the error screen in the main window's place and record which failure it is."""
 
+    screen = QuickErrorScreen(window, reason)
+    surface = getattr(window, "window_surface", None)
+    if surface is not None:
+        surface.attach_error_screen(screen, failure=failure, graphics_api=graphics_api)
+        return
+    # Fallback for test doubles that do not own a WindowSurface controller.
     window.quick_view_failure = failure
     window.quick_view_graphics_api = graphics_api
     shown, state = window.isVisible(), window.windowState()
-    screen = QuickErrorScreen(window, reason)
     screen.setWindowIcon(window.icon())
     screen.setMinimumSize(window.minimumSize())
     screen.setGeometry(window.geometry())

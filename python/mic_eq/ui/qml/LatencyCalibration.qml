@@ -37,6 +37,10 @@ Rectangle {
     // The narrowest the dialog can be without cutting off its actions or its labels.
     readonly property int minimumWidth: Math.max(Math.ceil(actions.implicitWidth) + 24,
                                                  labelWidth + readingMargins, headerWidth)
+    // Natural height for the collapsed page so the dialog opens without a scroll bar at any font size.
+    readonly property int preferredHeight: Math.ceil(
+        header.implicitHeight + 16 + contentPage.contentHeight + actions.implicitHeight + 24
+    )
 
     color: Look.t.pane_surface
     focus: true
@@ -85,10 +89,12 @@ Rectangle {
         DialogHeader {
             id: header
             title: "Latency Calibration"
-            subtitle: "Measure the delay of the selected microphone and output. For the best "
-                      + "result, use a loopback cable or a speaker-to-microphone path in a "
-                      + "quiet room. The measured delay corrects the latency AudioForge "
-                      + "reports. It does not reduce audio delay."
+            subtitle: "Measure the delay of the selected microphone and output. Use a loopback "
+                      + "cable or speaker path for Run calibration"
+                      + (root.vm.liveRouteSupported
+                         ? ", or select Measure live route to clap or speak into any mic and virtual cable or headphones. "
+                         : ". ")
+                      + "The measured delay corrects the latency AudioForge reports. It does not reduce audio delay."
             subtitleWraps: true
             glyph: root.vm.headerGlyph
             Layout.fillWidth: true
@@ -97,6 +103,7 @@ Rectangle {
         }
 
         ScrollPage {
+            id: contentPage
             label: "Latency calibration page"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -145,6 +152,31 @@ Rectangle {
                 }
             }
 
+            Surface {
+                visible: root.vm.liveRouteSupported
+                Layout.fillWidth: true
+                pad: 12
+                RowLayout {
+                    spacing: 12
+                    Layout.fillWidth: true
+                    MutedText {
+                        text: "Live route (no cable needed): clap or say short words 4-5 times while unmuted."
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                    }
+                    PushButton {
+                        objectName: "liveRouteButton"
+                        text: "Measure live route"
+                        Accessible.name: "Measure live route latency"
+                        enabled: root.vm.runEnabled
+                        look: "plain"
+                        Layout.alignment: Qt.AlignVCenter
+                        onClicked: root.vm.runLiveRoute()
+                    }
+                }
+            }
+
             RowLayout {
                 spacing: 10
                 Layout.fillWidth: true
@@ -164,6 +196,8 @@ Rectangle {
             BodyText {
                 objectName: "statusText"
                 text: root.vm.status
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
             }

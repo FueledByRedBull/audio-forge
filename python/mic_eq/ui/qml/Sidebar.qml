@@ -29,6 +29,7 @@ Panel {
         eq: "M5 2.5v13M9 2.5v13M13 2.5v13M6.6 11a1.6 1.6 0 1 1 -3.2 0a1.6 1.6 0 1 1 3.2 0z"
             + "M10.6 6a1.6 1.6 0 1 1 -3.2 0a1.6 1.6 0 1 1 3.2 0zM14.6 10a1.6 1.6 0 1 1 -3.2 0a1.6 1.6 0 1 1 3.2 0z",
         compressor: "M3 3.5l5 5.5-5 5.5M15 3.5L10 9l5 5.5",
+        warmth: "M2.5 14C5.5 14 7 12 9 9s3.5-5 6.5-5M3 9h12",
         limiter: "M2.5 4.5h13M3 15c1.5 0 2-4 3.5-4s1.5 3 3 3 2-9 3.5-9"
     })
     // Measure one row's text height so compact mode reacts to both short windows and large fonts.
@@ -44,11 +45,11 @@ Panel {
     width: wide ? 256 : 220
     ColumnLayout {
         anchors.fill: parent
-        anchors.topMargin: sidebar.compact ? 12 : 22
+        anchors.topMargin: sidebar.compact ? 10 : 22
         anchors.leftMargin: 8
         anchors.rightMargin: 8
-        anchors.bottomMargin: sidebar.compact ? 8 : 12
-        spacing: sidebar.compact ? 6 : 12
+        anchors.bottomMargin: sidebar.compact ? 6 : 12
+        spacing: sidebar.compact ? 4 : 12
 
         ColumnLayout {
             id: presetBlock
@@ -164,8 +165,8 @@ Panel {
             }
             SectionLabel {
                 text: "Signal chain"
-                Layout.topMargin: sidebar.compact ? 6 : 16
-                Layout.bottomMargin: sidebar.compact ? 2 : 6
+                Layout.topMargin: sidebar.compact ? 4 : 16
+                Layout.bottomMargin: sidebar.compact ? 1 : 6
                 Layout.leftMargin: 12
             }
             Repeater {

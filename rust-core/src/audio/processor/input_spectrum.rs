@@ -16,14 +16,16 @@ use std::time::Duration;
 
 /// Bands of the published spectrum.
 pub const INPUT_SPECTRUM_BIN_COUNT: usize = 96;
-/// Lowest and highest band edges, in Hz.
+/// Lowest and default highest band edges, in Hz.
 const LOWEST_EDGE_HZ: f64 = 20.0;
-const HIGHEST_EDGE_HZ: f64 = 20_000.0;
+const DEFAULT_HIGHEST_EDGE_HZ: f64 = 20_000.0;
 /// Every band reads within this range, in dBFS.
 pub(super) const INPUT_SPECTRUM_FLOOR_DB: f32 = -120.0;
 const CEILING_DB: f32 = 0.0;
+#[cfg(test)]
 const FFT_SIZE: usize = 2048;
-/// A new frame every half window (50% overlap).
+/// A new frame every half window (50% overlap) at 48 kHz.
+#[cfg(test)]
 const HOP: usize = FFT_SIZE / 2;
 /// A band falls at most this fast: 20 dB per 300 ms. It rises at once.
 const RELEASE_DB_PER_SECOND: f32 = 20.0 / 0.3;
@@ -37,16 +39,42 @@ const MAX_INPUT_MAGNITUDE: f32 = 16.0;
 /// How long the worker sleeps when the queue is empty.
 const WORKER_IDLE_SLEEP: Duration = Duration::from_millis(5);
 
+#[inline]
+fn highest_edge_hz(sample_rate: u32) -> f64 {
+    (f64::from(sample_rate.max(1)) * 0.48).min(DEFAULT_HIGHEST_EDGE_HZ)
+}
+
+/// Off-RT FFT window size (~42 ms, rounded up to a power of two: 1024 @ 16 kHz,
+/// 2048 @ 44.1/48 kHz, 4096 @ 96 kHz, 8192 @ 192 kHz).
+#[inline]
+fn fft_size_for_rate(sample_rate: u32) -> usize {
+    ((0.042 * f64::from(sample_rate.max(1))).ceil() as usize)
+        .max(256)
+        .next_power_of_two()
+}
+
 /// Centre frequency of every band, in Hz (geometric centre of its edges).
 pub fn input_spectrum_bin_frequencies() -> [f32; INPUT_SPECTRUM_BIN_COUNT] {
-    std::array::from_fn(|band| band_edge_hz(band as f64 + 0.5) as f32)
+    input_spectrum_bin_frequencies_for_rate(48_000)
+}
+
+pub fn input_spectrum_bin_frequencies_for_rate(
+    sample_rate: u32,
+) -> [f32; INPUT_SPECTRUM_BIN_COUNT] {
+    let highest = highest_edge_hz(sample_rate);
+    std::array::from_fn(|band| band_edge_hz_for(band as f64 + 0.5, highest) as f32)
 }
 
 /// Edge `position` of the log-spaced bands; 0 is the lowest edge and
 /// `INPUT_SPECTRUM_BIN_COUNT` the highest.
+#[cfg(test)]
 fn band_edge_hz(position: f64) -> f64 {
-    LOWEST_EDGE_HZ
-        * (HIGHEST_EDGE_HZ / LOWEST_EDGE_HZ).powf(position / INPUT_SPECTRUM_BIN_COUNT as f64)
+    band_edge_hz_for(position, DEFAULT_HIGHEST_EDGE_HZ)
+}
+
+fn band_edge_hz_for(position: f64, highest_hz: f64) -> f64 {
+    let top = highest_hz.max(LOWEST_EDGE_HZ + 1.0);
+    LOWEST_EDGE_HZ * (top / LOWEST_EDGE_HZ).powf(position / INPUT_SPECTRUM_BIN_COUNT as f64)
 }
 
 /// Where a band takes its power from.
@@ -60,16 +88,19 @@ enum BandSource {
 }
 
 fn band_sources(sample_rate: u32) -> [BandSource; INPUT_SPECTRUM_BIN_COUNT] {
-    let bin_hz = f64::from(sample_rate) / FFT_SIZE as f64;
-    let nyquist_bin = FFT_SIZE / 2;
+    let fft_size = fft_size_for_rate(sample_rate);
+    let highest = highest_edge_hz(sample_rate);
+    let bin_hz = f64::from(sample_rate) / fft_size as f64;
+    let nyquist_bin = fft_size / 2;
     std::array::from_fn(|band| {
         let bin_at = |hz: f64| ((hz / bin_hz).ceil() as usize).min(nyquist_bin + 1);
-        let start = bin_at(band_edge_hz(band as f64));
-        let end = bin_at(band_edge_hz(band as f64 + 1.0));
+        let start = bin_at(band_edge_hz_for(band as f64, highest));
+        let end = bin_at(band_edge_hz_for(band as f64 + 1.0, highest));
         if start < end {
             return BandSource::Bins { start, end };
         }
-        let position = (band_edge_hz(band as f64 + 0.5) / bin_hz).min(nyquist_bin as f64);
+        let position =
+            (band_edge_hz_for(band as f64 + 0.5, highest) / bin_hz).min(nyquist_bin as f64);
         let lower = (position.floor() as usize).min(nyquist_bin - 1);
         BandSource::Interpolated {
             lower,
@@ -81,11 +112,13 @@ fn band_sources(sample_rate: u32) -> [BandSource; INPUT_SPECTRUM_BIN_COUNT] {
 /// The worker's analysis state. `new` allocates everything; `push` does not.
 pub(super) struct SpectrumAnalyser {
     fft: Arc<dyn RealToComplex<f32>>,
+    fft_size: usize,
+    hop: usize,
     window: Vec<f32>,
     window_sum: f32,
-    /// The latest `FFT_SIZE` input samples; new ones fill the upper `HOP`.
+    /// The latest `fft_size` input samples; new ones fill the upper `hop`.
     history: Vec<f32>,
-    /// New samples in the upper `HOP` of `history`.
+    /// New samples in the upper `hop` of `history`.
     filled: usize,
     /// The lower half of `history` holds input, not start-up zeros.
     primed: bool,
@@ -103,10 +136,12 @@ pub(super) struct SpectrumAnalyser {
 
 impl SpectrumAnalyser {
     pub(super) fn new(sample_rate: u32) -> Self {
-        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
-        let window: Vec<f32> = (0..FFT_SIZE)
+        let fft_size = fft_size_for_rate(sample_rate);
+        let hop = fft_size / 2;
+        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(fft_size);
+        let window: Vec<f32> = (0..fft_size)
             .map(|n| {
-                let phase = std::f64::consts::TAU * n as f64 / FFT_SIZE as f64;
+                let phase = std::f64::consts::TAU * n as f64 / fft_size as f64;
                 (0.5 - 0.5 * phase.cos()) as f32
             })
             .collect();
@@ -117,15 +152,17 @@ impl SpectrumAnalyser {
             fft_output: fft.make_output_vec(),
             scratch: fft.make_scratch_vec(),
             fft,
+            fft_size,
+            hop,
             window,
             window_sum,
-            history: vec![0.0; FFT_SIZE],
+            history: vec![0.0; fft_size],
             filled: 0,
             primed: false,
-            power: vec![0.0; FFT_SIZE / 2 + 1],
+            power: vec![0.0; fft_size / 2 + 1],
             bands: band_sources(sample_rate),
             power_scale: amplitude_scale * amplitude_scale,
-            release_db_per_frame: RELEASE_DB_PER_SECOND * HOP as f32 / sample_rate as f32,
+            release_db_per_frame: RELEASE_DB_PER_SECOND * hop as f32 / sample_rate as f32,
             display_db: [INPUT_SPECTRUM_FLOOR_DB; INPUT_SPECTRUM_BIN_COUNT],
         }
     }
@@ -138,8 +175,8 @@ impl SpectrumAnalyser {
         mut publish: impl FnMut(&[f32; INPUT_SPECTRUM_BIN_COUNT]),
     ) {
         while !samples.is_empty() {
-            let take = samples.len().min(HOP - self.filled);
-            let at = FFT_SIZE - HOP + self.filled;
+            let take = samples.len().min(self.hop - self.filled);
+            let at = self.fft_size - self.hop + self.filled;
             for (slot, &sample) in self.history[at..at + take].iter_mut().zip(samples) {
                 // The tap sits before the loop's sanitizer. A finite but huge
                 // sample would overflow the mean and the FFT and read as
@@ -152,14 +189,14 @@ impl SpectrumAnalyser {
             }
             self.filled += take;
             samples = &samples[take..];
-            if self.filled < HOP {
+            if self.filled < self.hop {
                 break;
             }
             if self.primed {
                 self.analyse();
                 publish(&self.display_db);
             }
-            self.history.copy_within(HOP.., 0);
+            self.history.copy_within(self.hop.., 0);
             self.filled = 0;
             self.primed = true;
         }
@@ -253,7 +290,7 @@ fn analyse_input_spectrum(
     sample_rate: u32,
 ) {
     let mut analyser = SpectrumAnalyser::new(sample_rate);
-    let mut chunk = vec![0.0_f32; HOP];
+    let mut chunk = vec![0.0_f32; analyser.hop];
     while spectrum.worker_running.load(Ordering::Acquire) {
         #[cfg(test)]
         if spectrum.inject_worker_panic.load(Ordering::Acquire) {

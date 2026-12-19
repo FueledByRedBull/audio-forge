@@ -22,7 +22,6 @@ from typing import Literal
 from PySide6.QtCore import (
     Property,
     QCoreApplication,
-    QEventLoop,
     QMetaObject,
     QObject,
     QTimer,
@@ -44,7 +43,19 @@ from PySide6.QtWidgets import (
 )
 
 from .components import Glyph
-from .quick_scene import QML_DIR, add_import_paths, centre_over, quick_theme, track_theme
+from .quick_scene import (
+    QML_DIR,
+    _open_dialogs as _open_dialogs,
+    add_import_paths,
+    apply_window_icon,
+    centre_over,
+    close_all_dialogs,
+    quick_theme,
+    register_dialog,
+    run_modal_loop,
+    track_theme,
+    unregister_dialog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +154,9 @@ def _quick_failed(parent: Parent) -> bool:
     """Whether ``parent`` is, or is over, a window whose Qt Quick view could not start or render."""
     window = parent
     while window is not None:
+        surface = window.__dict__.get("window_surface")
+        if surface is not None and surface.is_quick_failed:
+            return True
         if window.__dict__.get("quick_view_failure") is not None:
             return True
         window = window.transientParent()
@@ -154,9 +168,7 @@ def _wait(dialog: QDialog | _QuickDialog) -> int:
     if isinstance(dialog, QDialog):
         return dialog.exec()
     if not dialog.reply.done:
-        loop = QEventLoop()
-        dialog.reply.finished.connect(lambda: QTimer.singleShot(0, loop.quit))
-        loop.exec()
+        run_modal_loop(lambda loop: dialog.reply.finished.connect(lambda: QTimer.singleShot(0, loop.quit)))
     return 0
 
 
@@ -185,7 +197,14 @@ class _QuickDialog:
 
     def _plain_parent(self) -> QWidget | None:
         """The error screen standing in for the parent's scene, which a plain box sits over."""
-        screen = self.parent.__dict__.get("error_screen") if self.parent is not None else None
+        if self.parent is None:
+            return None
+        surface = self.parent.__dict__.get("window_surface")
+        screen = (
+            surface.dialog_parent_widget()
+            if surface is not None
+            else self.parent.__dict__.get("error_screen")
+        )
         return screen if isinstance(screen, QWidget) else None
 
     def _ensure_window(self) -> QWindow:
@@ -202,16 +221,22 @@ class _QuickDialog:
     def show(self) -> None:
         """Show the window without waiting for it; ``exec`` does this first."""
         window = self._ensure_window()
+        apply_window_icon(window)
         window.show()
+        apply_window_icon(window, native=True)
         window.requestActivate()
 
     def _remember(self) -> None:
-        if not self.reply.done and self not in _open_dialogs:
-            _open_dialogs.append(self)
+        if not self.reply.done:
+            register_dialog(self)
 
     def _forget(self) -> None:
-        if self in _open_dialogs:
-            _open_dialogs.remove(self)
+        unregister_dialog(self)
+
+    def _dismiss_immediately(self) -> None:
+        self.close()
+        # At once, not queued: the caller (a quit) goes on before the event loop runs again.
+        self._close_window()
 
     def close(self) -> None:
         """Close as if by Esc: a dialog closed by the code is not answered."""
@@ -455,15 +480,9 @@ class FilePicker(_QuickDialog):
             self.reply.dismiss()
 
 
-_open_dialogs: list[_QuickDialog] = []
-
-
 def close_all() -> None:
-    """Close every open dialog, Quick or plain, the newest first, as Esc does."""
-    for dialog in reversed(_open_dialogs[:]):
-        dialog.close()
-        # At once, not queued: the caller (a quit) goes on before the event loop runs again.
-        dialog._close_window()
+    """Close every open dialog, Quick, setup scene or plain, the newest first, as Esc does."""
+    close_all_dialogs()
 
 
 def information(parent: Parent, title: str, text: str, *, plain: bool = False) -> None:

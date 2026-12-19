@@ -20,7 +20,12 @@ from PySide6.QtGui import (
 )
 
 from mic_eq import eq_magnitude_response_v2, input_prefilter_response_db
-from mic_eq.analysis.eq_quality import EqInteractionWarning, evaluate_eq_quality
+from mic_eq.analysis.eq_quality import (
+    MAX_BOOST_WARNING_DB,
+    EqInteractionWarning,
+    evaluate_eq_quality,
+    max_boost_warning_severity,
+)
 from mic_eq.config import EQSettings
 from .chain_presentation import PREFILTER_HIGHPASS_HZ
 from .eq_state import EQ_FILTER_OPTIONS
@@ -314,6 +319,8 @@ class EQGraphModel(QObject):
     accessibleDescriptionChanged = Signal()
     # The input analyser's levels or its presence changed; no response is recomputed for it.
     spectrumChanged = Signal()
+    # Live dynamic EQ gain offsets moved curves without altering handles or static state.
+    dynamicChanged = Signal()
 
     GEOMETRY = EQGraphGeometry
     GAIN_FILTER_TYPES = EQGraphGeometry.GAIN_FILTER_TYPES
@@ -334,6 +341,14 @@ class EQGraphModel(QObject):
         ]
         self.band_markers: list[float] = []
         self.correction_bands: list[tuple] = []
+        self.dynamic_gains_db: list[float] = [0.0] * len(self.bands)
+        self.dynamic_band_specs: list[tuple[bool, float, float]] = [
+            (False, -4.0, -24.0)
+        ] * len(self.bands)
+        # Static reference curves before live dynamic offsets are applied.
+        self.static_band_curves_db: list[list[float]] = [[] for _ in self.bands]
+        self.static_tone_response_db: list[float] = []
+        self.static_total_response_db: list[float] = []
         # response_db is what the EQ stage is set to do: the tone bands that
         # are on plus the Auto-EQ layer, whether or not the EQ switch is on.
         # The curves below are its parts; a band that is off has none, so it
@@ -525,7 +540,10 @@ class EQGraphModel(QObject):
         """
         view = graph_view(show)
         frequencies = [frequency_hz]
-        stages = (self.bands if view.bands else (), self.correction_bands if view.auto_eq else ())
+        stages = (
+            self._effective_bands() if view.bands else (),
+            self.correction_bands if view.auto_eq else (),
+        )
         eq = sum(
             eq_magnitude_response_v2(frequencies, stage, self.sample_rate)[0]
             for stage in stages
@@ -563,7 +581,9 @@ class EQGraphModel(QObject):
             self.hovered_band_index = band
             self.hoverChanged.emit()
 
-    def set_all_params(self, bands, *, correction=(), enabled=True) -> None:
+    def set_all_params(
+        self, bands, *, correction=(), enabled=True, dynamic_bands=None
+    ) -> None:
         """Accept native typed tuples or legacy (frequency, gain, Q) tuples."""
         self.correction_bands = list(correction)
         self.eq_enabled = bool(enabled)
@@ -599,6 +619,23 @@ class EQGraphModel(QObject):
                 )
             else:
                 raise ValueError("EQ bands must contain either 3 or 6 typed fields")
+        if dynamic_bands is not None:
+            specs: list[tuple[bool, float, float]] = []
+            for index in range(len(self.bands)):
+                if index < len(dynamic_bands):
+                    dyn_enabled, dyn_range, dyn_threshold = dynamic_bands[index]
+                    range_val = float(dyn_range)
+                    threshold_val = float(dyn_threshold)
+                    specs.append(
+                        (
+                            bool(dyn_enabled),
+                            range_val if math.isfinite(range_val) else 0.0,
+                            threshold_val if math.isfinite(threshold_val) else -24.0,
+                        )
+                    )
+                else:
+                    specs.append((False, -4.0, -24.0))
+            self.dynamic_band_specs = specs
         self._update_response()
         self.changed.emit()
 
@@ -825,6 +862,134 @@ class EQGraphModel(QObject):
         self.changed.emit()
         return frequency, gain
 
+    def set_dynamic_gains(self, gains_db) -> None:
+        """Apply live per-band dynamic gain offsets to the displayed curves without altering handles."""
+        normalized: list[float] = []
+        for index, band in enumerate(self.bands):
+            filter_type, _freq, _gain, _q, _slope, enabled = band
+            if not enabled or filter_type not in self.GAIN_FILTER_TYPES:
+                normalized.append(0.0)
+                continue
+            raw = gains_db[index] if gains_db is not None and index < len(gains_db) else 0.0
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                value = 0.0
+            normalized.append(value if math.isfinite(value) else 0.0)
+        if all(
+            abs(new - old) < 0.03
+            for new, old in zip(normalized, self.dynamic_gains_db, strict=True)
+        ) and any(normalized) == any(self.dynamic_gains_db):
+            return
+        self.dynamic_gains_db = normalized
+        self._update_dynamic_response()
+        self.dynamicChanged.emit()
+
+    def _effective_bands(self) -> list[tuple]:
+        if not any(self.dynamic_gains_db):
+            return self.bands
+        effective: list[tuple] = []
+        for band, offset in zip(self.bands, self.dynamic_gains_db, strict=True):
+            filter_type, freq, gain, q, slope, enabled = band
+            if enabled and filter_type in self.GAIN_FILTER_TYPES and abs(offset) >= 1e-6:
+                gain = max(-30.0, min(30.0, gain + offset))
+            effective.append((filter_type, freq, gain, q, slope, enabled))
+        return effective
+
+    def _update_dynamic_response(self) -> None:
+        """Update live band, tone, EQ, and total curves from cached static curves and dynamic offsets."""
+        if not any(abs(offset) >= 1e-6 for offset in self.dynamic_gains_db):
+            self.band_curves_db = self.static_band_curves_db
+            self.tone_response_db = self.static_tone_response_db
+            if self.correction_response_db:
+                self.response_db = [
+                    tone + measured
+                    for tone, measured in zip(
+                        self.static_tone_response_db,
+                        self.correction_response_db,
+                        strict=True,
+                    )
+                ]
+            else:
+                self.response_db = self.static_tone_response_db
+            self.total_response_db = self.static_total_response_db
+            return
+
+        effective_bands = self._effective_bands()
+        live_curves: list[list[float]] = []
+        delta_tone: list[float] = [0.0] * len(self.freq_points)
+        any_band_moved = False
+        for index, (band, static_curve, offset) in enumerate(
+            zip(
+                effective_bands,
+                self.static_band_curves_db,
+                self.dynamic_gains_db,
+                strict=True,
+            )
+        ):
+            filter_type, _freq, _gain, _q, _slope, enabled = band
+            if (
+                enabled
+                and filter_type in self.GAIN_FILTER_TYPES
+                and abs(offset) >= 1e-6
+                and static_curve
+            ):
+                live_curve = self._response(
+                    self._band_alone(index, source=effective_bands)
+                )
+                live_curves.append(live_curve)
+                any_band_moved = True
+                for i, (live_db, static_db) in enumerate(
+                    zip(live_curve, static_curve, strict=True)
+                ):
+                    delta_tone[i] += live_db - static_db
+            else:
+                live_curves.append(static_curve)
+
+        if not any_band_moved:
+            self.band_curves_db = self.static_band_curves_db
+            self.tone_response_db = self.static_tone_response_db
+            if self.correction_response_db:
+                self.response_db = [
+                    tone + measured
+                    for tone, measured in zip(
+                        self.static_tone_response_db,
+                        self.correction_response_db,
+                        strict=True,
+                    )
+                ]
+            else:
+                self.response_db = self.static_tone_response_db
+            self.total_response_db = self.static_total_response_db
+            return
+
+        self.band_curves_db = live_curves
+        self.tone_response_db = [
+            static_db + diff
+            for static_db, diff in zip(
+                self.static_tone_response_db, delta_tone, strict=True
+            )
+        ]
+        if self.correction_response_db:
+            self.response_db = [
+                tone + measured
+                for tone, measured in zip(
+                    self.tone_response_db, self.correction_response_db, strict=True
+                )
+            ]
+        else:
+            self.response_db = self.tone_response_db
+        self.total_response_db = (
+            [
+                total_db + diff
+                for total_db, diff in zip(
+                    self.static_total_response_db, delta_tone, strict=True
+                )
+            ]
+            if self.eq_running
+            else self.static_total_response_db
+        )
+
     def _update_response(self) -> None:
         # Each band's own frequency is sampled, so a narrow peak or notch is
         # drawn at its true height and not at the nearest of 100 points.
@@ -839,20 +1004,23 @@ class EQGraphModel(QObject):
                 ),
             }
         )
-        self.response_db = self._response(self.bands)
-        self.tone_response_db = self.response_db
+        self.static_tone_response_db = self._response(self.bands)
         self.correction_response_db = (
             self._response(self.correction_bands) if self.correction_bands else []
         )
         if self.correction_response_db:
-            self.response_db = [
+            static_response_db = [
                 tone + measured
                 for tone, measured in zip(
-                    self.response_db, self.correction_response_db, strict=True
+                    self.static_tone_response_db,
+                    self.correction_response_db,
+                    strict=True,
                 )
             ]
-        self.band_curves_db = [
-            self._response(self._band_alone(index)) if band[5] else []
+        else:
+            static_response_db = self.static_tone_response_db
+        self.static_band_curves_db = [
+            self._response(self._band_alone(index, source=self.bands)) if band[5] else []
             for index, band in enumerate(self.bands)
         ]
         self.handle_db = [
@@ -868,9 +1036,9 @@ class EQGraphModel(QObject):
             for index, band in enumerate(self.bands)
         ]
         self.input_filter_db = self._input_filter(self.freq_points)
-        self.total_response_db = [
+        self.static_total_response_db = [
             conditioning + (tone if self.eq_running else 0.0)
-            for conditioning, tone in zip(self.input_filter_db, self.response_db)
+            for conditioning, tone in zip(self.input_filter_db, static_response_db)
         ]
         warnings = []
         for stage in (self.bands, self.correction_bands):
@@ -887,21 +1055,24 @@ class EQGraphModel(QObject):
                     slopes_db_per_octave=[band[4] for band in stage],
                 ).warnings
             )
-        max_index = max(range(len(self.response_db)), key=self.response_db.__getitem__)
-        max_boost_db = self.response_db[max_index]
-        if max_boost_db > 10.5 and not any(
+        max_index = max(
+            range(len(static_response_db)), key=static_response_db.__getitem__
+        )
+        max_boost_db = static_response_db[max_index]
+        if max_boost_db > MAX_BOOST_WARNING_DB and not any(
             warning.kind == "max_boost" for warning in warnings
         ):
             warnings.append(
                 EqInteractionWarning(
                     "max_boost",
                     float(self.freq_points[max_index]),
-                    min(1.0, (max_boost_db - 10.5) / 6.0),
+                    max_boost_warning_severity(max_boost_db),
                     "Combined boost is high",
                 )
             )
         warnings.sort(key=lambda warning: warning.severity, reverse=True)
         self.interaction_warnings = warnings
+        self._update_dynamic_response()
 
     def _input_filter(self, frequencies: list[float]) -> list[float]:
         """The input conditioning as the engine applies it in the current mode."""
@@ -917,10 +1088,13 @@ class EQGraphModel(QObject):
             eq_magnitude_response_v2(self.freq_points, bands, self.sample_rate)
         )
 
-    def _band_alone(self, index: int, *, enabled: bool | None = None) -> list[tuple]:
+    def _band_alone(
+        self, index: int, *, enabled: bool | None = None, source: list[tuple] | None = None
+    ) -> list[tuple]:
         """The tone stage with every other band off: one band's own response."""
-        bands = [OFF_BAND] * len(self.bands)
-        band = self.bands[index]
+        bands_source: list[tuple] = self.bands if source is None else source
+        bands: list[tuple] = [OFF_BAND] * len(bands_source)
+        band = bands_source[index]
         bands[index] = band if enabled is None else (*band[:5], enabled)
         return bands
 
@@ -956,6 +1130,18 @@ class EQGraphRenderer:
     HALO_HOVER = (3.0, 70)
     HALO_HELD = (5.0, 120)
     MARKER_RADIUS = 3.5
+    # Dynamic EQ excursion visuals: static range bracket, live stem/dot, and filled excursion.
+    DYNAMIC_MIN_OFFSET_DB = 0.08
+    DYNAMIC_MIN_RANGE_DB = 0.1
+    DYNAMIC_FILL_ALPHA = 30
+    DYNAMIC_FILL_SELECTED_ALPHA = 46
+    DYNAMIC_REF_OPACITY = 0.45
+    DYNAMIC_GUIDE_ALPHA = 90
+    DYNAMIC_GUIDE_WIDTH = 1.5
+    DYNAMIC_TICK_WIDTH = 3.0
+    DYNAMIC_STEM_ALPHA = 220
+    DYNAMIC_STEM_WIDTH = 2.0
+    DYNAMIC_DOT_RADIUS = 3.0
     # The high-pass corner's name sits beside the corner, just over the plot's floor.
     HIGH_PASS_LABEL = f"High-pass {PREFILTER_HIGHPASS_HZ} Hz"
     HIGH_PASS_LABEL_OFFSET = (15.0, 10.0)
@@ -1083,22 +1269,75 @@ class EQGraphRenderer:
             painter.restore()
             return
         ring = cls.HANDLE_RING_WIDTH
+        plot = cls._plot_rect(width, height)
         # The selected handle last, so its ring lies over its neighbours.
         selected_index = model.selected_band_index
         for index in sorted(range(len(model.bands)), key=lambda i: i == selected_index):
             x, y = model.band_handle_position(index, width, height)
             selected = index == selected_index
+            filter_type = model.bands[index][0]
             enabled = bool(model.bands[index][5])
-            fill = qcolor(PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)])
+            color_hex = PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)]
+            fill = qcolor(color_hex)
             radius = geometry.SELECTED_HANDLE_RADIUS if selected else geometry.HANDLE_RADIUS
             center = QPointF(x, y)
+            live_dot_y: float | None = None
+            if (
+                enabled
+                and filter_type in geometry.GAIN_FILTER_TYPES
+                and index < len(model.dynamic_band_specs)
+            ):
+                dyn_enabled, dyn_range_db, _dyn_threshold = model.dynamic_band_specs[index]
+                if dyn_enabled and abs(dyn_range_db) >= cls.DYNAMIC_MIN_RANGE_DB:
+                    ratio = (
+                        geometry.SHELF_HANDLE_RATIO
+                        if filter_type.endswith("_shelf")
+                        else 1.0
+                    )
+                    base_db = model.handle_db[index]
+                    target_y = min(
+                        plot.bottom(),
+                        max(
+                            plot.top(),
+                            geometry.gain_to_y(base_db + dyn_range_db * ratio, width, height),
+                        ),
+                    )
+                    guide_pen = QPen(qcolor(color_hex, alpha=cls.DYNAMIC_GUIDE_ALPHA), cls.DYNAMIC_GUIDE_WIDTH)
+                    guide_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                    painter.setPen(guide_pen)
+                    painter.drawLine(QLineF(x, y, x, target_y))
+                    half_tick = cls.DYNAMIC_TICK_WIDTH / 2.0
+                    painter.drawLine(QLineF(x - half_tick, target_y, x + half_tick, target_y))
+                    live_offset = (
+                        model.dynamic_gains_db[index]
+                        if index < len(model.dynamic_gains_db)
+                        else 0.0
+                    )
+                    if model.eq_running and abs(live_offset) >= cls.DYNAMIC_MIN_OFFSET_DB:
+                        live_y = min(
+                            plot.bottom(),
+                            max(
+                                plot.top(),
+                                geometry.gain_to_y(
+                                    base_db + live_offset * ratio, width, height
+                                ),
+                            ),
+                        )
+                        stem_pen = QPen(
+                            qcolor(color_hex, alpha=cls.DYNAMIC_STEM_ALPHA),
+                            cls.DYNAMIC_STEM_WIDTH,
+                        )
+                        stem_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                        painter.setPen(stem_pen)
+                        painter.drawLine(QLineF(x, y, x, live_y))
+                        live_dot_y = live_y
             # A halo in the band's colour: faint under the pointer, stronger once it holds the handle.
             held = index == model.pressed_band_index
             if held or index == model.hovered_band_index:
                 halo_reach, halo_alpha = cls.HALO_HELD if held else cls.HALO_HOVER
                 outer = geometry.SELECTION_RING_RADIUS if selected else radius + ring
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(qcolor(PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)], alpha=halo_alpha))
+                painter.setBrush(qcolor(color_hex, alpha=halo_alpha))
                 painter.drawEllipse(center, outer + halo_reach, outer + halo_reach)
             if selected:
                 painter.setPen(QPen(qcolor(PALETTE.data_handle_selected), cls.SELECTION_RING_WIDTH))
@@ -1116,6 +1355,12 @@ class EQGraphRenderer:
                 painter.setPen(QPen(fill, 1.5))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(center, radius, radius)
+            if live_dot_y is not None:
+                painter.setPen(QPen(qcolor(PALETTE.data_surface), 1.0))
+                painter.setBrush(qcolor(color_hex, alpha=cls.DYNAMIC_STEM_ALPHA))
+                painter.drawEllipse(
+                    QPointF(x, live_dot_y), cls.DYNAMIC_DOT_RADIUS, cls.DYNAMIC_DOT_RADIUS
+                )
         painter.setBrush(Qt.BrushStyle.NoBrush)
         cls._paint_readout(painter, model, width, height, show)
         painter.restore()
@@ -1353,6 +1598,58 @@ class EQGraphRenderer:
         painter.drawPolyline(QPolygonF(points))
 
     @classmethod
+    def _paint_dynamic_excursions(
+        cls,
+        painter: QPainter,
+        model: EQGraphModel,
+        xs: list[float],
+        ys,
+        segments,
+        pen,
+    ) -> None:
+        """Shade between static and live curves and draw the subtle static reference underneath."""
+        if not model.eq_running:
+            return
+        selected = model.selected_band_index
+        for index in sorted(range(len(model.band_curves_db)), key=lambda i: i == selected):
+            if (
+                index >= len(model.bands)
+                or not model.bands[index][5]
+                or index >= len(model.dynamic_gains_db)
+                or abs(model.dynamic_gains_db[index]) < cls.DYNAMIC_MIN_OFFSET_DB
+                or index >= len(model.static_band_curves_db)
+            ):
+                continue
+            static_curve = model.static_band_curves_db[index]
+            live_curve = model.band_curves_db[index]
+            if not static_curve or not live_curve or len(static_curve) != len(xs) or len(live_curve) != len(xs):
+                continue
+            color_hex = PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)]
+            static_y = ys(static_curve)
+            live_y = ys(live_curve)
+            fill_alpha = (
+                cls.DYNAMIC_FILL_SELECTED_ALPHA
+                if index == selected
+                else cls.DYNAMIC_FILL_ALPHA
+            )
+            polygon = QPolygonF(
+                [QPointF(x, sy) for x, sy in zip(xs, static_y, strict=True)]
+                + [
+                    QPointF(x, ly)
+                    for x, ly in reversed(list(zip(xs, live_y, strict=True)))
+                ]
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(qcolor(color_hex, alpha=fill_alpha))
+            painter.drawPolygon(polygon)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setOpacity(cls.DYNAMIC_REF_OPACITY)
+            painter.setPen(pen(color_hex, cls.BAND_WIDTH))
+            for run in cls._active_runs(static_curve):
+                painter.drawLines(segments(static_y, run))
+            painter.setOpacity(1.0)
+
+    @classmethod
     def _paint_curves(
         cls,
         painter: QPainter,
@@ -1415,6 +1712,7 @@ class EQGraphRenderer:
             painter.setOpacity(1.0)
 
         if view.bands:
+            cls._paint_dynamic_excursions(painter, model, xs, ys, segments, pen)
             if not model.eq_running:
                 painter.setOpacity(cls.MUTED_OPACITY)
             selected = model.selected_band_index

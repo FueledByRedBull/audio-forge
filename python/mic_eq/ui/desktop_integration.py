@@ -761,6 +761,9 @@ class SingleInstanceCoordinator:
             socket.waitForBytesWritten(50)
         delivered = written == len(payload) and socket.bytesToWrite() == 0
         socket.disconnectFromServer()
+        if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+            socket.waitForDisconnected(200)
+        socket.close()
         if not delivered:
             self.last_error = "the running AudioForge did not accept the command"
         return delivered
@@ -799,8 +802,12 @@ class SingleInstanceCoordinator:
         socket.connectToServer(self.server_name)
         if socket.waitForConnected(500):
             socket.disconnectFromServer()
+            if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+                socket.waitForDisconnected(200)
+            socket.close()
             return True
         socket.abort()
+        socket.close()
         self.last_error = (
             f"could not contact the existing AudioForge instance: "
             f"{self.server_name}"
@@ -826,6 +833,15 @@ class SingleInstanceCoordinator:
                     return
                 finished[0] = True
                 read(socket)
+                try:
+                    socket.readyRead.disconnect(read)
+                except (RuntimeError, TypeError):
+                    pass
+                try:
+                    socket.disconnected.disconnect(finish)
+                except (RuntimeError, TypeError):
+                    pass
+                socket.close()
                 socket.deleteLater()
                 self._on_client_finished(bytes(received))
 

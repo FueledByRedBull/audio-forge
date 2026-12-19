@@ -8,11 +8,15 @@ from dataclasses import asdict
 from PySide6.QtCore import QObject
 
 from ..config import DeEsserSettings
+from ..config_parts.validation import processing_constants
 from .control_specs import CONTROL_RANGES
 from .stage_state import RateLimitedStageState, validated_settings
 
 
 DEESSER_RANGES = CONTROL_RANGES["deesser"]
+_DEESSER_MIN_BANDWIDTH_HZ = float(
+    processing_constants().get("deesser_min_bandwidth_hz", 200.0)
+)
 
 
 class DeEsserState(RateLimitedStageState[dict]):
@@ -45,11 +49,11 @@ class DeEsserState(RateLimitedStageState[dict]):
             self._settings, settings, section="deesser", noun="de-esser",
             booleans={"enabled", "auto_enabled"}, ranges=DEESSER_RANGES,
         )
-        if candidate["high_cut_hz"] < candidate["low_cut_hz"] + 200.0:
+        if candidate["high_cut_hz"] < candidate["low_cut_hz"] + _DEESSER_MIN_BANDWIDTH_HZ:
             if source == "high_cut_hz":
-                candidate["low_cut_hz"] = candidate["high_cut_hz"] - 200.0
+                candidate["low_cut_hz"] = candidate["high_cut_hz"] - _DEESSER_MIN_BANDWIDTH_HZ
             else:
-                candidate["high_cut_hz"] = candidate["low_cut_hz"] + 200.0
+                candidate["high_cut_hz"] = candidate["low_cut_hz"] + _DEESSER_MIN_BANDWIDTH_HZ
         return candidate
 
     def set_value(self, name: str, value: object) -> None:

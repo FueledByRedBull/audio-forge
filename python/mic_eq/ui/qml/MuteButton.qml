@@ -10,7 +10,7 @@ ModelButton {
     on: proxy ? proxy.checked : false
     enabled: proxy ? proxy.enabled : false
     onRequested: proxy.click()
-    opacity: enabled || Look.t.highContrast ? 1 : 0.45
+    opacity: Look.controlOpacity(enabled)
     implicitWidth: muteMetrics.width + 28
     implicitHeight: 32
     Accessible.role: Accessible.Button

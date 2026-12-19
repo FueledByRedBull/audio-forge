@@ -16,6 +16,15 @@ from .auto_eq_parts.response import (
 )
 
 
+MAX_BOOST_WARNING_DB = 10.5
+MAX_BOOST_WARNING_SPAN_DB = 6.0
+
+
+def max_boost_warning_severity(max_boost_db: float) -> float:
+    """Normalized [0, 1] severity for combined EQ boost above the warning threshold."""
+    return min(1.0, (max_boost_db - MAX_BOOST_WARNING_DB) / MAX_BOOST_WARNING_SPAN_DB)
+
+
 @dataclass(frozen=True, slots=True)
 class EqInteractionWarning:
     """A localized EQ interaction warning."""
@@ -279,12 +288,12 @@ def evaluate_eq_quality(
                 )
             )
 
-    if max_boost_db > 10.5:
+    if max_boost_db > MAX_BOOST_WARNING_DB:
         warnings.append(
             EqInteractionWarning(
                 "max_boost",
                 float(grid[int(np.argmax(response))]),
-                min(1.0, (max_boost_db - 10.5) / 6.0),
+                max_boost_warning_severity(max_boost_db),
                 "Combined boost is high",
             )
         )

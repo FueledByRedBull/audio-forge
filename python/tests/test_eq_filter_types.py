@@ -391,9 +391,8 @@ def test_gate_suppressor_simulator_preserves_source_alignment(
 
 def test_yell_pause_speech_recovers_for_every_gate_and_suppressor(monkeypatch) -> None:
     root = Path(__file__).resolve().parents[2]
-    library = root / "df.dll"
     model_dir = root / "models"
-    if not library.exists() or not (model_dir / "DeepFilterNet3_onnx.tar.gz").exists():
+    if not (model_dir / "DeepFilterNet3_ort.afdf").exists():
         pytest.skip("local DeepFilter runtime assets are unavailable")
 
     dll_handle = None
@@ -401,7 +400,7 @@ def test_yell_pause_speech_recovers_for_every_gate_and_suppressor(monkeypatch) -
     if os.name == "nt" and runtime_dir.exists():
         dll_handle = os.add_dll_directory(str(runtime_dir))
     monkeypatch.setenv("AUDIOFORGE_ENABLE_DEEPFILTER", "1")
-    configure_deepfilter_runtime_paths(str(library), str(model_dir))
+    configure_deepfilter_runtime_paths(None, str(model_dir))
 
     sample_rate = 48_000
     time = np.arange(sample_rate, dtype=np.float32) / sample_rate

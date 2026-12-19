@@ -300,21 +300,24 @@ def _per_spectrum_perceptual(freqs, values, strength):
     wide, medium, fine, very_wide = (
         smooth_spectrum_octave(freqs, values, fraction=n) for n in (3, 6, 12, 2)
     )
-    smoothed = medium.copy()
-    low = freqs < 180.0
-    mid = (freqs >= 180.0) & (freqs < 3500.0)
-    sibilance = (freqs >= 3500.0) & (freqs <= 9000.0)
-    high = freqs > 9000.0
-    smoothed[low] = wide[low]
-    smoothed[mid] = medium[mid]
-    smoothed[sibilance] = fine[sibilance]
-    smoothed[high] = wide[high]
+    b_low_mid = spectrum._raised_cosine_blend(freqs, 180.0, 0.25)
+    b_mid_sib = spectrum._raised_cosine_blend(freqs, 3500.0, 0.25)
+    b_sib_high = spectrum._raised_cosine_blend(freqs, 9000.0, 0.25)
+    w_mid = b_low_mid * (1.0 - b_mid_sib)
+    w_sib = b_mid_sib * (1.0 - b_sib_high)
+    w_wide = np.maximum(0.0, 1.0 - w_mid - w_sib)
     if strength == "conservative":
-        smoothed[mid] = 0.65 * medium[mid] + 0.35 * wide[mid]
-        smoothed[sibilance] = 0.60 * fine[sibilance] + 0.40 * medium[sibilance]
+        smoothed = (
+            w_wide * wide
+            + w_mid * (0.65 * medium + 0.35 * wide)
+            + w_sib * (0.60 * fine + 0.40 * medium)
+        )
         smoothed = 0.85 * smoothed + 0.15 * very_wide
     elif strength == "broad":
+        smoothed = w_wide * wide + w_mid * medium + w_sib * fine
         smoothed = 0.50 * smoothed + 0.50 * very_wide
+    else:
+        smoothed = w_wide * wide + w_mid * medium + w_sib * fine
     return smoothed
 
 

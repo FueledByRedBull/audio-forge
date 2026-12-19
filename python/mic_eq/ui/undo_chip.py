@@ -16,6 +16,7 @@ _STAGE_NAMES = {
     "deesser": "De-esser",
     "eq": "Equalizer",
     "compressor": "Compressor",
+    "warmth": "Warmth",
     "limiter": "Limiter",
 }
 # A band field, the words for it and its unit; the digits shown for each follow below.

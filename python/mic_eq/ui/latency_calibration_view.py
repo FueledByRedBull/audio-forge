@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
@@ -39,10 +40,23 @@ class LatencyCalibrationView(QObject):
         accept: Callable[[], None],
         reset: Callable[[], None],
         close: Callable[[], None],
+        run_live_route: Callable[[], None] | None = None,
+        live_route_supported: bool | None = None,
         parent: QObject | None = None,
     ):
         super().__init__(parent)
-        self._commands = {"run": run, "accept": accept, "reset": reset, "close": close}
+        self._commands = {
+            "run": run,
+            "run_live_route": run_live_route if run_live_route is not None else (lambda: None),
+            "accept": accept,
+            "reset": reset,
+            "close": close,
+        }
+        self._live_route_supported = (
+            sys.platform == "win32"
+            if live_route_supported is None
+            else bool(live_route_supported)
+        )
         self._readings = dict(NO_READINGS)
         self._details_shown = False
         self._progress = 0
@@ -58,6 +72,7 @@ class LatencyCalibrationView(QObject):
     progress = Property(int, lambda self: self._progress, notify=progressChanged)
     status = Property(str, lambda self: self.status_text, notify=statusChanged)
     runEnabled = Property(bool, lambda self: self._run_enabled, notify=runEnabledChanged)
+    liveRouteSupported = Property(bool, lambda self: self._live_route_supported, constant=True)
     # Accept is the main action once there is a result; until then it is Run.
     acceptEnabled = Property(bool, lambda self: self._accept_enabled, notify=acceptEnabledChanged)
     meter = Property(QObject, lambda self: self.level_meter, constant=True)
@@ -98,6 +113,10 @@ class LatencyCalibrationView(QObject):
     @Slot()
     def run(self) -> None:
         self._commands["run"]()
+
+    @Slot()
+    def runLiveRoute(self) -> None:
+        self._commands["run_live_route"]()
 
     @Slot()
     def accept(self) -> None:

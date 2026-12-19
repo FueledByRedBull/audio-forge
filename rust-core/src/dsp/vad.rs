@@ -3,7 +3,7 @@
 //! Silero VAD is a lightweight neural network model for speech detection.
 //! Model: https://github.com/snakers4/silero-vad
 //!
-//! CRITICAL: Silero VAD v6.2.1 is a STATEFUL model. Each inference call takes
+//! CRITICAL: Silero VAD v6.3 (16 kHz op15) is a STATEFUL model. Each inference call takes
 //! one combined recurrent `state` tensor ([2, 1, 128]) and returns the next one
 //! as `stateN`; the input is 64 samples of rolling context plus a 512-sample
 //! frame (576 samples at 16 kHz). Only the pinned model's SHA-256 identifies it.
@@ -14,6 +14,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(test)]
+use super::ort_init::{ORT_TELEMETRY_INIT_ERROR, ORT_TELEMETRY_POLICY};
 use super::sha256::sha256_hex;
 use super::util::unit_or;
 use thiserror::Error;
@@ -51,7 +53,7 @@ const SILERO_CONTEXT_SIZE: usize = 64;
 const SILERO_MODEL_INPUT_SIZE: usize = SILERO_CONTEXT_SIZE + SILERO_WINDOW_SIZE;
 /// Platt-style calibration fitted on the deterministic AudioForge calibration
 /// split for Silero v6.2.1 and validated on the speaker-disjoint general split
-/// plus an external 44-speaker child corpus.
+/// plus an external 44-speaker child corpus; retained for Silero v6.3.
 const SILERO_CALIBRATION_A: f32 = 0.692_287_7;
 const SILERO_CALIBRATION_B: f32 = 0.086_123_86;
 const VAD_INPUT_COMPACT_THRESHOLD: usize = 4096;
@@ -78,7 +80,19 @@ const VAD_SPEECH_END_CONFIDENT_PROB_MIN: f32 = 0.65;
 const VAD_SPEECH_END_LOW_PROB_MAX: f32 = 0.20;
 const VAD_SPEECH_END_LEVEL_DROP_DB: f32 = 12.0;
 const VAD_SPEECH_END_MIN_FRAMES: u16 = 8;
-const VAD_RESAMPLER_TAPS: i32 = 31;
+const VAD_RESAMPLER_MIN_TAPS: i32 = 31;
+/// Duration of one Silero VAD frame at 16 kHz (512 / 16000 = 32 ms).
+const SILERO_FRAME_MS: f32 = (SILERO_WINDOW_SIZE as f32 / SILERO_SAMPLE_RATE as f32) * 1000.0;
+/// Probability smoothing time constant (`32 / ln(2) ~= 46.166 ms`) yielding an
+/// exact 0.5 per-frame smoothing alpha at the 32 ms Silero frame cadence.
+const VAD_SMOOTHING_TAU_MS: f32 = SILERO_FRAME_MS / std::f32::consts::LN_2;
+
+/// Scale the Hann-windowed anti-aliasing FIR tap count with decimation ratio:
+/// 31 taps at 48k->16k, 61 at 96k->16k, 121 at 192k->16k.
+fn resample_taps_for_ratio(ratio: f32) -> i32 {
+    let raw = (2.0 * 5.0 / ratio.max(1.0 / 32.0)).ceil() as usize;
+    (raw | 1).max(VAD_RESAMPLER_MIN_TAPS as usize) as i32
+}
 /// LSTM hidden dimension
 const LSTM_HIDDEN_DIM: usize = 64;
 /// Number of LSTM layers
@@ -86,10 +100,6 @@ const LSTM_NUM_LAYERS: usize = 2;
 /// Combined state dimension (h + c concatenated)
 const LSTM_STATE_DIM: usize = LSTM_HIDDEN_DIM * 2; // 128
 const SILERO_SR_TENSOR: [i64; 1] = [SILERO_SAMPLE_RATE as i64];
-const ORT_TELEMETRY_INIT_ERROR: &str =
-    "ONNX Runtime was already configured before AudioForge disabled telemetry";
-
-static ORT_TELEMETRY_POLICY: OnceLock<Result<(), &'static str>> = OnceLock::new();
 
 /// Errors related to VAD processing
 #[derive(Debug, Error)]
@@ -114,16 +124,8 @@ pub enum VadError {
 }
 
 fn ensure_ort_telemetry_disabled() -> Result<(), VadError> {
-    match ORT_TELEMETRY_POLICY.get_or_init(|| {
-        ort::init()
-            .with_telemetry(false)
-            .commit()
-            .then_some(())
-            .ok_or(ORT_TELEMETRY_INIT_ERROR)
-    }) {
-        Ok(()) => Ok(()),
-        Err(error) => Err(VadError::ModelLoadError((*error).to_string())),
-    }
+    crate::dsp::ort_init::ensure_ort_telemetry_disabled()
+        .map_err(|error| VadError::ModelLoadError(error.to_string()))
 }
 
 /// Silero VAD for voice activity detection
@@ -313,8 +315,8 @@ impl SileroVAD {
             state,
             smoothed_prob: 0.0,
             has_inference: false,
-            smoothing: 0.5, // Faster smoothing (less lag)
-            pre_gain: 1.0,  // Default: no gain boost
+            smoothing: 1.0 - (-SILERO_FRAME_MS / VAD_SMOOTHING_TAU_MS).exp(),
+            pre_gain: 1.0, // Default: no gain boost
             severe_rms_frames: 0,
             severe_rms_armed: false,
             speech_end_anchor_db: None,
@@ -716,12 +718,13 @@ fn prepare_silero_model_input(
 
 struct ResampleKernelRow {
     center_idx: i32,
-    weights: [f32; VAD_RESAMPLER_TAPS as usize],
+    weights: Vec<f32>,
 }
 
 struct ResampleKernel {
     input_len: usize,
     ratio_bits: u32,
+    taps: i32,
     rows: Vec<ResampleKernelRow>,
 }
 
@@ -734,8 +737,8 @@ fn resample_cutoff(ratio: f32) -> f32 {
 
 /// Windowed-sinc weight of the input sample `input_idx` for an output sample
 /// centred at `center` (in input samples); `tap` is `input_idx - floor(center)`.
-fn resample_tap_weight(center: f32, input_idx: i32, tap: i32, cutoff: f32) -> f32 {
-    let half_taps = VAD_RESAMPLER_TAPS / 2;
+fn resample_tap_weight(center: f32, input_idx: i32, tap: i32, taps: i32, cutoff: f32) -> f32 {
+    let half_taps = taps / 2;
     let distance = center - input_idx as f32;
     let sinc_arg = 2.0 * cutoff * distance;
     let sinc = if sinc_arg.abs() < 1e-6 {
@@ -744,7 +747,7 @@ fn resample_tap_weight(center: f32, input_idx: i32, tap: i32, cutoff: f32) -> f3
         let x = std::f32::consts::PI * sinc_arg;
         x.sin() / x
     };
-    let window_pos = (tap + half_taps) as f32 / (VAD_RESAMPLER_TAPS - 1) as f32;
+    let window_pos = (tap + half_taps) as f32 / (taps - 1) as f32;
     let window = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * window_pos).cos();
     2.0 * cutoff * sinc * window
 }
@@ -753,19 +756,20 @@ impl ResampleKernel {
     fn new(input_len: usize, ratio: f32) -> Self {
         let output_len = (input_len as f32 * ratio).ceil() as usize;
         let cutoff = resample_cutoff(ratio);
-        let half_taps = VAD_RESAMPLER_TAPS / 2;
+        let taps = resample_taps_for_ratio(ratio);
+        let half_taps = taps / 2;
         let mut rows = Vec::with_capacity(output_len);
         for out_idx in 0..output_len {
             let center = out_idx as f32 / ratio;
             let center_idx = center.floor() as i32;
-            let mut weights = [0.0; VAD_RESAMPLER_TAPS as usize];
+            let mut weights = vec![0.0; taps as usize];
             for tap in -half_taps..=half_taps {
                 let input_idx = center_idx + tap;
                 if !(0..input_len as i32).contains(&input_idx) {
                     continue;
                 }
                 weights[(tap + half_taps) as usize] =
-                    resample_tap_weight(center, input_idx, tap, cutoff);
+                    resample_tap_weight(center, input_idx, tap, taps, cutoff);
             }
             rows.push(ResampleKernelRow {
                 center_idx,
@@ -775,6 +779,7 @@ impl ResampleKernel {
         Self {
             input_len,
             ratio_bits: ratio.to_bits(),
+            taps,
             rows,
         }
     }
@@ -797,7 +802,7 @@ fn anti_aliased_resample_into_with_kernel(
     {
         output.clear();
         output.resize(kernel.rows.len(), 0.0);
-        let half_taps = VAD_RESAMPLER_TAPS / 2;
+        let half_taps = kernel.taps / 2;
         for (sample, row) in output.iter_mut().zip(&kernel.rows) {
             let mut acc = 0.0_f32;
             let mut weight_sum = 0.0_f32;
@@ -834,7 +839,8 @@ fn anti_aliased_resample_into(input: &[f32], ratio: f32, output: &mut Vec<f32>) 
     }
 
     let cutoff = resample_cutoff(ratio);
-    let half_taps = VAD_RESAMPLER_TAPS / 2;
+    let taps = resample_taps_for_ratio(ratio);
+    let half_taps = taps / 2;
     for (out_idx, sample) in output.iter_mut().enumerate() {
         let center = out_idx as f32 / ratio;
         let center_idx = center.floor() as i32;
@@ -846,7 +852,7 @@ fn anti_aliased_resample_into(input: &[f32], ratio: f32, output: &mut Vec<f32>) 
             if !(0..input.len() as i32).contains(&input_idx) {
                 continue;
             }
-            let weight = resample_tap_weight(center, input_idx, tap, cutoff);
+            let weight = resample_tap_weight(center, input_idx, tap, taps, cutoff);
             acc += input[input_idx as usize] * weight;
             weight_sum += weight;
         }
@@ -1246,7 +1252,7 @@ impl VadAutoGate {
     }
 }
 
-const DEFAULT_VAD_THRESHOLD: f32 = 0.5;
+const DEFAULT_VAD_THRESHOLD: f32 = crate::config_ranges::VAD_THRESHOLD_DEFAULT as f32;
 
 /// SHA-256 of the pinned Silero VAD model, read from the release manifest at
 /// build time so the manifest stays the single source of truth.
@@ -1258,7 +1264,7 @@ fn expected_silero_sha256() -> Option<&'static str> {
     entry.get(start..start + 64)
 }
 
-/// Read the model and refuse anything but the pinned Silero v6.2.1 file; file
+/// Read the model and refuse anything but the pinned Silero v6.3 file; file
 /// size is not a version signal (v5 and v6 are the same size).
 fn read_pinned_silero_model(path: &Path) -> Result<Vec<u8>, VadError> {
     let bytes = std::fs::read(path).map_err(|e| {
@@ -1270,7 +1276,7 @@ fn read_pinned_silero_model(path: &Path) -> Result<Vec<u8>, VadError> {
     let actual = sha256_hex(&bytes);
     if actual != expected {
         return Err(VadError::ModelLoadError(format!(
-            "Model {} has SHA-256 {actual}, but only the pinned Silero VAD v6.2.1 ({expected}) is supported",
+            "Model {} has SHA-256 {actual}, but only the pinned Silero VAD v6.3 ({expected}) is supported",
             path.display()
         )));
     }
@@ -1279,7 +1285,7 @@ fn read_pinned_silero_model(path: &Path) -> Result<Vec<u8>, VadError> {
 
 /// `read_pinned_silero_model`, remembering the last verified file so later VAD
 /// instances (worker restarts, offline analyses) skip re-reading and re-hashing
-/// its 2.3 MB for as long as its size and modification time stay the same.
+/// its 1.25 MB for as long as its size and modification time stay the same.
 /// Never called on the realtime path.
 fn cached_pinned_silero_model(path: &Path) -> Result<Arc<[u8]>, VadError> {
     type VerifiedModel = (PathBuf, (u64, std::time::SystemTime), Arc<[u8]>);
@@ -1308,17 +1314,11 @@ fn cached_pinned_silero_model(path: &Path) -> Result<Arc<[u8]>, VadError> {
 /// Compute RMS level in dB
 fn compute_rms_db(samples: &[f32]) -> f32 {
     if samples.is_empty() {
-        return -120.0;
+        return crate::dsp::util::AUDIO_FLOOR_DB;
     }
 
     let rms_sq: f32 = samples.iter().map(|&x| x * x).sum::<f32>() / samples.len() as f32;
-    let rms = rms_sq.sqrt();
-
-    if rms < 1e-6 {
-        -120.0
-    } else {
-        20.0 * rms.log10()
-    }
+    crate::dsp::util::linear_to_db_f32(rms_sq.sqrt())
 }
 
 include!("vad/tests.rs");

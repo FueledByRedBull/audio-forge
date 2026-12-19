@@ -5,7 +5,22 @@
 use crate::dsp::util;
 
 const MAX_LIMITER_LOOKAHEAD_SAMPLES: usize = 1024;
-const DEFAULT_CEILING_DB: f64 = -0.5;
+const DEFAULT_CEILING_DB: f64 = crate::config_ranges::LIMITER_CEILING_DEFAULT_DB;
+
+/// Split a lookahead window `n` into two cascaded moving-average lengths
+/// `(n1, n2)` whose combined FIR support `n1 + n2 - 1` equals `n` (or `n + 1`
+/// for `n == 1`, where both are 1). Cascading two boxcars yields a triangular
+/// kernel (-26.5 dB sidelobes vs -13.3 dB) with zero extra delay.
+#[inline]
+fn triangular_stage_lengths(lookahead_samples: usize) -> (usize, usize) {
+    let n = lookahead_samples.max(1);
+    if n == 1 {
+        return (1, 1);
+    }
+    let n1 = n.div_ceil(2);
+    let n2 = n + 1 - n1;
+    (n1, n2)
+}
 
 struct FixedMonoQueue {
     data: [(u64, f64); MAX_LIMITER_LOOKAHEAD_SAMPLES],
@@ -79,10 +94,15 @@ pub struct Limiter {
     release_coeff: f64,
     /// Current gain reduction (linear, 0.0 to 1.0)
     gain_reduction: f64,
-    /// Immediate ceiling envelope, averaged across the available attack window.
+    /// Immediate ceiling envelope, smoothed by a cascaded 2-stage moving average
+    /// (triangular kernel) across the available lookahead window.
     instant_gain: f64,
-    gain_history: Vec<f64>,
-    gain_history_sum: f64,
+    gain_stage1: Vec<f64>,
+    gain_stage1_sum: f64,
+    gain_stage1_idx: usize,
+    gain_stage2: Vec<f64>,
+    gain_stage2_sum: f64,
+    gain_stage2_idx: usize,
     /// Peak hold for metering
     peak_gain_reduction_db: f64,
     /// Sample rate
@@ -123,6 +143,7 @@ impl Limiter {
         let lookahead_samples = ((lookahead_ms.clamp(0.1, 10.0) / 1000.0 * sample_rate).round()
             as usize)
             .clamp(1, MAX_LIMITER_LOOKAHEAD_SAMPLES);
+        let (stage1_len, stage2_len) = triangular_stage_lengths(lookahead_samples);
 
         Self {
             ceiling_db,
@@ -130,8 +151,12 @@ impl Limiter {
             release_coeff,
             gain_reduction: 1.0,
             instant_gain: 1.0,
-            gain_history: vec![1.0; lookahead_samples],
-            gain_history_sum: lookahead_samples as f64,
+            gain_stage1: vec![1.0; stage1_len],
+            gain_stage1_sum: stage1_len as f64,
+            gain_stage1_idx: 0,
+            gain_stage2: vec![1.0; stage2_len],
+            gain_stage2_sum: stage2_len as f64,
+            gain_stage2_idx: 0,
             peak_gain_reduction_db: 0.0,
             sample_rate,
             lookahead_samples,
@@ -145,7 +170,11 @@ impl Limiter {
 
     /// Create with default parameters (-0.5 dB ceiling, 50ms release)
     pub fn default_settings(sample_rate: f64) -> Self {
-        Self::new(DEFAULT_CEILING_DB, 50.0, sample_rate)
+        Self::new(
+            DEFAULT_CEILING_DB,
+            crate::config_ranges::LIMITER_RELEASE_DEFAULT_MS,
+            sample_rate,
+        )
     }
 
     /// Set ceiling in dB
@@ -173,12 +202,18 @@ impl Limiter {
         }
         let gain_cap = self.ceiling_linear / pending_peak;
         self.instant_gain = self.instant_gain.min(gain_cap);
-        self.gain_history_sum = 0.0;
-        for gain in &mut self.gain_history {
+        self.gain_stage1_sum = 0.0;
+        for gain in &mut self.gain_stage1 {
             *gain = gain.min(gain_cap);
-            self.gain_history_sum += *gain;
+            self.gain_stage1_sum += *gain;
         }
-        self.gain_reduction = self.gain_history_sum / self.lookahead_samples as f64;
+        self.gain_stage2_sum = 0.0;
+        for gain in &mut self.gain_stage2 {
+            *gain = gain.min(gain_cap);
+            self.gain_stage2_sum += *gain;
+        }
+        self.gain_reduction =
+            (self.gain_stage2_sum / self.gain_stage2.len() as f64).clamp(0.0, 1.0);
     }
 
     /// Get current ceiling in dB
@@ -200,8 +235,10 @@ impl Limiter {
             .clamp(1, MAX_LIMITER_LOOKAHEAD_SAMPLES);
         if samples != self.lookahead_samples {
             self.lookahead_samples = samples;
+            let (stage1_len, stage2_len) = triangular_stage_lengths(samples);
             self.delay_buffer.resize(samples, 0.0);
-            self.gain_history.resize(samples, 1.0);
+            self.gain_stage1.resize(stage1_len, 1.0);
+            self.gain_stage2.resize(stage2_len, 1.0);
             self.reset();
         }
     }
@@ -310,14 +347,23 @@ impl Limiter {
                 self.release_coeff * self.instant_gain + (1.0 - self.release_coeff) * target_gain;
         }
 
-        // Every envelope value in this average already includes the delayed
-        // sample's peak. The ramp therefore reaches its ceiling gain before
-        // that sample exits the delay, without a one-sample attack step.
-        let old_gain = self.gain_history[self.write_idx];
-        self.gain_history[self.write_idx] = self.instant_gain;
-        self.gain_history_sum += self.instant_gain - old_gain;
-        self.gain_reduction =
-            (self.gain_history_sum / self.lookahead_samples as f64).clamp(0.0, 1.0);
+        // Cascaded 2-stage boxcar (triangular kernel) with total support
+        // n1 + n2 - 1 == lookahead_samples. Every envelope value in both
+        // stages already includes the delayed sample's peak, so the S-shaped
+        // attack reaches ceiling gain before that sample exits the delay.
+        let stage1_len = self.gain_stage1.len();
+        let old_stage1 = self.gain_stage1[self.gain_stage1_idx];
+        self.gain_stage1[self.gain_stage1_idx] = self.instant_gain;
+        self.gain_stage1_sum += self.instant_gain - old_stage1;
+        self.gain_stage1_idx = (self.gain_stage1_idx + 1) % stage1_len;
+        let stage1_avg = self.gain_stage1_sum / stage1_len as f64;
+
+        let stage2_len = self.gain_stage2.len();
+        let old_stage2 = self.gain_stage2[self.gain_stage2_idx];
+        self.gain_stage2[self.gain_stage2_idx] = stage1_avg;
+        self.gain_stage2_sum += stage1_avg - old_stage2;
+        self.gain_stage2_idx = (self.gain_stage2_idx + 1) % stage2_len;
+        self.gain_reduction = (self.gain_stage2_sum / stage2_len as f64).clamp(0.0, 1.0);
         self.write_idx = (self.write_idx + 1) % self.lookahead_samples;
 
         let reduction_db = if self.gain_reduction < 1.0 {
@@ -348,8 +394,12 @@ impl Limiter {
     pub fn reset(&mut self) {
         self.gain_reduction = 1.0;
         self.instant_gain = 1.0;
-        self.gain_history.fill(1.0);
-        self.gain_history_sum = self.lookahead_samples as f64;
+        self.gain_stage1.fill(1.0);
+        self.gain_stage1_sum = self.gain_stage1.len() as f64;
+        self.gain_stage1_idx = 0;
+        self.gain_stage2.fill(1.0);
+        self.gain_stage2_sum = self.gain_stage2.len() as f64;
+        self.gain_stage2_idx = 0;
         self.peak_gain_reduction_db = 0.0;
         self.next_input_index = 0;
         self.write_idx = 0;
@@ -654,5 +704,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn triangular_window_matches_lookahead_and_smooths_attack_onset() {
+        let mut lim = Limiter::new(-6.0, 50.0, 48_000.0);
+        let delay = lim.lookahead_samples();
+        let (n1, n2) = triangular_stage_lengths(delay);
+        assert_eq!(n1 + n2 - 1, delay);
+        for _ in 0..delay * 2 {
+            lim.process_sample(0.25);
+        }
+        let target = lim.ceiling_linear;
+        let before = lim.gain_reduction;
+        lim.process_sample(1.0);
+        let first_step = before - lim.gain_reduction;
+        // Cascaded 2-stage moving average initial step is ~1/(n1*n2) vs 1/n for boxcar.
+        let boxcar_step = (1.0 - target) / delay as f64;
+        assert!(
+            first_step < boxcar_step * 0.25,
+            "first_step={first_step} boxcar_step={boxcar_step}"
+        );
     }
 }

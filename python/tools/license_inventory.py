@@ -105,78 +105,6 @@ GCC_RUNTIME_SOURCE_BY_NUMPY = {
 CARGO_TARGETS = {"windows": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}
 
 
-def _deepfilter_rust_components(
-    output: Path,
-    existing: set[tuple[str, str]],
-    cargo_target: str = CARGO_TARGETS["windows"],
-) -> list[dict[str, Any]]:
-    """Collect notices from the exact C API workspace used for the DeepFilter library."""
-    provenance_path = ROOT / "build-support" / "deepfilter" / "provenance.json"
-    try:
-        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-        commit = provenance["upstream"]["commit"]
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"DeepFilter provenance is unreadable: {exc}") from exc
-    workspace = ROOT / "target" / "deepfilter-build" / f"workspace-{commit}"
-    manifest_path = workspace / "Cargo.toml"
-    if not manifest_path.is_file():
-        raise ValueError(
-            "DeepFilter build workspace is missing; run build_deepfilter.ps1 before packaging"
-        )
-    try:
-        cargo = json.loads(
-            subprocess.run(
-                [
-                    "cargo",
-                    "metadata",
-                    "--locked",
-                    "--format-version",
-                    "1",
-                    "--filter-platform",
-                    cargo_target,
-                    "--manifest-path",
-                    str(manifest_path),
-                    "--no-default-features",
-                    "--features",
-                    "capi",
-                ],
-                cwd=workspace,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-            ).stdout
-        )
-    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Could not resolve the DeepFilter Cargo graph: {exc}") from exc
-    resolved = {node["id"] for node in cargo["resolve"]["nodes"]}
-    components: list[dict[str, Any]] = []
-    for package in sorted(cargo["packages"], key=lambda item: (item["name"], item["version"])):
-        key = (str(package["name"]).casefold(), str(package["version"]))
-        if package["id"] not in resolved or key in existing:
-            continue
-        directory = Path(package["manifest_path"]).parent
-        paths = [path for path in directory.rglob("*") if _notice_name(path) and path.is_file()]
-        if package["name"] == "deep_filter":
-            source = f"https://github.com/Rikorose/DeepFilterNet/commit/{commit}"
-        else:
-            source = f"https://crates.io/crates/{package['name']}/{package['version']}"
-        components.append(
-            {
-                "name": package["name"],
-                "version": package["version"],
-                "license": package.get("license"),
-                "source": source,
-                "notices": copy_notices(
-                    paths,
-                    output / f"rust-deepfilter-{package['name']}-{package['version']}",
-                ),
-            }
-        )
-        existing.add(key)
-    return components
-
-
 def _hosted(upstream_url: str) -> dict[str, str]:
     """The hosted copy's URL, under the upstream file name, and where it came from."""
     return {"url": SOURCE_RELEASE_URL + upstream_url.rsplit("/", 1)[1], "upstream_url": upstream_url}
@@ -239,15 +167,16 @@ def corresponding_source_record() -> dict[str, Any]:
         }
     )
 
-    provenance_path = ROOT / "build-support" / "deepfilter" / "provenance.json"
-    if not provenance_path.is_file():
-        raise ValueError(f"Required DeepFilter provenance file is missing: {provenance_path}")
-    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-    commit = provenance["upstream"]["commit"]
-    archive_sha256 = (
-        provenance["upstream"].get("archive_sha256")
-        or DEEPFILTER_ARCHIVE_SHA256_BY_COMMIT.get(commit)
-    )
+    assets_manifest = load_asset_manifest(ROOT / "release-assets.json")
+    df_entry = assets_manifest.entries.get("models/DeepFilterNet3_ort.afdf")
+    if df_entry is None or not isinstance(df_entry.get("origin"), dict):
+        raise ValueError(
+            "Required DeepFilterNet entry (models/DeepFilterNet3_ort.afdf) is missing from release-assets.json"
+        )
+    commit = df_entry["origin"].get("commit")
+    if not isinstance(commit, str) or not commit:
+        raise ValueError("models/DeepFilterNet3_ort.afdf is missing origin.commit in release-assets.json")
+    archive_sha256 = DEEPFILTER_ARCHIVE_SHA256_BY_COMMIT.get(commit)
     sources.append(
         {
             "id": f"deepfilternet-{commit[:12]}",
@@ -257,10 +186,8 @@ def corresponding_source_record() -> dict[str, Any]:
             "url": f"https://codeload.github.com/Rikorose/DeepFilterNet/tar.gz/{commit}",
             "sha256": archive_sha256,
             "patches_and_recipe": [
-                "build-support/deepfilter/provenance.json",
-                "build_deepfilter.ps1",
-                "python/tools/build_deepfilter.py",
-                "build_linux.sh",
+                "python/tools/optimize_deepfilter_onnx.py",
+                "release-assets.json",
             ],
         }
     )
@@ -434,13 +361,6 @@ def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
             "source": f"https://crates.io/crates/{package['name']}/{package['version']}",
             "notices": copy_notices(paths, output / f"rust-{package['name']}-{package['version']}"),
         })
-    existing_rust = {
-        (str(component["name"]).casefold(), str(component["version"]))
-        for component in rust_components
-    }
-    rust_components.extend(
-        _deepfilter_rust_components(output, existing_rust, CARGO_TARGETS[platform])
-    )
     runtime = load_asset_manifest(ROOT / "release-assets.json", platform=platform)
     # Windows CPython keeps its license at the prefix root, POSIX builds beside the stdlib.
     python_license = (

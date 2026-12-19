@@ -93,9 +93,11 @@ def test_second_instance_forwards_activation_without_removing_primary_server(
 
         assert seen == [True]
         assert secondary.acquire() == secondary.FORWARDED
+        _pump_until(qapp, lambda: len(seen) == 2)
     finally:
         secondary.close()
         primary.close()
+        qapp.processEvents()
 
 
 def test_a_sent_command_runs_its_callback_without_activating_the_window(qapp, tmp_path):
@@ -256,11 +258,14 @@ class TestRuntimeDirectory:
         assert "not private" in (instance.last_error or "")
 
     def test_without_a_runtime_directory_a_private_one_at_home_is_made(self, qapp, monkeypatch):
+        home = self.directory / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
         monkeypatch.delenv("XDG_RUNTIME_DIR")
         instance = desktop_integration.SingleInstanceCoordinator(server_name=_server_name())
         try:
             assert instance.acquire() == instance.ACQUIRED
-            made = Path.home() / ".cache" / "AudioForge"
+            made = home / ".cache" / "AudioForge"
             assert stat.S_IMODE(made.stat().st_mode) == 0o700
         finally:
             instance.close()
@@ -311,6 +316,7 @@ def test_login_duplicate_does_not_connect_or_activate_existing_window(qapp, tmp_
     finally:
         duplicate.close()
         primary.close()
+        qapp.processEvents()
 
 
 def test_quiet_launch_does_not_mistake_unwritable_lock_path_for_existing_instance(tmp_path):

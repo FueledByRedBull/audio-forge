@@ -19,7 +19,7 @@ QtObject {
 
     // A tip asked for by a click or key opens at once and goes away by itself.
     function showTip(item, text, asked) {
-        if (text === "" || (pressing && !asked))
+        if (!tip || text === "" || (pressing && !asked))
             return
         tip.parent = item
         tip.text = text
@@ -29,7 +29,7 @@ QtObject {
     }
 
     function hideTip(item) {
-        if (tip.parent === item)
+        if (tip && tip.parent === item)
             tip.close()
     }
 
@@ -40,9 +40,11 @@ QtObject {
 
     // Menus that belong to a button open under it, also from the keyboard.
     function press(item, proxy) {
-        if (proxy.menu && proxy.enabled)
-            menu.openUnder(item, proxy.menu)
-        else
+        if (proxy.menu && proxy.enabled) {
+            if (menu)
+                menu.openUnder(item, proxy.menu)
+        } else {
             proxy.click()
+        }
     }
 }

@@ -338,7 +338,8 @@ mod tests {
         let output_len = (input.len() as f32 * ratio).ceil() as usize;
         let mut output = vec![0.0; output_len];
         let cutoff = (0.5 * ratio.min(1.0)).clamp(0.01, 0.49);
-        let half_taps = VAD_RESAMPLER_TAPS / 2;
+        let taps = resample_taps_for_ratio(ratio);
+        let half_taps = taps / 2;
         for (out_idx, sample) in output.iter_mut().enumerate() {
             let center = out_idx as f32 / ratio;
             let center_idx = center.floor() as i32;
@@ -357,7 +358,7 @@ mod tests {
                     let x = std::f32::consts::PI * sinc_arg;
                     x.sin() / x
                 };
-                let window_pos = (tap + half_taps) as f32 / (VAD_RESAMPLER_TAPS - 1) as f32;
+                let window_pos = (tap + half_taps) as f32 / (taps - 1) as f32;
                 let window = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * window_pos).cos();
                 let weight = 2.0 * cutoff * sinc * window;
                 acc += input[input_idx as usize] * weight;
@@ -1109,5 +1110,18 @@ mod tests {
             result,
             Err(VadError::ModelNotFound(message)) if message.contains("VAD_MODEL_PATH")
         ));
+    }
+
+    #[test]
+    fn resampler_taps_and_smoothing_alpha_follow_documented_formulas() {
+        assert_eq!(resample_taps_for_ratio(16_000.0 / 48_000.0), 31);
+        assert_eq!(resample_taps_for_ratio(16_000.0 / 96_000.0), 61);
+        assert_eq!(resample_taps_for_ratio(16_000.0 / 192_000.0), 121);
+        let alpha = 1.0 - (-SILERO_FRAME_MS / VAD_SMOOTHING_TAU_MS).exp();
+        assert!((alpha - 0.5).abs() < 1e-6, "alpha={alpha}");
+        assert_eq!(
+            DEFAULT_VAD_THRESHOLD,
+            crate::config_ranges::VAD_THRESHOLD_DEFAULT as f32
+        );
     }
 }

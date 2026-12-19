@@ -54,7 +54,6 @@ def test_qt_notices_cover_normalized_wheel_distribution_names(tmp_path, monkeypa
     monkeypatch.setattr(license_inventory.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
         stdout=json.dumps({"resolve": {"nodes": []}, "packages": []}),
     ))
-    monkeypatch.setattr(license_inventory, "_deepfilter_rust_components", lambda *args: [])
     monkeypatch.setattr(license_inventory, "load_asset_manifest", lambda *args, **kwargs: SimpleNamespace(assets=[]))
     monkeypatch.setattr(license_inventory, "corresponding_source_record", lambda: {"sources": []})
     output = tmp_path / "build/dependency-licenses"
@@ -109,7 +108,8 @@ def test_corresponding_source_record_pins_digests_and_verifies_urls(monkeypatch)
     # Every entry — including DeepFilterNet — must carry a non-null 64-hex SHA-256 digest.
     df_entries = [entry for entry in record["sources"] if str(entry["id"]).startswith("deepfilternet-")]
     assert len(df_entries) == 1
-    assert "python/tools/build_deepfilter.py" in df_entries[0]["patches_and_recipe"]
+    assert "python/tools/optimize_deepfilter_onnx.py" in df_entries[0]["patches_and_recipe"]
+    assert "release-assets.json" in df_entries[0]["patches_and_recipe"]
     for entry in record["sources"]:
         digest = entry.get("sha256")
         assert isinstance(digest, str) and len(digest) == 64, entry
@@ -150,13 +150,29 @@ def test_corresponding_source_record_canonicalizes_rc_tag_and_requires_deepfilte
     )
     (fake_root / "pyproject.toml").write_text('[project]\nversion = "1.26.0rc1"\n', encoding="utf-8")
     monkeypatch.setattr(license_inventory, "ROOT", fake_root)
-    with pytest.raises(ValueError, match="DeepFilter provenance file is missing"):
+    with pytest.raises(ValueError, match="manifest could not be read"):
         license_inventory.corresponding_source_record()
 
-    df_dir = fake_root / "build-support" / "deepfilter"
-    df_dir.mkdir(parents=True)
-    (df_dir / "provenance.json").write_text(
-        json.dumps({"upstream": {"commit": "d375b2d8309e0935d165700c91da9de862a99c31"}}),
+    (fake_root / "release-assets.json").write_text(
+        json.dumps(
+            {
+                "assets": [
+                    {
+                        "path": "models/DeepFilterNet3_ort.afdf",
+                        "sha256": "0" * 64,
+                        "source": "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/d375b2d8309e0935d165700c91da9de862a99c31/models/DeepFilterNet3_onnx.tar.gz",
+                        "origin": {
+                            "status": "derived-upstream-model",
+                            "commit": "d375b2d8309e0935d165700c91da9de862a99c31",
+                            "upstream_size": 7983136,
+                            "upstream_sha256": "c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616",
+                            "builder": "python/tools/optimize_deepfilter_onnx.py",
+                            "quantize_decoders_qint8": False,
+                        },
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     record = license_inventory.corresponding_source_record()

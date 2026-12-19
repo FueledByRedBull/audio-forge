@@ -3,12 +3,13 @@ window a setup dialog's scene shows in."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEventLoop, QSize, Qt, QUrl
+from PySide6.QtCore import QEventLoop, QObject, QSize, Qt, QUrl
 from PySide6.QtGui import QAccessible, QCloseEvent, QGuiApplication, QHideEvent, QKeyEvent, QWindow
 from PySide6.QtQml import QQmlContext, QQmlEngine, QQmlProperty
 from PySide6.QtQuick import QQuickView
@@ -190,6 +191,21 @@ def window_handle(owner: object) -> QWindow | None:
     return result if isinstance(result, QWindow) else None
 
 
+def apply_window_icon(window: QWindow, *, native: bool = False) -> None:
+    """Apply the AudioForge application icon to a Qt Quick dialog or secondary window."""
+    icon = QGuiApplication.windowIcon()
+    if icon.isNull():
+        from .app_bootstrap import _application_icon
+
+        icon = _application_icon()
+    if not icon.isNull():
+        window.setIcon(icon)
+    if native:
+        from .app_bootstrap import apply_windows_window_icon
+
+        apply_windows_window_icon(window)
+
+
 def centre_over(window: QWindow, host: QWindow | None) -> None:
     """Centre ``window`` over ``host`` while it shows, else on the screen; with no screen
     known, leave it where it is."""
@@ -213,13 +229,55 @@ class DialogCode(IntEnum):
     Accepted = 1
 
 
-# The setup dialogs open now, oldest first; quitting rejects them newest first.
-_open_dialogs: list[SceneDialog] = []
+# All open Quick dialogs (setup dialogs, messages, prompts, pickers), oldest first;
+# quitting dismisses them newest first.
+_open_dialogs: list[Any] = []
 
 
-def open_dialogs() -> list[SceneDialog]:
-    """The setup dialogs shown and not yet done, oldest first."""
-    return [dialog for dialog in _open_dialogs if shiboken6.isValid(dialog)]
+def _dialog_alive(dialog: Any) -> bool:
+    return not isinstance(dialog, QObject) or shiboken6.isValid(dialog)
+
+
+def register_dialog(dialog: Any) -> None:
+    """Track ``dialog`` as open in the shared registry."""
+    if dialog not in _open_dialogs:
+        _open_dialogs.append(dialog)
+
+
+def unregister_dialog(dialog: Any) -> None:
+    """Remove ``dialog`` from the shared registry if present."""
+    if dialog in _open_dialogs:
+        _open_dialogs.remove(dialog)
+
+
+def open_dialogs() -> list[Any]:
+    """The open Quick dialogs that are still valid, oldest first."""
+    return [dialog for dialog in _open_dialogs if _dialog_alive(dialog)]
+
+
+def close_all_dialogs() -> None:
+    """Dismiss every open Quick dialog, newest first."""
+    for dialog in reversed(open_dialogs()):
+        closer = getattr(dialog, "_dismiss_immediately", None)
+        if callable(closer):
+            closer()
+        else:
+            dialog.reject()
+
+
+def run_modal_loop(
+    on_start: Callable[[QEventLoop], object] | None = None,
+    on_done: Callable[[], object] | None = None,
+) -> None:
+    """Run a local modal event loop until quit; the one wait loop for Quick dialogs."""
+    loop = QEventLoop()
+    if on_start is not None:
+        on_start(loop)
+    try:
+        loop.exec()
+    finally:
+        if on_done is not None:
+            on_done()
 
 
 class SceneDialog(QQuickView):
@@ -244,6 +302,7 @@ class SceneDialog(QQuickView):
         self._dialog_result = DialogCode.Rejected
         self._dialog_loop: QEventLoop | None = None
         self._dialog_placed = False
+        apply_window_icon(self)
 
     def fit_to_screen(
         self,
@@ -272,9 +331,10 @@ class SceneDialog(QQuickView):
             # Centred over the owner the first time, as a dialog opens.
             self._dialog_placed = True
             centre_over(self, self._dialog_host)
-        if self not in _open_dialogs:
-            _open_dialogs.append(self)
+        apply_window_icon(self)
+        register_dialog(self)
         super().show()
+        apply_window_icon(self, native=True)
         self.requestActivate()
 
     def exec(self) -> int:
@@ -283,12 +343,10 @@ class SceneDialog(QQuickView):
         self._dialog_result = DialogCode.Rejected
         self.show()
         if self.isVisible():
-            loop = QEventLoop()
-            self._dialog_loop = loop
-            try:
-                loop.exec()
-            finally:
-                self._dialog_loop = None
+            def _bind(loop: QEventLoop) -> None:
+                self._dialog_loop = loop
+
+            run_modal_loop(_bind, lambda: setattr(self, "_dialog_loop", None))
         return int(self._dialog_result)
 
     def result(self) -> int:
@@ -305,9 +363,11 @@ class SceneDialog(QQuickView):
     def reject(self) -> None:
         self.done(DialogCode.Rejected)
 
+    def _dismiss_immediately(self) -> None:
+        self.reject()
+
     def _stop_waiting(self) -> None:
-        if self in _open_dialogs:
-            _open_dialogs.remove(self)
+        unregister_dialog(self)
         if self._dialog_loop is not None:
             self._dialog_loop.quit()
 

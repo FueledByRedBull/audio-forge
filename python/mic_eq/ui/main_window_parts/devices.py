@@ -55,6 +55,44 @@ class DeviceRouteMixin:
         except Exception:
             logger.warning("Failed to apply input cleanup mode", exc_info=True)
 
+    def _apply_input_exclusive_mode(self: "MainWindow", enabled: bool) -> None:
+        setter = getattr(self.processor, "set_input_exclusive_mode", None)
+        if not callable(setter):
+            return
+        try:
+            setter(bool(enabled))
+        except Exception:
+            logger.warning("Failed to apply exclusive microphone capture mode", exc_info=True)
+
+    def _on_input_exclusive_mode_toggled(self: "MainWindow", enabled: bool) -> None:
+        """Persist and apply opt-in WASAPI exclusive microphone capture."""
+        enabled = bool(enabled)
+        self.config.input_exclusive_mode = enabled
+        self._apply_input_exclusive_mode(enabled)
+        self._apply_latency_compensation_for_current_devices()
+        saved = self._save_config_safely()
+        running = False
+        try:
+            running = bool(self.processor.is_running())
+        except Exception:
+            running = False
+        if running:
+            self.engine_session.request_restart()
+            message = (
+                "Exclusive microphone capture enabled; restarting audio"
+                if enabled
+                else "Exclusive microphone capture disabled; restarting audio"
+            )
+        else:
+            message = (
+                "Exclusive microphone capture enabled"
+                if enabled
+                else "Exclusive microphone capture disabled"
+            )
+        if not saved:
+            message += "; preference could not be saved"
+        self.status_message.showMessage(message, 4000 if saved else 6000)
+
     def _current_input_preference_key(self: "MainWindow") -> str | None:
         identity = self._combo_device_identity(self.input_choice)
         if identity is None or not identity_is_persistable(

@@ -33,20 +33,20 @@ def _write_json(path: Path, payload: dict) -> Path:
 
 def test_the_preset_version_bounds():
     assert OLDEST == "1.12.0"
-    assert config.PRESET_FORMAT_VERSION == "1.26.0"
+    assert config.PRESET_FORMAT_VERSION == "1.27.0"
     assert config.LAST_CONVERTING_VERSION == "1.23.0"
 
 
 def test_the_stamped_format_has_exactly_these_fields():
     """A different field set is a different format: raise PRESET_FORMAT_VERSION with it."""
-    assert config.PRESET_FORMAT_VERSION == "1.26.0"
+    assert config.PRESET_FORMAT_VERSION == "1.27.0"
     payload = Preset().to_dict()
     assert set(payload) == {
         "name", "description", "version", "gate", "eq", "rnnoise", "deesser",
-        "compressor", "limiter", "bypass", "value_provenance",
+        "compressor", "warmth", "limiter", "bypass", "value_provenance",
     }
     assert {key: set(payload[key]) for key in payload if key in {
-        "gate", "eq", "rnnoise", "deesser", "compressor", "limiter",
+        "gate", "eq", "rnnoise", "deesser", "compressor", "warmth", "limiter",
     }} == {
         "gate": {
             "enabled", "threshold_db", "range_db", "attack_ms", "release_ms", "gate_mode",
@@ -54,7 +54,7 @@ def test_the_stamped_format_has_exactly_these_fields():
             "auto_threshold_enabled", "gate_margin_db",
         },
         "eq": {"schema_version", "enabled", "bands"},
-        "rnnoise": {"enabled", "strength", "model"},
+        "rnnoise": {"enabled", "strength", "model", "attenuation_limit_db"},
         "deesser": {
             "enabled", "auto_enabled", "auto_amount", "low_cut_hz", "high_cut_hz",
             "threshold_db", "ratio", "attack_ms", "release_ms", "max_reduction_db",
@@ -64,6 +64,7 @@ def test_the_stamped_format_has_exactly_these_fields():
             "makeup_gain_db", "adaptive_release", "base_release_ms",
             "auto_makeup_enabled", "target_lufs", "sidechain_highpass_enabled",
         },
+        "warmth": {"enabled", "drive_db", "character", "mix"},
         "limiter": {"enabled", "ceiling_db", "release_ms", "careful_output_enabled"},
     }
     assert payload["eq"]["schema_version"] == 3
@@ -89,7 +90,7 @@ def test_the_stamped_format_accepts_exactly_these_values():
             "vad_pre_gain": (1.0, 10.0),
             "vad_threshold": (0.3, 0.7),
         },
-        "rnnoise": {"strength": (0.0, 1.0)},
+        "rnnoise": {"strength": (0.0, 1.0), "attenuation_limit_db": (6.0, 30.0)},
         "deesser": {
             "attack_ms": (0.1, 50.0),
             "auto_amount": (0.0, 1.0),
@@ -109,6 +110,7 @@ def test_the_stamped_format_accepts_exactly_these_values():
             "target_lufs": (-24.0, -12.0),
             "threshold_db": (-60.0, 0.0),
         },
+        "warmth": {"character": (0.0, 1.0), "drive_db": (0.0, 18.0), "mix": (0.0, 1.0)},
         "limiter": {"ceiling_db": (-12.0, 0.0), "release_ms": (10.0, 500.0)},
     }
 
@@ -158,7 +160,7 @@ def test_a_preset_newer_than_this_build_is_still_refused():
 
 
 @pytest.mark.parametrize(
-    "stamp", [OLDEST, "1.12.1", "1.13.0", "1.15.3", "1.22.0", "1.23.0", "1.24.0", "1.25.0", "1.26.0"]
+    "stamp", [OLDEST, "1.12.1", "1.13.0", "1.15.3", "1.22.0", "1.23.0", "1.24.0", "1.25.0", "1.26.0", "1.27.0"]
 )
 def test_a_preset_in_the_current_eq_format_opens_unchanged_whatever_release_saved_it(stamp):
     saved = Preset(name="Warm voice", description="kept")
@@ -433,7 +435,7 @@ def test_a_1_23_0_config_written_by_the_current_writer_loads_unchanged(
     assert loaded == original
     assert app_config_module.save_config(loaded) is True
     assert filepath.read_bytes() == written
-    assert json.loads(written)["schema_version"] == 3
+    assert json.loads(written)["schema_version"] == 4
 
 
 def test_only_an_age_refusal_is_a_too_old_error():

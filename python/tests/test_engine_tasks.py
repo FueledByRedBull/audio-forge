@@ -455,7 +455,7 @@ def test_a_native_panic_is_an_error_but_an_interrupt_still_interrupts():
 
 
 _CHAIN_STATES = [
-    "limiter_state", "deesser_state", "compressor_state",
+    "limiter_state", "warmth_state", "deesser_state", "compressor_state",
     "gate_state", "eq_state", "noise_suppression_state",
 ]
 

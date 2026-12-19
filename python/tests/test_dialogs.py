@@ -235,6 +235,30 @@ def test_close_all_dismisses_every_open_dialog_newest_first(host, qapp):
     assert second.window is not None and not second.window.isVisible()
 
 
+def test_close_all_shares_one_registry_with_scene_dialogs(host, qapp):
+    order: list[str] = []
+    setup = SceneDialog(host, "Setup")
+    setup_reject = setup.reject
+    setup.reject = lambda: (order.append("setup"), setup_reject())  # type: ignore[method-assign]
+    message = dialogs.MessageDialog(host, "Confirm", "Continue?", ("OK", "Cancel"))
+    message_close = message.close
+    message.close = lambda: (order.append("message"), message_close())  # type: ignore[method-assign]
+
+    setup.show()
+    message.show()
+    try:
+        assert dialogs._open_dialogs == [setup, message]
+        dialogs.close_all()
+        qapp.processEvents()
+        assert order == ["message", "setup"]
+        assert dialogs._open_dialogs == []
+        assert not setup.isVisible()
+        assert message.result() == "Cancel"
+    finally:
+        setup.hide()
+        setup.deleteLater()
+
+
 # ---- text prompt ---------------------------------------------------------------------------
 
 
@@ -313,9 +337,18 @@ def _accept_only_file(dialog: Any) -> None:
         if child.objectName() == "fileDialogListView"
     )
     # The folder is read in the background, and the selection follows the current entry later.
+    # Under parallel test load on Windows, ListView can start at currentIndex == 0 before the
+    # picker's selection binding settles, making a plain setProperty("currentIndex", 0) a no-op.
     assert _wait_until(lambda: listing.property("count") == 1)
-    listing.setProperty("currentIndex", 0)
-    assert _wait_until(lambda: not dialog.picker().property("selectedFile").isEmpty())
+
+    def _select_first_entry() -> bool:
+        if not dialog.picker().property("selectedFile").isEmpty():
+            return True
+        listing.setProperty("currentIndex", -1)
+        listing.setProperty("currentIndex", 0)
+        return not dialog.picker().property("selectedFile").isEmpty()
+
+    assert _wait_until(_select_first_entry)
     QMetaObject.invokeMethod(dialog.picker(), "accept")
 
 

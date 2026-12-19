@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from ..config_parts.validation import processing_constants
 from .auto_eq import simulate_candidate_chain
 from .cancellation import AnalysisCancelled, check_analysis_cancelled
 from .parallel import ANALYSIS_WORKERS
@@ -39,11 +40,16 @@ _MAX_CANDIDATES_PER_MODEL = 10
 _SUPPORTED_NOISE_MODELS = ("rnnoise", "deepfilter-ll", "deepfilter")
 _DEEPFILTER_MODELS = ("deepfilter-ll", "deepfilter")
 _DEEPFILTER_SELECTION_POLICY = "retain_deepfilter_family_v1"
-# Native contracts are 10 ms for RNNoise/DeepFilterNet LL and 30 ms for the
-# standard DeepFilterNet model. Keep a small 5 ms allowance for the reported
-# frame-boundary measurement while rejecting a future high-latency backend.
+# Live native latencies at 48 kHz are 10 ms for RNNoise, 15 ms for
+# DeepFilterNet LL, and 35 ms for standard DeepFilterNet (including the
+# 5 ms DeepFilter worker transit queue).
 _DEFAULT_MAX_SUPPRESSOR_LATENCY_MS = 35.0
 _MAX_CONFIGURED_SUPPRESSOR_LATENCY_MS = 100.0
+_FALLBACK_LIVE_SUPPRESSOR_LATENCIES_MS: Mapping[str, float] = {
+    "rnnoise": 10.0,
+    "deepfilter-ll": 15.0,
+    "deepfilter": 35.0,
+}
 _POST_SPEECH_NOISE_SETTLE_SAMPLES = 28_800  # 600 ms at the simulation rate.
 _MAX_POST_SPEECH_NOISE_INCREASE_DB = 1.0
 
@@ -150,41 +156,48 @@ def _candidate_settings(
     auto_threshold = bool(gate.get("auto_threshold_enabled", False)) and int(
         gate.get("gate_mode", 0)
     ) > 0
+    from ..config_parts.validation import validation_ranges
+    gate_ranges = validation_ranges()["gate"]
+    threshold_lo, threshold_hi = gate_ranges["threshold_db"]
+    margin_lo, margin_hi = gate_ranges["gate_margin_db"]
+    release_lo, release_hi = gate_ranges["release_ms"]
+    attack_lo, attack_hi = gate_ranges["attack_ms"]
+    vad_lo, vad_hi = gate_ranges["vad_threshold"]
+    range_lo, range_hi = gate_ranges["range_db"]
+    mode_lo, mode_hi = gate_ranges["gate_mode"]
     if auto_threshold:
         base_margin = float(gate.get("gate_margin_db", 10.0))
-        margin = _clamp(base_margin + threshold_delta_db, 0.0, 20.0)
-        threshold = _clamp(noise_floor_db + margin, -80.0, -10.0)
+        margin = _clamp(base_margin + threshold_delta_db, margin_lo, margin_hi)
+        threshold = _clamp(noise_floor_db + margin, threshold_lo, threshold_hi)
         gate["gate_margin_db"] = margin
     else:
         threshold = _clamp(
             float(gate.get("threshold_db", -40.0)) + threshold_delta_db,
-            -80.0,
-            -10.0,
+            threshold_lo,
+            threshold_hi,
         )
         gate["threshold_db"] = threshold
     gate["release_ms"] = _clamp(
         float(gate.get("release_ms", 120.0)) + release_delta_ms,
-        5.0,
-        1_000.0,
+        release_lo,
+        release_hi,
     )
     # The native offline gate accepts the manual threshold. For auto-threshold
     # candidates, use the capture's measured floor plus the selected margin.
-    from .voice_setup import _gate_range_db_bounds
-    range_lo, range_hi = _gate_range_db_bounds()
     simulator_gate = {
         "gate_enabled": bool(gate.get("enabled", True)),
         "gate_vad_threshold": _clamp(
-            float(gate.get("vad_threshold", 0.48)), 0.0, 1.0
+            float(gate.get("vad_threshold", 0.48)), vad_lo, vad_hi
         ),
         "gate_vad_hold_time_ms": float(gate.get("vad_hold_time_ms", 200.0)),
         "gate_vad_pre_gain": float(gate.get("vad_pre_gain", 1.0)),
         "gate_auto_threshold_enabled": bool(gate.get("auto_threshold_enabled", True)),
         "gate_margin_db": float(gate.get("gate_margin_db", 10.0)),
         "gate_threshold_db": threshold,
-        "gate_attack_ms": _clamp(float(gate.get("attack_ms", 5.0)), 1.0, 100.0),
+        "gate_attack_ms": _clamp(float(gate.get("attack_ms", 5.0)), attack_lo, attack_hi),
         "gate_release_ms": gate["release_ms"],
         "gate_range_db": _clamp(float(gate.get("range_db", range_hi)), range_lo, range_hi),
-        "gate_mode": int(_clamp(float(gate.get("gate_mode", 0)), 0.0, 2.0)),
+        "gate_mode": int(_clamp(float(gate.get("gate_mode", 0)), mode_lo, mode_hi)),
     }
     return gate, simulator_gate
 
@@ -438,6 +451,41 @@ def _latency_samples(result: Mapping[str, Any]) -> int:
     if not np.isfinite(parsed) or parsed < 0.0 or parsed != round(parsed):
         raise RuntimeError("native simulator returned an invalid suppressor latency")
     return int(parsed)
+
+
+def _live_suppressor_latency_ms(
+    model: str,
+    offline_latency_ms: float,
+    *,
+    enabled: bool = True,
+    strength: float = 1.0,
+) -> float:
+    """Return the live suppressor latency budget figure in milliseconds.
+
+    Offline simulation omits the DeepFilter worker transit queue (+5 ms at
+    48 kHz), so compare against the canonical live latency reported by
+    ``mic_eq_core.processing_constants()["suppressor_latencies_ms"]`` when
+    suppression is enabled with positive strength.
+    """
+    canonical = _canonical_noise_model(model)
+    if not enabled or strength <= 0.0 or canonical == "off":
+        return 0.0
+    latencies = processing_constants().get("suppressor_latencies_ms")
+    live_ms: float | None = None
+    if isinstance(latencies, Mapping) and canonical in latencies:
+        raw = latencies[canonical]
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                parsed = float(raw)
+            except (TypeError, ValueError):
+                parsed = float("nan")
+            if np.isfinite(parsed) and parsed >= 0.0:
+                live_ms = parsed
+    if live_ms is None:
+        live_ms = _FALLBACK_LIVE_SUPPRESSOR_LATENCIES_MS.get(canonical)
+    if live_ms is None:
+        return offline_latency_ms
+    return max(offline_latency_ms, live_ms)
 
 
 def _validate_latency_limit(value: float) -> float:
@@ -953,8 +1001,14 @@ def tune_gate_suppression_dynamics(
             speech_activity = rendered["auto_makeup_activity"][:speech_frames]
             noise_activity = rendered["auto_makeup_activity"][speech_frames:]
             speech_latency_samples = _latency_samples(rendered)
-            suppressor_latency_ms = (
+            offline_latency_ms = (
                 speech_latency_samples * 1000.0 / _SIMULATION_RATE
+            )
+            suppressor_latency_ms = _live_suppressor_latency_ms(
+                candidate_model,
+                offline_latency_ms,
+                enabled=candidate_model != "off",
+                strength=candidate_strength,
             )
             check_analysis_cancelled(cancel_check)
             downstream_chain: dict[str, Any] = {

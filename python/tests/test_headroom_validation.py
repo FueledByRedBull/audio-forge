@@ -84,6 +84,10 @@ def test_chain_defaults_sent_to_the_native_simulator():
         "compressor_target_lufs": -18.0,
         "compressor_noise_reference_reliability": 0.0,
         "compressor_sidechain_highpass_enabled": True,
+        "warmth_enabled": False,
+        "warmth_drive_db": 6.0,
+        "warmth_character": 0.35,
+        "warmth_mix": 0.5,
         "limiter_enabled": True,
         "limiter_ceiling_db": -0.5,
         "limiter_release_ms": 50.0,
@@ -137,6 +141,27 @@ def test_chain_settings_that_are_invalid_are_refused_and_absent_ones_take_the_de
     )
 
 
+def _candidate_gain_from_call(bands, settings) -> float:
+    correction = settings.get("correction_bands")
+    if correction:
+        return float(correction[0][2])
+    return float(bands[0][1])
+
+
+def _bisection_oracle(monkeypatch, *, base_gain: float, safe_ceiling: float):
+    """Monotonic excess oracle: safe iff ``scale <= safe_ceiling`` (strictly above => > 0 dB)."""
+    recorded: list[float] = []
+
+    def simulate(_audio, _rate, bands, settings):
+        scale = _candidate_gain_from_call(bands, settings) / base_gain
+        recorded.append(scale)
+        excess = max(0.0, 2.0 * (scale - safe_ceiling)) if scale > safe_ceiling else -0.5 * (safe_ceiling - scale)
+        return _render(excess), None
+
+    monkeypatch.setattr(headroom, "_native_simulate", simulate)
+    return recorded
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), "x", None])
 def test_a_result_confidence_that_is_not_a_number_takes_the_old_default(monkeypatch, bad):
     result = _fit_result()
@@ -144,11 +169,12 @@ def test_a_result_confidence_that_is_not_a_number_takes_the_old_default(monkeypa
     headroom._refresh_scaled_eq_metadata(result, None, None, None)
     assert result["recommendation_status"] == "apply"
 
-    _script_native(monkeypatch, [_render(2.0), _render(1.0), _render(0.0)])
+    _bisection_oracle(monkeypatch, base_gain=1.0, safe_ceiling=0.70)
     scaled = _validate(
         typed=False, validation_gain_scale=bad, validation_confidence=bad, analysis_confidence=bad
     )
-    assert scaled["validation_gain_scale"] == pytest.approx(0.70)
+    assert scaled["validation_gain_scale"] <= 0.70
+    assert scaled["validation_gain_scale"] == pytest.approx(0.70, abs=0.03)
     assert scaled["validation_confidence"] == pytest.approx(0.72)
 
 
@@ -334,29 +360,41 @@ def test_a_failed_first_render_raises_for_legacy_and_is_unavailable_for_typed(mo
 
 
 def test_a_failed_incumbent_render_is_unavailable(monkeypatch):
-    # Every scale breaks the rule, so the user's current EQ is rendered for comparison.
-    calls = _script_native(
-        monkeypatch, [_render(2.0)] * len(headroom.HEADROOM_SCALES) + ["boom"]
-    )
+    # Every probed scale (1.0, analytical seed, 0.0) breaks the rule, so the
+    # user's current EQ is rendered next for comparison.
+    calls = _script_native(monkeypatch, [_render(2.0), _render(2.0), _render(2.0), "boom"])
     result = _validate(typed=True)
 
-    assert len(calls) == len(headroom.HEADROOM_SCALES) + 1
+    assert len(calls) == 4
     assert result["headroom_validation"]["status"] == "unavailable"
     assert result["headroom_safe"] is False
     assert result["validated_candidate_eq"] is None
 
 
 def test_a_failed_flat_render_only_costs_the_split(monkeypatch):
-    # Safe at 0.55 (under 0.70), so the recording alone is rendered next; that render fails.
-    calls = _script_native(
-        monkeypatch, [_render(2.0), _render(1.5), _render(1.0), _render(0.0), "boom"]
-    )
-    result = _validate(typed=True)
+    # Base gain 4.0 with 2.0 dB excess at 1.0 gives seed_probe = 0.50 (safe under
+    # safe_ceiling = 0.55), so bisection finishes below 0.70 without having rendered 0.0;
+    # the advice split render of 0.0 then fails without voiding the safe decision.
+    recorded: list[float] = []
 
-    assert len(calls) == 5
+    def simulate(_audio, _rate, bands, settings):
+        scale = _candidate_gain_from_call(bands, settings) / 4.0
+        recorded.append(scale)
+        if scale == 0.0:
+            return None, {"kind": "runtime_error", "message": "boom"}
+        if scale == 1.0:
+            return _render(2.0), None
+        excess = max(0.0, 2.0 * (scale - 0.55)) if scale > 0.55 else -0.5 * (0.55 - scale)
+        return _render(excess), None
+
+    monkeypatch.setattr(headroom, "_native_simulate", simulate)
+    result = _validate(typed=True, gains=4.0)
+
+    assert recorded[-1] == 0.0
     validation = result["headroom_validation"]
     assert validation["status"] == "safe"
-    assert validation["gain_scale"] == 0.55
+    assert validation["gain_scale"] <= 0.55
+    assert validation["gain_scale"] == pytest.approx(0.55, abs=0.03)
     assert "flat_excess_db" not in validation
     assert result["headroom_safe"] is True
 
@@ -377,7 +415,7 @@ def test_incumbent_true_peak_is_reported_only_when_it_is_a_finite_number(
     extra = {} if peak is None else {"output_true_peak_db": peak}
     _script_native(
         monkeypatch,
-        [_render(2.0)] * len(headroom.HEADROOM_SCALES) + [_render(1.0, **extra)],
+        [_render(2.0), _render(2.0), _render(2.0), _render(1.0, **extra)],
     )
     result = _validate(typed=True)
 
@@ -391,11 +429,39 @@ def test_incumbent_true_peak_is_reported_only_when_it_is_a_finite_number(
         assert isinstance(validation["incumbent_output_true_peak_db"], float)
 
 
+def test_over_rule_incumbent_bisects_upward_to_largest_non_worsening_scale(monkeypatch):
+    # Every scale breaks the -0.5 dB rule, but scale <= 0.62 stays at or below the
+    # incumbent's 1.0 dB excess; seeded bisection refines upward within ±0.03.
+    seen: list[float] = []
+
+    def simulate(_audio, _rate, bands, settings):
+        if len(seen) == 3 and not settings.get("correction_bands"):
+            return _render(1.0), None
+        scale = _candidate_gain_from_call(bands, settings) / 4.0
+        seen.append(scale)
+        excess = 0.5 + max(0.0, 2.0 * (scale - 0.62)) + (0.5 if scale > 0.62 else 0.0)
+        return _render(excess), None
+
+    monkeypatch.setattr(headroom, "_native_simulate", simulate)
+    result = _validate(typed=True, gains=4.0)
+
+    validation = result["headroom_validation"]
+    assert validation["status"] == "risk_not_worsened"
+    assert validation["incumbent_excess_db"] == 1.0
+    assert validation["gain_scale"] <= 0.62
+    assert validation["gain_scale"] == pytest.approx(0.62, abs=0.03)
+    assert result["validated_candidate_eq"] is not None
+
+
 def _scaled_down_by_headroom(monkeypatch, *, typed):
-    # Over the rule at 1.0 and 0.85, meets it at 0.70.
-    calls = _script_native(monkeypatch, [_render(2.0), _render(1.0), _render(0.0)])
+    # Over the rule above 0.70, meets it at or below 0.70; bisection converges monotonically.
+    scales = _bisection_oracle(monkeypatch, base_gain=1.0, safe_ceiling=0.70)
     result = _validate(typed=typed, validation_gain_scale=0.8)
-    assert len(calls) == 3
+    safe_probes = [s for s in scales if s <= 0.70]
+    unsafe_probes = [s for s in scales if s > 0.70]
+    assert safe_probes and unsafe_probes
+    assert max(safe_probes) < min(unsafe_probes)
+    assert len(scales) <= 7
     return result
 
 
@@ -403,8 +469,10 @@ def _scaled_down_by_headroom(monkeypatch, *, typed):
 def test_headroom_scale_multiplies_the_optimizers_validation_gain_scale(monkeypatch, typed):
     result = _scaled_down_by_headroom(monkeypatch, typed=typed)
 
-    assert result["headroom_gain_scale"] == 0.70
-    assert result["validation_gain_scale"] == pytest.approx(0.8 * 0.70)
+    scale = result["headroom_gain_scale"]
+    assert scale <= 0.70
+    assert scale == pytest.approx(0.70, abs=0.03)
+    assert result["validation_gain_scale"] == pytest.approx(0.8 * scale)
     assert result["validation_confidence"] == pytest.approx(0.72)
 
 

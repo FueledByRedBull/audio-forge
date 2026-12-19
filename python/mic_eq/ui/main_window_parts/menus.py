@@ -2,6 +2,7 @@
 # The methods annotate ``self`` as the window that inherits them, which is not a supertype of the mixin.
 # pyright: reportGeneralTypeIssues=false
 
+import sys
 from typing import TYPE_CHECKING
 
 from PySide6.QtGui import QAction, QActionGroup
@@ -246,6 +247,24 @@ class MenusMixin:
             self._on_use_measured_latency_toggled
         )
         options_menu.addAction(self.use_measured_latency_action)
+
+        self._input_exclusive_mode_action = QAction(
+            "Exclusive microphone capture", self
+        )
+        self._input_exclusive_mode_action.setCheckable(True)
+        self._input_exclusive_mode_action.setChecked(
+            bool(getattr(self.config, "input_exclusive_mode", False))
+        )
+        self._input_exclusive_mode_action.setToolTip(
+            "Bypass the Windows audio mixer for lower capture latency. "
+            "Requires 'Allow applications to take exclusive control' on your microphone; "
+            "falls back to shared mode if busy or disallowed."
+        )
+        self._input_exclusive_mode_action.setVisible(sys.platform == "win32")
+        self._input_exclusive_mode_action.toggled.connect(
+            self._on_input_exclusive_mode_toggled
+        )
+        options_menu.addAction(self._input_exclusive_mode_action)
 
         # The sidebar's Measure latency link runs this same command.
         self.latency_calibration_action = QAction("Measure route latency (advanced)...", self)

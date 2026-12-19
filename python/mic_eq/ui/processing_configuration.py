@@ -1,4 +1,4 @@
-"""The processing configuration: the six stage settings, the preset they came from, and their history.
+"""The processing configuration: the seven stage settings, the preset they came from, and their history.
 
 One module owns how a configuration is written (output muted, all stages or none,
 the previous sound restored on failure), which preset the window shows and
@@ -30,6 +30,7 @@ from ..config import (
     PresetTooOldError,
     PresetValidationError,
     RNNoiseSettings,
+    WarmthSettings,
 )
 from .config_history import (
     BoundedConfigurationHistory,
@@ -153,6 +154,7 @@ class StageStates(NamedTuple):
     noise_suppression: Any
     deesser: Any
     compressor: Any
+    warmth: Any
     limiter: Any
 
 
@@ -284,6 +286,7 @@ class ProcessingConfiguration:
             rnnoise=RNNoiseSettings(**states.noise_suppression.get_settings()),
             deesser=DeEsserSettings(**states.deesser.get_settings()),
             compressor=CompressorSettings(**states.compressor.get_settings()),
+            warmth=WarmthSettings(**states.warmth.get_settings()),
             limiter=LimiterSettings(**states.limiter.get_settings()),
             bypass=self._host.processing_mode() == "bypass",
             value_provenance=dict(self._provenance),
@@ -598,7 +601,14 @@ class ProcessingConfiguration:
             return False
         states = self.states
         try:
-            for state in (states.limiter, states.deesser, states.compressor, states.gate, states.eq):
+            for state in (
+                states.limiter,
+                states.warmth,
+                states.deesser,
+                states.compressor,
+                states.gate,
+                states.eq,
+            ):
                 state.flush()
         except RuntimeError:
             return False
@@ -758,13 +768,14 @@ class ProcessingConfiguration:
         states.eq.set_settings(preset.eq.to_dict())
         states.deesser.set_settings(asdict(preset.deesser))
         states.compressor.set_settings(asdict(preset.compressor))
+        states.warmth.set_settings(asdict(preset.warmth))
         states.limiter.set_settings(asdict(preset.limiter))
         self._host.set_processing_mode("bypass" if preset.bypass else "normal")
         self._provenance = dict(preset.value_provenance)
 
     def _queued_states(self) -> tuple[Any, ...]:
         states = self.states
-        return (states.eq, states.gate, states.deesser, states.compressor, states.limiter)
+        return (states.eq, states.gate, states.deesser, states.compressor, states.warmth, states.limiter)
 
     def _cancel_writes(self) -> None:
         """Discard interactive writes superseded by the bulk configuration."""

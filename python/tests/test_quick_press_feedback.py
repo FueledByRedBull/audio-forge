@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from PySide6.QtCore import QByteArray, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
@@ -91,6 +93,17 @@ def test_a_press_fills_the_control_at_once_and_differs_from_hover(qapp, monkeypa
         view.close()
 
 
+def _wait_for_condition(qapp, predicate, *, timeout_ms: int = 450, step_ms: int = 15) -> bool:
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        qapp.processEvents()
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        QTest.qWait(step_ms)
+
+
 def _scale(button) -> float:
     return button.property("background").property("scale")
 
@@ -108,16 +121,20 @@ def test_a_press_sinks_the_button_over_a_short_ease_and_the_release_eases_back(q
         QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=centre)
         # It is not one frame: the scale has not reached its end yet, and is on its way.
         assert _scale(button) > PRESS_SCALE
-        QTest.qWait(40)
-        assert PRESS_SCALE < _scale(button) < 1
-        QTest.qWait(200)
-        assert _scale(button) == pytest.approx(PRESS_SCALE)
+        assert _wait_for_condition(qapp, lambda: PRESS_SCALE < _scale(button) < 1), (
+            f"press scale did not ease through intermediate range (at {_scale(button)})"
+        )
+        assert _wait_for_condition(
+            qapp, lambda: _scale(button) == pytest.approx(PRESS_SCALE), timeout_ms=800
+        ), f"press scale did not settle at {PRESS_SCALE} (at {_scale(button)})"
 
         QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=centre)
-        QTest.qWait(40)
-        assert PRESS_SCALE < _scale(button) < 1
-        QTest.qWait(300)
-        assert _scale(button) == pytest.approx(1)
+        assert _wait_for_condition(qapp, lambda: PRESS_SCALE < _scale(button) < 1), (
+            f"release scale did not ease through intermediate range (at {_scale(button)})"
+        )
+        assert _wait_for_condition(
+            qapp, lambda: _scale(button) == pytest.approx(1), timeout_ms=800
+        ), f"release scale did not settle at 1 (at {_scale(button)})"
     finally:
         view.close()
 
@@ -327,26 +344,33 @@ def test_the_band_line_glides_to_the_next_band_and_arrives(full_motion_window, q
     assert abs(_line_x(line) - start) <= 1 and abs(end - start) > 20
 
     window.quick_bridge.stepBand(1)
-    QTest.qWait(40)
     # On its way: neither where it was nor at the new handle.
-    assert start + 1 < _line_x(line) < end - 1
-    QTest.qWait(1200)
-    assert abs(_line_x(line) - end) <= 1
+    assert _wait_for_condition(qapp, lambda: start + 1 < _line_x(line) < end - 1), (
+        f"band line did not enter glide between {start:.1f} and {end:.1f} (at {_line_x(line):.1f})"
+    )
+    assert _wait_for_condition(
+        qapp, lambda: abs(_line_x(line) - end) <= 1, timeout_ms=1500
+    ), f"band line did not arrive at {end:.1f} (at {_line_x(line):.1f})"
 
     # The previous band is a glide too, the other way.
     window.quick_bridge.stepBand(-1)
-    QTest.qWait(40)
-    assert start + 1 < _line_x(line) < end - 1
-    QTest.qWait(1200)
-    assert abs(_line_x(line) - start) <= 1
+    assert _wait_for_condition(qapp, lambda: start + 1 < _line_x(line) < end - 1), (
+        f"band line did not enter return glide between {start:.1f} and {end:.1f} (at {_line_x(line):.1f})"
+    )
+    assert _wait_for_condition(
+        qapp, lambda: abs(_line_x(line) - start) <= 1, timeout_ms=1500
+    ), f"band line did not arrive at {start:.1f} (at {_line_x(line):.1f})"
 
 
 def test_the_band_line_follows_a_dragged_handle_with_no_lag(full_motion_window, qapp) -> None:
     window = _step_window(full_motion_window, qapp)
     graph, line = _graph_and_line(window)
     model = window.eq_presentation.graph_model
+    target = _handle_x(graph, 1)
     window.quick_bridge.stepBand(1)
-    QTest.qWait(1200)
+    assert _wait_for_condition(
+        qapp, lambda: abs(_line_x(line) - target) <= 1, timeout_ms=1500
+    ), f"band line did not arrive at {target:.1f} (at {_line_x(line):.1f})"
     # Pressing another band's handle takes the line to it at once, and a drag keeps it there.
     handle = graph.mapToScene(QPointF(*model.band_handle_position(5, graph.width(), graph.height()))).toPoint()
     QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=handle)
@@ -369,13 +393,15 @@ def test_a_pointer_moving_over_a_handle_in_the_window_shows_the_open_hand(full_m
     handle = graph.mapToScene(QPointF(*model.band_handle_position(5, graph.width(), graph.height()))).toPoint()
     QTest.mouseMove(window, QPoint(2, 2))
     QTest.mouseMove(window, handle)
-    QTest.qWait(30)
-    assert model.hovered_band_index == 5
-    assert graph.cursor().shape() == Qt.CursorShape.OpenHandCursor
+    assert _wait_for_condition(
+        qapp,
+        lambda: model.hovered_band_index == 5 and graph.cursor().shape() == Qt.CursorShape.OpenHandCursor,
+    )
     QTest.mouseMove(window, QPoint(2, 2))
-    QTest.qWait(30)
-    assert model.hovered_band_index is None
-    assert graph.cursor().shape() == Qt.CursorShape.ArrowCursor
+    assert _wait_for_condition(
+        qapp,
+        lambda: model.hovered_band_index is None and graph.cursor().shape() == Qt.CursorShape.ArrowCursor,
+    )
 
 
 def test_the_band_line_does_not_glide_under_reduced_motion(reduced_motion_window, qapp) -> None:
@@ -393,17 +419,20 @@ def test_rapid_repress_interrupts_the_release_spring_smoothly(qapp, monkeypatch)
         centre = _centre(view, button)
         QTest.mouseMove(view, centre)
         QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=centre)
-        QTest.qWait(220)
-        assert _scale(button) == pytest.approx(PRESS_SCALE)
+        assert _wait_for_condition(
+            qapp, lambda: _scale(button) == pytest.approx(PRESS_SCALE), timeout_ms=800
+        ), f"press scale did not settle at {PRESS_SCALE} (at {_scale(button)})"
         # Release briefly, then press again mid-return; scale turns smoothly back down without snapping.
         QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=centre)
-        QTest.qWait(35)
+        assert _wait_for_condition(qapp, lambda: PRESS_SCALE < _scale(button) < 1), (
+            f"release scale did not enter intermediate range (at {_scale(button)})"
+        )
         mid = _scale(button)
-        assert PRESS_SCALE < mid < 1
         QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=centre)
         assert _scale(button) == pytest.approx(mid, abs=0.002)
-        QTest.qWait(220)
-        assert _scale(button) == pytest.approx(PRESS_SCALE)
+        assert _wait_for_condition(
+            qapp, lambda: _scale(button) == pytest.approx(PRESS_SCALE), timeout_ms=800
+        ), f"re-press scale did not settle at {PRESS_SCALE} (at {_scale(button)})"
     finally:
         view.close()
 
@@ -497,9 +526,12 @@ def test_grabbing_a_handle_mid_glide_stops_the_band_line_immediately(full_motion
     window = _step_window(full_motion_window, qapp)
     graph, line = _graph_and_line(window)
     model = window.eq_presentation.graph_model
-    # Start a long glide from band 0 toward band 5, then grab band 5 while the glide is in flight.
+    # Start a glide from band 0 toward band 1, then grab band 5 while the glide is in flight.
+    glide_start, glide_end = _handle_x(graph, 0), _handle_x(graph, 1)
     window.quick_bridge.stepBand(1)
-    QTest.qWait(30)
+    assert _wait_for_condition(
+        qapp, lambda: min(glide_start, glide_end) + 1 < _line_x(line) < max(glide_start, glide_end) - 1
+    ), f"band line did not enter initial glide (at {_line_x(line):.1f})"
     handle = graph.mapToScene(QPointF(*model.band_handle_position(5, graph.width(), graph.height()))).toPoint()
     QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=handle)
     qapp.processEvents()
@@ -511,7 +543,9 @@ def test_grabbing_a_handle_mid_glide_stops_the_band_line_immediately(full_motion
     start = _handle_x(graph, 5)
     end = _handle_x(graph, 4)
     window.quick_bridge.stepBand(-1)
-    QTest.qWait(40)
-    assert min(start, end) + 1 < _line_x(line) < max(start, end) - 1
-    QTest.qWait(1200)
-    assert abs(_line_x(line) - end) <= 1
+    assert _wait_for_condition(
+        qapp, lambda: min(start, end) + 1 < _line_x(line) < max(start, end) - 1
+    ), f"band line did not enter glide between {start:.1f} and {end:.1f} (at {_line_x(line):.1f})"
+    assert _wait_for_condition(
+        qapp, lambda: abs(_line_x(line) - end) <= 1, timeout_ms=1500
+    ), f"band line did not arrive at {end:.1f} (at {_line_x(line):.1f})"

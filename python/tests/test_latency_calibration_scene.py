@@ -389,3 +389,14 @@ def test_a_new_status_is_announced_once_and_the_same_one_is_not(dialog, qapp, mo
     view.set_status("Analyzing captured signal...")
     qapp.processEvents()
     assert spoken[1:] == ["Analyzing captured signal..."]
+
+
+def test_dialog_sets_window_icon_and_fits_without_scrolling(dialog, qapp) -> None:
+    made = dialog()
+    qapp.processEvents()
+    assert not made.icon().isNull()
+    scroll = _item(made, "contentScroll")
+    assert scroll.property("contentHeight") <= scroll.height(), (
+        scroll.property("contentHeight"),
+        scroll.height(),
+    )

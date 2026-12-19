@@ -9,7 +9,9 @@ the check later treats as a click. Both dialogs share all of it.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import time
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -23,9 +25,66 @@ from .platform_text import SOUND_SETTINGS
 LEVEL_CHECK_SECONDS = 3.0
 # A meter peak at the clip level, in dB.
 FULL_SCALE_DB = 20.0 * math.log10(CLIP_LEVEL)
-# A quiet verdict needs this many 100 ms level updates (1.5 s) without any block above
-# the threshold, so the pauses between words do not trigger it.
-LEVEL_HOLD_UPDATES = 15
+# A quiet verdict needs this many seconds without any block above the threshold,
+# so the pauses between words do not trigger it.
+LEVEL_HOLD_SECONDS = 1.5
+
+
+class TimedLevelWindow:
+    """Monotonic timestamped deque of level readings pruned to ``LEVEL_HOLD_SECONDS``."""
+
+    def __init__(
+        self,
+        hold_seconds: float = LEVEL_HOLD_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.hold_seconds = float(hold_seconds)
+        self._clock = clock
+        self._entries: deque[tuple[float, float]] = deque()
+        self._started_at: float | None = None
+
+    def append(self, value: float, now: float | None = None) -> None:
+        timestamp = self._clock() if now is None else float(now)
+        if self._started_at is None:
+            self._started_at = timestamp
+        self._entries.append((timestamp, float(value)))
+        self.prune(timestamp)
+
+    def extend(self, values: Sequence[float], now: float | None = None) -> None:
+        timestamp = self._clock() if now is None else float(now)
+        for value in values:
+            self.append(value, now=timestamp)
+
+    def prune(self, now: float | None = None) -> None:
+        timestamp = self._clock() if now is None else float(now)
+        cutoff = timestamp - self.hold_seconds
+        while self._entries and self._entries[0][0] < cutoff:
+            self._entries.popleft()
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._started_at = None
+
+    def is_full(self, now: float | None = None) -> bool:
+        if self._started_at is None or not self._entries:
+            return False
+        timestamp = self._clock() if now is None else float(now)
+        self.prune(timestamp)
+        return (timestamp - self._started_at) >= self.hold_seconds and bool(self._entries)
+
+    def values(self, now: float | None = None) -> tuple[float, ...]:
+        if now is not None:
+            self.prune(now)
+        return tuple(value for _, value in self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __iter__(self):
+        return (value for _, value in self._entries)
+
+    def __bool__(self) -> bool:
+        return bool(self._entries)
 # Where a corrected level should land: a peak this low keeps 3 dB below TOO_LOUD_DB, and the
 # speech level is where the analysis has room above any ordinary room's noise.
 TARGET_PEAK_DB = -6.0
@@ -189,20 +248,32 @@ def verdict_from_audio(
 
 
 def live_verdict(
-    recent_rms_db: Sequence[float],
-    recent_peak_db: Sequence[float],
+    recent_rms_db: Sequence[float] | TimedLevelWindow,
+    recent_peak_db: Sequence[float] | TimedLevelWindow,
     *,
     again: str = "record again",
+    window_full: bool | None = None,
+    now: float | None = None,
 ) -> LevelVerdict | None:
     """The verdict for the meter during a take; None until there is something to say.
 
     The two windows hold the same recent blocks, so the peak named is the loudest one of
     them, not the latest block's. A loud peak is said at once. A quiet voice needs a full
-    window of recent blocks, because the latest one dips on every pause between words.
+    time window (``LEVEL_HOLD_SECONDS``) of recent blocks, because the latest one dips on
+    every pause between words.
     """
-    full = len(recent_rms_db) >= LEVEL_HOLD_UPDATES
-    loudest = max(recent_rms_db, default=-120.0)
-    peak_db = max(recent_peak_db, default=-120.0)
+    if isinstance(recent_rms_db, TimedLevelWindow):
+        full = recent_rms_db.is_full(now) if window_full is None else window_full
+        rms_values = recent_rms_db.values(now)
+    else:
+        full = window_full if window_full is not None else False
+        rms_values = recent_rms_db
+    if isinstance(recent_peak_db, TimedLevelWindow):
+        peak_values = recent_peak_db.values(now)
+    else:
+        peak_values = recent_peak_db
+    loudest = max(rms_values, default=-120.0)
+    peak_db = max(peak_values, default=-120.0)
     if full and loudest < TOO_QUIET_DB:
         return verdict_from_levels(min(peak_db, TOO_LOUD_DB), loudest, again=again)
     if peak_db > TOO_LOUD_DB or full:
@@ -221,25 +292,33 @@ class TakeRule:
 
 
 def take_rules(
-    recent_rms_db: Sequence[float],
-    recent_peak_db: Sequence[float],
+    recent_rms_db: Sequence[float] | TimedLevelWindow,
+    recent_peak_db: Sequence[float] | TimedLevelWindow,
     recorded_s: float,
+    *,
+    window_full: bool | None = None,
+    now: float | None = None,
 ) -> tuple[TakeRule, ...]:
     """The rows beside a voice take: too quiet, clipped and too short.
 
     They only describe while the take records. The quiet row follows the live verdict over the
-    same LEVEL_HOLD_UPDATES blocks. A peak at full scale only warns: the take is refused for
+    same ``LEVEL_HOLD_SECONDS`` window. A peak at full scale only warns: the take is refused for
     flat-topped samples (raw_capture_is_clipped), which a meter peak cannot tell apart, but no
     refused take passes without one.
     """
-    verdict = live_verdict(recent_rms_db, recent_peak_db)
+    if isinstance(recent_rms_db, TimedLevelWindow):
+        full = recent_rms_db.is_full(now) if window_full is None else window_full
+    else:
+        full = window_full if window_full is not None else False
+    peak_values = recent_peak_db.values(now) if isinstance(recent_peak_db, TimedLevelWindow) else recent_peak_db
+    verdict = live_verdict(recent_rms_db, recent_peak_db, window_full=full, now=now)
     if verdict is not None and verdict.code == "too_quiet":
         quiet = ("Too quiet now", "warn")
-    elif len(recent_rms_db) < LEVEL_HOLD_UPDATES:
+    elif not full:
         quiet = ("Keep reading", "watch")
     else:
         quiet = ("Fine so far", "fine")
-    at_full_scale = max(recent_peak_db, default=-120.0) >= FULL_SCALE_DB
+    at_full_scale = max(peak_values, default=-120.0) >= FULL_SCALE_DB
     clip = ("Peaks at full scale", "warn") if at_full_scale else ("Fine so far", "fine")
     short = ("Keep reading", "watch") if recorded_s < SPEECH_MIN_DURATION_S else ("Fine so far", "fine")
     return (
@@ -254,9 +333,10 @@ def level_text(rms_db: float, peak_db: float) -> str:
     return f"Input level {_db(rms_db, 0)} dB {DOT} peak {_db(peak_db)} dB"
 
 
-def room_noise_message(recent_rms_db: Sequence[float]) -> tuple[str, str]:
+def room_noise_message(recent_rms_db: Sequence[float] | TimedLevelWindow) -> tuple[str, str]:
     """What the meter says about the room during the room-noise take, and its state."""
-    loudest = max(recent_rms_db, default=-120.0)
+    values = recent_rms_db.values() if isinstance(recent_rms_db, TimedLevelWindow) else recent_rms_db
+    loudest = max(values, default=-120.0)
     if loudest > ROOM_LOUD_DB:
         return (
             f"The room is loud ({_db(loudest, 0)} dB). Setup will play safe; a quieter "

@@ -206,7 +206,7 @@ def test_a_schema_2_config_without_the_quit_prompt_key_asks_and_then_saves_it():
     assert loaded.confirm_quit_when_live is True and loaded.close_to_tray is True
     loaded.confirm_quit_when_live = False
     saved = loaded.to_dict()
-    assert saved["schema_version"] == config.CONFIG_SCHEMA_VERSION == 3
+    assert saved["schema_version"] == config.CONFIG_SCHEMA_VERSION == 4
     assert AppConfig.from_dict(saved).confirm_quit_when_live is False
     assert AppConfig.from_dict({"confirm_quit_when_live": "no"}).confirm_quit_when_live is True
 
@@ -271,8 +271,8 @@ def test_a_1_25_0_config_upgrades_to_schema_3_on_the_next_save(
 ):
     stored = _config_as_1_25_0_wrote_it(start_audio_on_open)
     assert set(stored) == set(AppConfig().to_dict()) - {
-        "monitor_device_identity", "monitor_volume", "check_for_updates_enabled",
-        "last_update_check_utc",
+        "input_exclusive_mode", "monitor_device_identity", "monitor_volume",
+        "check_for_updates_enabled", "last_update_check_utc",
     }
     filepath = tmp_path / "config.json"
     source = json.dumps(stored, indent=2)
@@ -295,7 +295,7 @@ def test_a_1_25_0_config_upgrades_to_schema_3_on_the_next_save(
     assert loaded.last_update_check_utc == ""
 
     assert app_config_module.save_config(loaded) is True
-    assert json.loads(filepath.read_text(encoding="utf-8"))["schema_version"] == 3
+    assert json.loads(filepath.read_text(encoding="utf-8"))["schema_version"] == 4
     assert app_config_module.load_config() == loaded
 
 
@@ -326,11 +326,22 @@ def test_a_schema_3_config_keeps_the_monitor_and_update_check_settings(
     written = json.loads(filepath.read_text(encoding="utf-8"))
     loaded = app_config_module.load_config()
 
-    assert written["schema_version"] == 3
+    assert written["schema_version"] == 4
     assert loaded.load_warning is None
     assert loaded == original
     assert loaded.check_for_updates_enabled is False
     assert loaded.monitor_device_identity == original.monitor_device_identity
+
+
+def test_a_schema_3_config_migrates_input_exclusive_mode_default_and_round_trips():
+    old = AppConfig.from_dict({"schema_version": 3, "use_measured_latency": True})
+    assert old.input_exclusive_mode is False
+    old.input_exclusive_mode = True
+    saved = old.to_dict()
+    assert saved["schema_version"] == 4
+    assert saved["input_exclusive_mode"] is True
+    assert AppConfig.from_dict(saved).input_exclusive_mode is True
+    assert AppConfig.from_dict({"schema_version": 4, "input_exclusive_mode": "yes"}).input_exclusive_mode is False
 
 
 def test_negative_config_schema_is_rejected():

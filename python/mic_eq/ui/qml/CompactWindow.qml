@@ -3,7 +3,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Templates as T
 import AudioForge
 
 Rectangle {
@@ -24,79 +23,32 @@ Rectangle {
     TextMetrics { id: clipMetrics; text: "CLIP"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
     TextMetrics { id: outMetrics; text: "OUT"; font.pixelSize: Look.fsCaption; font.weight: Font.DemiBold }
 
-    // When the last tooltip closed; the next one opens at once if it follows closely (matches Scene.qml).
-    property double tipClosedAt: 0
-
-    // One shared tooltip, kept inside this small window.
+    // One shared tooltip, kept inside this small window; shared controls reach it through Scene.
     Tip {
         id: tip
         objectName: "compactTooltip"
         delay: 500
         margins: 8
         width: Math.min(implicitWidth, root.width - 2 * margins)
-        onClosed: root.tipClosedAt = Date.now()
-    }
-
-    function showTip(item, text) {
-        if (text === "")
-            return
-        tip.parent = item
-        tip.text = text
-        tip.delay = Date.now() - root.tipClosedAt < 600 ? 0 : 500
-        tip.open()
-    }
-
-    function hideTip(item) {
-        if (tip.parent === item)
-            tip.close()
-    }
-
-    // Hovering the parent or moving keyboard focus onto it shows the help, when there is any.
-    component Hint: HoverHandler {
-        property string text: ""
-        property bool shown: true
-        property bool focused: (parent as T.Control)?.visualFocus === true
-        onHoveredChanged: sync()
-        onFocusedChanged: sync()
-        onShownChanged: sync()
-        function sync() {
-            if ((hovered || focused) && shown)
-                root.showTip(parent, text)
-            else
-                root.hideTip(parent)
-        }
+        Component.onCompleted: Scene.tip = tip
+        Component.onDestruction: if (Scene.tip === tip) Scene.tip = null
     }
 
     // The menu a button opens (the presets).
     ActionMenuPopup {
         id: actionMenu
         objectName: "compactMenu"
+        Component.onCompleted: Scene.menu = actionMenu
+        Component.onDestruction: if (Scene.menu === actionMenu) Scene.menu = null
     }
 
-    // The shortcut that opened the window closes it again.
+    // The shortcut that opened the window closes it again while this window is active.
     Shortcut {
         sequence: root.host.closeControl.shortcut
+        enabled: root.host.closeControl.enabled && root.Window.active
         autoRepeat: root.host.closeControl.autoRepeat
         context: Qt.WindowShortcut
         onActivated: root.host.closeControl.click()
-    }
-
-    // Menus that belong to a button open under it, also from the keyboard.
-    function press(item, proxy) {
-        if (proxy.menu && proxy.enabled)
-            actionMenu.openUnder(item, proxy.menu)
-        else
-            proxy.click()
-    }
-
-    // A PushButton that acts through a shared command.
-    component Btn: PushButton {
-        property var proxy
-        text: proxy ? proxy.text : ""
-        enabled: proxy ? proxy.enabled : false
-        onClicked: if (proxy) root.press(this, proxy)
-        Accessible.name: proxy && proxy.name !== "" ? proxy.name : text
-        Accessible.description: proxy ? proxy.toolTip : ""
     }
 
     // A level meter: its name, or CLIP on a filled tag, and a thin bar.
@@ -175,33 +127,11 @@ Rectangle {
             }
         }
 
-        Rectangle {
-            id: health
+        StatusChip {
             objectName: "compactHealth"
-            readonly property var proxy: root.m.status.health
-            readonly property string tone: Look.statusState(proxy)
-            implicitHeight: healthText.implicitHeight + 10
-            radius: root.t.radiusControl
-            color: Look.statusSurface(tone)
-            border.color: Look.statusBorder(tone)
+            proxy: root.m.status.health
+            compact: true
             Layout.fillWidth: true
-            // The full text, when it does not fit.
-            Hint { text: health.proxy.text; shown: healthText.truncated }
-            Text {
-                id: healthText
-                anchors.fill: parent
-                anchors.leftMargin: 10
-                anchors.rightMargin: 10
-                text: health.proxy.text
-                textFormat: Text.PlainText
-                color: Look.statusText(health.tone)
-                font.pixelSize: Look.fsCaption
-                elide: Text.ElideRight
-                verticalAlignment: Text.AlignVCenter
-                Accessible.role: Accessible.StaticText
-                Accessible.name: health.proxy.name !== "" ? health.proxy.name + ": " + text : text
-                Accessible.description: health.proxy.toolTip
-            }
         }
 
         RowLayout {
@@ -251,13 +181,11 @@ Rectangle {
                 proxy: root.m.presets.menu
                 // The button shows the preset in use and opens the Presets menu.
                 text: root.preset.name
-                Accessible.description: root.m.presets.status.text
                 // The full preset name when the button cuts it short, then what the button does.
-                Hint {
-                    text: (compactPresets.contentItem as Text)?.truncated
-                        ? compactPresets.text + "\n" + compactPresets.proxy.toolTip
-                        : compactPresets.proxy.toolTip
-                }
+                help: (compactPresets.contentItem as Text)?.truncated
+                    ? compactPresets.text + "\n" + compactPresets.proxy.toolTip
+                    : compactPresets.proxy.toolTip
+                Accessible.description: root.m.presets.status.text
                 Layout.fillWidth: true
                 Layout.minimumWidth: 60
                 Layout.preferredWidth: 60

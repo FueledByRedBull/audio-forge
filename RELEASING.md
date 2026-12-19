@@ -31,12 +31,12 @@ so the files people download are the files that were tested.
      ```
 2. **Merge to `master` and wait for CI (`.github/workflows/ci.yml`) to pass there.**
    - `lint`: Ruff, Pyright, `pip-audit` (both `requirements/runtime.txt` and `requirements/dev.txt`),
-     `cargo audit` (both `Cargo.lock` and `build-support/deepfilter/Cargo.lock`), `check_versions.py`,
-     `cargo fmt --check`, `cargo clippy`, and `--no-default-features` / `--features vad` checks.
+     `cargo audit`, `check_versions.py`,
+     `cargo fmt --check`, `cargo clippy`, and `--no-default-features` / `--features vad` / `--features deepfilter` checks.
    - `rust-tests`: Rust unit and stress tests on Windows and Linux.
    - `python-tests`: Native extension build (`maturin develop --release --locked`) + full `pytest` suite on Windows and Linux.
 3. **Build the draft.** Run **Actions → Release → Run workflow** on `master`.
-   - `build-windows` hydrates runtime assets (including the DeepFilterNet source build),
+   - `build-windows` hydrates runtime assets,
      builds and packs `AudioForge-v<version>-win64-ultra.7z`, smoke-tests the extracted
      portable bundle (`package_smoke.py` + `AudioForge.exe --smoke-test`), builds
      `AudioForge-v<version>-win64.msi`, and runs `msi_smoke.py --install-uninstall --upgrade-from`.

@@ -22,6 +22,7 @@ from mic_eq.config import (
     LimiterSettings,
     Preset,
     RNNoiseSettings,
+    WarmthSettings,
 )
 from mic_eq.diagnostics_export import (
     MAX_SERIALIZED_BYTES,
@@ -189,9 +190,17 @@ def _full_runtime() -> dict[str, object]:
         "output_largest_callback_frames": 960,
         "output_sustained_callback_frames": 480,
         "input_fixed_buffer_frames": 0,
+        "input_low_period_frames": 128,
+        "input_device_period_frames": 480,
+        "input_device_buffer_frames": 960,
+        "input_device_latency_ms": 18.5,
+        "input_exclusive_mode_requested": False,
+        "input_exclusive_mode_active": False,
+        "input_exclusive_mode_failure_code": 0,
         "engine_latency_ms": 21.5,
         "total_latency_ms": 48.75,
         "output_device_latency_ms": 27.0,
+        "output_device_stream_latency_ms": 10.0,
         "output_device_buffer_frames": 1056,
         "output_device_period_frames": 480,
         "output_device_buffer_known": True,
@@ -263,6 +272,7 @@ def test_the_processing_allowlist_names_every_persisted_setting() -> None:
         "rnnoise": RNNoiseSettings,
         "deesser": DeEsserSettings,
         "compressor": CompressorSettings,
+        "warmth": WarmthSettings,
         "limiter": LimiterSettings,
     }
     native = mic_eq_core.processing_defaults()
@@ -820,3 +830,57 @@ def test_headphone_monitor_faults_and_the_timer_period_show_in_the_export() -> N
 
 def test_a_failed_input_analyser_worker_shows_in_the_export() -> None:
     assert _exported_runtime({**_runtime(), "input_spectrum_worker_failed": True})["input_spectrum_worker_failed"] is True
+
+
+def test_input_latency_and_exclusive_mode_fields_show_in_snapshot_and_export() -> None:
+    raw = {
+        **_runtime(),
+        "input_device_period_frames": 480,
+        "input_device_buffer_frames": 960,
+        "input_device_latency_ms": 14.25,
+        "input_low_period_frames": 128,
+        "input_exclusive_mode_requested": True,
+        "input_exclusive_mode_active": True,
+        "input_exclusive_mode_failure_code": 0,
+        "output_device_stream_latency_ms": 6.5,
+    }
+    snap = RuntimeSnapshot.parse(raw)
+    assert snap.input_device_period_frames == 480
+    assert snap.input_device_buffer_frames == 960
+    assert snap.input_device_latency_ms == 14.25
+    assert snap.input_low_period_frames == 128
+    assert snap.input_exclusive_mode_requested is True
+    assert snap.input_exclusive_mode_active is True
+    assert snap.input_exclusive_mode_failure_code == 0
+    assert snap.output_device_stream_latency_ms == 6.5
+
+    exported = _exported_runtime(raw)
+    for key in (
+        "input_device_period_frames",
+        "input_device_buffer_frames",
+        "input_device_latency_ms",
+        "input_low_period_frames",
+        "input_exclusive_mode_requested",
+        "input_exclusive_mode_active",
+        "input_exclusive_mode_failure_code",
+        "output_device_stream_latency_ms",
+    ):
+        assert exported[key] == raw[key]
+
+    cfg = _config()
+    cfg.input_exclusive_mode = True
+    full = build_diagnostics_snapshot(
+        app_version="1.26.0",
+        runtime_diagnostics=snap,
+        config=cfg,
+        processing_settings=Preset().to_dict(),
+        input_device=None,
+        output_device=None,
+        processing_sample_rate_hz=48_000,
+        output_sample_rate_hz=48_000,
+        running=True,
+        generated_at=FIXED_TIME,
+        pseudonym_key=b"K" * 32,
+        system_info=FIXED_SYSTEM,
+    )
+    assert full["configuration"]["input_exclusive_mode"] is True

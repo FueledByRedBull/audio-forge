@@ -7,11 +7,47 @@ import math
 from PySide6.QtCore import QObject, QLocale, Property, Signal, Slot
 
 from ..config import EQ_SLOPES_DB_PER_OCTAVE
+from ..config_parts.settings import EQ_DYNAMIC_BOUNDS
 from .eq_band_hint import band_hint, shown_gain_tenths
 from .eq_state import (
     EQState, EQ_FILTER_OPTIONS, GAIN_FILTER_TYPES, PASS_FILTER_TYPES, Q_FILTER_TYPES,
     _format_auto_eq_diagnostics, _format_frequency_label,
 )
+
+_DYNAMIC_SPECS = {
+    "dynamicThreshold": (
+        "dynamic_threshold_db",
+        "dynamic threshold",
+        "Level above which dynamic EQ begins acting",
+        1.0,
+        " dB",
+        1,
+    ),
+    "dynamicRange": (
+        "dynamic_range_db",
+        "dynamic range",
+        "Maximum dynamic cut (negative) or boost (positive) in dB",
+        0.5,
+        " dB",
+        1,
+    ),
+    "dynamicAttack": (
+        "dynamic_attack_ms",
+        "dynamic attack",
+        "How fast dynamic EQ responds above threshold",
+        1.0,
+        " ms",
+        0,
+    ),
+    "dynamicRelease": (
+        "dynamic_release_ms",
+        "dynamic release",
+        "How fast dynamic EQ recovers below threshold",
+        5.0,
+        " ms",
+        0,
+    ),
+}
 
 
 class EQControl(QObject):
@@ -29,6 +65,7 @@ class EQControl(QObject):
             state.get_band(index)
             allowed = {
                 "frequencyLabel", "enabled", "type", "gain", "gainLabel", "frequency", "q", "slope", "hint",
+                "dynamicEnabled", "dynamicThreshold", "dynamicRange", "dynamicAttack", "dynamicRelease",
             }
         if key not in allowed:
             raise ValueError(f"Unknown EQ control: {key}")
@@ -110,6 +147,39 @@ class EQControl(QObject):
                     else "Filter type"
                 ),
             )
+        elif key == "dynamicEnabled":
+            used = band.filter_type in GAIN_FILTER_TYPES
+            view.update(
+                name=f"{band_name} dynamic EQ",
+                text="Dynamic",
+                toolTip="Dynamically cut or boost this band when the signal exceeds the threshold",
+                checked=band.dynamic_enabled,
+                enabled=used,
+                shown=used,
+            )
+        elif key in _DYNAMIC_SPECS:
+            field_name, label, tip, step, unit, decimals = _DYNAMIC_SPECS[key]
+            lo, hi = EQ_DYNAMIC_BOUNDS[field_name]
+            used = band.filter_type in GAIN_FILTER_TYPES and band.dynamic_enabled
+            raw_val = float(getattr(band, field_name))
+            value = float(QLocale.c().toString(raw_val, "f", decimals))
+            if key == "dynamicRange":
+                display = f"{value:+.1f}" if value else "0.0"
+            elif decimals == 0:
+                display = f"{value:.0f}"
+            else:
+                display = self._locale.toString(value, "f", decimals)
+            view.update(
+                name=f"{band_name} {label}",
+                toolTip=tip,
+                value=value,
+                text=display,
+                minimum=float(lo),
+                maximum=float(hi),
+                step=float(step),
+                enabled=used,
+                shown=used,
+            )
         else:
             choices = sorted(EQ_SLOPES_DB_PER_OCTAVE)
             used = band.filter_type in PASS_FILTER_TYPES
@@ -147,13 +217,19 @@ class EQControl(QObject):
     def setValue(self, value: float) -> None:
         try:
             if self._band_index is not None and self.enabled and math.isfinite(value):
-                key = {"gain": "gain_db", "frequency": "frequency_hz", "q": "q"}.get(self._key)
-                if key is not None:
+                if self._key in _DYNAMIC_SPECS:
+                    field_name, _label, _tip, _step, _unit, decimals = _DYNAMIC_SPECS[self._key]
                     value = min(self._view["maximum"], max(self._view["minimum"], value))
-                    value = round(value) / 10.0 if key == "gain_db" else float(
-                        QLocale.c().toString(value, "f", 0 if key == "frequency_hz" else 1)
-                    )
-                    self._owner.set_band_value(self._band_index, key, value)
+                    value = float(QLocale.c().toString(value, "f", decimals))
+                    self._owner.set_band_value(self._band_index, field_name, value)
+                else:
+                    key = {"gain": "gain_db", "frequency": "frequency_hz", "q": "q"}.get(self._key)
+                    if key is not None:
+                        value = min(self._view["maximum"], max(self._view["minimum"], value))
+                        value = round(value) / 10.0 if key == "gain_db" else float(
+                            QLocale.c().toString(value, "f", 0 if key == "frequency_hz" else 1)
+                        )
+                        self._owner.set_band_value(self._band_index, key, value)
         except (ValueError, RuntimeError):
             # The controller reports native failures; always read accepted values back.
             pass
@@ -162,10 +238,18 @@ class EQControl(QObject):
 
     @Slot(str)
     def setText(self, text: str) -> None:
-        if self._key not in {"frequency", "q"}:
+        if self._key not in {"frequency", "q", *_DYNAMIC_SPECS}:
             return
         try:
-            self.setValue(float(text.replace("Hz", "").replace(",", ".").strip()))
+            cleaned = (
+                text.replace("Hz", "")
+                .replace("dB", "")
+                .replace("db", "")
+                .replace("ms", "")
+                .replace(",", ".")
+                .strip()
+            )
+            self.setValue(float(cleaned))
         except ValueError:
             self._refresh(force=True)
         self.released()
@@ -194,6 +278,8 @@ class EQControl(QObject):
                     self._owner.set_enabled(not self.checked)
                 else:
                     self._owner.set_band_value(self._band_index, "enabled", not self.checked)
+            elif self._key == "dynamicEnabled" and self._band_index is not None and self.enabled:
+                self._owner.set_band_value(self._band_index, "dynamic_enabled", not self.checked)
         except (ValueError, RuntimeError):
             pass
         finally:

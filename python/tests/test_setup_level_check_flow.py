@@ -319,8 +319,13 @@ def test_the_meter_names_the_window_peak_in_a_pause(request, fixture, update_met
     (flow.start if fixture == "voice" else flow._on_start_clicked)()
     flow._capture_start_timer.stop()
 
+    now = [0.0]
+    flow._recent_rms_db._clock = lambda: now[0]
+    flow._recent_peak_db._clock = lambda: now[0]
+
     update(-25.0, -7.0)  # a loud word
-    for _ in range(14):
+    for step in range(1, 16):
+        now[0] = step * 0.1
         update(-70.0, -34.8)  # the pause after it
 
     shown = flow.view_model.warning_text

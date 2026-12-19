@@ -24,6 +24,9 @@ class Processor:
     def set_rnnoise_strength(self, value):
         self.writes.append(("strength", value))
 
+    def set_noise_suppression_attenuation_limit_db(self, value):
+        self.writes.append(("attenuation_limit_db", value))
+
 
 def test_controls_preserve_metadata_precision_and_immediate_edits(qapp):
     processor = Processor()

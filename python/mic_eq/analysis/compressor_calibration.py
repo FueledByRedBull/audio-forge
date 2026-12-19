@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+import math
 import time
 from typing import Any
 
@@ -14,11 +15,13 @@ from .auto_eq import simulate_candidate_chain
 from .cancellation import check_analysis_cancelled
 from .parallel import ANALYSIS_WORKERS
 from .signal_processing import clamp as _clamp
-from ..config import LimiterSettings
+from ..config import LimiterSettings, WarmthSettings
 from ..mic_eq_core import is_headroom_safe
 
 _DEFAULT_LIMITER_SETTINGS: dict[str, Any] = asdict(LimiterSettings())
 _LIMITER_SETTING_KEYS = frozenset(_DEFAULT_LIMITER_SETTINGS)
+_DEFAULT_WARMTH_SETTINGS: dict[str, Any] = asdict(WarmthSettings())
+_WARMTH_SETTING_KEYS = frozenset(_DEFAULT_WARMTH_SETTINGS)
 
 
 def normalise_limiter_settings(
@@ -40,7 +43,27 @@ def normalise_limiter_settings(
     return dict(settings)
 
 
+def normalise_warmth_settings(
+    settings: Mapping[str, Any] | None = None,
+    *,
+    require_complete: bool = False,
+) -> dict[str, Any] | None:
+    if settings is None:
+        return None if require_complete else dict(_DEFAULT_WARMTH_SETTINGS)
+    if not isinstance(settings, Mapping):
+        raise ValueError("warmth settings must be a mapping")
+    missing = _WARMTH_SETTING_KEYS.difference(settings)
+    if missing:
+        if require_complete:
+            return None
+        raise ValueError(
+            "warmth settings are missing: " + ", ".join(sorted(missing))
+        )
+    return dict(settings)
+
+
 _COMPRESSOR_SEARCH_BUDGET = 68
+_COMPRESSOR_REFINED_EVAL_BUDGET = 20
 _COMPRESSOR_P95_TARGET_TOLERANCE_DB = 0.75
 _COMPRESSOR_SEARCH_BOUNDS = {
     "threshold_db": (-55.0, -6.0),
@@ -48,6 +71,54 @@ _COMPRESSOR_SEARCH_BOUNDS = {
     "attack_ms": (3.0, 25.0),
     "release_ms": (60.0, 320.0),
 }
+
+
+def _compressor_threshold_bounds() -> tuple[float, float]:
+    """Return compressor search threshold bounds clamped inside Rust config ranges."""
+    lo, hi = _COMPRESSOR_SEARCH_BOUNDS["threshold_db"]
+    try:
+        from ..config_parts.validation import validation_ranges
+
+        r_lo, r_hi = validation_ranges()["compressor"]["threshold_db"]
+        return max(lo, float(r_lo)), min(hi, float(r_hi))
+    except (ImportError, OSError, KeyError, TypeError, ValueError):
+        return lo, hi
+
+
+def _active_l95_db(speech_audio: np.ndarray, sample_rate: int) -> float:
+    """Estimate the 95th-percentile active frame RMS level (dBFS) for threshold seeding."""
+    signal = np.asarray(speech_audio, dtype=np.float64).reshape(-1)
+    if signal.size == 0:
+        return -20.0
+    frame_size = max(256, int(sample_rate * 0.040))
+    hop_size = max(128, int(sample_rate * 0.020))
+    if signal.size < frame_size:
+        return float(10.0 * np.log10(float(np.mean(signal * signal)) + 1e-12))
+    frames = np.lib.stride_tricks.sliding_window_view(signal, frame_size)[::hop_size]
+    frame_db = 10.0 * np.log10(np.mean(frames * frames, axis=1) + 1e-12)
+    floor = float(np.percentile(frame_db, 30.0)) + 2.0
+    active = frame_db[frame_db >= floor]
+    if active.size < 4:
+        active = frame_db
+    return float(np.percentile(active, 95.0))
+
+
+def analytical_threshold_seed_db(
+    *,
+    l95_db: float,
+    target_p95_db: float,
+    ratio: float,
+    fallback_db: float,
+) -> float:
+    """Analytical static-curve threshold seed: ``T0 = L95 - target_gr / (1 - 1/ratio)``."""
+    lo, hi = _compressor_threshold_bounds()
+    if not (math.isfinite(l95_db) and math.isfinite(target_p95_db) and math.isfinite(ratio)):
+        return _clamp(float(fallback_db), lo, hi)
+    if ratio <= 1.01:
+        return _clamp(float(fallback_db), lo, hi)
+    slope = 1.0 - 1.0 / float(ratio)
+    seed = float(l95_db) - float(target_p95_db) / slope
+    return _clamp(seed, lo, hi)
 _COMPRESSOR_OBJECTIVE_NORMALIZERS = {
     "loudness_error_db": 2.0,
     "median_gr_error_db": 1.0,
@@ -114,6 +185,7 @@ class _CompressorCalibration:
         target_median_db: float,
         peak_cap_db: float,
         limiter_settings: Mapping[str, Any] | None = None,
+        warmth_settings: Mapping[str, Any] | None = None,
         auto_makeup_activity: list[tuple[float, float, float, float]] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str, int], None] | None = None,
@@ -133,6 +205,10 @@ class _CompressorCalibration:
         if effective_limiter_settings is None:
             raise ValueError("limiter settings are incomplete")
         self.effective_limiter_settings = effective_limiter_settings
+        effective_warmth_settings = normalise_warmth_settings(warmth_settings)
+        if effective_warmth_settings is None:
+            raise ValueError("warmth settings are incomplete")
+        self.effective_warmth_settings = effective_warmth_settings
         self.diagnostics: dict[str, Any] = {
             "backend": "unavailable",
             "objective": "bounded_multi_objective_compressor_search_v2",
@@ -182,6 +258,7 @@ class _CompressorCalibration:
         simulation_chain: dict[str, Any] = {
             "deesser": self.deesser_settings,
             "compressor": simulation_compressor,
+            "warmth": dict(self.effective_warmth_settings),
             "limiter": dict(self.effective_limiter_settings),
         }
         if self.auto_makeup_activity is not None:
@@ -316,12 +393,91 @@ class _CompressorCalibration:
                             60 + int(30 * len(self.evaluated) / _COMPRESSOR_SEARCH_BUDGET),
                         )
 
+    def analytical_seed_threshold_db(self) -> float:
+        l95_db = _active_l95_db(self.speech_audio, self.sample_rate)
+        return analytical_threshold_seed_db(
+            l95_db=l95_db,
+            target_p95_db=self.target_p95_db,
+            ratio=float(self.calibrated.get("ratio", 3.0)),
+            fallback_db=float(self.incumbent["threshold_db"]),
+        )
+
     def thresholds(self) -> list[float]:
-        thresholds = [self.incumbent["threshold_db"]]
-        for threshold in np.linspace(*_COMPRESSOR_SEARCH_BOUNDS["threshold_db"], 33):
+        """Coarse feasible bracket seeded around the analytical threshold ``T0``."""
+        lo, hi = _compressor_threshold_bounds()
+        seed = self.analytical_seed_threshold_db()
+        candidates = [
+            float(self.incumbent["threshold_db"]),
+            lo,
+            hi,
+            seed - 15.0,
+            seed - 6.0,
+            seed - 2.5,
+            seed,
+            seed + 2.5,
+            seed + 6.0,
+            seed + 15.0,
+        ]
+        result: list[float] = []
+        seen: set[float] = set()
+        for threshold in candidates:
             check_analysis_cancelled(self.cancel_check)
-            thresholds.append(float(threshold))
-        return thresholds
+            clamped = float(_clamp(threshold, lo, hi))
+            key = round(clamped, 6)
+            if key not in seen:
+                seen.add(key)
+                result.append(clamped)
+        return result
+
+    def search(self) -> None:
+        """Threshold-only analytical seed + coarse bracket + bracketed refinement."""
+        lo, hi = _compressor_threshold_bounds()
+        self.evaluate_batch(self.thresholds())
+
+        # If the coarse bracket hit only hard-rejected points (e.g. extreme mic level),
+        # sweep a fallback grid across the full range to locate a feasible region.
+        if self.best_result() is None:
+            fallback = [
+                float(threshold)
+                for threshold in np.linspace(lo, hi, 17)
+            ]
+            self.evaluate_batch(fallback)
+
+        max_evals = max(_COMPRESSOR_REFINED_EVAL_BUDGET, len(self.evaluated))
+        # Up to 6 bracketed bisection rounds (<= 2 points per round, capped at <= 20 total
+        # when the coarse bracket found a feasible region) for < 0.1 dB precision.
+        for _ in range(6):
+            chosen = self.best_result()
+            if chosen is None:
+                break
+            remaining = max_evals - len(self.evaluated)
+            if remaining <= 0:
+                break
+            best_t = float(chosen[2]["threshold_db"])
+            sorted_ts = sorted(float(entry[2]["threshold_db"]) for entry in self.evaluated.values())
+            lower_neighbors = [t for t in sorted_ts if t < best_t - 1e-6]
+            upper_neighbors = [t for t in sorted_ts if t > best_t + 1e-6]
+            left = lower_neighbors[-1] if lower_neighbors else lo
+            right = upper_neighbors[0] if upper_neighbors else hi
+            span = right - left
+            if span < 0.1:
+                break
+            probes: list[float] = []
+            left_gap = best_t - left
+            right_gap = right - best_t
+            if remaining >= 2 and left_gap > 0.05 and right_gap > 0.05:
+                probes.append(0.5 * (left + best_t))
+                probes.append(0.5 * (best_t + right))
+            elif left_gap >= right_gap and left_gap > 0.05:
+                probes.append(0.5 * (left + best_t))
+            elif right_gap > 0.05:
+                probes.append(0.5 * (best_t + right))
+            if not probes:
+                break
+            before = len(self.evaluated)
+            self.evaluate_batch(probes)
+            if len(self.evaluated) == before:
+                break
 
     def best_result(self) -> tuple[float, dict[str, Any], dict[str, float]] | None:
         return min(
@@ -442,6 +598,7 @@ def _calibrate_compressor_threshold(
     target_median_db: float,
     peak_cap_db: float,
     limiter_settings: Mapping[str, Any] | None = None,
+    warmth_settings: Mapping[str, Any] | None = None,
     auto_makeup_activity: list[tuple[float, float, float, float]] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[str, int], None] | None = None,
@@ -457,9 +614,10 @@ def _calibrate_compressor_threshold(
         target_median_db=target_median_db,
         peak_cap_db=peak_cap_db,
         limiter_settings=limiter_settings,
+        warmth_settings=warmth_settings,
         auto_makeup_activity=auto_makeup_activity,
         cancel_check=cancel_check,
         progress_callback=progress_callback,
     )
-    run.evaluate_batch(run.thresholds())
+    run.search()
     return run.finish(run.best_result())

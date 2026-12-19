@@ -1,6 +1,7 @@
 use super::resampling::{total_reported_latency_us, LatencyComponents};
-use super::{INPUT_DC_BLOCK_COEFF, INPUT_PREFILTER_HZ, INPUT_PREFILTER_Q};
+use super::{INPUT_DC_BLOCK_CUTOFF_HZ, INPUT_PREFILTER_HZ, INPUT_PREFILTER_Q};
 use crate::dsp::biquad::{Biquad, BiquadType};
+use crate::dsp::util::time_constant_to_coeff;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,10 +11,47 @@ pub(super) enum ProcessingPath {
     Full,
 }
 
-#[derive(Default)]
+/// Exact bilinear 1st-order DC blocker coefficients `(a, g)` for
+/// `y[n] = g * (x[n] - x[n-1]) + a * y[n-1]` at `sample_rate`.
+/// Matches legacy pole `0.995` at 48 kHz while keeping the corner at
+/// `INPUT_DC_BLOCK_CUTOFF_HZ` (38.29 Hz) and unity Nyquist gain across all rates.
+#[inline]
+pub(super) fn dc_block_coeffs(sample_rate: f64) -> (f64, f64) {
+    let sr = sample_rate.max(1.0);
+    let k = (std::f64::consts::PI * INPUT_DC_BLOCK_CUTOFF_HZ / sr).tan();
+    let a = (1.0 - k) / (1.0 + k);
+    let g = 0.5 * (1.0 + a);
+    (a, g)
+}
+
 pub(super) struct InputPreFilterState {
     dc_x1: f32,
     dc_y1: f32,
+    dc_a: f32,
+    dc_g: f32,
+}
+
+impl InputPreFilterState {
+    pub(super) fn new(sample_rate: f64) -> Self {
+        let (a, g) = dc_block_coeffs(sample_rate);
+        Self {
+            dc_x1: 0.0,
+            dc_y1: 0.0,
+            dc_a: a as f32,
+            dc_g: g as f32,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.dc_x1 = 0.0;
+        self.dc_y1 = 0.0;
+    }
+}
+
+impl Default for InputPreFilterState {
+    fn default() -> Self {
+        Self::new(48_000.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -245,6 +283,11 @@ impl SmoothNotch {
 pub(super) struct AdaptiveInputCleanupState {
     sample_rate: f32,
     mode: InputCleanupMode,
+    lowpass_coeff: f32,
+    fast_attack_coeff: f32,
+    fast_release_coeff: f32,
+    slow_coeff: f32,
+    broadband_coeff: f32,
     lowpass_state: f32,
     low_env: f32,
     slow_low_env: f32,
@@ -280,9 +323,20 @@ pub(super) struct AdaptiveInputCleanupState {
 impl AdaptiveInputCleanupState {
     pub(super) fn new(sample_rate: f32) -> Self {
         let notch_q = 36.0;
+        let sr = f64::from(sample_rate.max(1.0));
+        // Time constants matched to the legacy 48 kHz per-sample alphas
+        // (0.08, 0.006, 0.0012, 0.02) so 48 kHz tuning is preserved while
+        // scaling accurately across 16/44.1/96/192 kHz.
+        let one_pole_alpha = |tau_ms: f64| (1.0 - time_constant_to_coeff(tau_ms, sr)) as f32;
+        let lowpass_coeff = (1.0 - (-2.0 * std::f64::consts::PI * 150.0 / sr).exp()) as f32;
         Self {
             sample_rate,
             mode: InputCleanupMode::Off,
+            lowpass_coeff,
+            fast_attack_coeff: one_pole_alpha(0.250_0),
+            fast_release_coeff: one_pole_alpha(3.461_8),
+            slow_coeff: one_pole_alpha(17.350_7),
+            broadband_coeff: one_pole_alpha(1.031_1),
             lowpass_state: 0.0,
             low_env: 0.0,
             slow_low_env: 0.0,
@@ -372,11 +426,11 @@ impl AdaptiveInputCleanupState {
             return;
         }
 
-        let lowpass_coeff = (2.0 * std::f32::consts::PI * 150.0 / self.sample_rate).clamp(0.0, 1.0);
-        let fast_attack = 0.08;
-        let fast_release = 0.006;
-        let slow_coeff = 0.0012;
-        let broadband_coeff = 0.02;
+        let lowpass_coeff = self.lowpass_coeff;
+        let fast_attack = self.fast_attack_coeff;
+        let fast_release = self.fast_release_coeff;
+        let slow_coeff = self.slow_coeff;
+        let broadband_coeff = self.broadband_coeff;
 
         for &sample in buffer {
             self.hum_total_energy += sample * sample;
@@ -850,7 +904,14 @@ mod adaptive_cleanup_tests {
         state.reset_dynamic_state();
 
         assert_eq!(state.adaptive_highpass_hz, INPUT_PREFILTER_HZ as f32);
-        assert!((state.adaptive_highpass.magnitude_response_db(80.0) + 3.0).abs() < 0.1);
+        assert!(
+            (state
+                .adaptive_highpass
+                .magnitude_response_db(INPUT_PREFILTER_HZ)
+                + 3.0)
+                .abs()
+                < 0.1
+        );
 
         state.rumble_hold_samples = 480;
         state.process_block(&mut [0.0; 480]);
@@ -981,9 +1042,13 @@ fn smoothing_amount_for_samples(amount_per_10ms: f32, samples: usize, sample_rat
     if samples == 0 || amount_per_10ms <= 0.0 {
         return 0.0;
     }
-    let ten_ms_samples = (sample_rate.max(1.0) * 0.010).max(1.0);
-    let elapsed_steps = samples as f32 / ten_ms_samples;
-    1.0 - (1.0 - amount_per_10ms.clamp(0.0, 1.0)).powf(elapsed_steps)
+    let clamped = f64::from(amount_per_10ms.clamp(0.0, 1.0));
+    if clamped >= 1.0 {
+        return 1.0;
+    }
+    let tau_ms = -10.0 / (1.0 - clamped).ln();
+    let block_rate = f64::from(sample_rate.max(1.0)) / samples as f64;
+    (1.0 - time_constant_to_coeff(tau_ms, block_rate)) as f32
 }
 
 #[inline]
@@ -1035,8 +1100,8 @@ pub(super) fn select_processing_path(
 }
 
 /// Publish the reported latency. The DSP loop and the tests share this. Bypass
-/// and Raw monitor never run the lookahead limiter, so only the full path
-/// counts its delay.
+/// and Raw monitor never run the suppressor or lookahead limiters, so only the
+/// full path counts their delays.
 #[inline]
 pub(super) fn publish_reported_latency(
     latency_us: &AtomicU64,
@@ -1044,7 +1109,9 @@ pub(super) fn publish_reported_latency(
     path: ProcessingPath,
 ) {
     if path != ProcessingPath::Full {
+        components.suppressor_latency_samples = 0;
         components.limiter_lookahead_samples = 0;
+        components.true_peak_lookahead_samples = 0;
     }
     latency_us.store(total_reported_latency_us(components), Ordering::Relaxed);
 }
@@ -1072,6 +1139,7 @@ pub(super) struct MeterBlockStats {
     pub(super) peak_db: f32,
     pub(super) rms_db: f32,
     pub(super) crest_factor_db: f32,
+    #[allow(dead_code)]
     pub(super) mean_power: f32,
 }
 
@@ -1102,16 +1170,8 @@ pub(super) fn update_meter_block_stats(
         state.peak_sq_acc = power.max(meter_coeff * state.peak_sq_acc);
     }
 
-    let peak_db = if peak > 0.0 {
-        20.0 * peak.log10()
-    } else {
-        -120.0
-    };
-    let rms_db = if state.rms_acc > 0.0 {
-        10.0 * state.rms_acc.log10()
-    } else {
-        -120.0
-    };
+    let peak_db = 20.0 * peak.max(1.0e-6).log10();
+    let rms_db = 10.0 * state.rms_acc.max(1.0e-12).log10();
     let crest_factor_db = if state.rms_acc > 0.0 {
         // The block's own peak keeps the reading from dipping below a plain block-peak crest.
         let peak_sq = state.peak_sq_acc.max(peak * peak);
@@ -1271,9 +1331,11 @@ pub(super) fn apply_input_pre_filter(
     pre_filter: &mut Biquad,
     apply_fixed_highpass: bool,
 ) {
+    let a = dc_state.dc_a;
+    let g = dc_state.dc_g;
     for sample in buffer.iter_mut() {
         let input = *sample;
-        let output = input - dc_state.dc_x1 + INPUT_DC_BLOCK_COEFF * dc_state.dc_y1;
+        let output = g * (input - dc_state.dc_x1) + a * dc_state.dc_y1;
         dc_state.dc_x1 = input;
         dc_state.dc_y1 = output;
         *sample = if apply_fixed_highpass {
@@ -1284,12 +1346,12 @@ pub(super) fn apply_input_pre_filter(
     }
 }
 
-/// Magnitude response, in dB, of the difference equation `apply_input_pre_filter`
-/// runs: `y[n] = x[n] - x[n-1] + a * y[n-1]`, with the same `a` it uses.
+/// Magnitude response, in dB, of the bilinear DC blocker `apply_input_pre_filter`
+/// runs: `y[n] = g * (x[n] - x[n-1]) + a * y[n-1]`, using the same `(a, g)`.
 pub(super) fn dc_block_response_db(frequency_hz: f64, sample_rate: f64) -> f64 {
     let omega = 2.0 * std::f64::consts::PI * frequency_hz / sample_rate;
-    let a = INPUT_DC_BLOCK_COEFF as f64;
-    let numerator = 2.0 - 2.0 * omega.cos();
+    let (a, g) = dc_block_coeffs(sample_rate);
+    let numerator = g * g * (2.0 - 2.0 * omega.cos());
     let denominator = 1.0 - 2.0 * a * omega.cos() + a * a;
     20.0 * (numerator / denominator).sqrt().max(1.0e-10).log10()
 }

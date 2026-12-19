@@ -244,7 +244,10 @@ def test_the_input_filter_follows_the_cleanup_mode_and_the_sample_rate(qapp):
     off.set_input_conditioning("gentle", 48_000.0)
     assert changed and off.input_filter_db == pytest.approx(gentle.input_filter_db)
     off.set_input_conditioning("gentle", 44_100.0)
-    assert off.input_filter_db != pytest.approx(gentle.input_filter_db, abs=1e-3)
+    assert off.sample_rate == 44_100.0
+    assert off.input_filter_db == pytest.approx(
+        input_prefilter_response_db(off.freq_points, "gentle", 44_100.0)
+    )
 
 
 def test_the_model_uses_the_rate_the_processor_runs(qapp):

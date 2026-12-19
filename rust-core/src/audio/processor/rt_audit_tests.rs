@@ -19,7 +19,7 @@ use crate::dsp::noise_suppressor::{
     new_controlled_noise_suppression_engine as new_noise_suppression_engine,
     ControlledNoiseSuppressionEngine as NoiseSuppressionEngine, NoiseModel,
 };
-use crate::dsp::{Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ};
+use crate::dsp::{Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, WarmthProcessor};
 use crate::rt_scan::{assert_rt_clean, marked_region, source_between};
 use pyo3::prelude::*;
 use std::cell::Cell;
@@ -99,6 +99,7 @@ fn limiter_consume_counts_an_unstable_snapshot_as_contention() {
     let control = AtomicLimiterControlState::new();
     let dirty = AtomicBool::new(true);
     let mut limiter = Limiter::default_settings(48_000.0);
+    let mut compressor = Compressor::default_voice(48_000.0);
     let release = Cell::new(50.0_f32);
     let ceiling = Cell::new(1.0_f32);
     let lookahead = AtomicU64::new(0);
@@ -108,6 +109,7 @@ fn limiter_consume_counts_an_unstable_snapshot_as_contention() {
             &dirty,
             &control,
             &mut limiter,
+            &mut compressor,
             &release,
             &ceiling,
             &lookahead,
@@ -798,6 +800,7 @@ fn a_nan_latches_the_stages_and_meters_unless_contained_and_cleared() {
         "self.correction_eq.reset()",
         "self.tone_eq.reset()",
         "self.compressor.reset_detector_state()",
+        "self.warmth.reset()",
         "downstream_non_finite_count.fetch_add",
     ] {
         assert!(tail.contains(step), "{step} missing from the NaN recovery");
@@ -849,8 +852,10 @@ fn output_rates_beyond_the_scratch_capacity_are_rejected_at_start() {
         (96_000, true),
         (192_000, true),
         (384_000, true),
-        (1_536_000, false),
-        (2_000_000, false),
+        // With `RESAMPLER_CHUNK_SIZE = 128`, output exceeds RT_OUTPUT_SCRATCH_CAPACITY
+        // (8672 samples) above ~3.2 MHz.
+        (3_500_000, false),
+        (4_000_000, false),
     ] {
         let resampler = build_sinc_resampler(48_000, rate, RESAMPLER_CHUNK_SIZE).unwrap();
         let checked =
@@ -908,6 +913,7 @@ fn control_apply_and_stage_resets_do_not_allocate() {
     let mut tone_eq = ParametricEQ::new(sample_rate);
     let mut compressor = Compressor::default_voice(sample_rate);
     let mut deesser = DeEsser::new(sample_rate);
+    let mut warmth = WarmthProcessor::new(sample_rate);
     let mut limiter = Limiter::default_settings(sample_rate);
     let mut suppressor = new_noise_suppression_engine(
         NoiseModel::RNNoise,
@@ -917,6 +923,7 @@ fn control_apply_and_stage_resets_do_not_allocate() {
     let eq_control = EqControlSnapshot::new();
     let compressor_control = CompressorControlState::new();
     let deesser_control = DeesserControlState::new();
+    let warmth_control = WarmthControlState::new();
     let limiter_control = LimiterControlState::new();
     let suppressor_control = SuppressorControlState::new();
     let mut block = [0.1_f32; 480];
@@ -929,12 +936,14 @@ fn control_apply_and_stage_resets_do_not_allocate() {
     correction_eq.process_block_inplace(&mut block);
     compressor.process_block_inplace(&mut block);
     deesser.process_block_inplace(&mut block);
+    warmth.process_block_inplace(&mut block);
     limiter.process_block_inplace(&mut block);
     let mut apply = || {
         apply_gate_control(&mut gate, &gate_control);
         apply_eq_control(&mut correction_eq, &mut tone_eq, &eq_control);
         apply_compressor_control(&mut compressor, &compressor_control);
         apply_deesser_control(&mut deesser, &deesser_control);
+        apply_warmth_control(&mut warmth, &warmth_control);
         apply_limiter_control(&mut limiter, &limiter_control);
         apply_suppressor_control(&mut suppressor, &suppressor_control);
     };
@@ -945,6 +954,7 @@ fn control_apply_and_stage_resets_do_not_allocate() {
     assert_eq!(counted(&mut || gate.reset()), 0, "gate reset");
     assert_eq!(counted(&mut || correction_eq.reset()), 0, "eq reset");
     assert_eq!(counted(&mut || deesser.reset()), 0, "deesser reset");
+    assert_eq!(counted(&mut || warmth.reset()), 0, "warmth reset");
     assert_eq!(counted(&mut || limiter.reset()), 0, "limiter reset");
     assert_eq!(
         counted(&mut || suppressor.soft_reset()),
@@ -1066,6 +1076,8 @@ fn downstream_stages_do_not_allocate() {
     let mut compressor = Compressor::default_voice(sample_rate);
     compressor.set_enabled(true);
     compressor.finish_enable_transition();
+    let mut warmth = WarmthProcessor::new(sample_rate);
+    warmth.set_parameters_immediate(true, 10.0, 0.5, 0.75);
     let mut limiter = Limiter::default_settings(sample_rate);
     limiter.set_enabled(true);
 
@@ -1081,6 +1093,7 @@ fn downstream_stages_do_not_allocate() {
                 correction_eq: &mut correction_eq,
                 tone_eq: &mut tone_eq,
                 compressor: &mut compressor,
+                warmth: &mut warmth,
                 limiter: &mut limiter,
             },
             DownstreamStageConfig {
@@ -1101,6 +1114,79 @@ fn downstream_stages_do_not_allocate() {
     };
     run(&mut block);
     crate::test_alloc::assert_no_allocations("process_downstream_stages", || run(&mut block));
+}
+
+#[test]
+fn warmth_enabled_and_dynamic_rt_parameter_changes_do_not_allocate() {
+    let sample_rate = TARGET_SAMPLE_RATE as f64;
+    let mut deesser = DeEsser::new(sample_rate);
+    let mut correction_eq = ParametricEQ::new(sample_rate);
+    let mut tone_eq = ParametricEQ::new(sample_rate);
+    let mut compressor = Compressor::default_voice(sample_rate);
+    let mut warmth = WarmthProcessor::new(sample_rate);
+    let mut limiter = Limiter::default_settings(sample_rate);
+    let rt_control = AtomicWarmthControlState::new();
+    let dirty = AtomicBool::new(false);
+    let contention = AtomicU64::new(0);
+
+    let seed_block = |buf: &mut [f32; 480]| {
+        for (index, sample) in buf.iter_mut().enumerate() {
+            *sample = (index as f32 * 0.065).sin() * 0.4;
+        }
+    };
+    let mut block = [0.0_f32; 480];
+    seed_block(&mut block);
+
+    // Warm up once before measuring allocations.
+    warmth.set_parameters_immediate(true, 6.0, 0.35, 0.5);
+    warmth.process_block_inplace(&mut block);
+
+    let sweep = [
+        (true, 12.0, 0.75, 1.0),
+        (true, 18.0, 1.0, 0.8),
+        (true, 0.0, 0.0, 0.25),
+        (false, 6.0, 0.35, 0.5),
+        (true, 9.0, 0.5, 0.65),
+    ];
+
+    crate::test_alloc::assert_no_allocations(
+        "warmth enabled with dynamic RT control updates",
+        || {
+            for &(enabled, drive_db, character, mix) in &sweep {
+                rt_control.set_enabled(enabled);
+                rt_control.set_drive_db(drive_db);
+                rt_control.set_character(character);
+                rt_control.set_mix(mix);
+                dirty.store(true, Ordering::Release);
+
+                if let Some(control) = take_dirty(&dirty, || rt_control.snapshot(), &contention) {
+                    apply_warmth_control(&mut warmth, &control);
+                }
+                seed_block(&mut block);
+                process_downstream_stages(
+                    DownstreamStages {
+                        deesser: &mut deesser,
+                        correction_eq: &mut correction_eq,
+                        tone_eq: &mut tone_eq,
+                        compressor: &mut compressor,
+                        warmth: &mut warmth,
+                        limiter: &mut limiter,
+                    },
+                    DownstreamStageConfig {
+                        deesser_active: false,
+                        compressor_active: false,
+                        limiter_enabled: true,
+                        limiter_feedback_db: None,
+                        compressor_activity: None,
+                    },
+                    &mut block,
+                    |_| {},
+                );
+            }
+        },
+    );
+    assert_eq!(contention.load(Ordering::Relaxed), 0);
+    assert!(block.iter().all(|sample| sample.is_finite()));
 }
 
 // --- RT-027 ---------------------------------------------------------------------------

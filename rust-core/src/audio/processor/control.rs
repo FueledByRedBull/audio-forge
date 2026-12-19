@@ -3,14 +3,16 @@ use crate::config_ranges::{
     COMPRESSOR_AUTO_MAKEUP_DEFAULT, COMPRESSOR_ENABLED_DEFAULT, COMPRESSOR_MAKEUP_DEFAULT_DB,
     COMPRESSOR_NOISE_REFERENCE_RELIABILITY_DEFAULT, COMPRESSOR_RATIO_DEFAULT,
     COMPRESSOR_RELEASE_DEFAULT_MS, COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT,
-    COMPRESSOR_TARGET_LUFS_DEFAULT, COMPRESSOR_THRESHOLD_DEFAULT_DB, DEESSER_ATTACK_DEFAULT_MS,
+    COMPRESSOR_TARGET_LUFS_DEFAULT, COMPRESSOR_THRESHOLD_DEFAULT_DB,
+    DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB, DEESSER_ATTACK_DEFAULT_MS,
     DEESSER_AUTO_AMOUNT_DEFAULT, DEESSER_AUTO_ENABLED_DEFAULT, DEESSER_ENABLED_DEFAULT,
     DEESSER_HIGH_CUT_DEFAULT_HZ, DEESSER_LOW_CUT_DEFAULT_HZ, DEESSER_MAX_REDUCTION_DEFAULT_DB,
     DEESSER_RATIO_DEFAULT, DEESSER_RELEASE_DEFAULT_MS, DEESSER_THRESHOLD_DEFAULT_DB,
     EQ_ENABLED_DEFAULT, GATE_ATTACK_DEFAULT_MS, GATE_ENABLED_DEFAULT, GATE_RANGE_DEFAULT_DB,
     GATE_RELEASE_DEFAULT_MS, GATE_THRESHOLD_DEFAULT_DB, LIMITER_CAREFUL_OUTPUT_DEFAULT,
     LIMITER_CEILING_DEFAULT_DB, LIMITER_ENABLED_DEFAULT, LIMITER_RELEASE_DEFAULT_MS,
-    NOISE_MODEL_DEFAULT, RNNOISE_ENABLED_DEFAULT,
+    NOISE_MODEL_DEFAULT, RNNOISE_ENABLED_DEFAULT, WARMTH_CHARACTER_DEFAULT,
+    WARMTH_DRIVE_DEFAULT_DB, WARMTH_ENABLED_DEFAULT, WARMTH_MIX_DEFAULT,
 };
 #[cfg(feature = "vad")]
 use crate::config_ranges::{
@@ -23,10 +25,10 @@ use crate::dsp::noise_suppressor::{
 };
 #[cfg(feature = "vad")]
 use crate::dsp::vad::GateMode;
-use crate::dsp::{Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakLimiter};
-#[cfg(feature = "vad")]
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use crate::dsp::{
+    Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakLimiter, WarmthProcessor,
+};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 const CONTROL_SNAPSHOT_MAX_RETRIES: usize = 32;
@@ -238,6 +240,7 @@ impl AtomicGateControlState {
 pub(super) struct SuppressorControlState {
     pub(super) enabled: bool,
     pub(super) model: NoiseModel,
+    pub(super) attenuation_limit_db: f32,
 }
 
 impl SuppressorControlState {
@@ -245,6 +248,7 @@ impl SuppressorControlState {
         Self {
             enabled: RNNOISE_ENABLED_DEFAULT,
             model: NOISE_MODEL_DEFAULT,
+            attenuation_limit_db: DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB as f32,
         }
     }
 }
@@ -264,6 +268,7 @@ pub(super) struct AtomicSuppressorControlState {
     pub(super) seq: AtomicU64,
     enabled: AtomicBool,
     model: AtomicU8,
+    attenuation_limit_db_bits: AtomicU32,
 }
 
 impl AtomicSuppressorControlState {
@@ -274,6 +279,7 @@ impl AtomicSuppressorControlState {
             seq: AtomicU64::new(0),
             enabled: AtomicBool::new(state.enabled),
             model: AtomicU8::new(state.model as u8),
+            attenuation_limit_db_bits: AtomicU32::new(state.attenuation_limit_db.to_bits()),
         }
     }
 
@@ -288,6 +294,9 @@ impl AtomicSuppressorControlState {
         stable_control_snapshot(&self.seq, || SuppressorControlState {
             enabled: self.enabled.load(Ordering::Relaxed),
             model: noise_model_from_u8(self.model.load(Ordering::Relaxed)),
+            attenuation_limit_db: f32::from_bits(
+                self.attenuation_limit_db_bits.load(Ordering::Relaxed),
+            ),
         })
     }
 
@@ -297,6 +306,14 @@ impl AtomicSuppressorControlState {
 
     pub(super) fn set_model(&self, model: NoiseModel) {
         self.update(|state| state.model.store(model as u8, Ordering::Relaxed));
+    }
+
+    pub(super) fn set_attenuation_limit_db(&self, limit_db: f32) {
+        self.update(|state| {
+            state
+                .attenuation_limit_db_bits
+                .store(limit_db.to_bits(), Ordering::Relaxed);
+        });
     }
 }
 
@@ -327,12 +344,22 @@ pub(super) struct EqControlState {
     correction_filter_type: [AtomicU8; NUM_BANDS],
     correction_slope_db_per_octave: [AtomicU8; NUM_BANDS],
     correction_band_enabled: [AtomicBool; NUM_BANDS],
+    correction_dynamic_enabled: [AtomicBool; NUM_BANDS],
+    correction_dynamic_threshold_bits: [AtomicU64; NUM_BANDS],
+    correction_dynamic_range_bits: [AtomicU64; NUM_BANDS],
+    correction_dynamic_attack_bits: [AtomicU64; NUM_BANDS],
+    correction_dynamic_release_bits: [AtomicU64; NUM_BANDS],
     frequency_bits: [AtomicU64; NUM_BANDS],
     gain_bits: [AtomicU64; NUM_BANDS],
     q_bits: [AtomicU64; NUM_BANDS],
     filter_type: [AtomicU8; NUM_BANDS],
     slope_db_per_octave: [AtomicU8; NUM_BANDS],
     band_enabled: [AtomicBool; NUM_BANDS],
+    dynamic_enabled: [AtomicBool; NUM_BANDS],
+    dynamic_threshold_bits: [AtomicU64; NUM_BANDS],
+    dynamic_range_bits: [AtomicU64; NUM_BANDS],
+    dynamic_attack_bits: [AtomicU64; NUM_BANDS],
+    dynamic_release_bits: [AtomicU64; NUM_BANDS],
 }
 
 impl EqControlState {
@@ -360,6 +387,29 @@ impl EqControlState {
             correction_band_enabled: std::array::from_fn(|index| {
                 AtomicBool::new(snapshot.correction_bands[index].enabled)
             }),
+            correction_dynamic_enabled: std::array::from_fn(|index| {
+                AtomicBool::new(snapshot.correction_bands[index].dynamic_enabled)
+            }),
+            correction_dynamic_threshold_bits: std::array::from_fn(|index| {
+                AtomicU64::new(
+                    snapshot.correction_bands[index]
+                        .dynamic_threshold_db
+                        .to_bits(),
+                )
+            }),
+            correction_dynamic_range_bits: std::array::from_fn(|index| {
+                AtomicU64::new(snapshot.correction_bands[index].dynamic_range_db.to_bits())
+            }),
+            correction_dynamic_attack_bits: std::array::from_fn(|index| {
+                AtomicU64::new(snapshot.correction_bands[index].dynamic_attack_ms.to_bits())
+            }),
+            correction_dynamic_release_bits: std::array::from_fn(|index| {
+                AtomicU64::new(
+                    snapshot.correction_bands[index]
+                        .dynamic_release_ms
+                        .to_bits(),
+                )
+            }),
             frequency_bits: std::array::from_fn(|index| {
                 AtomicU64::new(snapshot.tone_bands[index].frequency_hz.to_bits())
             }),
@@ -378,6 +428,21 @@ impl EqControlState {
             band_enabled: std::array::from_fn(|index| {
                 AtomicBool::new(snapshot.tone_bands[index].enabled)
             }),
+            dynamic_enabled: std::array::from_fn(|index| {
+                AtomicBool::new(snapshot.tone_bands[index].dynamic_enabled)
+            }),
+            dynamic_threshold_bits: std::array::from_fn(|index| {
+                AtomicU64::new(snapshot.tone_bands[index].dynamic_threshold_db.to_bits())
+            }),
+            dynamic_range_bits: std::array::from_fn(|index| {
+                AtomicU64::new(snapshot.tone_bands[index].dynamic_range_db.to_bits())
+            }),
+            dynamic_attack_bits: std::array::from_fn(|index| {
+                AtomicU64::new(snapshot.tone_bands[index].dynamic_attack_ms.to_bits())
+            }),
+            dynamic_release_bits: std::array::from_fn(|index| {
+                AtomicU64::new(snapshot.tone_bands[index].dynamic_release_ms.to_bits())
+            }),
         }
     }
 
@@ -391,29 +456,51 @@ impl EqControlState {
     pub(super) fn snapshot(&self) -> Option<EqControlSnapshot> {
         stable_control_snapshot(&self.seq, || {
             let enabled = self.enabled.load(Ordering::Relaxed);
-            let read_bands = |frequency_bits: &[AtomicU64; NUM_BANDS],
-                              gain_bits: &[AtomicU64; NUM_BANDS],
-                              q_bits: &[AtomicU64; NUM_BANDS],
-                              filter_type: &[AtomicU8; NUM_BANDS],
-                              slope_db_per_octave: &[AtomicU8; NUM_BANDS],
-                              band_enabled: &[AtomicBool; NUM_BANDS]| {
-                std::array::from_fn(|index| {
-                    let frequency = f64::from_bits(frequency_bits[index].load(Ordering::Relaxed));
-                    let gain = f64::from_bits(gain_bits[index].load(Ordering::Relaxed));
-                    let q = f64::from_bits(q_bits[index].load(Ordering::Relaxed));
-                    let filter_type =
-                        EqFilterType::from_id(filter_type[index].load(Ordering::Relaxed))
-                            .unwrap_or_else(|| EqBandConfig::default_for_index(index).filter_type);
-                    EqBandConfig {
-                        filter_type,
-                        frequency_hz: frequency,
-                        gain_db: gain,
-                        q,
-                        slope_db_per_octave: slope_db_per_octave[index].load(Ordering::Relaxed),
-                        enabled: band_enabled[index].load(Ordering::Relaxed),
-                    }
-                })
-            };
+            let read_bands =
+                |frequency_bits: &[AtomicU64; NUM_BANDS],
+                 gain_bits: &[AtomicU64; NUM_BANDS],
+                 q_bits: &[AtomicU64; NUM_BANDS],
+                 filter_type: &[AtomicU8; NUM_BANDS],
+                 slope_db_per_octave: &[AtomicU8; NUM_BANDS],
+                 band_enabled: &[AtomicBool; NUM_BANDS],
+                 dynamic_enabled: &[AtomicBool; NUM_BANDS],
+                 dynamic_threshold_bits: &[AtomicU64; NUM_BANDS],
+                 dynamic_range_bits: &[AtomicU64; NUM_BANDS],
+                 dynamic_attack_bits: &[AtomicU64; NUM_BANDS],
+                 dynamic_release_bits: &[AtomicU64; NUM_BANDS]| {
+                    std::array::from_fn(|index| {
+                        let frequency =
+                            f64::from_bits(frequency_bits[index].load(Ordering::Relaxed));
+                        let gain = f64::from_bits(gain_bits[index].load(Ordering::Relaxed));
+                        let q = f64::from_bits(q_bits[index].load(Ordering::Relaxed));
+                        let filter_type =
+                            EqFilterType::from_id(filter_type[index].load(Ordering::Relaxed))
+                                .unwrap_or_else(|| {
+                                    EqBandConfig::default_for_index(index).filter_type
+                                });
+                        EqBandConfig {
+                            filter_type,
+                            frequency_hz: frequency,
+                            gain_db: gain,
+                            q,
+                            slope_db_per_octave: slope_db_per_octave[index].load(Ordering::Relaxed),
+                            enabled: band_enabled[index].load(Ordering::Relaxed),
+                            dynamic_enabled: dynamic_enabled[index].load(Ordering::Relaxed),
+                            dynamic_threshold_db: f64::from_bits(
+                                dynamic_threshold_bits[index].load(Ordering::Relaxed),
+                            ),
+                            dynamic_range_db: f64::from_bits(
+                                dynamic_range_bits[index].load(Ordering::Relaxed),
+                            ),
+                            dynamic_attack_ms: f64::from_bits(
+                                dynamic_attack_bits[index].load(Ordering::Relaxed),
+                            ),
+                            dynamic_release_ms: f64::from_bits(
+                                dynamic_release_bits[index].load(Ordering::Relaxed),
+                            ),
+                        }
+                    })
+                };
 
             EqControlSnapshot {
                 enabled,
@@ -424,6 +511,11 @@ impl EqControlState {
                     &self.correction_filter_type,
                     &self.correction_slope_db_per_octave,
                     &self.correction_band_enabled,
+                    &self.correction_dynamic_enabled,
+                    &self.correction_dynamic_threshold_bits,
+                    &self.correction_dynamic_range_bits,
+                    &self.correction_dynamic_attack_bits,
+                    &self.correction_dynamic_release_bits,
                 ),
                 tone_bands: read_bands(
                     &self.frequency_bits,
@@ -432,6 +524,11 @@ impl EqControlState {
                     &self.filter_type,
                     &self.slope_db_per_octave,
                     &self.band_enabled,
+                    &self.dynamic_enabled,
+                    &self.dynamic_threshold_bits,
+                    &self.dynamic_range_bits,
+                    &self.dynamic_attack_bits,
+                    &self.dynamic_release_bits,
                 ),
             }
         })
@@ -461,6 +558,16 @@ impl EqControlState {
                 state.correction_slope_db_per_octave[index]
                     .store(correction.slope_db_per_octave, Ordering::Relaxed);
                 state.correction_band_enabled[index].store(correction.enabled, Ordering::Relaxed);
+                state.correction_dynamic_enabled[index]
+                    .store(correction.dynamic_enabled, Ordering::Relaxed);
+                state.correction_dynamic_threshold_bits[index]
+                    .store(correction.dynamic_threshold_db.to_bits(), Ordering::Relaxed);
+                state.correction_dynamic_range_bits[index]
+                    .store(correction.dynamic_range_db.to_bits(), Ordering::Relaxed);
+                state.correction_dynamic_attack_bits[index]
+                    .store(correction.dynamic_attack_ms.to_bits(), Ordering::Relaxed);
+                state.correction_dynamic_release_bits[index]
+                    .store(correction.dynamic_release_ms.to_bits(), Ordering::Relaxed);
 
                 let tone = tone_bands[index];
                 state.frequency_bits[index].store(tone.frequency_hz.to_bits(), Ordering::Relaxed);
@@ -469,6 +576,15 @@ impl EqControlState {
                 state.filter_type[index].store(tone.filter_type as u8, Ordering::Relaxed);
                 state.slope_db_per_octave[index].store(tone.slope_db_per_octave, Ordering::Relaxed);
                 state.band_enabled[index].store(tone.enabled, Ordering::Relaxed);
+                state.dynamic_enabled[index].store(tone.dynamic_enabled, Ordering::Relaxed);
+                state.dynamic_threshold_bits[index]
+                    .store(tone.dynamic_threshold_db.to_bits(), Ordering::Relaxed);
+                state.dynamic_range_bits[index]
+                    .store(tone.dynamic_range_db.to_bits(), Ordering::Relaxed);
+                state.dynamic_attack_bits[index]
+                    .store(tone.dynamic_attack_ms.to_bits(), Ordering::Relaxed);
+                state.dynamic_release_bits[index]
+                    .store(tone.dynamic_release_ms.to_bits(), Ordering::Relaxed);
             }
         });
     }
@@ -670,6 +786,103 @@ impl AtomicCompressorControlState {
 }
 
 #[derive(Clone)]
+pub(super) struct WarmthControlState {
+    pub(super) enabled: bool,
+    pub(super) drive_db: f64,
+    pub(super) character: f64,
+    pub(super) mix: f64,
+}
+
+impl WarmthControlState {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: WARMTH_ENABLED_DEFAULT,
+            drive_db: WARMTH_DRIVE_DEFAULT_DB,
+            character: WARMTH_CHARACTER_DEFAULT,
+            mix: WARMTH_MIX_DEFAULT,
+        }
+    }
+}
+
+pub(super) struct AtomicWarmthControlState {
+    writer: Mutex<()>,
+    pub(super) seq: AtomicU64,
+    enabled: AtomicBool,
+    drive_db_bits: AtomicU64,
+    character_bits: AtomicU64,
+    mix_bits: AtomicU64,
+}
+
+impl AtomicWarmthControlState {
+    pub(super) fn new() -> Self {
+        let state = WarmthControlState::new();
+        Self {
+            writer: Mutex::new(()),
+            seq: AtomicU64::new(0),
+            enabled: AtomicBool::new(state.enabled),
+            drive_db_bits: AtomicU64::new(state.drive_db.to_bits()),
+            character_bits: AtomicU64::new(state.character.to_bits()),
+            mix_bits: AtomicU64::new(state.mix.to_bits()),
+        }
+    }
+
+    fn update<F>(&self, apply: F)
+    where
+        F: FnOnce(&Self),
+    {
+        locked_control_update(&self.writer, &self.seq, || apply(self));
+    }
+
+    pub(super) fn snapshot(&self) -> Option<WarmthControlState> {
+        stable_control_snapshot(&self.seq, || WarmthControlState {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            drive_db: f64::from_bits(self.drive_db_bits.load(Ordering::Relaxed)),
+            character: f64::from_bits(self.character_bits.load(Ordering::Relaxed)),
+            mix: f64::from_bits(self.mix_bits.load(Ordering::Relaxed)),
+        })
+    }
+
+    pub(super) fn set_enabled(&self, enabled: bool) {
+        self.update(|state| state.enabled.store(enabled, Ordering::Relaxed));
+    }
+
+    pub(super) fn set_drive_db(&self, value: f64) {
+        self.update(|state| {
+            state
+                .drive_db_bits
+                .store(value.to_bits(), Ordering::Relaxed)
+        });
+    }
+
+    pub(super) fn set_character(&self, value: f64) {
+        self.update(|state| {
+            state
+                .character_bits
+                .store(value.to_bits(), Ordering::Relaxed)
+        });
+    }
+
+    pub(super) fn set_mix(&self, value: f64) {
+        self.update(|state| state.mix_bits.store(value.to_bits(), Ordering::Relaxed));
+    }
+
+    pub(super) fn publish(&self, control: &WarmthControlState) {
+        self.update(|state| {
+            state.enabled.store(control.enabled, Ordering::Relaxed);
+            state
+                .drive_db_bits
+                .store(control.drive_db.to_bits(), Ordering::Relaxed);
+            state
+                .character_bits
+                .store(control.character.to_bits(), Ordering::Relaxed);
+            state
+                .mix_bits
+                .store(control.mix.to_bits(), Ordering::Relaxed);
+        });
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct LimiterControlState {
     pub(super) enabled: bool,
     pub(super) ceiling_db: f64,
@@ -677,7 +890,7 @@ pub(super) struct LimiterControlState {
     pub(super) careful_output_enabled: bool,
 }
 
-pub(super) const CAREFUL_OUTPUT_CEILING_DB: f64 = -1.5;
+pub(super) use crate::config_ranges::CAREFUL_OUTPUT_CEILING_DB;
 
 impl LimiterControlState {
     pub(super) fn new() -> Self {
@@ -791,6 +1004,7 @@ pub(super) fn apply_suppressor_control(
     control: &SuppressorControlState,
 ) {
     suppressor.set_enabled(control.enabled);
+    suppressor.set_attenuation_limit_db(control.attenuation_limit_db);
 }
 
 pub(super) fn apply_deesser_control(deesser: &mut DeEsser, control: &DeesserControlState) {
@@ -838,12 +1052,25 @@ pub(super) fn apply_compressor_control(
     compressor.set_sidechain_highpass_enabled(control.sidechain_highpass_enabled);
 }
 
+pub(super) fn apply_warmth_control(warmth: &mut WarmthProcessor, control: &WarmthControlState) {
+    warmth.set_parameters(
+        control.enabled,
+        control.drive_db,
+        control.character,
+        control.mix,
+    );
+}
+
 pub(super) fn effective_limiter_ceiling_db(ceiling_db: f64, careful_output_enabled: bool) -> f64 {
     if careful_output_enabled {
         ceiling_db.min(CAREFUL_OUTPUT_CEILING_DB)
     } else {
         ceiling_db
     }
+}
+
+pub(super) fn sync_compressor_limiter_ceiling(compressor: &mut Compressor, ceiling_db: f64) {
+    compressor.set_limiter_ceiling_db(ceiling_db);
 }
 
 pub(super) fn apply_limiter_control(limiter: &mut Limiter, control: &LimiterControlState) {
@@ -894,6 +1121,50 @@ mod compressor_control_tests {
         assert!(
             after / before < 1.01,
             "control application caused an output step"
+        );
+    }
+
+    #[test]
+    fn careful_output_and_lower_ceiling_bound_compressor_auto_makeup() {
+        assert_eq!(
+            CAREFUL_OUTPUT_CEILING_DB,
+            crate::config_ranges::CAREFUL_OUTPUT_CEILING_DB
+        );
+        assert_eq!(effective_limiter_ceiling_db(-0.5, true), -1.5);
+        assert_eq!(effective_limiter_ceiling_db(-6.0, true), -6.0);
+        assert_eq!(effective_limiter_ceiling_db(-0.5, false), -0.5);
+
+        let run_with_control = |ceiling_db: f64, careful_output_enabled: bool| {
+            let mut limiter = Limiter::default_settings(48_000.0);
+            let mut compressor = Compressor::new(-20.0, 2.0, 5.0, 100.0, 0.0, 6.0, 48_000.0);
+            compressor.set_auto_makeup_enabled(true);
+            compressor.set_target_lufs(-12.0);
+            let control = LimiterControlState {
+                enabled: true,
+                ceiling_db,
+                release_ms: 50.0,
+                careful_output_enabled,
+            };
+            apply_limiter_control(&mut limiter, &control);
+            sync_compressor_limiter_ceiling(&mut compressor, limiter.ceiling_db());
+            let mut block = [0.02_f32; 480];
+            for _ in 0..80 {
+                compressor.process_block_inplace(&mut block);
+                block.fill(0.02_f32);
+            }
+            compressor.current_makeup_gain()
+        };
+
+        let open_gain = run_with_control(0.0, false);
+        let careful_gain = run_with_control(0.0, true);
+        let low_ceiling_gain = run_with_control(-6.0, false);
+        assert!(
+            careful_gain < open_gain,
+            "expected careful output (-1.5 dB) to lower auto-makeup cap: careful={careful_gain}, open={open_gain}"
+        );
+        assert!(
+            low_ceiling_gain < careful_gain,
+            "expected -6.0 dB ceiling to lower auto-makeup cap below careful (-1.5 dB): low={low_ceiling_gain}, careful={careful_gain}"
         );
     }
 }

@@ -15,14 +15,15 @@ from typing import Any, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "release-assets.json"
-SOURCE_BUILD_STATUS = "verified-source-build"
 HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 PINNED_ARCHIVE_STATUS = "verified-upstream-archive"
+DERIVED_MODEL_STATUS = "derived-upstream-model"
 PINNED_ARCHIVE_HOSTS = frozenset({"api.nuget.org"})
+RAW_GITHUB_HOSTS = frozenset({"raw.githubusercontent.com"})
 KNOWN_ORIGIN_STATUSES = frozenset(
     {
-        SOURCE_BUILD_STATUS,
         PINNED_ARCHIVE_STATUS,
+        DERIVED_MODEL_STATUS,
         "verified-upstream-git-blob",
         "pinned-upstream-model",
     }
@@ -165,24 +166,8 @@ def load_asset_manifest(
                     errors.append(f"{raw_path}: unsupported origin.status {status!r}")
                 if status == PINNED_ARCHIVE_STATUS:
                     errors.extend(_verify_pinned_archive_metadata(asset, raw_path))
-                elif status == SOURCE_BUILD_STATUS:
-                    attestation_path = origin.get("attestation_path")
-                    if not isinstance(attestation_path, str) or not attestation_path:
-                        errors.append(
-                            f"{raw_path}: source-built asset must declare origin.attestation_path"
-                        )
-                    elif path_error := _validate_manifest_path(
-                        attestation_path, "asset attestation_path"
-                    ):
-                        errors.append(path_error)
-                    provenance_path = origin.get("provenance")
-                    if provenance_path is not None:
-                        if not isinstance(provenance_path, str) or not provenance_path:
-                            errors.append(f"{raw_path}: asset provenance path is invalid")
-                        elif path_error := _validate_manifest_path(
-                            provenance_path, "asset provenance"
-                        ):
-                            errors.append(path_error)
+                elif status == DERIVED_MODEL_STATUS:
+                    errors.extend(_verify_derived_model_metadata(asset, raw_path))
 
         seen_paths.add(normalized_path)
         if asset_platform is not None and asset_platform != platform:
@@ -229,6 +214,18 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any] | None, str | Non
     return raw, None
 
 
+def _is_trusted_https_url(url: str, hosts: frozenset[str]) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname in hosts
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.port in {None, 443}
+        and not parsed.fragment
+    )
+
+
 def _verify_pinned_archive_metadata(asset: dict[str, Any], raw_path: str) -> list[str]:
     origin = asset.get("origin")
     if not isinstance(origin, dict):
@@ -237,17 +234,8 @@ def _verify_pinned_archive_metadata(asset: dict[str, Any], raw_path: str) -> lis
     source = asset.get("source")
     if not isinstance(source, str) or not source:
         errors.append(f"{raw_path}: pinned archive asset must declare source URL")
-    else:
-        parsed = urllib.parse.urlsplit(source)
-        if (
-            parsed.scheme != "https"
-            or parsed.hostname not in PINNED_ARCHIVE_HOSTS
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.port not in {None, 443}
-            or parsed.fragment
-        ):
-            errors.append(f"{raw_path}: pinned archive source URL is not trusted NuGet HTTPS")
+    elif not _is_trusted_https_url(source, PINNED_ARCHIVE_HOSTS):
+        errors.append(f"{raw_path}: pinned archive source URL is not trusted NuGet HTTPS")
     archive_sha = origin.get("archive_sha256")
     if not isinstance(archive_sha, str) or not HEX_SHA256.fullmatch(archive_sha):
         errors.append(f"{raw_path}: pinned archive SHA-256 is invalid")
@@ -265,119 +253,31 @@ def _verify_pinned_archive_metadata(asset: dict[str, Any], raw_path: str) -> lis
     return errors
 
 
-def _verify_source_build_attestation(
-    asset: dict[str, Any], path: Path, raw_path: str,
-    staged_paths: Mapping[str, Path] | None = None,
-) -> list[str]:
-    from release_provenance import (
-        DEEPFILTER_LINUX_LIBRARY,
-        DEEPFILTER_LINUX_RECIPE_FILES,
-        DEEPFILTER_LINUX_TARGET,
-        DEEPFILTER_RECIPE_FILES,
-        _deepfilter_attestation_contract_errors,
-        _deepfilter_recipe_sha256,
-    )
-
-    errors: list[str] = []
-    linux_library = Path(raw_path).name == DEEPFILTER_LINUX_LIBRARY
+def _verify_derived_model_metadata(asset: dict[str, Any], raw_path: str) -> list[str]:
     origin = asset.get("origin")
     if not isinstance(origin, dict):
-        return [f"{raw_path}: source-built asset must contain an origin object"]
-
-    raw_attestation = origin.get("attestation_path")
-    if not isinstance(raw_attestation, str) or not raw_attestation:
-        return [f"{raw_path}: source-built asset must declare origin.attestation_path"]
-    if path_error := _validate_manifest_path(raw_attestation, "asset attestation_path"):
-        return [path_error]
-    normalized_attestation = raw_attestation.replace("\\", "/")
-    attestation_path = (staged_paths or {}).get(
-        normalized_attestation, REPO_ROOT / normalized_attestation
-    )
-    if not attestation_path.is_file():
-        return [f"{raw_path}: attestation missing: {raw_attestation}"]
-    attestation, read_error = _read_json(attestation_path, f"{raw_path} attestation")
-    if read_error:
-        return [read_error]
-    assert attestation is not None
-
-    output = attestation.get("output")
-    if not isinstance(output, dict):
-        errors.append(f"{raw_path}: attestation output must be an object")
-    else:
-        output_sha = output.get("sha256")
-        if not isinstance(output_sha, str) or not HEX_SHA256.fullmatch(output_sha):
-            errors.append(f"{raw_path}: attestation output.sha256 must be a 64-character hex string")
-        else:
-            actual_sha = sha256_file(path)
-            if actual_sha.lower() != output_sha.lower():
-                errors.append(
-                    f"{raw_path}: attestation output sha256 mismatch, expected {output_sha}, got {actual_sha}"
-                )
-        output_bytes = output.get("bytes")
-        if type(output_bytes) is not int or output_bytes <= 0:
-            errors.append(f"{raw_path}: attestation output.bytes must be a positive integer")
-        elif path.stat().st_size != output_bytes:
-            errors.append(
-                f"{raw_path}: attestation output byte count mismatch, expected {output_bytes}, got {path.stat().st_size}"
-            )
-
-    provenance_relative = origin.get(
-        "provenance", "build-support/deepfilter/provenance.json"
-    )
-    if not isinstance(provenance_relative, str) or not provenance_relative:
-        errors.append(f"{raw_path}: source-built asset provenance path is invalid")
-        return errors
-    if path_error := _validate_manifest_path(provenance_relative, "asset provenance"):
-        errors.append(path_error)
-        return errors
-    provenance_path = REPO_ROOT / provenance_relative.replace("\\", "/")
-    if not provenance_path.is_file():
-        errors.append(f"{raw_path}: source build provenance is missing: {provenance_relative}")
-        return errors
-    provenance, read_error = _read_json(provenance_path, f"{raw_path} source provenance")
-    if read_error:
-        errors.append(read_error)
-        return errors
-    assert provenance is not None
-    errors.extend(
-        _deepfilter_attestation_contract_errors(
-            attestation,
-            provenance,
-            label=f"{raw_path}: attestation",
-            target=DEEPFILTER_LINUX_TARGET if linux_library else None,
+        return [f"{raw_path}: derived model asset must contain an origin object"]
+    errors: list[str] = []
+    source = asset.get("source")
+    if not isinstance(source, str) or not source:
+        errors.append(f"{raw_path}: derived model asset must declare source URL")
+    elif not _is_trusted_https_url(source, RAW_GITHUB_HOSTS):
+        errors.append(
+            f"{raw_path}: derived model source URL is not trusted raw.githubusercontent.com HTTPS"
         )
-    )
-
-    recipe = attestation.get("recipe")
-    recipe_files = recipe.get("files") if isinstance(recipe, dict) else None
-    if not isinstance(recipe_files, dict):
-        errors.append(f"{raw_path}: attestation recipe.files must be an object")
-    else:
-        required = DEEPFILTER_LINUX_RECIPE_FILES if linux_library else DEEPFILTER_RECIPE_FILES
-        missing = [name for name in required if name not in recipe_files]
-        if missing:
-            errors.append(f"{raw_path}: attestation is missing recipe hashes: {', '.join(missing)}")
-        for name, expected_hash in recipe_files.items():
-            if not isinstance(name, str):
-                errors.append(f"{raw_path}: attestation recipe path must be a string")
-                continue
-            path_error = _validate_manifest_path(name, "attestation recipe path")
-            if path_error:
-                errors.append(path_error)
-                continue
-            if not isinstance(expected_hash, str) or not HEX_SHA256.fullmatch(expected_hash):
-                errors.append(f"{raw_path}: recipe hash for {name} is invalid")
-                continue
-            recipe_path = REPO_ROOT / name.replace("\\", "/")
-            if not recipe_path.is_file():
-                errors.append(f"{raw_path}: attested recipe file is missing: {name}")
-                continue
-            actual_hash = _deepfilter_recipe_sha256(recipe_path)
-            if actual_hash.lower() != expected_hash.lower():
-                errors.append(
-                    f"{raw_path}: recipe hash mismatch for {name}, expected {expected_hash}, got {actual_hash}"
-                )
-
+    upstream_sha = origin.get("upstream_sha256")
+    if not isinstance(upstream_sha, str) or not HEX_SHA256.fullmatch(upstream_sha):
+        errors.append(f"{raw_path}: derived model upstream_sha256 must be a 64-character hex string")
+    upstream_size = origin.get("upstream_size")
+    if type(upstream_size) is not int or upstream_size <= 0:
+        errors.append(f"{raw_path}: derived model upstream_size must be a positive integer")
+    builder = origin.get("builder")
+    if not isinstance(builder, str) or not builder:
+        errors.append(f"{raw_path}: derived model asset must declare origin.builder")
+    elif path_error := _validate_manifest_path(builder, "derived model builder"):
+        errors.append(path_error)
+    if type(origin.get("quantize_decoders_qint8")) is not bool:
+        errors.append(f"{raw_path}: derived model quantize_decoders_qint8 must be a boolean")
     return errors
 
 
@@ -414,28 +314,24 @@ def verify_assets(
             continue
 
         origin = asset.get("origin")
-        source_built = isinstance(origin, dict) and origin.get("status") == SOURCE_BUILD_STATUS
         if isinstance(origin, dict) and origin.get("status") in BLOCKED_ORIGIN_STATUSES:
             errors.append(f"{raw_path}: origin status is not releasable")
             continue
+        if isinstance(origin, dict) and origin.get("status") == DERIVED_MODEL_STATUS:
+            builder = origin.get("builder")
+            if isinstance(builder, str) and not (REPO_ROOT / builder.replace("\\", "/")).is_file():
+                errors.append(f"{raw_path}: derived model builder is missing: {builder}")
         expected_size = asset.get("size")
-        if (
-            not source_built
-            and type(expected_size) is int
-            and path.stat().st_size != expected_size
-        ):
+        if type(expected_size) is int and path.stat().st_size != expected_size:
             errors.append(
                 f"{raw_path}: size mismatch, expected {expected_size}, got {path.stat().st_size}"
             )
         expected_sha = asset.get("sha256")
         assert isinstance(expected_sha, str) and HEX_SHA256.fullmatch(expected_sha)
 
-        if source_built:
-            errors.extend(_verify_source_build_attestation(asset, path, raw_path, staged_paths))
-        else:
-            actual_sha = sha256_file(path)
-            if actual_sha.lower() != expected_sha.lower():
-                errors.append(f"{raw_path}: sha256 mismatch, expected {expected_sha}, got {actual_sha}")
+        actual_sha = sha256_file(path)
+        if actual_sha.lower() != expected_sha.lower():
+            errors.append(f"{raw_path}: sha256 mismatch, expected {expected_sha}, got {actual_sha}")
 
     if normalized_selected is not None:
         for missing_path in sorted(normalized_selected - seen_selected):

@@ -40,6 +40,7 @@ from .config_parts.settings import (
     LatencyCalibrationProfile,
     LimiterSettings,
     RNNoiseSettings,
+    WarmthSettings,
     q_from_bandwidth_octaves,
 )
 from .config_parts.shared import (
@@ -98,6 +99,7 @@ __all__ = [
     "PresetValidationError",
     "RNNoiseSettings",
     "TARGET_CURVES",
+    "WarmthSettings",
     "build_device_route_key",
     "build_input_device_preference_key",
     "coerce_device_identity",

@@ -232,6 +232,8 @@ pub(crate) mod scheduling;
 #[cfg(target_os = "linux")]
 pub mod virtual_mic;
 #[cfg(windows)]
+pub(crate) mod wasapi_capture;
+#[cfg(windows)]
 pub(crate) mod wasapi_render;
 
 pub use buffer::{AudioConsumer, AudioProducer, AudioRingBuffer};

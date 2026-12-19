@@ -3,7 +3,6 @@
 // Enter in the field is OK; Esc and closing the window cancel.
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
 Window {
@@ -46,31 +45,16 @@ Window {
                 text: root.label
                 Accessible.ignored: true
             }
-            TextField {
+            InputField {
                 id: field
                 objectName: "promptField"
                 text: root.startText
                 focus: true
-                implicitHeight: 36
-                leftPadding: 10
-                rightPadding: 10
-                color: Look.t.text_primary
-                selectionColor: Look.t.accent
-                selectedTextColor: Look.t.text_on_accent
-                font.pixelSize: Look.fsBody
                 Layout.fillWidth: true
                 Accessible.name: root.label
                 Component.onCompleted: selectAll()
                 Keys.onReturnPressed: event => { if (!event.isAutoRepeat) root.submit() }
                 Keys.onEnterPressed: event => { if (!event.isAutoRepeat) root.submit() }
-                background: Rectangle {
-                    radius: Look.t.radiusControl
-                    color: Look.t.control_surface
-                    border.color: Look.t.control_edge
-                    FocusRing {
-                        visible: field.activeFocus
-                    }
-                }
             }
             RowLayout {
                 spacing: 8

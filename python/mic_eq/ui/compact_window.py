@@ -13,7 +13,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtQml import QQmlProperty
 from PySide6.QtQuick import QQuickView
 
-from .quick_scene import QML_DIR, load_scene, quick_theme
+from .quick_scene import QML_DIR, apply_window_icon, load_scene, quick_theme
 from .quick_shell import register_qml_types
 from .shell_state import ActionControl
 
@@ -43,6 +43,7 @@ class CompactWindow(QQuickView):
         super().__init__()
         self.setTitle("AudioForge")
         self.setFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        apply_window_icon(self)
         register_qml_types()
         # The shortcut that opened it closes it again, back to where it came from; the
         # scene's Shortcut runs it.
@@ -93,6 +94,11 @@ class CompactWindow(QQuickView):
     @Slot()
     def expand(self) -> None:
         self.expandRequested.emit()
+
+    def show(self) -> None:
+        apply_window_icon(self)
+        super().show()
+        apply_window_icon(self, native=True)
 
     def closeEvent(self, event) -> None:
         super().closeEvent(event)

@@ -40,6 +40,7 @@ from .dynamic_bands import (
 )
 from .response import _predict_eq_response
 from ..eq_quality import evaluate_eq_quality, weighted_target_error
+from ..signal_processing import snr_reliability_weight
 
 
 def _validated_unit_interval(value: Any, label: str) -> float:
@@ -92,7 +93,8 @@ def _gain_only_residuals(
         sample_rate=sample_rate,
     )
     error = target_dense_db - (measured_dense_db + eq_response)
-    return np.sqrt(weights) * error
+    grid_scale = 256.0 / max(int(dense_freqs.size), 1)
+    return np.sqrt(weights * grid_scale) * error
 
 
 def _log_frequency_gain_curvature(
@@ -167,9 +169,10 @@ def _joint_gain_q_residuals(
         float(np.dot(centered_log_centers, gains) / denom) if denom > 0.0 else 0.0
     )
 
+    grid_scale = 256.0 / max(int(dense_freqs.size), 1)
     return np.concatenate(
         [
-            np.sqrt(weights) * error,
+            np.sqrt(weights * grid_scale) * error,
             np.sqrt(LAMBDA_Q) * q_regularization,
             np.sqrt(LAMBDA_G) * gain_ripple,
             np.sqrt(LAMBDA_CENTER) * center_regularization,
@@ -192,7 +195,7 @@ def _band_confidence(
     phonetic_coverage: float | None = None,
 ) -> np.ndarray:
     if snr_available:
-        snr_reliability = np.clip((band_snr_db - 3.0) / 10.0, 0.0, 1.0)
+        snr_reliability = np.asarray(snr_reliability_weight(band_snr_db), dtype=float)
     residual_at_centers = np.abs(np.interp(centers_hz, dense_freqs, residual_db))
     if active_gains is None:
         active_mask = residual_at_centers >= 0.75
@@ -804,6 +807,7 @@ def calculate_eq_bands(
         dense_freqs,
         target_dense_db - measured_dense_db,
         center_selection_weights,
+        sample_rate=sample_rate,
     )
     center_freqs = base_centers_hz.tolist()
     qs_stage1 = q_initial
@@ -906,6 +910,9 @@ def calculate_eq_bands(
         return wrapped
 
     # Stage 1: stable gain-only solve with fixed Q prior.
+    # Tighter tolerances than Stage 2 keep the unregularized 10-band initializer from
+    # stopping mid-oscillation on platform BLAS/libm last-bit differences before
+    # _confidence_q_upper_bounds evaluates the 0.25 dB band-activity cutoff.
     stage1 = bounded_least_squares(
         cancellable_residual(_gain_only_residuals),
         gains_initial,
@@ -919,8 +926,8 @@ def calculate_eq_bands(
             sample_rate,
         ),
         bounds=(dynamic_gain_lower, dynamic_gain_upper),
-        ftol=1e-4,
-        xtol=1e-4,
+        ftol=1e-6,
+        xtol=1e-6,
         gtol=1e-6,
         max_nfev=120,
     )
@@ -935,7 +942,7 @@ def calculate_eq_bands(
         base_centers_hz,
         preliminary_confidence if measurement_metadata_available else None,
     )
-    center_low, center_high = _center_bounds(base_centers_hz)
+    center_low, center_high = _center_bounds(base_centers_hz, sample_rate=sample_rate)
     q_prior = np.clip(q_initial, q_low, q_high)
     params_initial = np.concatenate([gains_stage1, q_prior, base_centers_hz])
     params_lower = np.concatenate([dynamic_gain_lower, q_low, center_low])

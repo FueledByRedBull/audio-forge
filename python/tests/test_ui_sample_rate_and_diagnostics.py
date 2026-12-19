@@ -73,7 +73,8 @@ def _use_processor(window, processor) -> None:
     window.processor = window.engine_session.processor = processor
     for state in (
         window.gate_state, window.eq_state, window.deesser_state,
-        window.compressor_state, window.limiter_state, window.noise_suppression_state,
+        window.compressor_state, window.warmth_state, window.limiter_state,
+        window.noise_suppression_state,
     ):
         state.processor = processor
     window.processing_mode_state.processor = processor

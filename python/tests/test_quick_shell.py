@@ -552,6 +552,7 @@ def test_every_stage_is_in_the_model(quick_window) -> None:
         "NOISE GATE",
         "DE-ESSER",
         "COMPRESSOR",
+        "WARMTH",
         "LIMITER",
     ]
     for card in model["stages"]:

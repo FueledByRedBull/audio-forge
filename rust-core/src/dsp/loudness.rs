@@ -28,7 +28,11 @@ pub enum LoudnessError {
 }
 
 fn validate_sample_rate(sample_rate: u32) -> Result<(), LoudnessError> {
-    if ![8000, 16000, 32000, 44100, 48000, 88200, 96000].contains(&sample_rate) {
+    if ![
+        8000, 16000, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
+    ]
+    .contains(&sample_rate)
+    {
         return Err(LoudnessError::InvalidSampleRate(sample_rate));
     }
     Ok(())
@@ -223,5 +227,27 @@ mod tests {
             assert_eq!(reused.loudness_momentary(), fresh.loudness_momentary());
         }
         assert!(fresh.loudness_momentary() > -30.0);
+    }
+
+    #[test]
+    fn supports_176_4khz_and_192khz_sample_rates() {
+        for sample_rate in [176_400_u32, 192_000] {
+            let mut meter =
+                LoudnessMeter::new(sample_rate).expect("ebur128 should accept high sample rates");
+            let tone: Vec<f32> = (0..sample_rate as usize)
+                .map(|i| {
+                    let phase =
+                        2.0 * std::f32::consts::PI * 1000.0 * (i as f32 / sample_rate as f32);
+                    0.1 * phase.sin() // -20 dBFS peak
+                })
+                .collect();
+            meter.process(&tone);
+            let lufs = meter.loudness_momentary();
+            assert!(
+                lufs > -30.0 && lufs < -10.0,
+                "rate={sample_rate} unexpected LUFS: {lufs}"
+            );
+            assert_eq!(meter.processing_failures(), 0);
+        }
     }
 }

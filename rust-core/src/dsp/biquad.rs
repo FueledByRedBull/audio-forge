@@ -71,6 +71,7 @@ pub enum BiquadType {
     HighShelf,
     Peaking,
     Notch,
+    BandPass,
     HighPass,
     LowPass,
     Bypass,
@@ -101,6 +102,20 @@ pub struct Biquad {
     crossfade_remaining: usize,
     /// A retarget arrived mid-fade; fade on to the current target afterwards.
     retarget_queued: bool,
+
+    // Linear coefficient ramp for smoothed dynamic gain updates (separate from
+    // parameter-change dual-filter crossfades).
+    coeff_ramp_remaining: usize,
+    ramp_target_b0: f64,
+    ramp_target_b1: f64,
+    ramp_target_b2: f64,
+    ramp_target_a1: f64,
+    ramp_target_a2: f64,
+    ramp_step_b0: f64,
+    ramp_step_b1: f64,
+    ramp_step_b2: f64,
+    ramp_step_a1: f64,
+    ramp_step_a2: f64,
 
     // State variables for Direct Form II Transposed
     z1: f64,
@@ -145,6 +160,17 @@ impl Biquad {
             crossfade_total: 0,
             crossfade_remaining: 0,
             retarget_queued: false,
+            coeff_ramp_remaining: 0,
+            ramp_target_b0: 1.0,
+            ramp_target_b1: 0.0,
+            ramp_target_b2: 0.0,
+            ramp_target_a1: 0.0,
+            ramp_target_a2: 0.0,
+            ramp_step_b0: 0.0,
+            ramp_step_b1: 0.0,
+            ramp_step_b2: 0.0,
+            ramp_step_a1: 0.0,
+            ramp_step_a2: 0.0,
             z1: 0.0,
             z2: 0.0,
             filter_type,
@@ -214,6 +240,16 @@ impl Biquad {
                 let b0 = 1.0;
                 let b1 = -2.0 * cos_omega;
                 let b2 = 1.0;
+                let a0 = 1.0 + alpha;
+                let a1 = -2.0 * cos_omega;
+                let a2 = 1.0 - alpha;
+                (b0, b1, b2, a0, a1, a2)
+            }
+            BiquadType::BandPass => {
+                // Constant 0 dB peak gain band-pass filter (for sidechain detection).
+                let b0 = alpha;
+                let b1 = 0.0;
+                let b2 = -alpha;
                 let a0 = 1.0 + alpha;
                 let a1 = -2.0 * cos_omega;
                 let a2 = 1.0 - alpha;
@@ -310,6 +346,7 @@ impl Biquad {
         self.crossfade_total = 0;
         self.crossfade_remaining = 0;
         self.retarget_queued = false;
+        self.coeff_ramp_remaining = 0;
     }
 
     /// A fade that has emitted samples blends two filters; restarting it
@@ -327,11 +364,13 @@ impl Biquad {
         self.crossfade_total = 0;
         self.crossfade_remaining = 0;
         self.retarget_queued = false;
+        self.coeff_ramp_remaining = 0;
     }
 
     /// Fade to the current parameters; mid-fade, queue the retarget and leave
     /// the coefficients to be computed when it starts.
     fn schedule_coefficients_crossfade(&mut self) {
+        self.coeff_ramp_remaining = 0;
         if self.crossfade_has_started() {
             self.retarget_queued = true;
             return;
@@ -379,6 +418,23 @@ impl Biquad {
     pub fn process_sample(&mut self, input: f32) -> f32 {
         if !self.enabled {
             return input;
+        }
+
+        if self.coeff_ramp_remaining > 0 {
+            self.coeff_ramp_remaining -= 1;
+            if self.coeff_ramp_remaining == 0 {
+                self.b0 = self.ramp_target_b0;
+                self.b1 = self.ramp_target_b1;
+                self.b2 = self.ramp_target_b2;
+                self.a1 = self.ramp_target_a1;
+                self.a2 = self.ramp_target_a2;
+            } else {
+                self.b0 += self.ramp_step_b0;
+                self.b1 += self.ramp_step_b1;
+                self.b2 += self.ramp_step_b2;
+                self.a1 += self.ramp_step_a1;
+                self.a2 += self.ramp_step_a2;
+            }
         }
 
         let input_f64 = input as f64;
@@ -472,6 +528,32 @@ impl Biquad {
                 self.pending_a2,
             ) = self.calculate_coefficients_values();
         }
+    }
+
+    /// Smoothly ramp filter gain coefficients over `ramp_samples` samples.
+    ///
+    /// Intended for periodic dynamic EQ gain updates. Falls back to
+    /// `set_gain_db_immediate` when a static parameter crossfade is active or
+    /// when `ramp_samples <= 1`.
+    pub fn ramp_gain_db_over(&mut self, gain_db: f64, ramp_samples: usize) {
+        self.gain_db = self.sanitized(self.frequency, gain_db, self.q).1;
+        if self.crossfade_remaining > 0 || ramp_samples <= 1 {
+            self.set_gain_db_immediate(self.gain_db);
+            return;
+        }
+        let (tb0, tb1, tb2, ta1, ta2) = self.calculate_coefficients_values();
+        let inv = 1.0 / ramp_samples as f64;
+        self.ramp_target_b0 = tb0;
+        self.ramp_target_b1 = tb1;
+        self.ramp_target_b2 = tb2;
+        self.ramp_target_a1 = ta1;
+        self.ramp_target_a2 = ta2;
+        self.ramp_step_b0 = (tb0 - self.b0) * inv;
+        self.ramp_step_b1 = (tb1 - self.b1) * inv;
+        self.ramp_step_b2 = (tb2 - self.b2) * inv;
+        self.ramp_step_a1 = (ta1 - self.a1) * inv;
+        self.ramp_step_a2 = (ta2 - self.a2) * inv;
+        self.coeff_ramp_remaining = ramp_samples;
     }
 
     /// Set every coefficient-driving parameter in one click-safe update.
@@ -949,5 +1031,107 @@ mod tests {
         );
         filter.set_frequency(23_999.0);
         assert_eq!(filter.frequency, 23_999.0);
+    }
+
+    #[test]
+    fn test_coeff_ramp_reaches_exact_target_and_smooths_step_transition() {
+        use crate::test_signal::sine;
+        const SR: f64 = 48_000.0;
+        const RAMP: usize = 16;
+
+        let mut ramped = Biquad::new(BiquadType::Peaking, 200.0, 0.0, 2.0, SR);
+        let mut stepped = ramped.clone();
+        let mut idle = ramped.clone();
+        let mut idle_ref = ramped.clone();
+
+        // Warm up with a 200 Hz sine to peak phase (20.25 cycles) so a step
+        // change in gain hits maximum instantaneous amplitude.
+        let warmup = 4_860;
+        let total = warmup + 256;
+        let mut max_d2_ramped = 0.0_f32;
+        let mut max_d2_stepped = 0.0_f32;
+        let mut prev_r = [0.0_f32; 2];
+        let mut prev_s = [0.0_f32; 2];
+
+        for n in 0..total {
+            let x = sine(200.0, 0.4, SR, n);
+            // Idle filter must remain bit-exact when no ramp is scheduled.
+            assert_eq!(
+                idle.process_sample(x).to_bits(),
+                idle_ref.process_sample(x).to_bits()
+            );
+
+            if n == warmup {
+                ramped.ramp_gain_db_over(-12.0, RAMP);
+                stepped.set_gain_db_immediate(-12.0);
+                assert_eq!(ramped.coeff_ramp_remaining, RAMP);
+            }
+
+            let yr = ramped.process_sample(x);
+            let ys = stepped.process_sample(x);
+            assert!(yr.is_finite() && ys.is_finite());
+
+            if n >= warmup && n < warmup + RAMP * 2 {
+                let d2_r = (yr - 2.0 * prev_r[0] + prev_r[1]).abs();
+                let d2_s = (ys - 2.0 * prev_s[0] + prev_s[1]).abs();
+                max_d2_ramped = max_d2_ramped.max(d2_r);
+                max_d2_stepped = max_d2_stepped.max(d2_s);
+            }
+            prev_r = [yr, prev_r[0]];
+            prev_s = [ys, prev_s[0]];
+        }
+
+        assert!(
+            max_d2_ramped < max_d2_stepped * 0.25,
+            "expected ramp max 2nd-diff ({max_d2_ramped}) well below stepped ({max_d2_stepped})"
+        );
+
+        let expected = Biquad::new(BiquadType::Peaking, 200.0, -12.0, 2.0, SR);
+        assert_eq!(ramped.coeff_ramp_remaining, 0);
+        assert_eq!(ramped.b0.to_bits(), expected.b0.to_bits());
+        assert_eq!(ramped.b1.to_bits(), expected.b1.to_bits());
+        assert_eq!(ramped.b2.to_bits(), expected.b2.to_bits());
+        assert_eq!(ramped.a1.to_bits(), expected.a1.to_bits());
+        assert_eq!(ramped.a2.to_bits(), expected.a2.to_bits());
+    }
+
+    #[test]
+    fn test_coeff_ramp_clears_on_reset_and_parameter_updates() {
+        let mut filter = Biquad::new(BiquadType::Peaking, 1_000.0, 0.0, 1.5, 48_000.0);
+        filter.ramp_gain_db_over(-6.0, 16);
+        assert_eq!(filter.coeff_ramp_remaining, 16);
+
+        filter.clear_state();
+        assert_eq!(filter.coeff_ramp_remaining, 0);
+
+        filter.ramp_gain_db_over(-3.0, 16);
+        filter.set_gain_db_immediate(0.0);
+        assert_eq!(filter.coeff_ramp_remaining, 0);
+
+        filter.ramp_gain_db_over(-6.0, 16);
+        filter.set_parameters(BiquadType::Peaking, 800.0, 3.0, 2.0);
+        assert_eq!(filter.coeff_ramp_remaining, 0);
+        assert!(filter.is_crossfading());
+
+        // Ramping during an active parameter crossfade must preserve the crossfade.
+        filter.ramp_gain_db_over(1.0, 16);
+        assert_eq!(filter.coeff_ramp_remaining, 0);
+        assert!(filter.is_crossfading());
+
+        filter.ramp_gain_db_over(-9.0, 16);
+        filter.set_parameters_immediate(BiquadType::LowShelf, 120.0, 2.0, 0.7);
+        assert_eq!(filter.coeff_ramp_remaining, 0);
+        assert!(!filter.is_crossfading());
+
+        // ramp_samples <= 1 applies immediately.
+        filter.ramp_gain_db_over(-4.0, 1);
+        assert_eq!(filter.coeff_ramp_remaining, 0);
+        let expected = Biquad::new(BiquadType::LowShelf, 120.0, -4.0, 0.7, 48_000.0);
+        assert_eq!(filter.b0.to_bits(), expected.b0.to_bits());
+
+        // Non-finite gain keeps previous gain and stays finite.
+        filter.ramp_gain_db_over(f64::NAN, 16);
+        assert_eq!(filter.gain_db(), -4.0);
+        assert_bounded_response(&mut filter, 10.0);
     }
 }

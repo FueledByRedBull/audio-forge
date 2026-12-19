@@ -22,7 +22,6 @@ def _bundle(tmp_path, version="1.2.3"):
     for relative in (
         "AudioForge",
         f"_internal/{linux_package.ORT_LIBRARY}",
-        "_internal/libdf.so",
         "_internal/AudioForge.ico",
         "_internal/mic_eq/mic_eq_core.cpython-313-x86_64-linux-gnu.so",
         *(f"_internal/{library}" for library in linux_package.XCB_LIBRARIES),
@@ -45,11 +44,11 @@ def test_system_libraries_readline_unused_plugins_and_a_stale_version_are_refuse
     theme = bundle / "_internal/PySide6/Qt/plugins/platformthemes/libqgtk3.so"
     theme.parent.mkdir(parents=True)
     theme.write_bytes(b"")
-    (bundle / "_internal/libdf.so").unlink()
+    (bundle / "_internal/models/DeepFilterNet3_ort.afdf").unlink()
 
     errors = linux_package.check_bundle(bundle, "1.2.3")
 
-    assert "missing _internal/libdf.so" in errors
+    assert "missing _internal/models/DeepFilterNet3_ort.afdf" in errors
     assert any("version '1.2.2'" in error for error in errors)
     assert "bundles a library that must come from the system: _internal/libpipewire-0.3.so.0" in errors
     assert any(error.startswith("bundles GPL readline") for error in errors)

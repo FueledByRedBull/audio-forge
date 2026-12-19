@@ -120,6 +120,21 @@ def _assert_msi_product_version(msi: Path, payload: Path) -> None:
         )
 
 
+def _msi_has_component(msi: Path, component_id: str) -> bool:
+    try:
+        import win32com.client
+    except ImportError:
+        return True
+
+    installer = win32com.client.Dispatch("WindowsInstaller.Installer")
+    database = installer.OpenDatabase(str(msi), 0)
+    view = database.OpenView(
+        f"SELECT Component FROM Component WHERE Component='{component_id}'"
+    )
+    view.Execute()
+    return view.Fetch() is not None
+
+
 def _shortcut_path() -> Path:
     appdata = os.environ.get("APPDATA")
     if not appdata:
@@ -127,9 +142,61 @@ def _shortcut_path() -> Path:
     return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "AudioForge" / "AudioForge.lnk"
 
 
+def _desktop_shortcut_path() -> Path:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import uuid
+
+            class _Guid(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", ctypes.c_uint32),
+                    ("Data2", ctypes.c_uint16),
+                    ("Data3", ctypes.c_uint16),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            folder_id = _Guid.from_buffer_copy(
+                uuid.UUID("B4BFCC3A-DB2C-424C-B029-7FE99A87C641").bytes_le
+            )
+            shell32 = ctypes.WinDLL("shell32")  # type: ignore[attr-defined]
+            ole32 = ctypes.WinDLL("ole32")  # type: ignore[attr-defined]
+            shell32.SHGetKnownFolderPath.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            ole32.CoTaskMemFree.restype = None
+            out = ctypes.c_void_p()
+            hr = shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(out))
+            try:
+                if hr == 0 and out.value:
+                    return Path(ctypes.wstring_at(out.value)) / "AudioForge.lnk"
+            finally:
+                if out.value:
+                    ole32.CoTaskMemFree(out)
+        except Exception:
+            pass
+    userprofile = os.environ.get("USERPROFILE")
+    if not userprofile:
+        raise RuntimeError("USERPROFILE is required for desktop shortcut validation")
+    return Path(userprofile) / "Desktop" / "AudioForge.lnk"
+
+
 def _assert_shortcut(shortcut: Path) -> None:
     if not shortcut.is_file():
         raise RuntimeError(f"MSI did not create the per-user Start Menu shortcut: {shortcut}")
+
+
+def _assert_desktop_shortcut(shortcut: Path, *, expected: bool, context: str) -> None:
+    exists = shortcut.is_file()
+    if expected and not exists:
+        raise RuntimeError(f"MSI desktop shortcut missing after {context}: {shortcut}")
+    if not expected and exists:
+        raise RuntimeError(f"MSI unexpectedly created desktop shortcut after {context}: {shortcut}")
 
 
 def _assert_expected_downgrade(error: MsiCommandError, log_path: Path) -> None:
@@ -209,12 +276,17 @@ def validate_msi(
         install_root = Path(local_appdata) / "AudioForge"
         config_root = Path(appdata) / "AudioForge"
         shortcut = _shortcut_path()
+        desktop_shortcut = _desktop_shortcut_path()
         if install_root.exists():
             raise RuntimeError(
                 f"Refusing to run MSI install smoke over an existing directory: {install_root}"
             )
         if shortcut.exists():
             raise RuntimeError(f"Refusing to overwrite existing shortcut: {shortcut}")
+        if desktop_shortcut.exists():
+            raise RuntimeError(
+                f"Refusing to overwrite existing desktop shortcut: {desktop_shortcut}"
+            )
         sentinel = config_root / ".msi-smoke-config-sentinel"
         if sentinel.exists():
             raise RuntimeError(f"Refusing to overwrite existing sentinel: {sentinel}")
@@ -223,6 +295,7 @@ def validate_msi(
         attempted_current = False
         attempted_upgrade = False
         try:
+            # Pass 1: Desktop shortcut disabled by default (fresh, repair, upgrade, uninstall).
             if upgrade_from is not None:
                 attempted_upgrade = True
                 _run_msiexec(msiexec, ["/i", str(upgrade_from), "/qn", "/norestart"])
@@ -230,6 +303,9 @@ def validate_msi(
                     raise RuntimeError(f"Upgrade baseline MSI did not install to {install_root}")
                 _compare_payload(old_payload, install_root)
                 _assert_shortcut(shortcut)
+                _assert_desktop_shortcut(desktop_shortcut, expected=False, context="baseline fresh install")
+                _run_msiexec(msiexec, ["/fomus", str(upgrade_from), "/qn", "/norestart"])
+                _assert_desktop_shortcut(desktop_shortcut, expected=False, context="disabled repair")
 
             attempted_current = True
             _run_msiexec(msiexec, ["/i", str(msi), "/qn", "/norestart"])
@@ -237,6 +313,13 @@ def validate_msi(
                 raise RuntimeError(f"MSI did not install to {install_root}")
             _compare_payload(payload, install_root)
             _assert_shortcut(shortcut)
+            _assert_desktop_shortcut(
+                desktop_shortcut,
+                expected=False,
+                context="disabled upgrade" if upgrade_from is not None else "default fresh install",
+            )
+            _run_msiexec(msiexec, ["/fomus", str(msi), "/qn", "/norestart"])
+            _assert_desktop_shortcut(desktop_shortcut, expected=False, context="disabled repair")
             if sentinel.read_text(encoding="utf-8") != "preserve\n":
                 raise RuntimeError("MSI upgrade changed the per-user configuration sentinel")
 
@@ -267,12 +350,67 @@ def validate_msi(
 
             _run_msiexec(msiexec, ["/x", str(msi), "/qn", "/norestart"])
             attempted_current = False
+            attempted_upgrade = False
             if install_root.exists():
                 raise RuntimeError(f"MSI uninstall left files under {install_root}")
             if shortcut.exists():
                 raise RuntimeError(f"MSI uninstall left the Start Menu shortcut: {shortcut}")
+            _assert_desktop_shortcut(desktop_shortcut, expected=False, context="disabled uninstall")
             if sentinel.read_text(encoding="utf-8") != "preserve\n":
                 raise RuntimeError("MSI uninstall changed the per-user configuration sentinel")
+
+            # Pass 2: Desktop shortcut enabled (repair restoration + silent upgrade persistence).
+            if _msi_has_component(msi, "DesktopShortcut"):
+                upgrade_supports_desktop = (
+                    upgrade_from is not None
+                    and _msi_has_component(upgrade_from, "DesktopShortcut")
+                )
+                if upgrade_supports_desktop and upgrade_from is not None:
+                    attempted_upgrade = True
+                    _run_msiexec(
+                        msiexec,
+                        ["/i", str(upgrade_from), "INSTALLDESKTOPSHORTCUT=1", "/qn", "/norestart"],
+                    )
+                    _assert_desktop_shortcut(
+                        desktop_shortcut, expected=True, context="enabled baseline install"
+                    )
+                    desktop_shortcut.unlink()
+                    _run_msiexec(msiexec, ["/fomus", str(upgrade_from), "/qn", "/norestart"])
+                    _assert_desktop_shortcut(
+                        desktop_shortcut, expected=True, context="enabled repair"
+                    )
+                    attempted_current = True
+                    _run_msiexec(msiexec, ["/i", str(msi), "/qn", "/norestart"])
+                    _assert_desktop_shortcut(
+                        desktop_shortcut, expected=True, context="enabled silent upgrade"
+                    )
+                    desktop_shortcut.unlink()
+                    _run_msiexec(msiexec, ["/fomus", str(msi), "/qn", "/norestart"])
+                    _assert_desktop_shortcut(
+                        desktop_shortcut, expected=True, context="enabled post-upgrade repair"
+                    )
+                else:
+                    attempted_current = True
+                    _run_msiexec(
+                        msiexec,
+                        ["/i", str(msi), "INSTALLDESKTOPSHORTCUT=1", "/qn", "/norestart"],
+                    )
+                    _assert_desktop_shortcut(
+                        desktop_shortcut, expected=True, context="enabled fresh install"
+                    )
+                    desktop_shortcut.unlink()
+                    _run_msiexec(msiexec, ["/fomus", str(msi), "/qn", "/norestart"])
+                    _assert_desktop_shortcut(
+                        desktop_shortcut, expected=True, context="enabled repair"
+                    )
+                _run_msiexec(msiexec, ["/x", str(msi), "/qn", "/norestart"])
+                attempted_current = False
+                attempted_upgrade = False
+                _assert_desktop_shortcut(
+                    desktop_shortcut, expected=False, context="enabled uninstall"
+                )
+                if sentinel.read_text(encoding="utf-8") != "preserve\n":
+                    raise RuntimeError("MSI enabled-shortcut pass changed the configuration sentinel")
         finally:
             if attempted_current:
                 try:

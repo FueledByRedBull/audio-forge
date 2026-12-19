@@ -18,6 +18,8 @@ use super::biquad::{Biquad, BiquadType};
 use super::eq::EQ_NYQUIST_MARGIN_HZ;
 use crate::dsp::util;
 
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
 const DETECTOR_RATIO_GATE_DB: f64 = 1.5;
 const DETECTOR_RATIO_FULL_DB: f64 = 10.0;
 const DETECTOR_LEVEL_GATE_DB: f64 = -62.0;
@@ -27,7 +29,6 @@ const DETECTOR_VOICE_FULL_DB: f64 = -34.0;
 const NARROW_SIBILANCE_SUPPORT_START_DB: f64 = 6.0;
 const NARROW_SIBILANCE_SUPPORT_START_LEVEL_DB: f64 = -45.0;
 const DEESSER_BAND_COUNT: usize = 3;
-const DEESSER_DEFAULT_HIGH_CUT_HZ: f64 = 11_000.0;
 // Heuristic control-envelope time constants, chosen as simple response times
 // rather than claimed psychoacoustic measurements.
 const AUTO_BASELINE_FALL_MS: f64 = 14.0;
@@ -38,7 +39,11 @@ const VOICE_REFERENCE_HIGH_HZ: f64 = 2_000.0;
 // These section Qs form the fourth-order Butterworth body-reference low-pass.
 const VOICE_REFERENCE_LOW_PASS_Q1: f64 = 0.541_196_100_146_197;
 const VOICE_REFERENCE_LOW_PASS_Q2: f64 = 1.306_562_964_876_377;
-const BROADBAND_NARROWNESS_GATE: f64 = 0.34;
+// Equal power across all `DEESSER_BAND_COUNT` bands produces a narrowness of
+// `1 / DEESSER_BAND_COUNT`; add a small margin to gate broadband energy.
+const BROADBAND_NARROWNESS_MARGIN: f64 = 0.007;
+const BROADBAND_NARROWNESS_GATE: f64 =
+    1.0 / (DEESSER_BAND_COUNT as f64) + BROADBAND_NARROWNESS_MARGIN;
 const BROADBAND_NARROWNESS_FULL: f64 = 0.68;
 
 struct DeEsserBand {
@@ -93,8 +98,8 @@ impl DeEsserBand {
     fn manual_detectors(bounds: Option<(f64, f64)>, sample_rate: f64) -> (Biquad, Biquad) {
         match bounds {
             Some((low, high)) => (
-                Biquad::new(BiquadType::HighPass, low, 0.0, 0.707, sample_rate),
-                Biquad::new(BiquadType::LowPass, high, 0.0, 0.707, sample_rate),
+                Biquad::new(BiquadType::HighPass, low, 0.0, FRAC_1_SQRT_2, sample_rate),
+                Biquad::new(BiquadType::LowPass, high, 0.0, FRAC_1_SQRT_2, sample_rate),
             ),
             None => (
                 Biquad::new(BiquadType::Bypass, 0.0, 0.0, 1.0, sample_rate),
@@ -120,10 +125,10 @@ impl DeEsserBand {
         }
         // 1 - H_notch is a unit-peak band-pass. Prewarping both edges gives
         // exactly -3 dB there; equal Hz widths also have equal noise bandwidth.
-        let low = (std::f64::consts::PI * low_hz / sample_rate).tan();
-        let high = (std::f64::consts::PI * high_hz / sample_rate).tan();
+        let low = (PI * low_hz / sample_rate).tan();
+        let high = (PI * high_hz / sample_rate).tan();
         let center = (low * high).sqrt();
-        let frequency = sample_rate / std::f64::consts::PI * center.atan();
+        let frequency = sample_rate / PI * center.atan();
         let q = center / (high - low);
         (frequency.is_finite() && q.is_finite() && q > 0.0).then_some((frequency, q))
     }
@@ -139,8 +144,8 @@ impl DeEsserBand {
         } else {
             self.manual_bounds.map(|(low, high)| {
                 (
-                    DeEsser::dynamic_eq_center_hz(low, high),
-                    DeEsser::dynamic_eq_q(low, high),
+                    DeEsser::dynamic_eq_center_hz(low, high, sample_rate),
+                    DeEsser::dynamic_eq_q(low, high, sample_rate),
                 )
             })
         };
@@ -239,20 +244,29 @@ pub struct DeEsser {
 impl DeEsser {
     /// Create a de-esser with conservative voice defaults.
     pub fn new(sample_rate: f64) -> Self {
-        let low_cut_hz = 4000.0;
-        let high_cut_hz = DEESSER_DEFAULT_HIGH_CUT_HZ;
+        let low_cut_hz = crate::config_ranges::DEESSER_LOW_CUT_DEFAULT_HZ;
+        let high_cut_hz = crate::config_ranges::DEESSER_HIGH_CUT_DEFAULT_HZ;
         let bands = Self::make_bands(low_cut_hz, high_cut_hz, sample_rate);
 
         Self {
-            enabled: false,
-            enable_ramp: util::EnableRamp::new(sample_rate, false),
-            auto_enabled: true,
+            enabled: crate::config_ranges::DEESSER_ENABLED_DEFAULT,
+            enable_ramp: util::EnableRamp::new(
+                sample_rate,
+                crate::config_ranges::DEESSER_ENABLED_DEFAULT,
+            ),
+            auto_enabled: crate::config_ranges::DEESSER_AUTO_ENABLED_DEFAULT,
             auto_background_db: 0.0,
-            auto_amount: 0.5,
-            threshold_db: -28.0,
-            ratio: 4.0,
-            attack_coeff: util::time_constant_to_coeff(2.0, sample_rate),
-            release_coeff: util::time_constant_to_coeff(80.0, sample_rate),
+            auto_amount: crate::config_ranges::DEESSER_AUTO_AMOUNT_DEFAULT,
+            threshold_db: crate::config_ranges::DEESSER_THRESHOLD_DEFAULT_DB,
+            ratio: crate::config_ranges::DEESSER_RATIO_DEFAULT,
+            attack_coeff: util::time_constant_to_coeff(
+                crate::config_ranges::DEESSER_ATTACK_DEFAULT_MS,
+                sample_rate,
+            ),
+            release_coeff: util::time_constant_to_coeff(
+                crate::config_ranges::DEESSER_RELEASE_DEFAULT_MS,
+                sample_rate,
+            ),
             detector_attack_coeff: util::time_constant_to_coeff(1.5, sample_rate),
             detector_release_coeff: util::time_constant_to_coeff(60.0, sample_rate),
             auto_baseline_fall_coeff: util::time_constant_to_coeff(
@@ -267,14 +281,14 @@ impl DeEsser {
                 AUTO_BASELINE_INACTIVE_DECAY_MS,
                 sample_rate,
             ),
-            max_reduction_db: 6.0,
+            max_reduction_db: crate::config_ranges::DEESSER_MAX_REDUCTION_DEFAULT_DB,
             current_reduction_db: 0.0,
             voice_reference_env: 0.0,
             voice_reference_high_pass: Biquad::new(
                 BiquadType::HighPass,
                 VOICE_REFERENCE_LOW_HZ,
                 0.0,
-                0.707,
+                FRAC_1_SQRT_2,
                 sample_rate,
             ),
             voice_reference_low_pass_q1: Biquad::new(
@@ -467,14 +481,29 @@ impl DeEsser {
     }
 
     #[inline]
-    fn dynamic_eq_center_hz(low_cut_hz: f64, high_cut_hz: f64) -> f64 {
+    fn dynamic_eq_center_hz(low_cut_hz: f64, high_cut_hz: f64, sample_rate: f64) -> f64 {
+        if let Some((frequency, _)) =
+            DeEsserBand::auto_detector_parameters(low_cut_hz, high_cut_hz, sample_rate)
+        {
+            return frequency;
+        }
         (low_cut_hz * high_cut_hz).sqrt()
     }
 
     #[inline]
-    fn dynamic_eq_q(low_cut_hz: f64, high_cut_hz: f64) -> f64 {
-        let bandwidth = (high_cut_hz - low_cut_hz).max(200.0);
-        (Self::dynamic_eq_center_hz(low_cut_hz, high_cut_hz) / bandwidth).clamp(0.5, 6.0)
+    fn dynamic_eq_q(low_cut_hz: f64, high_cut_hz: f64, sample_rate: f64) -> f64 {
+        let nyquist_limit = sample_rate * 0.5 - EQ_NYQUIST_MARGIN_HZ;
+        let effective_high = high_cut_hz
+            .max(low_cut_hz + crate::config_ranges::DEESSER_MIN_BANDWIDTH_HZ)
+            .min(nyquist_limit);
+        if let Some((_, q)) =
+            DeEsserBand::auto_detector_parameters(low_cut_hz, effective_high, sample_rate)
+        {
+            return q.clamp(0.5, 6.0);
+        }
+        let bandwidth =
+            (high_cut_hz - low_cut_hz).max(crate::config_ranges::DEESSER_MIN_BANDWIDTH_HZ);
+        ((low_cut_hz * high_cut_hz).sqrt() / bandwidth).clamp(0.5, 6.0)
     }
 
     /// Enable or disable de-essing with a short crossfade to or from dry.
@@ -520,7 +549,10 @@ impl DeEsser {
         if amount.is_nan() {
             return;
         }
-        self.auto_amount = amount.clamp(0.0, 1.0);
+        self.auto_amount = amount.clamp(
+            crate::config_ranges::DEESSER_AUTO_AMOUNT_MIN,
+            crate::config_ranges::DEESSER_AUTO_AMOUNT_MAX,
+        );
     }
 
     pub fn auto_amount(&self) -> f64 {
@@ -532,10 +564,17 @@ impl DeEsser {
         if low_cut_hz.is_nan() {
             return;
         }
-        let low_cut_hz = low_cut_hz.clamp(2000.0, 12000.0);
+        let low_cut_hz = low_cut_hz.clamp(
+            crate::config_ranges::DEESSER_LOW_CUT_MIN_HZ,
+            crate::config_ranges::DEESSER_LOW_CUT_MAX_HZ,
+        );
         let mut high_cut_hz = self.high_cut_hz;
-        if high_cut_hz <= low_cut_hz + 200.0 {
-            high_cut_hz = (low_cut_hz + 200.0).clamp(2200.0, 16000.0);
+        let min_bw = crate::config_ranges::DEESSER_MIN_BANDWIDTH_HZ;
+        if high_cut_hz <= low_cut_hz + min_bw {
+            high_cut_hz = (low_cut_hz + min_bw).clamp(
+                crate::config_ranges::DEESSER_HIGH_CUT_MIN_HZ,
+                crate::config_ranges::DEESSER_HIGH_CUT_MAX_HZ,
+            );
         }
         if low_cut_hz == self.low_cut_hz && high_cut_hz == self.high_cut_hz {
             return;
@@ -550,10 +589,17 @@ impl DeEsser {
         if high_cut_hz.is_nan() {
             return;
         }
-        let high_cut_hz = high_cut_hz.clamp(2200.0, 16000.0);
+        let high_cut_hz = high_cut_hz.clamp(
+            crate::config_ranges::DEESSER_HIGH_CUT_MIN_HZ,
+            crate::config_ranges::DEESSER_HIGH_CUT_MAX_HZ,
+        );
         let mut low_cut_hz = self.low_cut_hz;
-        if high_cut_hz <= low_cut_hz + 200.0 {
-            low_cut_hz = (high_cut_hz - 200.0).clamp(2000.0, 12000.0);
+        let min_bw = crate::config_ranges::DEESSER_MIN_BANDWIDTH_HZ;
+        if high_cut_hz <= low_cut_hz + min_bw {
+            low_cut_hz = (high_cut_hz - min_bw).clamp(
+                crate::config_ranges::DEESSER_LOW_CUT_MIN_HZ,
+                crate::config_ranges::DEESSER_LOW_CUT_MAX_HZ,
+            );
         }
         if low_cut_hz == self.low_cut_hz && high_cut_hz == self.high_cut_hz {
             return;
@@ -568,7 +614,10 @@ impl DeEsser {
         if threshold_db.is_nan() {
             return;
         }
-        self.threshold_db = threshold_db.clamp(-60.0, -6.0);
+        self.threshold_db = threshold_db.clamp(
+            crate::config_ranges::DEESSER_THRESHOLD_MIN_DB,
+            crate::config_ranges::DEESSER_THRESHOLD_MAX_DB,
+        );
     }
 
     /// Set ratio (>= 1.0).
@@ -576,7 +625,10 @@ impl DeEsser {
         if ratio.is_nan() {
             return;
         }
-        self.ratio = ratio.clamp(1.0, 20.0);
+        self.ratio = ratio.clamp(
+            crate::config_ranges::DEESSER_RATIO_MIN,
+            crate::config_ranges::DEESSER_RATIO_MAX,
+        );
     }
 
     /// Set attack in milliseconds.
@@ -584,8 +636,13 @@ impl DeEsser {
         if attack_ms.is_nan() {
             return;
         }
-        self.attack_coeff =
-            util::time_constant_to_coeff(attack_ms.clamp(0.1, 50.0), self.sample_rate);
+        self.attack_coeff = util::time_constant_to_coeff(
+            attack_ms.clamp(
+                crate::config_ranges::DEESSER_ATTACK_MIN_MS,
+                crate::config_ranges::DEESSER_ATTACK_MAX_MS,
+            ),
+            self.sample_rate,
+        );
     }
 
     /// Set release in milliseconds.
@@ -593,8 +650,13 @@ impl DeEsser {
         if release_ms.is_nan() {
             return;
         }
-        self.release_coeff =
-            util::time_constant_to_coeff(release_ms.clamp(5.0, 500.0), self.sample_rate);
+        self.release_coeff = util::time_constant_to_coeff(
+            release_ms.clamp(
+                crate::config_ranges::DEESSER_RELEASE_MIN_MS,
+                crate::config_ranges::DEESSER_RELEASE_MAX_MS,
+            ),
+            self.sample_rate,
+        );
     }
 
     /// Set max reduction cap in dB.
@@ -603,7 +665,10 @@ impl DeEsser {
         if max_reduction_db.is_nan() {
             return;
         }
-        self.max_reduction_db = max_reduction_db.clamp(0.0, 24.0);
+        self.max_reduction_db = max_reduction_db.clamp(
+            crate::config_ranges::DEESSER_MAX_REDUCTION_MIN_DB,
+            crate::config_ranges::DEESSER_MAX_REDUCTION_MAX_DB,
+        );
     }
 
     pub fn low_cut_hz(&self) -> f64 {
@@ -2132,10 +2197,29 @@ mod tests {
                             );
                         }
                     } else {
-                        let hp = Biquad::new(BiquadType::HighPass, left, 0.0, 0.707, sample_rate);
-                        let lp = Biquad::new(BiquadType::LowPass, right, 0.0, 0.707, sample_rate);
-                        let center = (left * right).sqrt();
-                        let q = (center / (right - left).max(200.0)).clamp(0.5, 6.0);
+                        let hp = Biquad::new(
+                            BiquadType::HighPass,
+                            left,
+                            0.0,
+                            FRAC_1_SQRT_2,
+                            sample_rate,
+                        );
+                        let lp = Biquad::new(
+                            BiquadType::LowPass,
+                            right,
+                            0.0,
+                            FRAC_1_SQRT_2,
+                            sample_rate,
+                        );
+                        let w_low = (PI * left / sample_rate).tan();
+                        let w_high = (PI * right / sample_rate).tan();
+                        let center = sample_rate / PI * (w_low * w_high).sqrt().atan();
+                        let eff_high = right
+                            .max(left + crate::config_ranges::DEESSER_MIN_BANDWIDTH_HZ)
+                            .min(sample_rate * 0.5 - EQ_NYQUIST_MARGIN_HZ);
+                        let w_eff_high = (PI * eff_high / sample_rate).tan();
+                        let q =
+                            ((w_low * w_eff_high).sqrt() / (w_eff_high - w_low)).clamp(0.5, 6.0);
                         let bell = Biquad::new(BiquadType::Peaking, center, -6.0, q, sample_rate);
                         for frequency in [left, center, right] {
                             assert!((band.detector_hp.target_magnitude_response_db(frequency)

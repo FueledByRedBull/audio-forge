@@ -48,6 +48,18 @@ impl AudioProcessor {
         f32::from_bits(self.shared.gate.detector_db.load(Ordering::Relaxed))
     }
 
+    /// Exact live level threshold in dB currently used by the gate, or `None`
+    /// when not applicable (VAD-only mode with active VAD, gate disabled, or idle).
+    pub fn get_gate_effective_threshold_db(&self) -> Option<f32> {
+        let value = f32::from_bits(
+            self.shared
+                .gate
+                .effective_threshold_db
+                .load(Ordering::Relaxed),
+        );
+        value.is_finite().then_some(value)
+    }
+
     // === VAD Gate Controls (VAD feature only) ===
 
     #[cfg(feature = "vad")]

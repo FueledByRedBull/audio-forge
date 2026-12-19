@@ -44,6 +44,20 @@ UPDATE = os.environ.get("AUDIOFORGE_UPDATE_GOLDEN") == "1"
 RELATIVE_TOLERANCE = 1e-4
 # Compiler and platform differences move a value near zero by about 1e-5 (dB, for the band gains).
 ABSOLUTE_TOLERANCE = 5e-5
+# Auto-EQ's 30-parameter TRF fit (ftol=1e-4, xtol=1e-4) amplifies 1e-12 Windows-vs-Linux
+# OpenBLAS/libm/ORT differences into ~1e-3 relative (~3e-4 dB / ~7e-4 Q) shifts in the fitted
+# EQ fields while all decisions, booleans, counts, and other stages stay within 1e-4.
+EQ_FIT_RELATIVE_TOLERANCE = 2e-3
+EQ_FIT_ABSOLUTE_TOLERANCE = 5e-4
+# Downstream full-chain validation/calibration dB summaries evaluate the TRF-fitted EQ curve,
+# so a ~1e-4 dB cross-CPU OpenBLAS shift in fitted EQ gains ripples by ~7e-5 dB into them.
+EQ_DOWNSTREAM_DB_PATHS = frozenset({
+    "$.diagnostics.offline_validation.active_output_gain_db",
+    "$.diagnostics.offline_validation.silence_level_delta_db",
+    "$.diagnostics.compressor_calibration.active_output_gain_db",
+    "$.diagnostics.compressor_calibration.silence_level_delta_db",
+})
+EQ_DOWNSTREAM_DB_ABSOLUTE_TOLERANCE = 2e-4
 # (case name, bench mix, Silero VAD, strength of the user's noise suppression). The energy cases run without a
 # model. A nearly-off suppressor is the incumbent a candidate beats, so that case reaches the held-out check
 # and applies; the others keep the factory settings, which the search leaves alone.
@@ -102,7 +116,15 @@ def _differences(stored: Any, actual: Any, path: str = "$") -> list[str]:
             return [f"{path}: {len(stored)} items stored, {len(actual)} now"]
         return [d for i, (a, b) in enumerate(zip(stored, actual)) for d in _differences(a, b, f"{path}[{i}]")]
     if _is_number(stored) and _is_number(actual):
-        close = stored == actual or math.isclose(stored, actual, rel_tol=RELATIVE_TOLERANCE, abs_tol=ABSOLUTE_TOLERANCE)
+        is_eq_fit = path.startswith("$.eq_settings.") or path == "$.diagnostics.eq_confidence"
+        rel_tol = EQ_FIT_RELATIVE_TOLERANCE if is_eq_fit else RELATIVE_TOLERANCE
+        if is_eq_fit:
+            abs_tol = EQ_FIT_ABSOLUTE_TOLERANCE
+        elif path in EQ_DOWNSTREAM_DB_PATHS:
+            abs_tol = EQ_DOWNSTREAM_DB_ABSOLUTE_TOLERANCE
+        else:
+            abs_tol = ABSOLUTE_TOLERANCE
+        close = stored == actual or math.isclose(stored, actual, rel_tol=rel_tol, abs_tol=abs_tol)
         return [] if close else [f"{path}: stored {stored!r}, now {actual!r}"]
     return [] if type(stored) is type(actual) and stored == actual else [f"{path}: stored {stored!r}, now {actual!r}"]
 
@@ -130,6 +152,7 @@ def _without_silero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     run_dir.mkdir()
     monkeypatch.chdir(run_dir)
     monkeypatch.delenv("VAD_MODEL_PATH", raising=False)
+    monkeypatch.delenv("AUDIOFORGE_ENABLE_DEEPFILTER", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
 
 
@@ -142,6 +165,7 @@ def test_the_analysis_decides_what_it_decided_before(monkeypatch, tmp_path, name
         if not UPDATE and _read()["model_sha256"] != bm.file_sha256(model):
             pytest.skip("the provisioned Silero model is not the one the stored values were made with")
         monkeypatch.setenv("VAD_MODEL_PATH", str(model))
+        monkeypatch.delenv("AUDIOFORGE_ENABLE_DEEPFILTER", raising=False)
         assert bm.silero_available()
     else:
         _without_silero(monkeypatch, tmp_path)

@@ -4,6 +4,7 @@ from collections.abc import Callable
 
 from ..cancellation import check_analysis_cancelled
 from .constants import SAMPLE_RATE
+from .dynamic_mud import propose_dynamic_mud_band
 from .optimizer import calculate_eq_bands
 from .target import get_target_curve
 from .headroom import apply_headroom_validation
@@ -171,6 +172,17 @@ def analyze_auto_eq(
     eq_settings["measurement_noise_reference_status"] = str(
         noise_reference_status
     )
+    dynamic_mud_proposal = propose_dynamic_mud_band(
+        audio_data,
+        requested_rate,
+        freqs,
+        spectrum_smoothed,
+        target_db,
+        eq_settings,
+        vad_probabilities=vad_probabilities,
+    )
+    if dynamic_mud_proposal is not None:
+        eq_settings["dynamic_mud_proposal"] = dynamic_mud_proposal
     eq_settings = apply_headroom_validation(
         audio_data if headroom_audio_data is None else headroom_audio_data,
         sample_rate,
@@ -187,6 +199,8 @@ def analyze_auto_eq(
         candidate_base_eq_settings=headroom_candidate_base_eq_settings,
         cancel_check=cancel_check,
     )
+    if not bool(eq_settings.get("apply_recommended", False)):
+        eq_settings.pop("dynamic_mud_proposal", None)
     check_analysis_cancelled(cancel_check)
 
     # Step 5: Validate results

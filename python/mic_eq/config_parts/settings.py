@@ -8,21 +8,171 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Protocol
 
 
-EQ_FREQUENCIES = [
-    80.0,
-    160.0,
-    320.0,
-    640.0,
-    1280.0,
-    2500.0,
-    5000.0,
-    8000.0,
-    12000.0,
-    16000.0,
-]
+def _native_eq_constants() -> Mapping[str, Any]:
+    """Read optional canonical EQ constants from ``mic_eq_core.processing_constants()``."""
+    try:
+        from .. import mic_eq_core
+
+        getter = getattr(mic_eq_core, "processing_constants", None)
+        if callable(getter):
+            all_constants = getter()
+            eq_constants = (
+                all_constants.get("eq") if isinstance(all_constants, Mapping) else None
+            )
+            if isinstance(eq_constants, Mapping):
+                return eq_constants
+    except (ImportError, OSError, AttributeError, RuntimeError):
+        pass
+    return {}
+
+
+def _merge_eq_bounds(
+    target: dict[str, tuple[float, float]],
+    source: object,
+) -> None:
+    if not isinstance(source, Mapping):
+        return
+    for key in target:
+        bounds = source.get(key)
+        if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+            try:
+                lo, hi = float(bounds[0]), float(bounds[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
+                target[key] = (lo, hi)
+
+
+def _native_eq_bounds() -> dict[str, tuple[float, float]]:
+    """Read EQ bounds from ``processing_constants()``, then ``processing_ranges()``, with Rust-matching defaults."""
+    merged: dict[str, tuple[float, float]] = {
+        "frequency_hz": (20.0, 20_000.0),
+        "gain_db": (-12.0, 12.0),
+        "q": (0.1, 10.0),
+        "bandwidth_octaves": (0.1, 8.0),
+    }
+    try:
+        from .. import processing_ranges as _processing_ranges
+
+        _merge_eq_bounds(merged, _processing_ranges().get("eq"))
+    except (ImportError, OSError, AttributeError, RuntimeError):
+        pass
+    _merge_eq_bounds(merged, _native_eq_constants())
+    return merged
+
+
+def _native_eq_default_q() -> float:
+    """Read default EQ Q from ``processing_constants()``, then ``processing_defaults()``."""
+    eq_constants = _native_eq_constants()
+    if "default_q" in eq_constants:
+        try:
+            value = float(eq_constants["default_q"])
+            if math.isfinite(value) and value > 0.0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    try:
+        from .. import mic_eq_core
+
+        getter = getattr(mic_eq_core, "processing_defaults", None)
+        if callable(getter):
+            all_defaults = getter()
+            eq_defaults = all_defaults.get("eq") if isinstance(all_defaults, Mapping) else None
+            if isinstance(eq_defaults, Mapping) and "default_q" in eq_defaults:
+                value = float(eq_defaults["default_q"])
+                if math.isfinite(value) and value > 0.0:
+                    return value
+    except (ImportError, OSError, AttributeError, RuntimeError, TypeError, ValueError):
+        pass
+    return 1.41
+
+
+def _native_eq_band_count() -> int:
+    eq_constants = _native_eq_constants()
+    for key in ("num_bands", "band_count"):
+        raw = eq_constants.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    return 10
+
+
+def _native_eq_frequencies(band_count: int) -> list[float]:
+    fallback = [
+        80.0,
+        160.0,
+        320.0,
+        640.0,
+        1280.0,
+        2500.0,
+        5000.0,
+        8000.0,
+        12000.0,
+        16000.0,
+    ]
+    eq_constants = _native_eq_constants()
+    for key in ("default_frequencies", "frequencies"):
+        raw = eq_constants.get(key)
+        if isinstance(raw, (list, tuple)) and len(raw) == band_count:
+            try:
+                parsed = [float(v) for v in raw]
+            except (TypeError, ValueError):
+                continue
+            if all(math.isfinite(v) and v > 0.0 for v in parsed):
+                return parsed
+    return fallback
+
+
+def _native_eq_slopes() -> frozenset[int]:
+    eq_constants = _native_eq_constants()
+    for key in ("supported_pass_slopes_db_per_octave", "slopes_db_per_octave"):
+        raw = eq_constants.get(key)
+        if isinstance(raw, (list, tuple, set, frozenset)) and raw:
+            if all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in raw):
+                return frozenset(raw)
+    return frozenset({12, 24, 36, 48})
+
+
+def _native_eq_dynamic_bounds() -> dict[str, tuple[float, float]]:
+    """Read dynamic EQ bounds from ``processing_constants()['eq']`` with Rust-matching defaults."""
+    merged: dict[str, tuple[float, float]] = {
+        "dynamic_threshold_db": (-60.0, 0.0),
+        "dynamic_range_db": (-18.0, 18.0),
+        "dynamic_attack_ms": (1.0, 100.0),
+        "dynamic_release_ms": (10.0, 500.0),
+    }
+    _merge_eq_bounds(merged, _native_eq_constants())
+    return merged
+
+
+def _native_eq_dynamic_defaults() -> dict[str, Any]:
+    """Read dynamic EQ defaults from ``processing_constants()['eq']`` with Rust-matching defaults."""
+    defaults: dict[str, Any] = {
+        "enabled": False,
+        "threshold_db": -24.0,
+        "range_db": 0.0,
+        "attack_ms": 15.0,
+        "release_ms": 120.0,
+    }
+    raw = _native_eq_constants().get("dynamic_defaults")
+    if isinstance(raw, Mapping):
+        if isinstance(raw.get("enabled"), bool):
+            defaults["enabled"] = raw["enabled"]
+        for key in ("threshold_db", "range_db", "attack_ms", "release_ms"):
+            val = raw.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                defaults[key] = float(val)
+    return defaults
+
+
+_EQ_BOUNDS = _native_eq_bounds()
+EQ_DYNAMIC_BOUNDS = _native_eq_dynamic_bounds()
+EQ_DYNAMIC_DEFAULTS = _native_eq_dynamic_defaults()
+EQ_BAND_COUNT = _native_eq_band_count()
+EQ_FREQUENCIES = _native_eq_frequencies(EQ_BAND_COUNT)
+EQ_DEFAULT_Q = _native_eq_default_q()
+# 1/3-octave graphic EQ prior used by Auto-EQ (distinct from parametric band default).
 AUTO_EQ_DEFAULT_Q = 4.33
 EQ_SCHEMA_VERSION = 3
-EQ_BAND_COUNT = 10
 EQ_FILTER_TYPES = frozenset(
     {
         "bell",
@@ -37,7 +187,7 @@ EQ_BANDWIDTH_MODES = frozenset({"q", "octaves"})
 # Per-band stage stays combined; schema v3 represents correction and tone
 # through separate layers on EQSettings.
 EQ_STAGES = frozenset({"combined"})
-EQ_SLOPES_DB_PER_OCTAVE = frozenset({12, 24, 36, 48})
+EQ_SLOPES_DB_PER_OCTAVE = _native_eq_slopes()
 EQ_RUNTIME_SAMPLE_RATE = 48_000.0
 
 ANALYSIS_MIN_PEAK_COUNT = 3
@@ -144,18 +294,27 @@ class EQBandSettings:
     slope_db_per_octave: int = 12
     stage: str = "combined"
     enabled: bool = True
+    dynamic_enabled: bool = bool(EQ_DYNAMIC_DEFAULTS["enabled"])
+    dynamic_threshold_db: float = float(EQ_DYNAMIC_DEFAULTS["threshold_db"])
+    dynamic_range_db: float = float(EQ_DYNAMIC_DEFAULTS["range_db"])
+    dynamic_attack_ms: float = float(EQ_DYNAMIC_DEFAULTS["attack_ms"])
+    dynamic_release_ms: float = float(EQ_DYNAMIC_DEFAULTS["release_ms"])
 
     def __post_init__(self) -> None:
         if self.filter_type not in EQ_FILTER_TYPES:
             raise ValueError(f"unsupported EQ filter type: {self.filter_type}")
+        freq_lo, freq_hi = _EQ_BOUNDS["frequency_hz"]
+        gain_lo, gain_hi = _EQ_BOUNDS["gain_db"]
+        q_lo, q_hi = _EQ_BOUNDS["q"]
+        bw_lo, bw_hi = _EQ_BOUNDS["bandwidth_octaves"]
         _finite_float(
             self.frequency_hz,
             name="frequency_hz",
-            low=20.0,
-            high=20_000.0,
+            low=freq_lo,
+            high=freq_hi,
         )
-        _finite_float(self.gain_db, name="gain_db", low=-12.0, high=12.0)
-        _finite_float(self.q, name="q", low=0.1, high=10.0)
+        _finite_float(self.gain_db, name="gain_db", low=gain_lo, high=gain_hi)
+        _finite_float(self.q, name="q", low=q_lo, high=q_hi)
         if self.bandwidth_mode not in EQ_BANDWIDTH_MODES:
             raise ValueError(
                 f"unsupported EQ bandwidth mode: {self.bandwidth_mode}"
@@ -164,8 +323,8 @@ class EQBandSettings:
             _finite_float(
                 self.bandwidth_octaves,
                 name="bandwidth_octaves",
-                low=0.1,
-                high=8.0,
+                low=bw_lo,
+                high=bw_hi,
             )
         if (
             self.bandwidth_mode == "octaves"
@@ -212,19 +371,56 @@ class EQBandSettings:
         if self.stage not in EQ_STAGES:
             raise ValueError(f"unsupported EQ stage: {self.stage}")
         _strict_bool(self.enabled, name="enabled")
+        _strict_bool(self.dynamic_enabled, name="dynamic_enabled")
+        for field_name in (
+            "dynamic_threshold_db",
+            "dynamic_range_db",
+            "dynamic_attack_ms",
+            "dynamic_release_ms",
+        ):
+            lo, hi = EQ_DYNAMIC_BOUNDS[field_name]
+            _finite_float(getattr(self, field_name), name=field_name, low=lo, high=hi)
+
+    def _has_non_default_dynamic(self) -> bool:
+        return (
+            self.dynamic_enabled != bool(EQ_DYNAMIC_DEFAULTS["enabled"])
+            or self.dynamic_threshold_db != float(EQ_DYNAMIC_DEFAULTS["threshold_db"])
+            or self.dynamic_range_db != float(EQ_DYNAMIC_DEFAULTS["range_db"])
+            or self.dynamic_attack_ms != float(EQ_DYNAMIC_DEFAULTS["attack_ms"])
+            or self.dynamic_release_ms != float(EQ_DYNAMIC_DEFAULTS["release_ms"])
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if not self._has_non_default_dynamic():
+            for key in (
+                "dynamic_enabled",
+                "dynamic_threshold_db",
+                "dynamic_range_db",
+                "dynamic_attack_ms",
+                "dynamic_release_ms",
+            ):
+                payload.pop(key, None)
+        return payload
 
     def to_native(self) -> tuple[str, float, float, float, int, bool]:
         return (self.filter_type, self.frequency_hz, self.gain_db, self.q,
                 self.slope_db_per_octave, self.enabled)
 
+    def dynamic_to_native(self) -> tuple[bool, float, float, float, float]:
+        return (
+            self.dynamic_enabled,
+            float(self.dynamic_threshold_db),
+            float(self.dynamic_range_db),
+            float(self.dynamic_attack_ms),
+            float(self.dynamic_release_ms),
+        )
+
     @classmethod
     def from_dict(cls, data: object, *, index: int) -> "EQBandSettings":
         if not isinstance(data, Mapping):
             raise ValueError(f"eq.bands.{index} must be an object")
-        allowed = {
+        required = {
             "filter_type",
             "frequency_hz",
             "gain_db",
@@ -235,13 +431,21 @@ class EQBandSettings:
             "stage",
             "enabled",
         }
+        optional_dynamic = {
+            "dynamic_enabled",
+            "dynamic_threshold_db",
+            "dynamic_range_db",
+            "dynamic_attack_ms",
+            "dynamic_release_ms",
+        }
+        allowed = required | optional_dynamic
         unknown = set(data) - allowed
         if unknown:
             raise ValueError(
                 f"eq.bands.{index} contains unknown fields: "
                 f"{', '.join(sorted(str(key) for key in unknown))}"
             )
-        missing = allowed - set(data)
+        missing = required - set(data)
         if missing:
             raise ValueError(
                 f"eq.bands.{index} is missing fields: "
@@ -264,6 +468,14 @@ class EQBandSettings:
                 f"eq.bands.{index}.slope_db_per_octave must be an integer"
             )
         bandwidth = data["bandwidth_octaves"]
+        dyn_enabled = _strict_bool(
+            data.get("dynamic_enabled", bool(EQ_DYNAMIC_DEFAULTS["enabled"])),
+            name=f"eq.bands.{index}.dynamic_enabled",
+        )
+        dyn_thr_lo, dyn_thr_hi = EQ_DYNAMIC_BOUNDS["dynamic_threshold_db"]
+        dyn_rng_lo, dyn_rng_hi = EQ_DYNAMIC_BOUNDS["dynamic_range_db"]
+        dyn_atk_lo, dyn_atk_hi = EQ_DYNAMIC_BOUNDS["dynamic_attack_ms"]
+        dyn_rel_lo, dyn_rel_hi = EQ_DYNAMIC_BOUNDS["dynamic_release_ms"]
         return cls(
             filter_type=filter_type,
             frequency_hz=_finite_float(
@@ -300,6 +512,31 @@ class EQBandSettings:
             enabled=_strict_bool(
                 data["enabled"],
                 name=f"eq.bands.{index}.enabled",
+            ),
+            dynamic_enabled=dyn_enabled,
+            dynamic_threshold_db=_finite_float(
+                data.get("dynamic_threshold_db", float(EQ_DYNAMIC_DEFAULTS["threshold_db"])),
+                name=f"eq.bands.{index}.dynamic_threshold_db",
+                low=dyn_thr_lo,
+                high=dyn_thr_hi,
+            ),
+            dynamic_range_db=_finite_float(
+                data.get("dynamic_range_db", float(EQ_DYNAMIC_DEFAULTS["range_db"])),
+                name=f"eq.bands.{index}.dynamic_range_db",
+                low=dyn_rng_lo,
+                high=dyn_rng_hi,
+            ),
+            dynamic_attack_ms=_finite_float(
+                data.get("dynamic_attack_ms", float(EQ_DYNAMIC_DEFAULTS["attack_ms"])),
+                name=f"eq.bands.{index}.dynamic_attack_ms",
+                low=dyn_atk_lo,
+                high=dyn_atk_hi,
+            ),
+            dynamic_release_ms=_finite_float(
+                data.get("dynamic_release_ms", float(EQ_DYNAMIC_DEFAULTS["release_ms"])),
+                name=f"eq.bands.{index}.dynamic_release_ms",
+                low=dyn_rel_lo,
+                high=dyn_rel_hi,
             ),
         )
 
@@ -572,6 +809,80 @@ class EQSettings:
         self._replace_values("q", values)
 
 
+def _apply_dynamic_mud_proposal(
+    tone: Sequence[EQBandSettings],
+    proposal: Mapping[str, Any] | None,
+) -> tuple[EQBandSettings, ...]:
+    """Apply an optional conservative dynamic mud band if the tone layer is unedited there."""
+    bands = tuple(tone)
+    if not isinstance(proposal, Mapping) or proposal.get("enabled") is not True:
+        return bands
+    if any(band.dynamic_enabled for band in bands):
+        return bands
+    raw_index = proposal.get("band_index", 1)
+    if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+        return bands
+    if not 0 <= raw_index < len(bands):
+        return bands
+    target = bands[raw_index]
+    if target.filter_type != "bell" or abs(target.gain_db) >= 0.25:
+        return bands
+    try:
+        freq_lo, freq_hi = _EQ_BOUNDS["frequency_hz"]
+        q_lo, q_hi = _EQ_BOUNDS["q"]
+        thr_lo, thr_hi = EQ_DYNAMIC_BOUNDS["dynamic_threshold_db"]
+        rng_lo, rng_hi = EQ_DYNAMIC_BOUNDS["dynamic_range_db"]
+        atk_lo, atk_hi = EQ_DYNAMIC_BOUNDS["dynamic_attack_ms"]
+        rel_lo, rel_hi = EQ_DYNAMIC_BOUNDS["dynamic_release_ms"]
+        updated = replace(
+            target,
+            frequency_hz=_finite_float(
+                proposal["frequency_hz"],
+                name="dynamic_mud.frequency_hz",
+                low=freq_lo,
+                high=freq_hi,
+            ),
+            q=_finite_float(
+                proposal["q"],
+                name="dynamic_mud.q",
+                low=q_lo,
+                high=q_hi,
+            ),
+            bandwidth_mode="q",
+            bandwidth_octaves=None,
+            enabled=True,
+            gain_db=0.0,
+            dynamic_enabled=True,
+            dynamic_threshold_db=_finite_float(
+                proposal["threshold_db"],
+                name="dynamic_mud.threshold_db",
+                low=thr_lo,
+                high=thr_hi,
+            ),
+            dynamic_range_db=_finite_float(
+                proposal["range_db"],
+                name="dynamic_mud.range_db",
+                low=rng_lo,
+                high=rng_hi,
+            ),
+            dynamic_attack_ms=_finite_float(
+                proposal["attack_ms"],
+                name="dynamic_mud.attack_ms",
+                low=atk_lo,
+                high=atk_hi,
+            ),
+            dynamic_release_ms=_finite_float(
+                proposal["release_ms"],
+                name="dynamic_mud.release_ms",
+                low=rel_lo,
+                high=rel_hi,
+            ),
+        )
+    except (KeyError, TypeError, ValueError):
+        return bands
+    return bands[:raw_index] + (updated,) + bands[raw_index + 1 :]
+
+
 def build_eq_candidate_settings(
     current: EQSettings,
     frequencies: Sequence[object],
@@ -580,11 +891,15 @@ def build_eq_candidate_settings(
     *,
     layer: str = "correction",
     enabled: bool = True,
+    dynamic_mud_proposal: Mapping[str, Any] | None = None,
 ) -> EQSettings:
     """Convert legacy Auto-EQ arrays using the live panel's layer semantics."""
     candidate = _legacy_bands(frequencies, gains, qs)
     if layer == "correction":
-        tone = current.tone_bands or current.bands
+        tone = _apply_dynamic_mud_proposal(
+            current.tone_bands or current.bands,
+            dynamic_mud_proposal,
+        )
         return EQSettings(
             enabled=enabled,
             bands=tone,
@@ -610,6 +925,7 @@ class RNNoiseSettings:
     enabled: bool = True
     strength: float = 1.0
     model: str = "rnnoise"
+    attenuation_limit_db: float = 30.0
 
 
 @dataclass
@@ -646,6 +962,16 @@ class CompressorSettings:
 
 
 @dataclass
+class WarmthSettings:
+    """2x oversampled ADAA1 harmonic warmth settings."""
+
+    enabled: bool = False
+    drive_db: float = 6.0
+    character: float = 0.35
+    mix: float = 0.5
+
+
+@dataclass
 class LimiterSettings:
     """Hard limiter settings."""
 
@@ -662,6 +988,22 @@ class TargetCurve:
     name: str
     description: str
     band_targets: list[float]
+
+
+SUPPORTED_LATENCY_ROUTE_KINDS = frozenset(
+    {
+        "output_to_input",
+        "live_qpc_virtual_cable",
+        "live_qpc_loopback",
+    }
+)
+SUPPORTED_LATENCY_COMPENSATION_BASES = frozenset(
+    {
+        "measured_output_to_input_route",
+        "measured_live_qpc_route",
+    }
+)
+SUPPORTED_LATENCY_CAPTURE_MODES = ("shared", "exclusive")
 
 
 @dataclass
@@ -685,9 +1027,13 @@ class LatencyCalibrationProfile:
     total_latency_ms: float = 0.0
     engine_config_signature: str = ""
     capture_format_context: tuple[int | None, ...] | None = None
+    capture_mode: str | None = None
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if self.capture_mode is None:
+            data.pop("capture_mode", None)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "LatencyCalibrationProfile":
@@ -733,12 +1079,23 @@ class LatencyCalibrationProfile:
         ) -> int:
             return parse_bounded_integer(data.get(name, default), name, low, high)
 
+        route_kind = data.get("route_kind", "output_to_input")
+        compensation_basis = data.get(
+            "compensation_basis", "measured_output_to_input_route"
+        )
+        if route_kind not in SUPPORTED_LATENCY_ROUTE_KINDS:
+            raise ValueError("latency profile route_kind is unsupported")
+        if compensation_basis not in SUPPORTED_LATENCY_COMPENSATION_BASES:
+            raise ValueError("latency profile compensation_basis is unsupported")
         measured_route = finite_latency("measured_round_trip_ms")
         applied_compensation = finite_latency("applied_compensation_ms")
         if data.get("route_latency_ms") is None:
             raise ValueError("latency profile route_latency_ms is required")
         route_latency = finite_latency("route_latency_ms")
-        if route_latency <= 0.0:
+        if (
+            route_latency <= 0.0
+            and compensation_basis != "measured_live_qpc_route"
+        ):
             route_latency = (
                 measured_route
                 if measured_route > 0.0
@@ -752,14 +1109,6 @@ class LatencyCalibrationProfile:
         )
         engine_latency = finite_latency("engine_latency_ms")
         total_latency = float(route_latency) + engine_latency
-        route_kind = data.get("route_kind", "output_to_input")
-        compensation_basis = data.get(
-            "compensation_basis", "measured_output_to_input_route"
-        )
-        if route_kind != "output_to_input":
-            raise ValueError("latency profile route_kind is unsupported")
-        if compensation_basis != "measured_output_to_input_route":
-            raise ValueError("latency profile compensation_basis is unsupported")
         timestamp = data.get("timestamp_utc", "")
         signature = data.get("engine_config_signature", "")
         if not isinstance(timestamp, str) or len(timestamp) > 128:
@@ -791,6 +1140,15 @@ class LatencyCalibrationProfile:
                     )
                 )
             capture_format_context = tuple(parsed_capture_format)
+        raw_capture_mode = data.get("capture_mode")
+        capture_mode: str | None = None
+        if raw_capture_mode is not None:
+            if (
+                not isinstance(raw_capture_mode, str)
+                or raw_capture_mode not in SUPPORTED_LATENCY_CAPTURE_MODES
+            ):
+                raise ValueError("latency profile capture_mode is unsupported")
+            capture_mode = raw_capture_mode
         return cls(
             measured_round_trip_ms=measured_route,
             estimated_one_way_ms=finite_latency("estimated_one_way_ms"),
@@ -819,6 +1177,7 @@ class LatencyCalibrationProfile:
             total_latency_ms=total_latency,
             engine_config_signature=signature,
             capture_format_context=capture_format_context,
+            capture_mode=capture_mode,
         )
 
 
@@ -829,6 +1188,9 @@ __all__ = [
     "ANALYSIS_MIN_SNR",
     "AUTO_EQ_DEFAULT_Q",
     "EQ_BAND_COUNT",
+    "EQ_DEFAULT_Q",
+    "EQ_DYNAMIC_BOUNDS",
+    "EQ_DYNAMIC_DEFAULTS",
     "EQ_SCHEMA_VERSION",
     "EQ_SLOPES_DB_PER_OCTAVE",
     "EQBandSettings",
@@ -842,4 +1204,5 @@ __all__ = [
     "LimiterSettings",
     "RNNoiseSettings",
     "TargetCurve",
+    "WarmthSettings",
 ]

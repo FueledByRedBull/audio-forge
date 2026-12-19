@@ -28,7 +28,8 @@ def test_ci_workflow_enforces_master_isolation_audits_and_windows_fail_fast() ->
     assert "pip_audit --require-hashes -r requirements/runtime.txt --disable-pip" in lint_runs
     assert "pip_audit --require-hashes -r requirements/dev.txt --disable-pip" in lint_runs
     assert "cargo audit --deny warnings" in lint_runs
-    assert "build-support/deepfilter/Cargo.lock" in lint_runs
+    assert "build-support/deepfilter/Cargo.lock" not in lint_runs
+    assert "--features deepfilter" in lint_runs
     audit_idx = next(i for i, s in enumerate(lint_steps) if s.get("name") == "RustSec audit")
     save_idx = next(
         i for i, s in enumerate(lint_steps) if s.get("name") == "Save pinned cargo-audit and advisory database"
@@ -45,6 +46,41 @@ def test_ci_workflow_enforces_master_isolation_audits_and_windows_fail_fast() ->
             if step.get("shell") == "pwsh" and "run" in step:
                 assert "$PSNativeCommandUseErrorActionPreference = $true" in step["run"], (
                     f"{job_name}/{step.get('name')} must fail fast on native Windows exits"
+                )
+
+
+def test_ci_test_jobs_hydrate_deepfilter_models_on_every_os() -> None:
+    """Real-model DeepFilter tests must run in CI rather than skip on missing AFDF files."""
+    ci = _load_yaml(CI_WORKFLOW)
+    for job_name in ("rust-tests", "python-tests"):
+        job = ci["jobs"][job_name]
+        assert job["strategy"]["matrix"]["os"] == ["windows-2025", "ubuntu-24.04"]
+        for os_name in ("Windows", "Linux"):
+            hydrate_runs = [
+                step["run"]
+                for step in job["steps"]
+                if f"runner.os == '{os_name}'" in str(step.get("if", ""))
+                and "fetch_release_assets.py" in step.get("run", "")
+            ]
+            assert len(hydrate_runs) == 1, f"{job_name} must hydrate assets once on {os_name}"
+            run = hydrate_runs[0]
+            for flag in ("--only-cpu-runtime", "--only-silero-model", "--only-deepfilter-models"):
+                assert f"fetch_release_assets.py {flag}" in run, f"{job_name}/{os_name} must run {flag}"
+            if job_name == "python-tests":
+                assert (
+                    "fetch_release_assets.py --only-deepfilter-models --keep-deepfilter-sources" in run
+                ), (
+                    f"{job_name}/{os_name} must keep upstream DeepFilter archives for real-model "
+                    "ONNX parity tests"
+                )
+            if os_name == "Windows":
+                deepfilter_line = next(
+                    line for line in run.splitlines() if "--only-deepfilter-models" in line
+                )
+                lines = [line.strip() for line in run.splitlines()]
+                exit_check = lines[lines.index(deepfilter_line.strip()) + 1]
+                assert exit_check == "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", (
+                    f"{job_name}/{os_name} must fail fast when DeepFilter hydration fails"
                 )
 
 

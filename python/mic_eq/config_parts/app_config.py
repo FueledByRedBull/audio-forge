@@ -30,9 +30,9 @@ from .validation import _coerce_config_bool, _coerce_window_geometry
 
 logger = logging.getLogger(__name__)
 
-CONFIG_SCHEMA_VERSION = 3
+CONFIG_SCHEMA_VERSION = 4
 # The oldest stamp this build still reads; 2 (1.24.0 and 1.25.0) lacks the
-# monitor and update-check fields, which then take their defaults.
+# monitor, update-check and exclusive-mode fields, which then take their defaults.
 MIN_CONFIG_SCHEMA_VERSION = 2
 _last_blocked_save_reason: str | None = None
 
@@ -194,6 +194,7 @@ class AppConfig:
     preview_playback_device_id: str = ""
     input_channel_mode: str = "phase_safe_mono"
     input_cleanup_mode: str = "off"
+    input_exclusive_mode: bool = False
     last_preset: str = ""
     startup_preset: str = ""
     window_geometry: dict | None = None
@@ -252,6 +253,7 @@ class AppConfig:
             "preview_playback_device_id": self.preview_playback_device_id,
             "input_channel_mode": self.input_channel_mode,
             "input_cleanup_mode": self.input_cleanup_mode,
+            "input_exclusive_mode": self.input_exclusive_mode,
             "last_preset": self.last_preset,
             "startup_preset": self.startup_preset,
             "window_geometry": self.window_geometry,
@@ -416,6 +418,9 @@ class AppConfig:
             preview_playback_device_id=preview_device_id,
             input_channel_mode=_coerce_input_channel_mode(data.get("input_channel_mode")),
             input_cleanup_mode=_coerce_input_cleanup_mode(data.get("input_cleanup_mode")),
+            input_exclusive_mode=_coerce_config_bool(
+                data.get("input_exclusive_mode", False), False
+            ),
             last_preset=data.get("last_preset", "") if isinstance(data.get("last_preset", ""), str) else "",
             startup_preset=(
                 data.get("startup_preset", "")

@@ -43,6 +43,7 @@ class GateState(RateLimitedStageState[dict]):
         self.vad_available = self._read_vad_available()
         self.confidence: float | None = None
         self.noise_floor_db: float | None = None
+        self.effective_threshold_db: float | None = None
 
     def get_settings(self) -> dict:
         """Return the latest desired values, including any queued edit."""
@@ -85,6 +86,19 @@ class GateState(RateLimitedStageState[dict]):
     def _after_apply(self) -> None:
         self.refresh_vad_status()
 
+    def _read_effective_threshold_db(self) -> float | None:
+        reader = getattr(self.processor, "get_gate_effective_threshold_db", None)
+        if not callable(reader):
+            return None
+        try:
+            value = reader()
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+
     def _read_vad_available(self) -> bool:
         # Prefer backend health (whether Silero VAD is loaded) so toggling from
         # Threshold Only into a VAD mode never drops back while warming up, and
@@ -109,18 +123,29 @@ class GateState(RateLimitedStageState[dict]):
 
     def refresh_vad_status(self) -> None:
         available = self._read_vad_available()
+        effective = self._read_effective_threshold_db()
         if available != self.vad_available:
             self.vad_available = available
             if not available:
                 self.confidence = None
                 self.noise_floor_db = None
+            self.effective_threshold_db = effective
             self.changed.emit()
+        elif effective != self.effective_threshold_db:
+            self.effective_threshold_db = effective
+            self.telemetryChanged.emit()
 
     def update_vad_confidence(self, confidence: float | None) -> None:
-        previous = (self.vad_available, self.confidence, self.noise_floor_db)
+        previous = (
+            self.vad_available,
+            self.confidence,
+            self.noise_floor_db,
+            self.effective_threshold_db,
+        )
         self.vad_available = self._read_vad_available()
         self.confidence = None
         self.noise_floor_db = None
+        self.effective_threshold_db = self._read_effective_threshold_db()
         if (
             confidence is not None
             and math.isfinite(confidence)
@@ -136,7 +161,12 @@ class GateState(RateLimitedStageState[dict]):
                 pass
         if previous[0] != self.vad_available:
             self.changed.emit()
-        elif previous != (self.vad_available, self.confidence, self.noise_floor_db):
+        elif previous != (
+            self.vad_available,
+            self.confidence,
+            self.noise_floor_db,
+            self.effective_threshold_db,
+        ):
             self.telemetryChanged.emit()
 
     def tracks_noise_floor(self) -> bool:
@@ -149,16 +179,30 @@ class GateState(RateLimitedStageState[dict]):
         )
 
     def tracked_threshold_db(self, margin_db: float | None = None) -> float | None:
-        """The noise floor plus the margin, clamped; None unless the threshold tracks a known floor."""
-        if not self.tracks_noise_floor() or self.noise_floor_db is None:
+        """The engine effective threshold while tracking, else floor + margin clamped."""
+        if not self.tracks_noise_floor():
+            return None
+        if (
+            margin_db is None
+            and self.effective_threshold_db is not None
+            and math.isfinite(self.effective_threshold_db)
+        ):
+            return self.effective_threshold_db
+        if self.noise_floor_db is None:
             return None
         margin = float(self._settings["gate_margin_db"] if margin_db is None else margin_db)
-        return max(-80.0, min(-10.0, self.noise_floor_db + margin))
+        lo, hi = GATE_RANGES["threshold_db"]
+        return max(lo, min(hi, self.noise_floor_db + margin))
 
     def level_threshold_db(self) -> float | None:
         """The level the gate opens at now; None while voice detection alone decides."""
         if self._settings["gate_mode"] == GATE_MODE_VAD_ONLY and self.vad_available:
             return None
+        if (
+            self.effective_threshold_db is not None
+            and math.isfinite(self.effective_threshold_db)
+        ):
+            return self.effective_threshold_db
         tracked = self.tracked_threshold_db()
         return float(self._settings["threshold_db"]) if tracked is None else tracked
 
@@ -191,14 +235,21 @@ class GateState(RateLimitedStageState[dict]):
                 f"Level fallback when voice detection is unavailable: {threshold:.1f} dB"
             )
         elif self.tracks_noise_floor():
-            effective = self.tracked_threshold_db(margin)
+            effective = (
+                self.effective_threshold_db
+                if self.effective_threshold_db is not None
+                and math.isfinite(self.effective_threshold_db)
+                else self.tracked_threshold_db(margin)
+            )
             if effective is None:
                 summary = "Effective Threshold: -- (noise floor unavailable)"
-            else:
+            elif self.noise_floor_db is not None:
                 summary = (
                     f"Effective Threshold: {effective:.1f} dB "
                     f"({self.noise_floor_db:.1f} dB floor + {margin:.1f} dB margin)"
                 )
+            else:
+                summary = f"Effective Threshold: {effective:.1f} dB (auto)"
         else:
             summary = f"Effective Threshold: {threshold:.1f} dB (manual)"
         if mode == GATE_MODE_THRESHOLD_ONLY:

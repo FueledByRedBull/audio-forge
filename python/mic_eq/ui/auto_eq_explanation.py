@@ -188,6 +188,22 @@ def explain_auto_eq(diagnostics: dict[str, Any] | None) -> AutoEqExplanation:
             "left unchanged."
         )
 
+    mud_detail: str | None = None
+    mud_proposal = diagnostics.get("dynamic_mud_proposal")
+    if isinstance(mud_proposal, Mapping) and mud_proposal.get("enabled") is True:
+        range_db = _number(mud_proposal.get("range_db"))
+        freq_hz = _number(mud_proposal.get("frequency_hz"))
+        if (
+            range_db is not None
+            and math.isfinite(range_db)
+            and freq_hz is not None
+            and math.isfinite(freq_hz)
+        ):
+            mud_detail = (
+                f"Dynamic mud control: up to {range_db:.1f} dB around "
+                f"{freq_hz:.0f} Hz when low-mid boom builds up."
+            )
+
     if status == "abstain":
         primary = mapped_codes[0] if mapped_codes else "unusable_capture"
         return AutoEqExplanation(
@@ -198,6 +214,11 @@ def explain_auto_eq(diagnostics: dict[str, Any] | None) -> AutoEqExplanation:
             state="bad",
         )
     if status == "reduced":
+        reduced_details = tuple(details) or (
+            "AudioForge made the correction gentler to keep it safe.",
+        )
+        if mud_detail is not None:
+            reduced_details = reduced_details + (mud_detail,)
         return AutoEqExplanation(
             outcome_code=(
                 mapped_codes[0]
@@ -205,22 +226,27 @@ def explain_auto_eq(diagnostics: dict[str, Any] | None) -> AutoEqExplanation:
                 else "conservative_success"
             ),
             summary="Conservative correction ready",
-            details=tuple(details)
-            or ("AudioForge made the correction gentler to keep it safe.",),
+            details=reduced_details,
             state="warn",
         )
     if status == "apply":
         if low_band_count > 0:
+            apply_details = tuple(details)
+            if mud_detail is not None:
+                apply_details = apply_details + (mud_detail,)
             return AutoEqExplanation(
                 outcome_code="low_band_reliability",
                 summary="Correction ready with unsupported bands skipped",
-                details=tuple(details),
+                details=apply_details,
                 state="ok",
             )
+        ready_details = ("Every band that changed is well supported by your recording.",)
+        if mud_detail is not None:
+            ready_details = ready_details + (mud_detail,)
         return AutoEqExplanation(
             outcome_code="correction_ready",
             summary="Correction ready",
-            details=("Every band that changed is well supported by your recording.",),
+            details=ready_details,
             state="ok",
         )
     return AutoEqExplanation(

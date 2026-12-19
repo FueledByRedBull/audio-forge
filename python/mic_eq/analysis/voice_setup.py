@@ -8,7 +8,7 @@ before the UI offers to apply them.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, asdict, dataclass
 from typing import Any, NamedTuple
 
@@ -22,6 +22,7 @@ from .compressor_calibration import (
     _calibrate_compressor_threshold,
     _compressor_p95_target_status,
     normalise_limiter_settings,
+    normalise_warmth_settings,
 )
 from .deesser_fusion import (
     CLIP_FEATURE_NAMES,
@@ -33,12 +34,18 @@ from .deesser_fusion import (
 )
 from ..mic_eq_core import (
     HEADROOM_TARGET_DB,
+    LIMITER_GAIN_REDUCTION_WARN_DB,
     NATIVE_SAFETY_METRICS,
     TRUE_PEAK_GAIN_REDUCTION_WARN_DB,
     headroom_excess_db,
     is_headroom_safe,
 )
-from .signal_processing import band_mean as _band_mean, clamp as _clamp, resample_poly
+from .signal_processing import (
+    band_mean as _band_mean,
+    clamp as _clamp,
+    resample_poly,
+    snr_reliability_weight,
+)
 from .noise_reference import (
     MIN_NOISE_DURATION_S,
     SILENT_REFERENCE_REASON,
@@ -461,6 +468,9 @@ def _vad_masked_speech_features(
                 axis=0,
                 weights=np.maximum(frame_probabilities, 1e-6),
             )
+            candidate_spectrum_db = 10.0 * np.log10(
+                np.maximum(candidate_spectrum, 1e-18)
+            )
             peak_hz = float(
                 local_freqs[
                     int(np.argmax(candidate_spectrum[sibilance_mask]))
@@ -493,12 +503,30 @@ def _vad_masked_speech_features(
                 "candidate_frame_ratio": candidate_ratio,
                 "candidate_snr_db": candidate_snr,
                 "peak_hz": peak_hz,
+                "candidate_spectrum_db": candidate_spectrum_db,
+                "candidate_freqs": frequencies,
             }
 
     deesser_evidence["persistent_shape"] = persistent_shape_evidence(speech, sample_rate)
+    # Empirical intra-phrase silent gap runs (< 400 ms) between active speech frames.
+    intra_phrase_gaps_ms: list[float] = []
+    active_idx = np.flatnonzero(active_frames)
+    if active_idx.size >= 2:
+        first_active = int(active_idx[0])
+        last_active = int(active_idx[-1])
+        run_len = 0
+        for is_active in active_frames[first_active : last_active + 1]:
+            if not is_active:
+                run_len += 1
+            elif run_len > 0:
+                gap_ms = run_len * HOP_MS
+                if gap_ms < 400.0:
+                    intra_phrase_gaps_ms.append(gap_ms)
+                run_len = 0
     return {
         "frame_db": frame_db,
         "active_frame_mask": active_frames,
+        "intra_phrase_gaps_ms": intra_phrase_gaps_ms,
         "active_duration_s": active_duration_s,
         "active_ratio": active_ratio,
         "vad_probability_used": frame_vad_probabilities is not None,
@@ -543,16 +571,33 @@ def _recommend_gate_settings(
     speech_snr_db: float,
     speech_dynamic_range_db: float,
     range_db: float = 36.0,
+    noise_p95_db: float | None = None,
+    noise_rms_spread_db: float | None = None,
+    intra_phrase_gaps_ms: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    margin_db = _clamp(speech_floor_db - noise_rms_db - 3.0, 4.0, 12.0)
+    if noise_p95_db is not None or noise_rms_spread_db is not None:
+        spread = max(0.0, float(noise_rms_spread_db or 0.0))
+        p95 = float(noise_p95_db) if noise_p95_db is not None else float(noise_rms_db)
+        cfar_floor = max(p95 + 2.0, float(noise_rms_db) + 2.0 * spread)
+        raw_threshold = min(speech_floor_db - 3.0, cfar_floor)
+        margin_db = _clamp(raw_threshold - float(noise_rms_db), 4.0, 12.0)
+    else:
+        margin_db = _clamp(speech_floor_db - noise_rms_db - 3.0, 4.0, 12.0)
     threshold_db = _clamp(noise_rms_db + margin_db, -80.0, -10.0)
-    # Corrected and calibrated Silero v6.2.1 is stable near 0.45-0.48 across
+    # Corrected and calibrated Silero v6.2.1 (retained for v6.3) is stable near 0.45-0.48 across
     # 0-20 dB mixtures. Keep only a small SNR adjustment instead of the old
     # wide range tuned against the shipped stateless/truncated VAD adapter.
     vad_threshold = _clamp(0.46 - (speech_snr_db - 10.0) / 800.0, 0.42, 0.50)
     quietness_gap_db = max(0.0, -22.0 - speech_body_db)
     vad_pre_gain = _clamp(10.0 ** (quietness_gap_db / 20.0), 1.0, 3.0)
-    vad_hold_time_ms = _clamp(140.0 + speech_dynamic_range_db * 6.0, 140.0, 260.0)
+    if intra_phrase_gaps_ms is not None and len(intra_phrase_gaps_ms) >= 3:
+        vad_hold_time_ms = _clamp(
+            float(np.percentile(np.asarray(intra_phrase_gaps_ms, dtype=float), 80.0)) + 20.0,
+            140.0,
+            260.0,
+        )
+    else:
+        vad_hold_time_ms = _clamp(140.0 + speech_dynamic_range_db * 6.0, 140.0, 260.0)
 
     # Prefer VAD-assisted gating over VAD-only. It is safer when speech is soft
     # or the backend becomes temporarily unavailable.
@@ -572,6 +617,78 @@ def _recommend_gate_settings(
         "auto_threshold_enabled": bool(vad_available),
         "gate_margin_db": margin_db,
     }
+
+
+def _measure_sibilance_band_hz(
+    freqs: np.ndarray,
+    spectrum_db: np.ndarray,
+    peak_hz: float,
+) -> tuple[float, float]:
+    """Measure -4.5 dB sibilance crossings around ``peak_hz`` with constant-Q fallback."""
+    from ..config_parts.validation import processing_constants, validation_ranges
+
+    try:
+        deesser_ranges = validation_ranges()["deesser"]
+        low_min, low_max = deesser_ranges["low_cut_hz"]
+        high_min, high_max = deesser_ranges["high_cut_hz"]
+    except (ImportError, OSError, KeyError, TypeError, ValueError):
+        low_min, low_max = 2000.0, 12000.0
+        high_min, high_max = 2200.0, 16000.0
+    min_bw_hz = float(processing_constants().get("deesser_min_bandwidth_hz", 200.0))
+    effective_min_bw = max(min_bw_hz, 200.0)
+
+    fallback_low = peak_hz * (2.0 ** -0.45)
+    fallback_high = peak_hz * (2.0 ** 0.45)
+    raw_low: float | None = None
+    raw_high: float | None = None
+
+    freqs_arr = np.asarray(freqs, dtype=float)
+    spec_arr = np.asarray(spectrum_db, dtype=float)
+    if freqs_arr.ndim == 1 and spec_arr.shape == freqs_arr.shape and freqs_arr.size >= 3:
+        valid = np.isfinite(freqs_arr) & (freqs_arr > 0.0) & np.isfinite(spec_arr)
+        if int(np.count_nonzero(valid)) >= 3:
+            f_v = freqs_arr[valid]
+            s_v = spec_arr[valid]
+            idx = int(np.argmin(np.abs(f_v - peak_hz)))
+            peak_db = float(s_v[idx])
+            threshold_db = peak_db - 4.5
+
+            left = idx
+            while left > 0 and float(s_v[left - 1]) >= threshold_db:
+                left -= 1
+            if left > 0 and float(s_v[left - 1]) < threshold_db <= float(s_v[left]):
+                denom = float(s_v[left] - s_v[left - 1])
+                t = _clamp((float(s_v[left]) - threshold_db) / denom, 0.0, 1.0) if denom > 1e-12 else 0.0
+                log_f = float(np.log2(f_v[left])) * (1.0 - t) + float(np.log2(f_v[left - 1])) * t
+                raw_low = float(2.0 ** log_f)
+
+            right = idx
+            while right < f_v.size - 1 and float(s_v[right + 1]) >= threshold_db:
+                right += 1
+            if right < f_v.size - 1 and float(s_v[right + 1]) < threshold_db <= float(s_v[right]):
+                denom = float(s_v[right] - s_v[right + 1])
+                t = _clamp((float(s_v[right]) - threshold_db) / denom, 0.0, 1.0) if denom > 1e-12 else 0.0
+                log_f = float(np.log2(f_v[right])) * (1.0 - t) + float(np.log2(f_v[right + 1])) * t
+                raw_high = float(2.0 ** log_f)
+
+    use_measured = (
+        raw_low is not None
+        and raw_high is not None
+        and raw_high > raw_low > 0.0
+        and 0.25 <= float(np.log2(raw_high / raw_low)) <= 1.8
+    )
+    if use_measured and raw_low is not None and raw_high is not None:
+        chosen_low, chosen_high = raw_low, raw_high
+    else:
+        chosen_low, chosen_high = fallback_low, fallback_high
+
+    low_cut_hz = _clamp(chosen_low, float(low_min), min(float(low_max), float(high_max) - effective_min_bw))
+    high_cut_hz = _clamp(
+        chosen_high,
+        max(float(high_min), low_cut_hz + effective_min_bw),
+        float(high_max),
+    )
+    return low_cut_hz, high_cut_hz
 
 
 def _recommend_deesser_settings(
@@ -658,8 +775,20 @@ def _recommend_deesser_settings(
         0.20,
         0.85,
     )
-    low_cut_hz = _clamp(peak_hz - 1700.0, 3500.0, 7000.0)
-    high_cut_hz = _clamp(peak_hz + 2100.0, low_cut_hz + 1500.0, 11000.0)
+    candidate_freqs = frame_data.get("candidate_freqs")
+    candidate_spec_db = frame_data.get("candidate_spectrum_db")
+    if candidate_freqs is not None and candidate_spec_db is not None:
+        low_cut_hz, high_cut_hz = _measure_sibilance_band_hz(
+            candidate_freqs,
+            candidate_spec_db,
+            peak_hz,
+        )
+    else:
+        low_cut_hz, high_cut_hz = _measure_sibilance_band_hz(
+            freqs,
+            spectrum_db,
+            peak_hz,
+        )
     ratio = _clamp(2.5 + max(0.0, sibilance_excess_db) * 0.45, 2.0, 5.5)
     max_reduction_db = _clamp(3.5 + max(0.0, sibilance_excess_db) * 0.65, 3.0, 8.0)
     if persistent_resonance:
@@ -726,6 +855,7 @@ def _recommend_compressor_settings(
     custom_peak_cap_db: float,
     target_lufs: float | None = None,
     capture_reliable: bool = True,
+    speech_peak_db: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, float | bool]]:
     profile_name = dynamics_intensity.lower()
     if profile_name == "custom":
@@ -753,6 +883,20 @@ def _recommend_compressor_settings(
         5.5,
     )
     attack_ms = _clamp(11.0 - loudness_range_db / 2.5, 4.0, 12.0)
+    if speech_peak_db is not None and np.isfinite(float(speech_peak_db)):
+        crest_db = float(speech_peak_db) - float(speech_body_db)
+        if crest_db > 14.0:
+            # Sharp transients: faster attack (4-6 ms).
+            crest_t = _clamp((crest_db - 14.0) / 8.0, 0.0, 1.0)
+            attack_ms = min(attack_ms, 6.0 - 2.0 * crest_t)
+        elif crest_db < 8.0:
+            # Low crest: gentler attack (9-12 ms).
+            crest_t = _clamp((8.0 - crest_db) / 4.0, 0.0, 1.0)
+            attack_ms = max(attack_ms, 9.0 + 3.0 * crest_t)
+        if crest_db < 5.0:
+            # Already-squashed mic: taper ratio down toward 1.8.
+            ratio_t = _clamp(crest_db / 5.0, 0.0, 1.0)
+            ratio = _clamp(1.8 + (ratio - 1.8) * ratio_t, 1.8, 5.5)
     release_ms = _clamp(135.0 + loudness_range_db * 11.0, 120.0, 260.0)
     base_release_ms = _clamp(50.0 + loudness_range_db * 6.0, 50.0, 140.0)
     auto_makeup_enabled = bool(
@@ -946,6 +1090,7 @@ class VoiceSetupRequest:
     custom_peak_cap_db: float = 8.0
     target_lufs: float | None = None
     limiter_settings: Mapping[str, Any] | None = None
+    warmth_settings: Mapping[str, Any] | None = None
     noise_model: str = RNNoiseSettings.model
     suppressor_strength: float = RNNoiseSettings.strength
     suppressor_enabled: bool = RNNoiseSettings.enabled
@@ -975,6 +1120,7 @@ def analyze_voice_setup(
     custom_peak_cap_db = request.custom_peak_cap_db
     target_lufs = request.target_lufs
     limiter_settings = request.limiter_settings
+    warmth_settings = request.warmth_settings
     noise_model = request.noise_model
     suppressor_strength = request.suppressor_strength
     suppressor_enabled = request.suppressor_enabled
@@ -993,6 +1139,9 @@ def analyze_voice_setup(
     effective_limiter_settings = normalise_limiter_settings(limiter_settings)
     if effective_limiter_settings is None:
         raise ValueError("limiter settings are incomplete")
+    effective_warmth_settings = normalise_warmth_settings(warmth_settings)
+    if effective_warmth_settings is None:
+        raise ValueError("warmth settings are incomplete")
     noise_arr = np.asarray(noise_audio, dtype=float)
     speech_arr = np.asarray(speech_audio, dtype=float)
     raw_noise_arr = (
@@ -1096,7 +1245,7 @@ def analyze_voice_setup(
     check_analysis_cancelled(cancel_check)
     spectral_confidence = float(spectrum_result.residual_confidence)
     noise_referenced_snr_db = float(spectrum_result.snr_db)
-    snr_confidence = _clamp((noise_referenced_snr_db - 6.0) / 12.0, 0.0, 1.0)
+    snr_confidence = float(snr_reliability_weight(noise_referenced_snr_db))
     active_duration_confidence = _clamp(float(features["active_duration_s"]) / 3.0, 0.0, 1.0)
     loudness_confidence = _clamp(float(features["loudness_window_count"]) / 8.0, 0.0, 1.0)
     if int(features["short_term_window_count"]) == 0:
@@ -1139,6 +1288,10 @@ def analyze_voice_setup(
                 if np.isfinite(float(raw_range)):
                     incumbent_range_db = _clamp(float(raw_range), range_lo, range_hi)
 
+    noise_frame_db = _frame_rms_db(noise_arr, sample_rate)
+    noise_p95_db = float(np.percentile(noise_frame_db, 95.0)) if noise_frame_db.size else conservative_noise_rms_db
+    raw_spread = noise_reference.metrics.get("rms_spread_db")
+    noise_rms_spread_db = float(raw_spread) if isinstance(raw_spread, (int, float)) and np.isfinite(float(raw_spread)) else None
     gate_settings = _recommend_gate_settings(
         vad_available=vad_available,
         noise_rms_db=conservative_noise_rms_db,
@@ -1147,6 +1300,9 @@ def analyze_voice_setup(
         speech_snr_db=speech_snr_db,
         speech_dynamic_range_db=speech_dynamic_range_db,
         range_db=incumbent_range_db,
+        noise_p95_db=noise_p95_db,
+        noise_rms_spread_db=noise_rms_spread_db,
+        intra_phrase_gaps_ms=features.get("intra_phrase_gaps_ms"),
     )
     # Reuse proposed-gate evidence across suppression candidates. Compressor
     # calibration later uses the final selected frontend's activity evidence.
@@ -1191,6 +1347,7 @@ def analyze_voice_setup(
         custom_peak_cap_db=custom_peak_cap_db,
         target_lufs=target_lufs,
         capture_reliable=capture_reliable,
+        speech_peak_db=speech_peak_db,
     )
     compressor_settings["noise_reference_reliability"] = float(
         np.clip(noise_reference.quality_score, 0.0, 1.0)
@@ -1326,6 +1483,7 @@ def analyze_voice_setup(
                 eq_settings["band_qs"],
                 layer="correction",
                 enabled=bool(eq_settings.get("enabled", True)),
+                dynamic_mud_proposal=eq_settings.get("dynamic_mud_proposal"),
             ).to_dict()
         except (KeyError, TypeError, ValueError) as exc:
             full_chain_eq_settings = None
@@ -1338,6 +1496,7 @@ def analyze_voice_setup(
         "rnnoise": dict(suppressor_settings),
         "deesser": dict(deesser_settings),
         "compressor": dict(compressor_settings),
+        "warmth": dict(effective_warmth_settings),
         "limiter": dict(effective_limiter_settings),
         "full_chain": True,
         "input_pre_filtered": not full_chain_raw_available,
@@ -1360,6 +1519,7 @@ def analyze_voice_setup(
                 **full_chain_settings,
                 "deesser": {"enabled": False},
                 "compressor": {**compressor_settings, "enabled": False},
+                "warmth": {"enabled": False},
                 "limiter": {"enabled": False},
                 "return_auto_makeup_activity": True,
             },
@@ -1374,6 +1534,7 @@ def analyze_voice_setup(
             target_median_db=float(compressor_diag["target_median_reduction_db"]),
             peak_cap_db=float(compressor_diag["peak_reduction_cap_db"]),
             limiter_settings=effective_limiter_settings,
+            warmth_settings=effective_warmth_settings,
             auto_makeup_activity=frontend["auto_makeup_activity"],
             cancel_check=cancel_check,
             progress_callback=progress_callback,
@@ -1674,6 +1835,7 @@ def _shape_error_db(
 ) -> float:
     """Return voice-band error for a house curve or a voice-safe tone delta."""
     from .auto_eq_parts.target import get_target_curve
+    from .signal_processing import log_freq_quadrature_weights, weighted_quantile
 
     mask = (measured_freqs >= 80.0) & (measured_freqs <= 12_000.0)
     if np.count_nonzero(mask) < 8:
@@ -1693,15 +1855,16 @@ def _shape_error_db(
         get_target_curve(freqs, target_preset, reference, target_mode="adaptive"),
         dtype=float,
     )
+    weights = log_freq_quadrature_weights(freqs)
     if reference_db is None:
-        measured -= float(np.median(measured))
-        target -= float(np.median(target))
-        return float(np.sqrt(np.mean(np.square(measured - target))))
+        measured -= weighted_quantile(measured, weights, 0.5)
+        target -= weighted_quantile(target, weights, 0.5)
+        return float(np.sqrt(np.sum(weights * np.square(measured - target))))
 
     measured_delta = measured - reference
-    measured_delta -= float(np.median(measured_delta))
-    target -= float(np.median(target))
-    return float(np.sqrt(np.mean(np.square(measured_delta - target))))
+    measured_delta -= weighted_quantile(measured_delta, weights, 0.5)
+    target -= weighted_quantile(target, weights, 0.5)
+    return float(np.sqrt(np.sum(weights * np.square(measured_delta - target))))
 
 
 def _verification_outcome(
@@ -1878,6 +2041,8 @@ def validate_voice_setup_verification(
             "limiter": dict(effective_limiter_settings),
             "return_output_audio": True,
         }
+        if isinstance(setup_result.get("warmth_settings"), Mapping):
+            chain["warmth"] = dict(setup_result["warmth_settings"])
         render_noise = noise
         render_verification = verification
 
@@ -2040,7 +2205,7 @@ def validate_voice_setup_verification(
         processed.get("true_peak_limiter_gain_reduction_db", 0.0)
     )
     limiter_gain_reduction = max(main_limiter_gain_reduction, true_peak_limiter_gain_reduction)
-    compressor_p95_excess = measured_p95 > target_p95 + 0.75
+    compressor_p95_excess = measured_p95 > target_p95 + _COMPRESSOR_P95_TARGET_TOLERANCE_DB
     deesser_p95 = float(processed.get("deesser_gain_reduction_p95_db", 0.0))
     deesser_limit = float(
         (setup_result.get("deesser_settings") or {}).get("max_reduction_db", 6.0)
@@ -2053,14 +2218,14 @@ def validate_voice_setup_verification(
         if isinstance(setup_diagnostics, Mapping)
         else 0.0
     )
-    main_limiter_limit = allowance_db if allowance_db > 0.0 else 1.0
+    main_limiter_limit = allowance_db if allowance_db > 0.0 else LIMITER_GAIN_REDUCTION_WARN_DB
     if allowance_db > 0.0:
         limiter_pressure = (
             main_limiter_gain_reduction > allowance_db
-            or true_peak_limiter_gain_reduction > 1.0
+            or true_peak_limiter_gain_reduction > LIMITER_GAIN_REDUCTION_WARN_DB
         )
     else:
-        limiter_pressure = limiter_gain_reduction > 1.0
+        limiter_pressure = limiter_gain_reduction > LIMITER_GAIN_REDUCTION_WARN_DB
     reduction_targets: list[str] = []
     if compressor_p95_excess:
         reduction_targets.append("compressor")
@@ -2317,28 +2482,56 @@ def verification_stop(
 
 
 def reduce_for_verification(
-    compressor: Mapping[str, Any], deesser: Mapping[str, Any], targets: Iterable[str]
+    compressor: Mapping[str, Any],
+    deesser: Mapping[str, Any],
+    targets: Iterable[str],
+    *,
+    verification_metrics: Mapping[str, float] | None = None,
 ) -> VerificationReduction:
     """One automatic reduction of the targets a verification implicated; the inputs are not modified."""
     targets = set(targets)
     compressor, deesser = dict(compressor), dict(deesser)
+    metrics = verification_metrics or {}
     notes: list[str] = []
     adjusted_target_lufs: float | None = None
     if "compressor" in targets:
-        compressor["threshold_db"] = min(0.0, float(compressor.get("threshold_db", -24.0)) + 2.0)
-        compressor["ratio"] = max(1.0, float(compressor.get("ratio", 2.5)) * 0.9)
+        ratio = float(compressor.get("ratio", 2.5))
+        measured_p95 = metrics.get("compressor_gain_reduction_p95_db", metrics.get("compressor"))
+        target_p95 = compressor.get("target_p95_reduction_db")
+        if (
+            measured_p95 is not None
+            and target_p95 is not None
+            and np.isfinite(float(measured_p95))
+            and np.isfinite(float(target_p95))
+            and ratio > 1.01
+            and float(measured_p95) > float(target_p95)
+        ):
+            delta_t = _clamp(
+                (float(measured_p95) - float(target_p95)) / (1.0 - 1.0 / ratio),
+                0.5,
+                12.0,
+            )
+        else:
+            delta_t = 2.0
+        compressor["threshold_db"] = min(0.0, float(compressor.get("threshold_db", -24.0)) + delta_t)
+        compressor["ratio"] = max(1.0, ratio * 0.9)
         notes.append("reduced compressor intensity")
     if "limiter" in targets:
+        excess_limiter = metrics.get("excess_limiter_gr_db")
+        if excess_limiter is not None and np.isfinite(float(excess_limiter)) and float(excess_limiter) > 0.0:
+            step_db = _clamp(float(excess_limiter), 0.5, 6.0)
+        else:
+            step_db = LIMITER_PRESSURE_STEP_DB
         if bool(compressor.get("auto_makeup_enabled", False)):
             target_lufs = float(compressor.get("target_lufs", -18.0))
-            adjusted = max(TARGET_LUFS_MIN, min(TARGET_LUFS_MAX, target_lufs - LIMITER_PRESSURE_STEP_DB))
+            adjusted = max(TARGET_LUFS_MIN, min(TARGET_LUFS_MAX, target_lufs - step_db))
             compressor["target_lufs"] = adjusted
             if adjusted != target_lufs:
                 adjusted_target_lufs = adjusted
                 notes.append(f"lowered auto target loudness to {adjusted:.0f} LUFS")
         else:
             makeup_gain = float(compressor.get("makeup_gain_db", 0.0))
-            adjusted = max(0.0, makeup_gain - LIMITER_PRESSURE_STEP_DB)
+            adjusted = max(0.0, makeup_gain - step_db)
             compressor["makeup_gain_db"] = adjusted
             if adjusted != makeup_gain:
                 notes.append(f"lowered manual makeup to {adjusted:.1f} dB")

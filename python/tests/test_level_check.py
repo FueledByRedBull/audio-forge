@@ -9,14 +9,10 @@ import re
 import numpy as np
 import pytest
 
-from collections import deque
-
-from mic_eq.analysis.voice_setup import SPEECH_MIN_DURATION_S, raw_capture_is_clipped
-from mic_eq.ui import level_check
-from mic_eq.ui.calibration_support import TOO_QUIET_DB
 from mic_eq.ui.level_check import (
     FULL_SCALE_DB,
-    LEVEL_HOLD_UPDATES,
+    LEVEL_HOLD_SECONDS,
+    TimedLevelWindow,
     clipped_message,
     level_text,
     live_verdict,
@@ -25,6 +21,9 @@ from mic_eq.ui.level_check import (
     verdict_from_audio,
     verdict_from_levels,
 )
+from mic_eq.analysis.voice_setup import SPEECH_MIN_DURATION_S, raw_capture_is_clipped
+from mic_eq.ui import level_check
+from mic_eq.ui.calibration_support import TOO_QUIET_DB
 from mic_eq.ui.platform_text import SOUND_SETTINGS
 from capture_helpers import RATE, _voice
 
@@ -85,12 +84,12 @@ def test_silence_and_unreadable_audio_cannot_continue(take, code):
 
 
 def test_the_live_verdict_waits_out_the_pauses_and_says_a_peak_at_once():
-    assert live_verdict([-70.0] * (LEVEL_HOLD_UPDATES - 1), [-60.0] * (LEVEL_HOLD_UPDATES - 1)) is None
+    assert live_verdict([-70.0] * 14, [-60.0] * 14, window_full=False) is None
 
-    quiet = live_verdict([-70.0] * LEVEL_HOLD_UPDATES, [-60.0] * LEVEL_HOLD_UPDATES)
+    quiet = live_verdict([-70.0] * 15, [-60.0] * 15, window_full=True)
     assert quiet is not None and quiet.code == "too_quiet"
 
-    good = live_verdict([-25.0] * 3 + [-70.0] * 12, [-12.0] * 15)
+    good = live_verdict([-25.0] * 3 + [-70.0] * 12, [-12.0] * 15, window_full=True)
     assert good is not None and good.code == "good"
 
     hot = live_verdict([-20.0], [-1.0])
@@ -102,7 +101,7 @@ def test_the_live_verdict_names_the_loudest_peak_of_the_window_not_the_latest_bl
     rms = [-25.0] * 3 + [-70.0] * 12
     peaks = [-7.0] + [-12.0] * 2 + [-34.8] * 12
 
-    verdict = live_verdict(rms, peaks)
+    verdict = live_verdict(rms, peaks, window_full=True)
 
     assert verdict is not None and verdict.code == "good"
     assert "-7.0 dB" in verdict.message and "-34.8" not in verdict.message
@@ -216,7 +215,7 @@ def test_a_take_with_almost_no_speech_asks_for_speech_instead_of_a_raise():
     "verdict",
     [
         verdict_from_levels(-3.5, -41.0),
-        live_verdict([-42.0] * LEVEL_HOLD_UPDATES, [0.0] * LEVEL_HOLD_UPDATES),
+        live_verdict([-42.0] * 15, [0.0] * 15, window_full=True),
     ],
 )
 def test_a_quiet_voice_with_a_peak_near_the_limit_is_not_told_to_raise_the_level(verdict):
@@ -266,8 +265,8 @@ def _rule(rules, name):
     ],
 )
 def test_take_rules_warn_and_never_claim_to_refuse_a_take(loudest, peak, recorded_s, states):
-    rms = [-70.0] * (LEVEL_HOLD_UPDATES - 1) + [loudest]
-    rules = take_rules(rms, [-70.0] * (LEVEL_HOLD_UPDATES - 1) + [peak], recorded_s)
+    rms = [-70.0] * 14 + [loudest]
+    rules = take_rules(rms, [-70.0] * 14 + [peak], recorded_s, window_full=True)
 
     assert [rule.name for rule in rules] == ["Too quiet", "Clipped", "Too short"]
     assert {rule.name: rule.state for rule in rules} == states
@@ -293,37 +292,43 @@ def test_too_short_rule_names_the_real_minimum(monkeypatch):
 
 
 def test_a_quiet_row_waits_out_the_pauses_like_the_live_verdict():
-    rms: deque[float] = deque(maxlen=LEVEL_HOLD_UPDATES)
-    peaks: deque[float] = deque(maxlen=LEVEL_HOLD_UPDATES)
+    now = [0.0]
+    clock = lambda: now[0]  # noqa: E731
+    rms = TimedLevelWindow(LEVEL_HOLD_SECONDS, clock=clock)
+    peaks = TimedLevelWindow(LEVEL_HOLD_SECONDS, clock=clock)
     states = []
-    for level in [-70.0] * LEVEL_HOLD_UPDATES + [-25.0] + [-70.0] * LEVEL_HOLD_UPDATES:
+    # 16 ticks at 0.1 s = 0.0..1.5 s (full at tick 15), one loud block at 1.6 s,
+    # then quiet ticks until 3.2 s (loud block pruned after 1.5 s elapsed).
+    levels = [-70.0] * 16 + [-25.0] + [-70.0] * 16
+    for index, level in enumerate(levels):
+        now[0] = round(index * 0.1, 6)
         rms.append(level)
         peaks.append(level + 10.0)
         states.append(_rule(take_rules(rms, peaks, 5.0), "Too quiet").status_word)
 
-    assert states[: LEVEL_HOLD_UPDATES - 1] == ["Keep reading"] * (LEVEL_HOLD_UPDATES - 1)
-    assert states[LEVEL_HOLD_UPDATES - 1] == "Too quiet now"
-    # One loud block holds the row at fine for as long as it stays in the window.
-    assert states[LEVEL_HOLD_UPDATES : 2 * LEVEL_HOLD_UPDATES] == ["Fine so far"] * LEVEL_HOLD_UPDATES
-    assert states[2 * LEVEL_HOLD_UPDATES] == "Too quiet now"
+    assert states[:15] == ["Keep reading"] * 15
+    assert states[15] == "Too quiet now"
+    # One loud block at t=1.6 s keeps the row at fine until t=3.2 s (> 1.5 s later).
+    assert states[16:32] == ["Fine so far"] * 16
+    assert states[32] == "Too quiet now"
 
 
 @pytest.mark.parametrize(
-    ("rms", "peaks"),
+    ("rms", "peaks", "window_full"),
     [
-        ([], []),
-        ([-70.0] * (LEVEL_HOLD_UPDATES - 1), [-60.0] * (LEVEL_HOLD_UPDATES - 1)),
-        ([-70.0] * LEVEL_HOLD_UPDATES, [-60.0] * LEVEL_HOLD_UPDATES),
-        ([-40.0] * LEVEL_HOLD_UPDATES, [-30.0] * LEVEL_HOLD_UPDATES),
-        ([-45.0] * LEVEL_HOLD_UPDATES, [-1.0] * LEVEL_HOLD_UPDATES),
-        ([-20.0], [-1.0]),
-        ([-25.0] * 3 + [-70.0] * 12, [-12.0] * 15),
-        ([-50.0] * LEVEL_HOLD_UPDATES, [-0.5] * LEVEL_HOLD_UPDATES),
+        ([], [], False),
+        ([-70.0] * 14, [-60.0] * 14, False),
+        ([-70.0] * 15, [-60.0] * 15, True),
+        ([-40.0] * 15, [-30.0] * 15, True),
+        ([-45.0] * 15, [-1.0] * 15, True),
+        ([-20.0], [-1.0], False),
+        ([-25.0] * 3 + [-70.0] * 12, [-12.0] * 15, True),
+        ([-50.0] * 15, [-0.5] * 15, True),
     ],
 )
-def test_the_quiet_row_warns_exactly_when_the_live_verdict_says_too_quiet(rms, peaks):
-    verdict = live_verdict(rms, peaks)
-    rule = _rule(take_rules(rms, peaks, 5.0), "Too quiet")
+def test_the_quiet_row_warns_exactly_when_the_live_verdict_says_too_quiet(rms, peaks, window_full):
+    verdict = live_verdict(rms, peaks, window_full=window_full)
+    rule = _rule(take_rules(rms, peaks, 5.0, window_full=window_full), "Too quiet")
 
     assert (rule.status_word == "Too quiet now") == (verdict is not None and verdict.code == "too_quiet")
     assert (rule.state == "warn") == (rule.status_word == "Too quiet now")

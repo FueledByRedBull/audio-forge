@@ -8,17 +8,24 @@ pub mod gate;
 pub mod limiter;
 pub mod loudness;
 pub mod noise_suppressor;
+#[cfg(any(feature = "deepfilter", feature = "vad"))]
+pub(crate) mod ort_init;
 pub mod rnnoise;
 #[cfg(any(feature = "vad", feature = "deepfilter"))]
 pub(crate) mod sha256;
+pub mod svf;
 pub mod true_peak;
 pub mod util;
+pub mod warmth;
 
 #[cfg(feature = "vad")]
 pub mod vad;
 
 #[cfg(feature = "deepfilter")]
 pub mod deepfilter_ffi;
+
+#[cfg(feature = "deepfilter")]
+pub(crate) mod deepfilter_ort;
 
 pub use biquad::{Biquad, BiquadType};
 pub use compressor::{AutoMakeupActivityInput, Compressor};
@@ -32,7 +39,9 @@ pub use limiter::Limiter;
 pub use loudness::{LoudnessError, LoudnessMeter};
 pub use noise_suppressor::{NoiseModel, NoiseSuppressionEngine, NoiseSuppressor};
 pub use rnnoise::{RNNoiseProcessor, RNNOISE_FRAME_SIZE};
+pub use svf::SvfSection;
 pub use true_peak::{TruePeakDetector, TruePeakLimiter, TruePeakLimiterBlockStats};
+pub use warmth::WarmthProcessor;
 
 #[cfg(feature = "vad")]
 pub use vad::{GateMode, VadAutoGate};

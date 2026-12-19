@@ -1,10 +1,8 @@
 //! Identity of the pinned DeepFilterNet models.
 //!
-//! The C library aborts the whole process when it cannot load or parse the
-//! model it is given, and that cannot be caught from Rust. A model file is
-//! therefore compared with the pinned size and SHA-256 (`release-assets.json`)
-//! before the library sees it. Hashing runs on the control thread that builds
-//! the engine, never inside a realtime region.
+//! Each bundled `.afdf` container is compared against its pinned size and
+//! SHA-256 (`release-assets.json`) before being loaded. Hashing runs on the
+//! control thread that builds the engine, never inside a realtime region.
 //!
 //! A file that was verified is not hashed again while its size and
 //! modification time stay the same: engines are rebuilt for every model
@@ -134,7 +132,7 @@ mod tests {
         assert!(verify(&path, &wrong_digest)
             .unwrap_err()
             .contains("SHA-256"));
-        assert!(verify(&path.with_file_name("missing.tar.gz"), &expected)
+        assert!(verify(&path.with_file_name("missing.afdf"), &expected)
             .unwrap_err()
             .contains("unreadable"));
     }
@@ -154,9 +152,8 @@ mod tests {
     }
 
     #[test]
-    fn pinned_models_match_the_release_manifest_and_the_build_recipe() {
+    fn pinned_models_match_the_release_manifest() {
         let assets = include_str!("../../../../release-assets.json");
-        let provenance = include_str!("../../../../build-support/deepfilter/provenance.json");
         for model in [DeepFilterModel::LowLatency, DeepFilterModel::Standard] {
             let identity = model.identity();
             let entry = assets
@@ -166,16 +163,6 @@ mod tests {
             let entry = &entry[..entry.find("\"source\"").unwrap()];
             assert!(entry.contains(&format!("\"size\": {},", identity.size)));
             assert!(entry.contains(&format!("\"sha256\": \"{}\"", identity.sha256)));
-            let recipe = provenance
-                .find(&format!("models/{}", model.filename()))
-                .map(|start| &provenance[start..])
-                .unwrap_or_else(|| panic!("{} missing from provenance.json", model.filename()));
-            let recipe = &recipe[..recipe.find('}').unwrap()];
-            assert!(recipe.contains(&format!("\"bytes\": {},", identity.size)));
-            assert!(recipe.contains(&format!(
-                "\"sha256\": \"{}\"",
-                identity.sha256.to_ascii_uppercase()
-            )));
         }
     }
 

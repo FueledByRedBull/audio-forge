@@ -18,6 +18,7 @@ _CONFIGURATION_ROOTS = frozenset(
         "rnnoise",
         "deesser",
         "compressor",
+        "warmth",
         "limiter",
         "bypass",
     }

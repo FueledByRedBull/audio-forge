@@ -1,4 +1,4 @@
-"""The shared bounded downloader and its three callers."""
+"""The shared bounded downloader."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import urllib.request
 import pytest
 
 import bounded_download
-import build_deepfilter
 
 HOSTS = frozenset({"allowed.example"})
 URL = "https://allowed.example/file.bin"
@@ -145,41 +144,3 @@ def test_the_redirect_handler_follows_only_allowed_hosts():
         request, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), "https://allowed.example/other.bin"
     )
     assert followed is not None and followed.full_url == "https://allowed.example/other.bin"
-
-
-def test_build_deepfilter_downloads_the_tract_archive_through_the_bounded_downloader(
-    tmp_path, monkeypatch
-):
-    payload = b"crate-bytes"
-    _serve(monkeypatch, payload, url="https://static.crates.io/crates/tract-linalg/x.crate")
-    archive = tmp_path / "cache" / "tract.crate"
-
-    build_deepfilter.ensure_tract_archive(
-        archive, tmp_path / "cargo-home", "tract.crate", hashlib.sha256(payload).hexdigest(),
-        "https://crates.io/api/v1/crates/tract-linalg/0.21.17/download",
-    )
-
-    assert archive.read_bytes() == payload
-
-
-def test_build_deepfilter_refuses_a_tract_archive_url_on_another_host(tmp_path, monkeypatch):
-    _serve(monkeypatch, b"crate-bytes", url="https://evil.example/x.crate")
-
-    with pytest.raises(ValueError, match="crates.io"):
-        build_deepfilter.ensure_tract_archive(
-            tmp_path / "tract.crate", tmp_path / "cargo-home", "tract.crate", "0" * 64,
-            "https://evil.example/x.crate",
-        )
-    assert not (tmp_path / "tract.crate").exists()
-
-
-def test_build_deepfilter_caps_the_tract_archive_size(tmp_path, monkeypatch):
-    monkeypatch.setattr(build_deepfilter, "TRACT_ARCHIVE_MAX_BYTES", 4)
-    _serve(monkeypatch, b"too-large", url="https://static.crates.io/x.crate")
-
-    with pytest.raises(RuntimeError, match="exceeded 4 bytes"):
-        build_deepfilter.ensure_tract_archive(
-            tmp_path / "tract.crate", tmp_path / "cargo-home", "tract.crate", "0" * 64,
-            "https://crates.io/api/v1/crates/tract-linalg/0.21.17/download",
-        )
-    assert not (tmp_path / "tract.crate").exists()

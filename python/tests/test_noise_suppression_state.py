@@ -43,6 +43,10 @@ class RecordingProcessor:
             raise RuntimeError("strength write rejected")
         self.settings["strength"] = value
 
+    def set_noise_suppression_attenuation_limit_db(self, value):
+        self.writes.append(("attenuation_limit_db", value))
+        self.settings["attenuation_limit_db"] = value
+
     def stop(self):
         self.stopped = True
 
@@ -59,13 +63,21 @@ def test_defaults_initialization_and_immediate_exact_interactive_edits(qapp):
     state.changed.connect(lambda: observed.append(state.get_settings()))
 
     state.set_settings({"enabled": False, "strength": 0.123456789})
-    assert processor.writes == [("model", "rnnoise"), ("enabled", False), ("strength", 0.123456789)]
+    assert processor.writes == [
+        ("model", "rnnoise"),
+        ("enabled", False),
+        ("strength", 0.123456789),
+        ("attenuation_limit_db", 30.0),
+    ]
     assert not edits
     processor.writes.clear()
     state.set_value("strength", 0.987654321)
     assert processor.writes == [("strength", 0.987654321)]
     assert state.get_settings() == processor.settings == {
-        "enabled": False, "strength": 0.987654321, "model": "rnnoise",
+        "enabled": False,
+        "strength": 0.987654321,
+        "model": "rnnoise",
+        "attenuation_limit_db": 30.0,
     }
     assert observed[-1] == state.get_settings()
     assert edits == ["Noise suppression edit"]

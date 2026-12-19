@@ -7,18 +7,28 @@ use crate::dsp::util;
 #[cfg(feature = "vad")]
 use crate::dsp::vad::{GateMode, VadAutoGate};
 
-const MIN_LEVEL_LINEAR: f64 = 1e-10;
-// Preserve the existing gentle downward-expander contract: below threshold,
-// only 75% of the level error becomes gain reduction. The name states the
-// applied quantity so it is not mistaken for a conventional 4:1 compressor.
-const EXPANDER_GAIN_REDUCTION_SLOPE: f64 = 0.75;
-const EXPANDER_RANGE_DB: f64 = 36.0;
+const MIN_LEVEL_LINEAR: f64 = util::AUDIO_FLOOR_LINEAR as f64;
+// A 1.75:1 downward expander applies `slope = ratio - 1.0 = 0.75` dB of gain
+// reduction per dB below threshold (NOT a 4:1 compressor). Keeping 0.75
+// preserves the gentle vocal downward-expander contract.
+const EXPANDER_RATIO: f64 = 1.75;
+const EXPANDER_GAIN_REDUCTION_SLOPE: f64 = EXPANDER_RATIO - 1.0;
+const EXPANDER_RANGE_DB: f64 = crate::config_ranges::GATE_RANGE_DEFAULT_DB;
 const DETECTOR_RMS_MS: f64 = 8.0;
 const DETECTOR_HYSTERESIS_DB: f64 = 4.0;
 const DETECTOR_HOLD_MS: f64 = 50.0;
 const CHATTER_WINDOW_MS: f64 = 500.0;
 const CHATTER_COOLDOWN_MS: f64 = 1_000.0;
 const CHATTER_TRANSITION_THRESHOLD: u32 = 4;
+// Range-relative attenuation fractions for VAD gate state hysteresis.
+// At the default 36 dB range these map to ~0.355 (-9.0 dB), ~0.199 (-14.0 dB),
+// and ~0.121 (-18.4 dB), while remaining meaningful for shallow ranges (e.g. 12 dB).
+#[cfg(feature = "vad")]
+const RECENT_OPEN_GAIN_ATTEN_FRACTION: f64 = 0.25;
+#[cfg(feature = "vad")]
+const SPEECH_CANDIDATE_GAIN_ATTEN_FRACTION: f64 = 0.39;
+#[cfg(feature = "vad")]
+const LEVEL_UNCERTAIN_GAIN_ATTEN_FRACTION: f64 = 0.51;
 #[cfg(feature = "vad")]
 const CHATTER_AUTO_RELAX_MS: f64 = 700.0;
 #[cfg(feature = "vad")]
@@ -147,7 +157,7 @@ impl NoiseGate {
             release_coeff,
             rms_envelope_sq: 0.0,
             rms_coeff,
-            detector_level_db: -120.0,
+            detector_level_db: util::AUDIO_FLOOR_DB as f64,
             detector_hold_samples: (sample_rate * DETECTOR_HOLD_MS / 1000.0).round() as usize,
             hold_remaining_samples: 0,
             current_gain: 0.0,
@@ -205,6 +215,34 @@ impl NoiseGate {
     /// Get current threshold in dB
     pub fn threshold_db(&self) -> f64 {
         self.threshold_db
+    }
+
+    /// Exact live level threshold in dB currently used by the gate.
+    ///
+    /// Returns `f32::NAN` when in `GateMode::VadOnly` with active/available VAD
+    /// (voice detection alone decides). Returns the auto-tracked threshold in
+    /// `GateMode::VadAssisted` when auto-threshold is enabled and VAD is fresh,
+    /// otherwise returns the manual `threshold_db`.
+    pub fn effective_threshold_db(&self) -> f32 {
+        #[cfg(feature = "vad")]
+        {
+            if self
+                .vad_auto_gate
+                .as_ref()
+                .is_some_and(VadAutoGate::is_enabled)
+            {
+                let vad_available = self.vad_external_available;
+                if self.gate_mode == GateMode::VadOnly && vad_available {
+                    return f32::NAN;
+                }
+                return self.effective_level_threshold_db(self.gate_mode, vad_available) as f32;
+            }
+            self.threshold_db as f32
+        }
+        #[cfg(not(feature = "vad"))]
+        {
+            self.threshold_db as f32
+        }
     }
 
     /// Set maximum attenuation range in dB (clamped to the supported expander range).
@@ -295,6 +333,12 @@ impl NoiseGate {
 
     #[cfg(feature = "vad")]
     #[inline]
+    fn range_gain_threshold(&self, attenuation_fraction: f64) -> f64 {
+        util::db_to_linear(-attenuation_fraction * self.expander_range_db())
+    }
+
+    #[cfg(feature = "vad")]
+    #[inline]
     fn update_fused_gate_score(
         &mut self,
         mode: GateMode,
@@ -305,7 +349,8 @@ impl NoiseGate {
         let level_score =
             self.level_open_score(self.effective_level_threshold_db(mode, vad_available));
         let vad_score = vad_probability.clamp(0.0, 1.0);
-        let recent_score = if self.fused_gate_open || self.current_gain > 0.35 {
+        let recent_open_gain = self.range_gain_threshold(RECENT_OPEN_GAIN_ATTEN_FRACTION);
+        let recent_score = if self.fused_gate_open || self.current_gain > recent_open_gain {
             1.0
         } else {
             0.0
@@ -383,13 +428,19 @@ impl NoiseGate {
         let vad_uncertain = vad_available && vad_probability >= close_threshold;
         let level_open = self.is_open || level_score >= FUSED_GATE_OPEN_SCORE;
         let level_failsafe = self.level_failsafe_active;
-        let level_uncertain = level_score >= UNCERTAIN_LEVEL_SCORE || self.current_gain > 0.12;
+        let speech_candidate_gain = self.range_gain_threshold(SPEECH_CANDIDATE_GAIN_ATTEN_FRACTION);
+        let level_uncertain_gain = self.range_gain_threshold(LEVEL_UNCERTAIN_GAIN_ATTEN_FRACTION);
+        let level_uncertain =
+            level_score >= UNCERTAIN_LEVEL_SCORE || self.current_gain > level_uncertain_gain;
         let level_speech_candidate = level_open
-            && (!vad_available || vad_uncertain || self.current_gain > 0.20 || level_failsafe);
-        let fused_speech_candidate =
-            self.fused_gate_open && (!vad_available || vad_uncertain || self.current_gain > 0.20);
-        let vad_hold_candidate =
-            vad_held_open && (!vad_available || vad_uncertain || self.current_gain > 0.20);
+            && (!vad_available
+                || vad_uncertain
+                || self.current_gain > speech_candidate_gain
+                || level_failsafe);
+        let fused_speech_candidate = self.fused_gate_open
+            && (!vad_available || vad_uncertain || self.current_gain > speech_candidate_gain);
+        let vad_hold_candidate = vad_held_open
+            && (!vad_available || vad_uncertain || self.current_gain > speech_candidate_gain);
 
         let strong_open = match mode {
             GateMode::ThresholdOnly => level_open,
@@ -407,7 +458,9 @@ impl NoiseGate {
                     || (auto_relax && level_score > 0.08)
             }
             GateMode::VadOnly => {
-                strong_open || vad_uncertain || (auto_relax && self.current_gain > 0.12)
+                strong_open
+                    || vad_uncertain
+                    || (auto_relax && self.current_gain > level_uncertain_gain)
             }
         };
         self.probability_gate_open = strong_open || (self.probability_gate_open && sustain);
@@ -1712,5 +1765,91 @@ mod tests {
             (gain_db + 12.0).abs() < 0.5,
             "expected ~-12 dB attenuation, got {gain_db:.2} dB"
         );
+    }
+
+    #[cfg(feature = "vad")]
+    #[test]
+    fn range_relative_thresholds_scale_with_shallow_range_db() {
+        let mut gate = NoiseGate::new(-30.0, 2.0, 20.0, 48_000.0);
+        // At default 36 dB range, thresholds closely match legacy 0.35 / 0.20 / 0.12.
+        assert!((gate.range_gain_threshold(RECENT_OPEN_GAIN_ATTEN_FRACTION) - 0.3548).abs() < 0.01);
+        assert!(
+            (gate.range_gain_threshold(SPEECH_CANDIDATE_GAIN_ATTEN_FRACTION) - 0.1986).abs() < 0.01
+        );
+        assert!(
+            (gate.range_gain_threshold(LEVEL_UNCERTAIN_GAIN_ATTEN_FRACTION) - 0.1208).abs() < 0.01
+        );
+
+        // At 12 dB range (closed floor ~0.251), all thresholds stay strictly above floor.
+        gate.set_range_db(12.0);
+        let floor = util::db_to_linear(-12.0);
+        assert!(gate.range_gain_threshold(LEVEL_UNCERTAIN_GAIN_ATTEN_FRACTION) > floor + 0.2);
+        assert!(
+            gate.range_gain_threshold(SPEECH_CANDIDATE_GAIN_ATTEN_FRACTION)
+                > gate.range_gain_threshold(LEVEL_UNCERTAIN_GAIN_ATTEN_FRACTION)
+        );
+        assert!(
+            gate.range_gain_threshold(RECENT_OPEN_GAIN_ATTEN_FRACTION)
+                > gate.range_gain_threshold(SPEECH_CANDIDATE_GAIN_ATTEN_FRACTION)
+        );
+    }
+
+    #[test]
+    fn effective_threshold_db_tracks_manual_mode() {
+        let mut gate = NoiseGate::new(-42.5, 5.0, 50.0, 48_000.0);
+        assert_eq!(gate.effective_threshold_db(), -42.5);
+        gate.set_threshold(-28.0);
+        assert_eq!(gate.effective_threshold_db(), -28.0);
+    }
+
+    #[cfg(feature = "vad")]
+    #[test]
+    fn effective_threshold_db_tracks_auto_and_vad_only_modes() {
+        let mut gate = NoiseGate::new(-40.0, 1.0, 20.0, 48_000.0);
+        gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(48_000, 0.45)));
+
+        // ThresholdOnly always returns manual threshold.
+        gate.set_gate_mode(GateMode::ThresholdOnly);
+        gate.set_external_vad_probability(0.9, true);
+        assert_eq!(gate.effective_threshold_db(), -40.0);
+
+        // VadAssisted with auto-threshold disabled returns manual threshold.
+        gate.set_gate_mode(GateMode::VadAssisted);
+        gate.set_auto_threshold(false);
+        gate.set_external_vad_probability(0.0, true);
+        assert_eq!(gate.effective_threshold_db(), -40.0);
+
+        // VadAssisted with auto-threshold enabled and stale VAD falls back to manual.
+        gate.set_auto_threshold(true);
+        gate.set_external_vad_probability(0.0, false);
+        assert_eq!(gate.effective_threshold_db(), -40.0);
+
+        // VadAssisted with auto-threshold enabled and fresh VAD tracks noise floor + margin.
+        gate.set_margin(8.0);
+        gate.set_external_vad_probability(0.0, true);
+        let noise_amp = 10.0_f32.powf(-32.0 / 20.0);
+        for _ in 0..400 {
+            let mut block = vec![noise_amp; 480];
+            gate.process_block_inplace(&mut block);
+        }
+        let expected_auto = gate
+            .vad_auto_gate
+            .as_ref()
+            .unwrap()
+            .effective_threshold_db();
+        assert_eq!(gate.effective_threshold_db(), expected_auto);
+        assert!(
+            (expected_auto - (-32.0 + 8.0)).abs() < 2.0,
+            "expected auto threshold near -24 dB, got {expected_auto}"
+        );
+
+        // VadOnly with fresh/available VAD returns NaN (voice detection alone decides).
+        gate.set_gate_mode(GateMode::VadOnly);
+        gate.set_external_vad_probability(0.8, true);
+        assert!(gate.effective_threshold_db().is_nan());
+
+        // VadOnly when VAD is unavailable falls back to manual threshold.
+        gate.set_external_vad_probability(0.0, false);
+        assert_eq!(gate.effective_threshold_db(), -40.0);
     }
 }

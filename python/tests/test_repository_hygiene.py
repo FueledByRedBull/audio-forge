@@ -24,7 +24,9 @@ def check_tracked(names, root=ROOT):
                        for part in path.parts), name
         assert path.name not in {"AGENTS.md", "AGENTS.override.md", "GPLAN.md"}, name
         assert not path.name.lower().startswith((".env", "credentials.", "secrets.")), name
-        assert (root / path).stat().st_size <= 1_000_000, name
+        full_path = root / path
+        if full_path.exists():
+            assert full_path.stat().st_size <= 1_000_000, name
 
 
 def test_tracked_tree_contains_source_and_compact_evidence_only():

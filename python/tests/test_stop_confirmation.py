@@ -22,6 +22,8 @@ _CONFIRM_STOP = MainWindow._confirm_stop  # conftest replaces it for every other
 def live(isolated_main_window):
     """A window whose engine is running, and the question it would ask before a Stop."""
     window: Any = isolated_main_window
+    window.meter_timer.stop()
+    window.diagnostics_timer.stop()
     engine = FakeEngine()
     window.processor = window.engine_session.processor = engine
     engine.running = True
@@ -238,6 +240,8 @@ def test_the_box_closes_as_keep_running_when_the_audio_stops_on_its_own(
     isolated_main_window, monkeypatch, qapp
 ):
     window: Any = isolated_main_window
+    window.meter_timer.stop()
+    window.diagnostics_timer.stop()
     engine = FakeEngine()
     window.processor = window.engine_session.processor = engine
     engine.running = True

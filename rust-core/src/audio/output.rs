@@ -230,7 +230,7 @@ impl RawModeOutcome {
         }
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) const fn from_set_client_properties(hresult: i32) -> Self {
         let status = if hresult >= 0 {
             RawModeStatus::Accepted
@@ -243,7 +243,7 @@ impl RawModeOutcome {
         }
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) const fn interface_unavailable(hresult: i32) -> Self {
         Self {
             status: RawModeStatus::InterfaceUnavailable,
@@ -253,7 +253,7 @@ impl RawModeOutcome {
 
     /// When a low-period open falls back to CPAL, never report `raw_accepted`
     /// because the running CPAL stream did not opt into `AUDCLNT_STREAMOPTIONS_RAW`.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) const fn for_declined(self) -> Self {
         match self.status {
             RawModeStatus::RejectedFallback
@@ -308,7 +308,7 @@ impl AtomicRawMode {
             .then(|| self.hresult.load(Ordering::Relaxed))
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn load(&self) -> RawModeOutcome {
         let status = self.status();
         let hresult = self.hresult();

@@ -11,7 +11,6 @@ pub mod noise_suppressor;
 #[cfg(any(feature = "deepfilter", feature = "vad"))]
 pub(crate) mod ort_init;
 pub mod rnnoise;
-#[cfg(any(feature = "vad", feature = "deepfilter"))]
 pub(crate) mod sha256;
 pub mod svf;
 pub mod true_peak;
@@ -48,3 +47,8 @@ pub use vad::{GateMode, VadAutoGate};
 
 #[cfg(feature = "deepfilter")]
 pub use deepfilter_ffi::{DeepFilterProcessor, DEEPFILTER_FRAME_SIZE};
+
+#[cfg(test)]
+mod migrated_dsp_tests;
+#[cfg(test)]
+mod migrated_eq_tests;

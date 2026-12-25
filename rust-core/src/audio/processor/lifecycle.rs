@@ -712,6 +712,7 @@ impl AudioProcessor {
             .input
             .exclusive_mode_failure_code
             .store(stream.exclusive_failure_code(), Ordering::Relaxed);
+        self.shared.input.raw_mode.store(stream.raw_mode_outcome());
         self.shared
             .input
             .sample_rate
@@ -817,6 +818,7 @@ impl AudioProcessor {
         output
             .pipewire_backend
             .store(stream.is_pipewire(), Ordering::Relaxed);
+        output.raw_mode.store(stream.raw_mode_outcome());
         // Seed `sustained_callback_frames` only when WASAPI `IAudioClient3`
         // explicitly negotiated a low-period stream; standard `cpal` streams
         // measure actual callback sizes so 20 ms Bluetooth/USB drivers don't
@@ -1033,6 +1035,7 @@ impl AudioProcessor {
             .input
             .exclusive_mode_failure_code
             .store(0, Ordering::Relaxed);
+        self.shared.input.raw_mode.reset();
         self.shared
             .output
             .fixed_buffer_frames
@@ -1042,6 +1045,7 @@ impl AudioProcessor {
             .low_period_frames
             .store(0, Ordering::Relaxed);
         let output = &self.shared.output;
+        output.raw_mode.reset();
         output.device_buffer_frames.store(0, Ordering::Relaxed);
         output.device_period_frames.store(0, Ordering::Relaxed);
         output.device_stream_latency_us.store(0, Ordering::Relaxed);

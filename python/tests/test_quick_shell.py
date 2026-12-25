@@ -718,7 +718,7 @@ def test_the_health_mark_is_drawn_again_in_a_new_theme(quick_window, qapp, monke
 
     view = quick_window
     mark = next(
-        item for item in _items(_scene_item(view, "healthChip")) if "StateMark" in item.metaObject().className()
+        item for item in _items(_scene_item(view, "healthChip")) if item.objectName() == "badgeCanvas"
     )
     meta = mark.metaObject()
     QTest.qWait(50)
@@ -3219,3 +3219,74 @@ def test_settings_rows_use_sentence_case_consistently(quick_window) -> None:
                 if clean in allowed_caps:
                     continue
                 assert clean == clean.lower(), f"unexpected Title Case word {word!r} in Settings row {label!r}"
+
+
+def test_window_shortcuts_ignore_keys_while_a_transient_child_is_active(quick_window, qapp) -> None:
+    from mic_eq.ui.quick_scene import SceneDialog
+
+    window = quick_window
+    window.requestActivate()
+    assert QTest.qWaitForWindowActive(window)
+    assert window.quick_bridge.focused is True
+    assert window.user_mute_checkbox_action.isChecked() is False
+
+    dialog = SceneDialog(window, "Main modal dialog")
+    dialog.show()
+    dialog.requestActivate()
+    assert QTest.qWaitForWindowActive(dialog)
+    qapp.processEvents()
+    try:
+        assert window.quick_bridge.focused is False
+        QTest.keyClick(dialog, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(window, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+        qapp.processEvents()
+        assert window.user_mute_checkbox_action.isChecked() is False
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+    window.requestActivate()
+    assert QTest.qWaitForWindowActive(window)
+    qapp.processEvents()
+    assert window.quick_bridge.focused is True
+    QTest.keyClick(window, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+    qapp.processEvents()
+    assert window.user_mute_checkbox_action.isChecked() is True
+    QTest.keyClick(window, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+    qapp.processEvents()
+    assert window.user_mute_checkbox_action.isChecked() is False
+
+    window.compact_window_action.trigger()
+    qapp.processEvents()
+    compact = window.compact_window
+    assert compact is not None and compact.isVisible()
+    compact.requestActivate()
+    assert QTest.qWaitForWindowActive(compact)
+    assert compact.focused is True
+
+    compact_dialog = SceneDialog(compact, "Compact modal dialog")
+    compact_dialog.show()
+    compact_dialog.requestActivate()
+    assert QTest.qWaitForWindowActive(compact_dialog)
+    qapp.processEvents()
+    try:
+        assert compact.focused is False
+        close_keys = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        QTest.keyClick(compact_dialog, Qt.Key.Key_A, close_keys)
+        QTest.keyClick(compact, Qt.Key.Key_A, close_keys)
+        qapp.processEvents()
+        assert compact.isVisible() and not window.isVisible()
+    finally:
+        compact_dialog.close()
+        compact_dialog.deleteLater()
+
+    compact.requestActivate()
+    assert QTest.qWaitForWindowActive(compact)
+    qapp.processEvents()
+    assert compact.focused is True
+    QTest.keyClick(
+        compact, Qt.Key.Key_A,
+        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+    )
+    qapp.processEvents()
+    assert window.isVisible() and not compact.isVisible()

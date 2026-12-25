@@ -183,8 +183,8 @@ def test_perceptual_smoothing_crossfade_continuity_and_nperseg_scaling():
     smoothed = spectrum.smooth_spectrum_perceptual(freqs, spec, strength="balanced")
     fine = spectrum.smooth_spectrum_octave(freqs, spec, fraction=12)
     cross_mask = (freqs >= 2900.0) & (freqs <= 4200.0)
-    max_step = float(np.max(np.abs(np.diff(smoothed[cross_mask]))))
-    fine_step = float(np.max(np.abs(np.diff(fine[cross_mask]))))
+    max_step = float(np.max(np.abs(np.diff(np.asarray(smoothed)[cross_mask]))))
+    fine_step = float(np.max(np.abs(np.diff(np.asarray(fine)[cross_mask]))))
     assert max_step <= fine_step + 0.15
 
 
@@ -247,8 +247,8 @@ def test_log_freq_weights_snr_reliability_and_grid_invariance():
     centers = [float(v) for v in np.geomspace(80.0, 12_000.0, 10)]
     f256 = np.geomspace(20.0, 20_000.0, 256)
     f512 = np.geomspace(20.0, 20_000.0, 512)
-    r256 = _gain_only_residuals(gains, f256, np.zeros_like(f256), np.ones_like(f256), centers, qs, np.ones_like(f256))
-    r512 = _gain_only_residuals(gains, f512, np.zeros_like(f512), np.ones_like(f512), centers, qs, np.ones_like(f512))
+    r256 = np.asarray(_gain_only_residuals(gains, f256, np.zeros_like(f256), np.ones_like(f256), centers, qs, np.ones_like(f256)))
+    r512 = np.asarray(_gain_only_residuals(gains, f512, np.zeros_like(f512), np.ones_like(f512), centers, qs, np.ones_like(f512)))
     assert float(np.sum(r256 ** 2)) == pytest.approx(float(np.sum(r512 ** 2)), rel=1e-6)
     # Exact equivalence at N=256 (scale == 1.0).
     assert np.allclose(r256, np.ones_like(f256))
@@ -360,13 +360,13 @@ def test_adaptive_auto_eq_centers_on_ltass_and_avoids_saturation():
     assert np.allclose(flat_adaptive, 0.0)
     warm_static = get_target_curve(freqs, "warm", target_mode="static")
     warm_adaptive = get_target_curve(freqs, "warm", measured_db=harsh, target_mode="adaptive")
-    assert np.allclose(warm_adaptive, np.clip(warm_static * 0.4, -2.0, 2.0))
+    assert np.allclose(warm_adaptive, np.clip(np.asarray(warm_static) * 0.4, -2.0, 2.0))
 
     # Sparse frequency grid (< 2 bins in bands/voice range) falls back cleanly.
     sparse_freqs = np.array([100.0, 500.0, 2000.0, 7000.0])
     sparse_db = np.array([-10.0, -20.0, -34.5, -45.8])
     sparse_offsets = _adaptive_voice_offsets(sparse_freqs, sparse_db)
-    assert sparse_offsets.shape == sparse_freqs.shape
+    assert (len(sparse_offsets),) == sparse_freqs.shape
     assert np.all(np.isfinite(sparse_offsets))
 
 

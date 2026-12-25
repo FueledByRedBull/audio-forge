@@ -9,12 +9,13 @@ import time
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any, NamedTuple, cast
-import numpy as np
+
 from PySide6.QtCore import QThread, Signal
 
 from ..analysis.auto_eq import analyze_auto_eq
 from ..analysis.cancellation import AnalysisCancelled
 from ..analysis.noise_reference import NoiseReferenceAnalysis
+from ..array_utils import FloatBuffer, as_f32_array
 
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,7 @@ class AnalysisWorker(CancellableWorker):
         Initialize analysis worker.
 
         Args:
-            audio_data: Recorded audio samples (float32 NumPy array)
+            audio_data: Recorded audio samples (float32 buffer)
             sample_rate: Sample rate in Hz from the active processor
             target_preset: Target key from the built-in curve catalog
             target_mode: Target behavior ('adaptive' or 'static')
@@ -105,7 +106,7 @@ class AnalysisWorker(CancellableWorker):
         self.headroom_audio_data = (
             None
             if headroom_audio_data is None
-            else np.ascontiguousarray(headroom_audio_data, dtype=np.float32).copy()
+            else as_f32_array(headroom_audio_data, copy=True)
         )
         self.headroom_chain_settings = deepcopy(headroom_chain_settings)
         self._start_time = None
@@ -150,7 +151,7 @@ class AnalysisWorker(CancellableWorker):
 class CaptureAnalysis(NamedTuple):
     """What a finished take needs before a dialog can decide about it."""
 
-    audio: np.ndarray
+    audio: FloatBuffer
     silent: bool
     noise_quality: NoiseReferenceAnalysis | None = None
 

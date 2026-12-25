@@ -17,6 +17,7 @@ in a pull request meant to change what Voice Setup decides, and say why.
 
 from __future__ import annotations
 
+from array import array
 import json
 import math
 import os
@@ -75,6 +76,8 @@ def _normalized(value: Any) -> Any:
         return {str(key): _normalized(child) for key, child in value.items() if "runtime" not in str(key)}
     if isinstance(value, (list, tuple)):
         return [_normalized(child) for child in value]
+    if isinstance(value, array):
+        return _normalized(value.tolist())
     if isinstance(value, np.ndarray):
         return _normalized(value.tolist())
     if isinstance(value, np.generic):

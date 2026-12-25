@@ -10,7 +10,7 @@ use cpal::{
     BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedStreamConfig,
 };
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use super::buffer::AudioConsumer;
@@ -25,8 +25,12 @@ use super::wasapi_render::{
     probe_standard_buffer, short_period_is_verified, LowPeriodStream, Opened,
 };
 use super::{
-    find_48khz_config, handle_stream_error, requested_fixed_buffer_frames, stream_config_arg,
+    find_48khz_config, handle_stream_error, requested_fixed_buffer_frames,
     supported_fixed_buffer_frames, validate_stream_format,
+};
+use crate::analysis::qpc_latency::{
+    RAW_MODE_ACCEPTED, RAW_MODE_FAILED, RAW_MODE_INTERFACE_UNAVAILABLE, RAW_MODE_NOT_REQUESTED,
+    RAW_MODE_REJECTED_FALLBACK,
 };
 
 pub(crate) struct OutputProbeControl {
@@ -175,12 +179,150 @@ pub struct OutputDeviceBuffer {
     pub failure_code: u32,
 }
 
+/// Engine-side WASAPI `AUDCLNT_STREAMOPTIONS_RAW` negotiation outcome.
+///
+/// String representations reuse `crate::analysis::qpc_latency::RAW_MODE_*`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RawModeStatus {
+    #[default]
+    NotRequested = 0,
+    Accepted = 1,
+    RejectedFallback = 2,
+    InterfaceUnavailable = 3,
+    Failed = 4,
+}
+
+impl RawModeStatus {
+    pub(crate) fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Accepted,
+            2 => Self::RejectedFallback,
+            3 => Self::InterfaceUnavailable,
+            4 => Self::Failed,
+            _ => Self::NotRequested,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRequested => RAW_MODE_NOT_REQUESTED,
+            Self::Accepted => RAW_MODE_ACCEPTED,
+            Self::RejectedFallback => RAW_MODE_REJECTED_FALLBACK,
+            Self::InterfaceUnavailable => RAW_MODE_INTERFACE_UNAVAILABLE,
+            Self::Failed => RAW_MODE_FAILED,
+        }
+    }
+}
+
+/// Combined status and optional signed `HRESULT` for a WASAPI RAW-mode attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RawModeOutcome {
+    pub(crate) status: RawModeStatus,
+    pub(crate) hresult: Option<i32>,
+}
+
+impl RawModeOutcome {
+    pub(crate) const fn not_requested() -> Self {
+        Self {
+            status: RawModeStatus::NotRequested,
+            hresult: None,
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const fn from_set_client_properties(hresult: i32) -> Self {
+        let status = if hresult >= 0 {
+            RawModeStatus::Accepted
+        } else {
+            RawModeStatus::RejectedFallback
+        };
+        Self {
+            status,
+            hresult: Some(hresult),
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const fn interface_unavailable(hresult: i32) -> Self {
+        Self {
+            status: RawModeStatus::InterfaceUnavailable,
+            hresult: Some(hresult),
+        }
+    }
+
+    /// When a low-period open falls back to CPAL, never report `raw_accepted`
+    /// because the running CPAL stream did not opt into `AUDCLNT_STREAMOPTIONS_RAW`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const fn for_declined(self) -> Self {
+        match self.status {
+            RawModeStatus::RejectedFallback
+            | RawModeStatus::InterfaceUnavailable
+            | RawModeStatus::Failed => self,
+            RawModeStatus::Accepted | RawModeStatus::NotRequested => Self::not_requested(),
+        }
+    }
+}
+
+/// Lock-free atomic storage for a [`RawModeOutcome`].
+pub(crate) struct AtomicRawMode {
+    status: AtomicU8,
+    has_hresult: AtomicBool,
+    hresult: AtomicI32,
+}
+
+impl AtomicRawMode {
+    pub(crate) fn new() -> Self {
+        Self {
+            status: AtomicU8::new(RawModeStatus::NotRequested as u8),
+            has_hresult: AtomicBool::new(false),
+            hresult: AtomicI32::new(0),
+        }
+    }
+
+    pub(crate) fn store(&self, outcome: RawModeOutcome) {
+        match outcome.hresult {
+            Some(hr) => {
+                self.hresult.store(hr, Ordering::Relaxed);
+                self.has_hresult.store(true, Ordering::Release);
+            }
+            None => {
+                self.has_hresult.store(false, Ordering::Release);
+                self.hresult.store(0, Ordering::Relaxed);
+            }
+        }
+        self.status.store(outcome.status as u8, Ordering::Release);
+    }
+
+    pub(crate) fn reset(&self) {
+        self.store(RawModeOutcome::not_requested());
+    }
+
+    pub(crate) fn status(&self) -> RawModeStatus {
+        RawModeStatus::from_u8(self.status.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn hresult(&self) -> Option<i32> {
+        self.has_hresult
+            .load(Ordering::Acquire)
+            .then(|| self.hresult.load(Ordering::Relaxed))
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn load(&self) -> RawModeOutcome {
+        let status = self.status();
+        let hresult = self.hresult();
+        RawModeOutcome { status, hresult }
+    }
+}
+
 /// Audio output stream
 pub struct AudioOutput {
     stream: OutputBackend,
     device_info: AudioDeviceInfo,
     fixed_buffer_frames: Option<u32>,
     device_buffer: OutputDeviceBuffer,
+    raw_mode_outcome: RawModeOutcome,
     is_pipewire: bool,
 }
 
@@ -349,7 +491,7 @@ impl AudioOutput {
     {
         device
             .build_output_stream(
-                stream_config_arg(config),
+                *config,
                 |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                     let silence = T::from_sample(0.0_f32);
                     for sample in data {
@@ -774,7 +916,7 @@ impl AudioOutput {
     {
         device
             .build_output_stream(
-                stream_config_arg(&stream_config),
+                stream_config,
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.render(data),
                 move |err| {
                     handle_stream_error(
@@ -818,9 +960,13 @@ impl AudioOutput {
             request_decay_frames: request_decay_frames(setup.device_info.sample_rate),
         };
 
+        #[cfg(not(windows))]
+        let raw_mode_outcome = RawModeOutcome::not_requested();
+
         #[cfg(windows)]
-        let renderer = {
+        let (renderer, raw_mode_outcome) = {
             let mut renderer = renderer;
+            let mut raw_mode_outcome = RawModeOutcome::not_requested();
             // The variable asks for a cpal buffer, and 0 keeps cpal's default.
             let opted_out = std::env::var_os("AUDIOFORGE_FIXED_OUTPUT_BUFFER_FRAMES").is_some();
             let endpoint_id = setup
@@ -842,27 +988,31 @@ impl AudioOutput {
                     failure.clone(),
                 ) {
                     Opened::Running(stream) => {
+                        let raw_mode_outcome = stream.raw_mode_outcome();
                         return Ok(Self {
                             device_buffer: stream.device_buffer(),
                             stream: OutputBackend::LowPeriod(stream),
                             device_info: setup.device_info,
                             fixed_buffer_frames: None,
+                            raw_mode_outcome,
                             is_pipewire: false,
                         });
                     }
                     Opened::Declined {
                         renderer: returned,
                         failure_code: code,
+                        raw_mode,
                     } => {
                         renderer = *returned;
                         renderer.start_reserve_frames = standard_reserve;
+                        raw_mode_outcome = raw_mode;
                         failure
                             .low_period_failure_code
                             .store(code, Ordering::Relaxed);
                     }
                 }
             }
-            renderer
+            (renderer, raw_mode_outcome)
         };
 
         let sample_format = setup.supported_config.sample_format();
@@ -902,6 +1052,7 @@ impl AudioOutput {
             device_info: setup.device_info,
             fixed_buffer_frames,
             device_buffer,
+            raw_mode_outcome,
             is_pipewire: setup.is_pipewire,
         })
     }
@@ -946,6 +1097,11 @@ impl AudioOutput {
     /// The device buffering read when the stream opened.
     pub fn device_buffer(&self) -> OutputDeviceBuffer {
         self.device_buffer
+    }
+
+    /// Outcome of the engine-side `AUDCLNT_STREAMOPTIONS_RAW` attempt, if any.
+    pub(crate) fn raw_mode_outcome(&self) -> RawModeOutcome {
+        self.raw_mode_outcome
     }
 
     /// Whether the output stream runs on Linux's PipeWire CPAL host.
@@ -1787,6 +1943,7 @@ mod tests {
             Opened::Declined {
                 mut renderer,
                 failure_code,
+                ..
             } => {
                 assert_ne!(failure_code, 0);
                 let mut data = [1.0_f32; 8];

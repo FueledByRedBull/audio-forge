@@ -113,8 +113,8 @@ def test_clip_fusion_is_continuous_around_operating_threshold():
     differences = np.diff(probabilities)
     assert np.all(differences > 0.0)
     assert float(np.max(differences)) < 0.02
-    assert np.all(FRAME_COEFFICIENTS >= 0.0)
-    assert np.all(CLIP_COEFFICIENTS >= 0.0)
+    assert all(value >= 0.0 for value in FRAME_COEFFICIENTS)
+    assert all(value >= 0.0 for value in CLIP_COEFFICIENTS)
 
 
 def test_threshold_search_takes_the_best_recall_within_the_false_positive_limit():

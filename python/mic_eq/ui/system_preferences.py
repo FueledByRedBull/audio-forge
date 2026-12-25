@@ -10,10 +10,6 @@ tells it when to look again.
 from __future__ import annotations
 
 from collections.abc import Callable
-import configparser
-import ctypes
-import os
-from pathlib import Path
 import sys
 from typing import Any
 
@@ -26,6 +22,8 @@ from PySide6.QtCore import (
     Slot,
 )
 from PySide6.QtGui import QGuiApplication
+
+from .. import mic_eq_core
 
 PORTAL_SERVICE = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -100,17 +98,7 @@ def portal_setting(namespace: str, key: str) -> Any | None:
 def gtk_animations_enabled() -> bool | None:
     """``gtk-enable-animations`` from the user's GTK 4 or GTK 3 settings, else ``None``."""
 
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    for version in ("gtk-4.0", "gtk-3.0"):
-        parser = configparser.ConfigParser(interpolation=None)
-        try:
-            parser.read(config_home / version / "settings.ini", encoding="utf-8")
-        except (OSError, UnicodeError, configparser.Error):
-            continue
-        value = parser.get("Settings", "gtk-enable-animations", fallback=None)
-        if value is not None:
-            return value.strip().lower() in {"1", "true", "yes", "on"}
-    return None
+    return mic_eq_core.gtk_animations_enabled()
 
 
 def qt_high_contrast() -> bool | None:
@@ -223,9 +211,8 @@ class _SettingChangeFilter(QAbstractNativeEventFilter):
 
     def nativeEventFilter(self, event_type, message):
         if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
-            from ctypes import wintypes
-
-            if ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents.message == WM_SETTINGCHANGE:
+            msg_id, _w_param, _l_param = mic_eq_core.read_win32_msg(int(message))
+            if msg_id == WM_SETTINGCHANGE:
                 self._on_change()
         return False, 0
 

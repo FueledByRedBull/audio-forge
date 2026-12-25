@@ -7,12 +7,14 @@ from collections.abc import Callable, Mapping
 from functools import partial
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
-import numpy as np
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
+
+from ..array_utils import FloatInput, all_finite, allclose, as_f32_array
 
 from ..analysis.noise_reference import (
     SILENT_REFERENCE_GUIDANCE,
@@ -231,7 +233,7 @@ def _candidate_preset(
     )
     if isinstance(reliability, (int, float)) and not isinstance(reliability, bool):
         reliability_value = float(reliability)
-        if np.isfinite(reliability_value):
+        if math.isfinite(reliability_value):
             return Preset.from_dict(payload), reliability_value
     return Preset.from_dict(payload), None
 
@@ -388,15 +390,15 @@ class VoiceSetupVerificationWorker(CancellableWorker):
 
     def __init__(
         self,
-        noise_audio: np.ndarray,
-        original_speech_audio: np.ndarray,
-        verification_speech_audio: np.ndarray,
+        noise_audio: FloatInput,
+        original_speech_audio: FloatInput,
+        verification_speech_audio: FloatInput,
         sample_rate: int,
         setup_result: dict[str, Any],
         target_preset: str,
         *,
-        raw_noise_audio: np.ndarray | None = None,
-        raw_verification_speech_audio: np.ndarray | None = None,
+        raw_noise_audio: FloatInput | None = None,
+        raw_verification_speech_audio: FloatInput | None = None,
     ) -> None:
         super().__init__()
         self.noise_audio = noise_audio
@@ -438,7 +440,7 @@ def _recorded_text(seconds: float, duration: float) -> str:
 
 
 def _analyze_capture(
-    raw_audio: np.ndarray,
+    raw_audio: FloatInput,
     sample_rate: int,
     phase: str,
     metadata: CaptureMetadata | None,
@@ -539,11 +541,11 @@ class VoiceSetupFlow(QObject):
         self._prompts = prompts
 
         self.setup_state = "idle"
-        self.noise_audio: np.ndarray | None = None
-        self.voice_audio: np.ndarray | None = None
-        self.preview_noise_audio: np.ndarray | None = None
-        self.preview_voice_audio: np.ndarray | None = None
-        self.preview_verification_audio: np.ndarray | None = None
+        self.noise_audio: FloatInput | None = None
+        self.voice_audio: FloatInput | None = None
+        self.preview_noise_audio: FloatInput | None = None
+        self.preview_voice_audio: FloatInput | None = None
+        self.preview_verification_audio: FloatInput | None = None
         self.noise_metadata: CaptureMetadata | None = None
         self.voice_metadata: CaptureMetadata | None = None
         self._current_capture_metadata: CaptureMetadata | None = None
@@ -565,7 +567,7 @@ class VoiceSetupFlow(QObject):
         self._audio_lease: AudioLease | None = None
         self._recording_duration = NOISE_RECORDING_DURATION
         self._capture_session: CaptureSession | None = None
-        self._verification_audio: np.ndarray | None = None
+        self._verification_audio: FloatInput | None = None
         self._verification_adjustment_count = 0
         self._verification_bad_capture_count = 0
         self._verification_last_reduction_metrics: dict[str, float] | None = None
@@ -968,7 +970,7 @@ class VoiceSetupFlow(QObject):
                 if audio is None:
                     self._on_recording_failed(plain_error("Recording failed - no audio data"))
                     return
-                self.take_finished(np.asarray(audio, dtype=np.float32))
+                self.take_finished(as_f32_array(audio))
         except Exception as exc:
             self.recording_timer.stop()
             self._on_recording_failed(plain_error(f"Recording error: {exc}"))
@@ -1005,11 +1007,11 @@ class VoiceSetupFlow(QObject):
         """Update the live label only when it changed; this runs on every 100 ms poll."""
         self.view_model.set_warning(message, state=state, strong=True)
 
-    def _finish_level_check(self, audio_data: np.ndarray) -> None:
+    def _finish_level_check(self, audio_data: FloatInput) -> None:
         """Judge the check from its samples and offer the next step the verdict allows."""
         metadata = self._current_capture_metadata
         sample_rate = int(metadata.sample_rate) if metadata is not None and metadata.sample_rate else 48_000
-        verdict = verdict_from_audio(np.asarray(audio_data, dtype=np.float32), sample_rate)
+        verdict = verdict_from_audio(as_f32_array(audio_data), sample_rate)
         choices = level_choices(verdict, "Record Room Noise")
         self._level_verdict = verdict
         self.setup_state = "level_result"
@@ -1031,15 +1033,13 @@ class VoiceSetupFlow(QObject):
         if choices.override is not None:
             self.view_model.set_page(overrideText=choices.override)
 
-    def take_finished(self, audio_data: np.ndarray) -> None:
+    def take_finished(self, audio_data: FloatInput) -> None:
         if self.setup_state == "level_check":
             self._finish_level_check(audio_data)
             return
         self.view_model.set_page(startEnabled=True, retakeShown=True, timeDone=False)
 
-        raw_audio = np.ascontiguousarray(
-            np.asarray(audio_data, dtype=np.float32).reshape(-1).copy()
-        )
+        raw_audio = as_f32_array(audio_data, copy=True)
         sample_rate = (
             int(self._current_capture_metadata.sample_rate)
             if self._current_capture_metadata is not None
@@ -1048,7 +1048,7 @@ class VoiceSetupFlow(QObject):
         )
 
         # The pre-filter cannot take non-finite samples, in any step.
-        if not np.isfinite(raw_audio).all():
+        if not all_finite(raw_audio):
             self._reject_capture(
                 "The recording held invalid audio data, which usually means the audio "
                 "driver glitched. Restart processing and record again."
@@ -1099,7 +1099,7 @@ class VoiceSetupFlow(QObject):
     def _on_capture_analyzed(
         self,
         analysis: CaptureAnalysis,
-        raw_audio: np.ndarray,
+        raw_audio: FloatInput,
         phase: str,
         generation: int,
     ) -> None:
@@ -1261,8 +1261,8 @@ class VoiceSetupFlow(QObject):
             capture={
                 "generation": generation,
                 "sample_rate": _processor_sample_rate(parent),
-                "noise_samples": int(self.noise_audio.size),
-                "voice_samples": int(self.voice_audio.size),
+                "noise_samples": len(self.noise_audio),
+                "voice_samples": len(self.voice_audio),
                 "context_key": self._capture_context_key,
             },
             options={
@@ -1443,7 +1443,7 @@ class VoiceSetupFlow(QObject):
         proposed, previous = comparable(recommended), comparable(current)
         for key in proposed.keys() & previous.keys():
             try:
-                same = bool(np.allclose(proposed[key], previous[key], rtol=0.0, atol=1e-3))
+                same = allclose(proposed[key], previous[key], rtol=0.0, atol=1e-3)
             except (TypeError, ValueError):
                 same = proposed[key] == previous[key]
             if not same:
@@ -1773,9 +1773,9 @@ class VoiceSetupFlow(QObject):
             return "candidate capture identity is missing"
         if self.noise_audio is None or self.voice_audio is None:
             return "voice setup capture is incomplete"
-        if capture.get("noise_samples") != int(self.noise_audio.size):
+        if capture.get("noise_samples") != len(self.noise_audio):
             return "room-noise capture changed after analysis"
-        if capture.get("voice_samples") != int(self.voice_audio.size):
+        if capture.get("voice_samples") != len(self.voice_audio):
             return "voice capture changed after analysis"
         try:
             if capture.get("sample_rate") != _processor_sample_rate(parent):
@@ -2058,7 +2058,7 @@ class VoiceSetupFlow(QObject):
                 if (
                     isinstance(current_reliability, (int, float))
                     and not isinstance(current_reliability, bool)
-                    and np.isfinite(float(current_reliability))
+                    and math.isfinite(float(current_reliability))
                 ):
                     reliability = float(current_reliability)
             except Exception:
@@ -2213,7 +2213,7 @@ class VoiceSetupFlow(QObject):
             )
         return True, "; ".join(adjustment_notes) or None
 
-    def _start_verification_worker(self, audio_data: np.ndarray) -> None:
+    def _start_verification_worker(self, audio_data: FloatInput) -> None:
         if self._close_requested:
             return
         setup_result = self.setup_result
@@ -2305,7 +2305,7 @@ class VoiceSetupFlow(QObject):
         self._refresh_review()
         return True
 
-    def _complete_verification(self, audio_data: np.ndarray) -> None:
+    def _complete_verification(self, audio_data: FloatInput) -> None:
         if (
             self.setup_result is None
             or self.noise_audio is None
@@ -2321,9 +2321,7 @@ class VoiceSetupFlow(QObject):
                 )
             )
             return
-        self._verification_audio = np.ascontiguousarray(
-            np.asarray(audio_data, dtype=np.float32).reshape(-1).copy()
-        )
+        self._verification_audio = as_f32_array(audio_data, copy=True)
         self._start_verification_worker(self._verification_audio)
 
     def _finalize_verified_setup(self) -> None:
@@ -2524,7 +2522,7 @@ class VoiceSetupFlow(QObject):
             limiter_limit_val = allowance_val if allowance_val > 0.0 else 1.0
             if (
                 isinstance(limiter_pressure_val, (int, float))
-                and np.isfinite(float(limiter_pressure_val))
+                and math.isfinite(float(limiter_pressure_val))
                 and float(limiter_pressure_val) > limiter_limit_val
             ):
                 self._verification_last_limiter_excess_db = (

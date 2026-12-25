@@ -120,7 +120,9 @@ def test_headroom_verdicts_thresholds_and_released_excess() -> None:
         {names[0]: NAN, names[1]: 0.0, names[2]: 0.0},
         {names[0]: 2.0, names[1]: INF, names[2]: 0.0},
         {names[0]: 2.0, names[1]: np.float32("nan"), names[2]: 0.0},
+        {names[0]: True, names[1]: 0.0, names[2]: 0.0},
     )
     for bad_reading in bad_readings:
         assert native.is_headroom_safe(bad_reading) is False
+        assert native.headroom_excess_db(bad_reading) == math.inf
         assert native.safety_metric_problems(bad_reading)

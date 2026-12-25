@@ -4,17 +4,17 @@ OBS-style level meters
 Meters are QObject models that hold the readings and know how to paint them;
 The Qt Quick item is a thin view over a model.
 LevelMeter shows RMS level as a filled bar with peak hold indicator.
-Color gradient: green → yellow → red
+Color gradient: blue-grey → yellow → red
 """
 
 import math
 import time
-from collections import deque
 from collections.abc import Callable
 
 from PySide6.QtCore import Property, QObject, Qt, QTimer, QRectF, Signal, Slot
 from PySide6.QtGui import QPainter, QLinearGradient, QPen, QFont
 
+from .. import LevelMeterTracker
 from ..analysis.voice_setup import CLIP_FLAT_TOP_S
 from .theme import PALETTE, TYPE_TICK_PX, painter_font, qcolor
 
@@ -84,13 +84,6 @@ def _step_lefts(width: float) -> list[float]:
         lefts.append(left)
         left += SEGMENT_PITCH
     return lefts
-
-
-def _linear_to_db(value: float | None) -> float | None:
-    """Convert a linear peak to dB; nothing usable gives ``None``."""
-    if value is None or not math.isfinite(value) or value <= 0.0:
-        return None
-    return 20.0 * math.log10(value)
 
 
 def _scale_mark_geometry(
@@ -208,63 +201,76 @@ class LevelMeter(MeterModel):
         self.clock = clock
         self.label_text = label
         self.show_scale = show_scale
-        self.measurement_available = False
-        self.peak_available = False
-        self.rms_db = -120.0
-        self.peak_db = -120.0
-        self.peak_hold_db = -120.0
-        self.is_clipping = False
-        self._clip_strip_until = 0.0
-        self._peak_hold_until = 0.0
-        self._decayed_at = 0.0
-        self.clip_marker = False
         self.muted = False
-        self.clip_peak_db = self.DB_MIN
-        # How many times the signal reached full scale in the window that lit the marker.
-        self.clip_samples = 0
-        self._clip_until = 0.0
-        self._last_clip_at: float | None = None
-        self._last_full_scale_count: int | None = None
-        self._full_scale_rises: deque[tuple[float, int]] = deque()
-        self._recent_peaks: deque[tuple[float, float]] = deque()
+        self._tracker = LevelMeterTracker(
+            db_min=self.DB_MIN,
+            db_max=self.DB_MAX,
+            peak_hold_dwell_s=self.PEAK_HOLD_DWELL_S,
+            peak_decay_rate=self.PEAK_DECAY_RATE,
+            clip_hold_seconds=CLIP_HOLD_SECONDS,
+            clip_strip_seconds=CLIP_STRIP_SECONDS,
+            clip_flat_top_samples=CLIP_FLAT_TOP_SAMPLES,
+            recent_peak_seconds=RECENT_PEAK_SECONDS,
+        )
 
         # Peak hold decay timer
         self.decay_timer = QTimer(self)
         self.decay_timer.timeout.connect(self._decay_peak_hold)
         self.decay_timer.setInterval(50)  # Runs only while a measured peak has something to decay.
 
+    @property
+    def measurement_available(self) -> bool:
+        return self._tracker.measurement_available
+
+    @property
+    def peak_available(self) -> bool:
+        return self._tracker.peak_available
+
+    @property
+    def rms_db(self) -> float:
+        return self._tracker.rms_db
+
+    @property
+    def peak_db(self) -> float:
+        return self._tracker.peak_db
+
+    @property
+    def peak_hold_db(self) -> float:
+        return self._tracker.peak_hold_db
+
+    @property
+    def is_clipping(self) -> bool:
+        return self._tracker.is_clipping
+
+    @property
+    def clip_marker(self) -> bool:
+        return self._tracker.clip_marker
+
+    @property
+    def clip_peak_db(self) -> float:
+        return self._tracker.clip_peak_db
+
+    @property
+    def clip_samples(self) -> int:
+        return self._tracker.clip_samples
+
+    @property
+    def _last_full_scale_count(self) -> int | None:
+        return self._tracker.last_full_scale_count
+
     def _sync_decay_timer(self) -> None:
-        active = self.measurement_available and (
-            self.clip_marker or (self.peak_available and (
-                self.peak_hold_db > self.DB_MIN or self.is_clipping))
-        )
+        active = self._tracker.should_decay()
         if active and not self.decay_timer.isActive():
-            self._decayed_at = self.clock()
+            self._tracker.mark_decay_started(self.clock())
             self.decay_timer.start()
         elif not active:
             self.decay_timer.stop()
 
     def set_levels(self, rms_db: float | None, peak_db: float | None):
         """Update measured levels; unavailable peaks are never estimated."""
-        if rms_db is None or not math.isfinite(rms_db):
-            self.set_unavailable()
-            return
-        if peak_db is None or not math.isfinite(peak_db):
-            self.set_rms_level(rms_db)
-            return
-        previous = (self.rms_db, self.peak_db, self.measurement_available, self.peak_available)
-        self.measurement_available = self.peak_available = True
-        self.rms_db = max(self.DB_MIN, min(self.DB_MAX, rms_db))
-        self.peak_db = max(self.DB_MIN, min(self.DB_MAX, peak_db))
-        now = self.clock()
-        if self.peak_db >= self.peak_hold_db and self.peak_db > self.DB_MIN:
-            self.peak_hold_db = self.peak_db
-            self._peak_hold_until = now + self.PEAK_HOLD_DWELL_S
-        if peak_db >= -0.5:
-            self.is_clipping = True
-            self._clip_strip_until = now + CLIP_STRIP_SECONDS
+        changed = self._tracker.set_levels(rms_db, peak_db, self.clock())
         self._sync_decay_timer()
-        if previous != (self.rms_db, self.peak_db, True, True):
+        if changed:
             self.changed.emit()
 
     def note_peak(
@@ -284,106 +290,45 @@ class LevelMeter(MeterModel):
         output), only labels the marker. It clears itself ``CLIP_HOLD_SECONDS``
         after the last clip.
         """
-        if not self.measurement_available:
-            return
-        now = self.clock()
-        previous = (self.peak_hold_db, self.clip_marker, self.clip_samples)
-        hold_db = _linear_to_db(peak)
-        final_db = _linear_to_db(clip_peak)
-        if hold_db is not None:
-            clamped_hold = min(self.DB_MAX, hold_db)
-            if clamped_hold >= self.peak_hold_db and clamped_hold > self.DB_MIN:
-                self.peak_hold_db = clamped_hold
-                self._peak_hold_until = now + self.PEAK_HOLD_DWELL_S
-            self._recent_peaks.append((now, hold_db))
-        while self._recent_peaks and now - self._recent_peaks[0][0] >= RECENT_PEAK_SECONDS:
-            self._recent_peaks.popleft()
-        rise = 0
-        if full_scale_count is not None:
-            baseline = self._last_full_scale_count
-            if baseline is not None:
-                # A count below the baseline means a new stream started from zero.
-                rise = full_scale_count - baseline if full_scale_count >= baseline else full_scale_count
-            self._last_full_scale_count = full_scale_count
-        if rise:
-            self._full_scale_rises.append((now, rise))
-        while self._full_scale_rises and now - self._full_scale_rises[0][0] >= CLIP_HOLD_SECONDS:
-            self._full_scale_rises.popleft()
-        recent_samples = sum(count for _, count in self._full_scale_rises)
-        if rise and recent_samples >= CLIP_FLAT_TOP_SAMPLES:
-            if not self.clip_marker:
-                self.clip_peak_db = self.DB_MIN
-                self.clip_samples = 0
-            self.clip_samples = max(self.clip_samples, recent_samples)
-            self.clip_marker = True
-            self.clip_peak_db = max(self.clip_peak_db, final_db if final_db is not None else 0.0)
-            self._last_clip_at = now
-            self._clip_until = now + CLIP_HOLD_SECONDS
-        self._sync_decay_timer()
-        if previous != (self.peak_hold_db, self.clip_marker, self.clip_samples):
+        count = None if full_scale_count is None or full_scale_count < 0 else int(full_scale_count)
+        changed = self._tracker.note_peak(peak, clip_peak, count, self.clock())
+        if self._tracker.measurement_available:
+            self._sync_decay_timer()
+        if changed:
             self.changed.emit()
 
     def recent_peak_db(self, seconds: float) -> float | None:
         """Loudest bar peak (dB, not clamped to the scale) of the last ``seconds``, or ``None``."""
-        now = self.clock()
-        return max((db for at, db in self._recent_peaks if now - at < seconds), default=None)
+        return self._tracker.recent_peak_db(seconds, self.clock())
 
     def clipped_within(self, seconds: float) -> bool:
         """Whether the marker last lit less than ``seconds`` ago."""
-        return self._last_clip_at is not None and self.clock() - self._last_clip_at < seconds
+        return self._tracker.clipped_within(seconds, self.clock())
 
     def full_scale_samples_within(self, seconds: float) -> int:
         """Times the signal reached full scale in the clip that lit the marker, if that was within ``seconds``."""
-        return self.clip_samples if self.clipped_within(seconds) else 0
+        return self._tracker.full_scale_samples_within(seconds, self.clock())
 
     def forget_full_scale_count(self) -> None:
         """Make the next count a new baseline, so samples counted meanwhile are not new clips."""
-        self._last_full_scale_count = None
-        self._full_scale_rises.clear()
+        self._tracker.forget_full_scale_count()
 
     def clear_clip_marker(self) -> None:
         """Drop the marker and the clips that lit it; counting carries on from the last count."""
-        lit = self.clip_marker
-        self.clip_marker = False
-        self.clip_peak_db = self.DB_MIN
-        self.clip_samples = 0
-        self._last_clip_at = None
-        self._full_scale_rises.clear()
+        lit = self._tracker.clear_clip_marker()
         self._sync_decay_timer()
         if lit:
             self.changed.emit()
 
-    def _clear_clip(self) -> None:
-        self.clip_marker = False
-        self.clip_peak_db = self.DB_MIN
-        self.clip_samples = 0
-        self._last_clip_at = None
-        self.forget_full_scale_count()
-        self._recent_peaks.clear()
-
     def set_rms_level(self, rms_db: float) -> None:
         """Show RMS when no peak measurement is available."""
-        if not math.isfinite(rms_db):
-            self.set_unavailable()
-            return
-        previous = (self.rms_db, self.measurement_available, self.peak_available)
-        self.measurement_available = True
-        self.peak_available = False
-        self.rms_db = max(self.DB_MIN, min(self.DB_MAX, rms_db))
-        self.peak_db = self.peak_hold_db = self.DB_MIN
-        self._peak_hold_until = 0.0
-        self.is_clipping = False
+        changed = self._tracker.set_rms_level(rms_db)
         self._sync_decay_timer()
-        if previous != (self.rms_db, True, False):
+        if changed:
             self.changed.emit()
 
     def set_unavailable(self) -> None:
-        changed = self.measurement_available
-        self.measurement_available = self.peak_available = False
-        self.rms_db = self.peak_db = self.peak_hold_db = self.DB_MIN
-        self._peak_hold_until = 0.0
-        self.is_clipping = False
-        self._clear_clip()
+        changed = self._tracker.set_unavailable()
         self.decay_timer.stop()
         if changed:
             self.changed.emit()
@@ -391,23 +336,9 @@ class LevelMeter(MeterModel):
     @Slot()
     def _decay_peak_hold(self):
         """Decay measured peak hold; stop repainting once it reaches the floor."""
-        previous = (self.peak_hold_db, self.is_clipping, self.clip_marker)
-        now = self.clock()
-        # Hold for PEAK_HOLD_DWELL_S, then fall by the time that passed so late ticks catch up.
-        if now > self._peak_hold_until:
-            decay_start = max(self._decayed_at, self._peak_hold_until)
-            self.peak_hold_db = max(
-                self.DB_MIN,
-                self.peak_hold_db - self.PEAK_DECAY_RATE * (now - decay_start),
-            )
-        self._decayed_at = now
-        if self.is_clipping and now >= self._clip_strip_until:
-            self.is_clipping = False
-        if self.clip_marker and now >= self._clip_until:
-            self.clip_marker = False
-            self.clip_peak_db = self.DB_MIN
+        changed = self._tracker.decay(self.clock(), self.PEAK_DECAY_RATE)
         self._sync_decay_timer()
-        if previous != (self.peak_hold_db, self.is_clipping, self.clip_marker):
+        if changed:
             self.changed.emit()
 
     def _read_value(self) -> str:
@@ -433,11 +364,7 @@ class LevelMeter(MeterModel):
 
     def _db_to_y(self, db: float, height: float) -> float:
         """Convert dB value to Y coordinate (0 = top, height = bottom)."""
-        # Normalize to 0-1 range
-        normalized = (db - self.DB_MIN) / (self.DB_MAX - self.DB_MIN)
-        normalized = max(0.0, min(1.0, normalized))
-        # Invert because Y=0 is top
-        return height * (1.0 - normalized)
+        return self._tracker.db_to_y(db, height)
 
     def paint_meter(self, painter: QPainter, width: float, height: float) -> None:
         """Paint this meter into any Qt painter without changing its size."""
@@ -457,9 +384,12 @@ class LevelMeter(MeterModel):
         # Draw background for meter and a 1 px ring so the trough reads in contrast themes.
         paint_trough(painter, QRectF(2, 4, meter_width - 2, meter_height), PALETTE.data_surface)
 
-        # Calculate bar positions
-        rms_y = self._db_to_y(self.rms_db, meter_height) + 4
-        peak_hold_y = self._db_to_y(self.peak_hold_db, meter_height) + 4
+        # Calculate bar positions from native tracker geometry.
+        _rms_norm, _peak_norm, rms_offset_y, peak_hold_offset_y = self._tracker.bar_positions(
+            meter_height
+        )
+        rms_y = rms_offset_y + 4
+        peak_hold_y = peak_hold_offset_y + 4
 
         if not self.measurement_available:
             painter.setPen(QPen(self.COLOR_SCALE))
@@ -540,16 +470,15 @@ class LevelMeter(MeterModel):
         paint_trough(painter, QRectF(0, 0, width, height), PALETTE.data_surface, radius)
         painter.setPen(Qt.PenStyle.NoPen)
 
-        def x_of(db: float) -> float:
-            return width * (1.0 - self._db_to_y(db, 1.0))
+        rms_norm, peak_hold_norm, _rms_y, _peak_y = self._tracker.bar_positions(1.0)
 
         if self.rms_db > self.DB_MIN:
             painter.setBrush(level_ramp(0, 0, width, 0, db_min=self.DB_MIN, db_max=self.DB_MAX))
-            painter.drawRoundedRect(QRectF(0, 0, x_of(self.rms_db), height), radius, radius)
+            painter.drawRoundedRect(QRectF(0, 0, width * rms_norm, height), radius, radius)
 
         if self.peak_hold_db > self.DB_MIN:
             peak_color = self.COLOR_CLIP if self.peak_hold_db >= -0.5 else self.COLOR_PEAK_HOLD
-            x = min(width - 1.0, x_of(self.peak_hold_db))
+            x = min(width - 1.0, width * peak_hold_norm)
             painter.fillRect(QRectF(x - 1.0, 0, 2.0, height), peak_color)
 
         if self.is_clipping:
@@ -563,11 +492,10 @@ class LevelMeter(MeterModel):
         paint_trough(painter, QRectF(0, 0, width, height), PALETTE.meter_track, radius)
         painter.setPen(Qt.PenStyle.NoPen)
 
-        def x_of(db: float) -> float:
-            return width * (1.0 - self._db_to_y(db, 1.0))
+        rms_norm, peak_hold_norm, _rms_y, _peak_y = self._tracker.bar_positions(1.0)
 
         # Steps sit inside the track's rounded ends; a step lights once the level reaches into it.
-        lit_to = x_of(self.rms_db) if self.rms_db > self.DB_MIN else 0.0
+        lit_to = width * rms_norm if self.rms_db > self.DB_MIN else 0.0
         steps = [
             QRectF(left, SEGMENT_INSET_Y, SEGMENT_PITCH - SEGMENT_GAP, height - 2 * SEGMENT_INSET_Y)
             for left in _step_lefts(width)
@@ -585,7 +513,7 @@ class LevelMeter(MeterModel):
         inner = QRectF(SEGMENT_INSET_X, SEGMENT_INSET_Y, width - 2 * SEGMENT_INSET_X, height - 2 * SEGMENT_INSET_Y)
         if self.peak_hold_db > self.DB_MIN:
             peak_color = self.COLOR_CLIP if self.peak_hold_db >= -0.5 else self.COLOR_PEAK_HOLD
-            x = max(inner.left() + 1.0, min(inner.right() - 1.0, x_of(self.peak_hold_db)))
+            x = max(inner.left() + 1.0, min(inner.right() - 1.0, width * peak_hold_norm))
             painter.fillRect(QRectF(x - 1.0, inner.top(), 2.0, inner.height()), peak_color)
 
         if self.is_clipping:

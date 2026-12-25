@@ -23,7 +23,8 @@ spec.loader.exec_module(lat)
 
 def test_generate_probe_signal_shape_and_peak():
     probe = lat.generate_probe_signal(sample_rate=48000, duration_ms=80.0)
-    assert probe.ndim == 1
+    with memoryview(probe) as view:
+        assert view.ndim == 1
     assert len(probe) == int(48000 * 0.08)
     assert np.max(np.abs(probe)) <= 0.8001
     assert np.max(np.abs(probe)) > 0.2
@@ -74,7 +75,10 @@ def test_analyze_latency_low_confidence_for_noise_only():
 
 def test_analyze_latency_wrong_expected_window_does_not_false_pass():
     sample_rate = 48000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     playback_delay_samples = int(0.55 * sample_rate)
     actual_latency_samples = int(0.18 * sample_rate)
@@ -112,7 +116,10 @@ def test_analyze_latency_expected_window_handles_attenuated_probe(
     noise, gain, round_trip_ms, max_search_ms, latency_max_ms, tolerance_ms
 ):
     sample_rate = 48000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     playback_delay_ms = 550.0
     offset_samples = int(((playback_delay_ms + round_trip_ms) / 1000.0) * sample_rate)
@@ -141,7 +148,10 @@ def test_analyze_latency_expected_window_handles_attenuated_probe(
 
 def test_analyze_latency_repeated_probe_selects_direct_path_with_echo_and_noise():
     sample_rate = 48000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     direct_offset = int(0.145 * sample_rate)
     echo_offset = direct_offset + int(0.055 * sample_rate)
@@ -169,7 +179,10 @@ def test_analyze_latency_repeated_probe_selects_direct_path_with_echo_and_noise(
 
 def test_analyze_latency_recovers_direct_path_before_louder_echo():
     sample_rate = 48_000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     playback_start_samples = int(0.550 * sample_rate)
     direct_route_samples = int(0.145 * sample_rate)
@@ -196,7 +209,10 @@ def test_analyze_latency_recovers_direct_path_before_louder_echo():
 
 def test_analyze_latency_rejects_weak_direct_path_before_louder_echo_across_noise_seeds():
     sample_rate = 48_000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     playback_start_samples = int(0.550 * sample_rate)
     direct_start = playback_start_samples + int(0.145 * sample_rate)
@@ -228,7 +244,10 @@ def test_analyze_latency_rejects_weak_direct_path_before_louder_echo_across_nois
 
 def test_analyze_latency_rejects_earlier_path_with_a_later_echo_too():
     sample_rate = 48_000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     playback_start_samples = int(0.550 * sample_rate)
     direct_start = playback_start_samples + int(0.145 * sample_rate)
@@ -282,7 +301,10 @@ def test_analyze_latency_accepts_exact_custom_fir_probe_without_noise():
 
 def test_analyze_latency_subsample_refinement_beats_integer_peak():
     sample_rate = 48000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     fractional_offset = 0.1234 * sample_rate
     base_offset = int(np.floor(fractional_offset))
@@ -311,7 +333,10 @@ def test_analyze_latency_subsample_refinement_beats_integer_peak():
 
 def test_analyze_latency_reports_ambiguity_for_strong_echo():
     sample_rate = 48000
-    probe = lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0)
+    probe = np.asarray(
+        lat.generate_probe_signal(sample_rate=sample_rate, duration_ms=80.0),
+        dtype=np.float32,
+    )
 
     direct_offset = int(0.145 * sample_rate)
     echo_offset = direct_offset + int(0.055 * sample_rate)
@@ -410,17 +435,18 @@ def test_generate_probe_signal_rejects_invalid_inputs(case):
 
 def test_analyze_latency_handles_44k1_invalid_and_edge_inputs():
     probe_441 = lat.generate_probe_signal(44_100, 80.0, 0.8)
+    probe_len = len(probe_441)
     offset = int(0.087 * 44_100)
     rng = np.random.default_rng(441)
-    rec = rng.normal(0.0, 0.004, offset + probe_441.size + 3000).astype(np.float32)
-    rec[offset : offset + probe_441.size] += probe_441 * 0.6
+    rec = rng.normal(0.0, 0.004, offset + probe_len + 3000).astype(np.float32)
+    rec[offset : offset + probe_len] += np.asarray(probe_441, dtype=np.float32) * 0.6
 
     ok = lat.analyze_latency(probe_441, rec, 44_100)
     assert ok.success
     assert abs(ok.measured_round_trip_ms - 87.0) < 2.0
 
     assert not lat.analyze_latency(probe_441, np.zeros(44_100, dtype=np.float32), 44_100).success
-    assert not lat.analyze_latency(probe_441, rec[: probe_441.size - 1], 44_100).success
+    assert not lat.analyze_latency(probe_441, rec[: probe_len - 1], 44_100).success
     assert not lat.analyze_latency(probe_441, rec, 0).success
     assert not lat.analyze_latency(probe_441, rec, 44_100, route_kind="input_to_output").success
 

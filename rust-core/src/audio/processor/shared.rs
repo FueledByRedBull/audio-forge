@@ -22,6 +22,7 @@ use super::{
 };
 use crate::audio::buffer::{AudioConsumer, AudioProducer};
 use crate::audio::input::InputChannelMode;
+use crate::audio::output::AtomicRawMode;
 use crate::audio::rt::{RtCommandQueue, RtErrorCode};
 use crate::config_ranges as ranges;
 use crate::dsp::eq::NUM_BANDS;
@@ -199,6 +200,8 @@ pub(super) struct InputShared {
     pub(super) exclusive_mode_active: AtomicBool,
     /// HRESULT from a declined exclusive-mode open attempt; 0 if none.
     pub(super) exclusive_mode_failure_code: AtomicU32,
+    /// Engine-side WASAPI `AUDCLNT_STREAMOPTIONS_RAW` negotiation outcome.
+    pub(super) raw_mode: AtomicRawMode,
     /// Active input device sample rate in Hz.
     pub(super) sample_rate: AtomicU32,
     /// Latest stereo input correlation reported by the input callback.
@@ -308,6 +311,8 @@ pub(super) struct OutputShared {
     pub(super) low_period_frames: AtomicU32,
     /// HRESULT that kept the output stream off a short period or ended it there; 0 if none
     pub(super) low_period_failure_code: Arc<AtomicU32>,
+    /// Engine-side WASAPI `AUDCLNT_STREAMOPTIONS_RAW` negotiation outcome.
+    pub(super) raw_mode: AtomicRawMode,
     /// Frames the output device buffers ahead of the speaker, read when the stream
     /// opened; 0 when unknown (the read failed, or the platform has no reader)
     pub(super) device_buffer_frames: AtomicU32,
@@ -725,6 +730,7 @@ impl Shared {
                 exclusive_mode_requested: AtomicBool::new(false),
                 exclusive_mode_active: AtomicBool::new(false),
                 exclusive_mode_failure_code: AtomicU32::new(0),
+                raw_mode: AtomicRawMode::new(),
                 sample_rate: AtomicU32::new(sample_rate),
                 stereo_correlation: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
                 phase_warning_count: Arc::new(AtomicU64::new(0)),
@@ -768,6 +774,7 @@ impl Shared {
                 primed: Arc::new(AtomicBool::new(false)),
                 low_period_frames: AtomicU32::new(0),
                 low_period_failure_code: Arc::new(AtomicU32::new(0)),
+                raw_mode: AtomicRawMode::new(),
                 device_buffer_frames: AtomicU32::new(0),
                 device_period_frames: AtomicU32::new(0),
                 device_stream_latency_us: AtomicU32::new(0),
@@ -970,6 +977,8 @@ impl Shared {
         self.input
             .exclusive_mode_failure_code
             .store(0, Ordering::Relaxed);
+        self.input.raw_mode.reset();
+        self.output.raw_mode.reset();
         self.output.peak.store(floor, Ordering::Relaxed);
         self.output.rms.store(floor, Ordering::Relaxed);
         self.output.buffer_len.store(0, Ordering::Relaxed);

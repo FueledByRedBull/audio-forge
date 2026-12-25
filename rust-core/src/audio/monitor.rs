@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use super::buffer::AudioConsumer;
 use super::input::{AudioDeviceInfo, AudioError};
 use super::output::{AudioOutput, OutputStreamSetup};
-use super::{stream_config_arg, StreamError};
 
 /// Maximum queued audio kept in the monitor ring before excess oldest frames
 /// are trimmed back to the active target backlog to hold sidetone latency low
@@ -66,17 +65,7 @@ pub(crate) fn monitor_error_message(code: u32) -> Option<&'static str> {
     }
 }
 
-#[cfg(windows)]
-fn classify_stream_error(error: &StreamError) -> Option<u32> {
-    match error {
-        cpal::StreamError::DeviceNotAvailable => Some(MONITOR_ERR_DEVICE_UNAVAILABLE),
-        cpal::StreamError::StreamInvalidated => Some(MONITOR_ERR_STREAM_INVALIDATED),
-        _ => None,
-    }
-}
-
-#[cfg(not(windows))]
-fn classify_stream_error(error: &StreamError) -> Option<u32> {
+fn classify_stream_error(error: &cpal::Error) -> Option<u32> {
     match error.kind() {
         cpal::ErrorKind::DeviceNotAvailable => Some(MONITOR_ERR_DEVICE_UNAVAILABLE),
         cpal::ErrorKind::StreamInvalidated => Some(MONITOR_ERR_STREAM_INVALIDATED),
@@ -87,7 +76,7 @@ fn classify_stream_error(error: &StreamError) -> Option<u32> {
 /// Monitor stream error callback: count every error; a device loss or an
 /// invalidated stream also publishes its code and stops monitoring.
 fn handle_monitor_stream_error(
-    error: &StreamError,
+    error: &cpal::Error,
     error_count: &AtomicU64,
     error_code: &AtomicU32,
     enabled: &AtomicBool,
@@ -558,7 +547,7 @@ impl MonitorStream {
     {
         device
             .build_output_stream(
-                stream_config_arg(&stream_config),
+                stream_config,
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.render(data),
                 move |err| {
                     handle_monitor_stream_error(&err, &error_count, &error_code, &enabled, &failed)
@@ -760,12 +749,6 @@ mod tests {
 
     #[test]
     fn monitor_stream_error_counts_every_error_and_fails_only_on_device_loss() {
-        #[cfg(windows)]
-        let (unclassified, device_lost) = (
-            cpal::StreamError::BufferUnderrun,
-            cpal::StreamError::DeviceNotAvailable,
-        );
-        #[cfg(not(windows))]
         let (unclassified, device_lost) = (
             cpal::Error::new(cpal::ErrorKind::Xrun),
             cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable),

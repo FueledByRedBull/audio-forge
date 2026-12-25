@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import logging
+import math
 from typing import Any
 
-import numpy as np
-
+from ..array_utils import FloatBuffer, FloatInput, all_finite, as_bool_list, as_f32_array
 from .auto_eq import simulate_candidate_chain
 from .cancellation import AnalysisCancelled
-from ..mic_eq_core import flatten_chain_settings
+from ..mic_eq_core import (
+    comparison_common_safety_gain_db,
+    comparison_fallback_speech_mask,
+    comparison_playback_safe,
+    comparison_prepare_clips,
+    comparison_vad_speech_mask,
+    flatten_chain_settings,
+    validate_comparison_capture,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -20,9 +29,7 @@ logger = logging.getLogger(__name__)
 MAX_COMPARISON_SECONDS = 60.0
 MAX_LEVEL_MATCH_DB = 12.0
 PLAYBACK_PEAK_DB = -1.0
-_MIN_DB = -120.0
 _VAD_THRESHOLD = 0.48
-_VAD_FRAME_SECONDS = 512.0 / 16_000.0
 
 RENDERED_STAGES = (
     "input cleanup",
@@ -39,41 +46,8 @@ RENDERED_STAGES = (
 EXCLUDED_STAGES: tuple[str, ...] = ()
 
 
-def _db_from_rms(samples: np.ndarray) -> float:
-    if samples.size == 0:
-        return _MIN_DB
-    rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
-    if not np.isfinite(rms) or rms <= 1.0e-12:
-        return _MIN_DB
-    return float(20.0 * np.log10(rms))
-
-
-def _db_from_peak(samples: np.ndarray) -> float:
-    if samples.size == 0:
-        return _MIN_DB
-    peak = float(np.max(np.abs(samples)))
-    if not np.isfinite(peak) or peak <= 1.0e-12:
-        return _MIN_DB
-    return float(20.0 * np.log10(peak))
-
-
-def _linear_from_db(value: float) -> float:
-    return float(10.0 ** (float(value) / 20.0))
-
-
-def _common_safety_gain_db(samples: Iterable[np.ndarray]) -> float:
-    safe_peak = _linear_from_db(PLAYBACK_PEAK_DB)
-    peak = max(
-        (
-            float(np.max(np.abs(audio)))
-            for audio in samples
-            if audio.size
-        ),
-        default=0.0,
-    )
-    if np.isfinite(peak) and peak > safe_peak:
-        return float(20.0 * np.log10(safe_peak / peak))
-    return 0.0
+def _common_safety_gain_db(samples: Iterable[Any]) -> float:
+    return float(comparison_common_safety_gain_db(list(samples), PLAYBACK_PEAK_DB))
 
 
 def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
@@ -81,26 +55,10 @@ def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
         raise AnalysisCancelled()
 
 
-def _validate_capture(audio_data: Any, sample_rate: int) -> np.ndarray:
-    try:
-        rate = int(sample_rate)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("sample_rate must be an integer") from exc
-    if not 8_000 <= rate <= 768_000:
-        raise ValueError("sample_rate must be between 8000 and 768000 Hz")
-
-    audio = np.asarray(audio_data, dtype=np.float32)
-    if audio.ndim != 1:
-        raise ValueError("comparison capture must be a mono one-dimensional array")
-    if audio.size == 0:
-        raise ValueError("comparison capture is empty")
-    if audio.size > int(rate * MAX_COMPARISON_SECONDS):
-        raise ValueError(
-            f"comparison capture is longer than {MAX_COMPARISON_SECONDS:.0f} seconds"
-        )
-    if not np.isfinite(audio).all():
-        raise ValueError("comparison capture contains non-finite samples")
-    return np.ascontiguousarray(audio, dtype=np.float32).copy()
+def _validate_capture(audio_data: Any, sample_rate: int) -> FloatBuffer:
+    return as_f32_array(
+        validate_comparison_capture(audio_data, sample_rate, MAX_COMPARISON_SECONDS)
+    )
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any] | None:
@@ -231,92 +189,63 @@ def _chain_settings(
     return chain
 
 
-def _speech_mask(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, str]:
+def _speech_mask(audio: FloatInput, sample_rate: int) -> tuple[list[bool], str]:
     """Return a capture-wide mask, preferring the existing VAD when available."""
     try:
         from mic_eq import CORE_AVAILABLE
         from mic_eq.mic_eq_core import analyze_vad_probabilities
 
         if CORE_AVAILABLE:
-            probabilities = np.asarray(
-                analyze_vad_probabilities(audio, int(sample_rate), _VAD_THRESHOLD),
-                dtype=np.float32,
+            probabilities = as_f32_array(
+                analyze_vad_probabilities(audio, int(sample_rate), _VAD_THRESHOLD)
             )
-            if probabilities.size:
-                frame = max(1, int(round(sample_rate * _VAD_FRAME_SECONDS)))
-                mask = np.repeat(probabilities >= _VAD_THRESHOLD, frame)
-                mask = mask[: audio.size]
-                if mask.size < audio.size:
-                    mask = np.pad(mask, (0, audio.size - mask.size), constant_values=False)
-                if np.any(mask):
-                    return mask, "silero_vad"
+            vad_mask = comparison_vad_speech_mask(
+                probabilities, int(sample_rate), int(len(audio)), _VAD_THRESHOLD
+            )
+            if vad_mask is not None:
+                return as_bool_list(vad_mask), "silero_vad"
     except Exception:
         logger.debug("VAD unavailable for listening comparison", exc_info=True)
 
     # Advisory fallback for reduced/native-less builds. The threshold is
     # capture-relative and therefore does not claim to identify speech.
-    magnitude = np.abs(audio.astype(np.float64, copy=False))
-    threshold = max(1.0e-4, float(np.percentile(magnitude, 35.0)))
-    mask = magnitude >= threshold
-    if not np.any(mask):
-        mask = np.ones(audio.size, dtype=bool)
-    return mask, "level_gate_fallback"
+    mask = comparison_fallback_speech_mask(audio)
+    return as_bool_list(mask), "level_gate_fallback"
 
 
-def _speech_level(samples: np.ndarray, mask: np.ndarray) -> float:
-    selected = samples[mask] if mask.size == samples.size and np.any(mask) else samples
-    return _db_from_rms(selected)
-
-
-def _simulation_audio(simulation: Mapping[str, Any], expected_size: int) -> np.ndarray:
+def _simulation_audio(simulation: Mapping[str, Any], expected_size: int) -> FloatBuffer:
     raw = simulation.get("output_audio")
     if raw is None:
         raise RuntimeError("offline simulator did not return rendered audio")
-    output = np.asarray(raw, dtype=np.float32)
-    if output.ndim != 1 or output.size != expected_size:
+    if isinstance(raw, memoryview):
+        if raw.ndim != 1:
+            raise RuntimeError("offline simulator returned audio with the wrong length")
+    elif hasattr(raw, "ndim"):
+        if raw.ndim != 1:
+            raise RuntimeError("offline simulator returned audio with the wrong length")
+    elif isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple, array)):
         raise RuntimeError("offline simulator returned audio with the wrong length")
-    if not np.isfinite(output).all():
+    output = as_f32_array(raw)
+    if len(output) != expected_size:
+        raise RuntimeError("offline simulator returned audio with the wrong length")
+    if not all_finite(output):
         raise RuntimeError("offline simulator returned non-finite audio")
-    return np.ascontiguousarray(output, dtype=np.float32)
+    return output
 
 
 def _playback_safe(
-    samples: np.ndarray,
+    samples: Any,
     *,
     level_match_gain_db: float,
     safety_gain_db: float | None = None,
-) -> tuple[np.ndarray, float]:
-    matched = samples.astype(np.float32, copy=True)
-    if level_match_gain_db:
-        matched *= np.float32(_linear_from_db(level_match_gain_db))
-
-    if safety_gain_db is None:
-        peak = float(np.max(np.abs(matched))) if matched.size else 0.0
-        safe_peak = _linear_from_db(PLAYBACK_PEAK_DB)
-        safety_gain_db = 0.0
-        if np.isfinite(peak) and peak > safe_peak:
-            safety_gain_db = float(20.0 * np.log10(safe_peak / peak))
-    if safety_gain_db:
-        matched *= np.float32(_linear_from_db(safety_gain_db))
-    return np.ascontiguousarray(matched, dtype=np.float32), float(safety_gain_db)
-
-
-def _apply_common_safety_gain(
-    clip: RenderedComparisonClip,
-    gain_db: float,
-    mask: np.ndarray,
-) -> RenderedComparisonClip:
-    samples = np.ascontiguousarray(
-        clip.samples * np.float32(_linear_from_db(gain_db)),
-        dtype=np.float32,
+) -> tuple[FloatBuffer, float]:
+    matched, applied_safety_db = comparison_playback_safe(
+        samples,
+        level_match_gain_db=float(level_match_gain_db),
+        safety_gain_db=float(safety_gain_db) if safety_gain_db is not None else None,
+        playback_peak_db=PLAYBACK_PEAK_DB,
     )
-    return replace(
-        clip,
-        samples=samples,
-        playback_level_db=_speech_level(samples, mask),
-        peak_db=_db_from_peak(samples),
-        safety_gain_db=float(gain_db),
-    )
+    return as_f32_array(matched), float(applied_safety_db)
 
 
 @dataclass(frozen=True)
@@ -324,7 +253,7 @@ class RenderedComparisonClip:
     """One playback clip and its un-matched level evidence."""
 
     label: str
-    samples: np.ndarray
+    samples: FloatInput
     actual_level_db: float
     actual_level_delta_db: float
     playback_level_db: float
@@ -374,11 +303,11 @@ class ComparisonRenderResult:
 
 
 def _render_processed(
-    audio: np.ndarray,
+    audio: FloatInput,
     sample_rate: int,
     settings: Mapping[str, Any],
     chain_override: Mapping[str, Any] | None,
-) -> tuple[np.ndarray, Mapping[str, Any]]:
+) -> tuple[FloatBuffer, Mapping[str, Any]]:
     chain = _chain_settings(settings, chain_override)
     simulation = simulate_candidate_chain(
         audio,
@@ -394,7 +323,7 @@ def _render_processed(
         if isinstance(failure, Mapping) and failure.get("message"):
             detail += f": {failure['message']}"
         raise RuntimeError(detail)
-    return _simulation_audio(simulation, audio.size), simulation
+    return _simulation_audio(simulation, len(audio)), simulation
 
 
 def _render_scope(
@@ -467,72 +396,60 @@ def render_comparison(
     _check_cancel(cancel_check)
 
     mask, detection = _speech_mask(audio, rate)
-    reference_level_db = _speech_level(audio, mask)
-    current_level_db = _speech_level(current_audio, mask)
-    proposed_level_db = _speech_level(proposed_audio, mask)
-
-    def prepare(
-        label: str,
-        rendered: np.ndarray,
-        actual_level_db: float,
-        simulation: Mapping[str, Any] | None,
-    ) -> RenderedComparisonClip:
-        delta = float(actual_level_db - reference_level_db)
-        match_gain = 0.0
-        if level_match and label != "original" and np.isfinite(delta):
-            match_gain = float(np.clip(-delta, -MAX_LEVEL_MATCH_DB, MAX_LEVEL_MATCH_DB))
-        # Apply level matching now, but defer peak protection until all three
-        # clips are available so one hot clip attenuates the set equally.
-        playback, _ = _playback_safe(
-            rendered,
-            level_match_gain_db=match_gain,
-            safety_gain_db=0.0,
-        )
-        simulation_backend = (
-            str(simulation.get("simulation_backend", "unknown"))
-            if simulation is not None
-            else "capture"
-        )
-        return RenderedComparisonClip(
-            label=label,
-            samples=playback,
-            actual_level_db=float(actual_level_db),
-            actual_level_delta_db=delta,
-            playback_level_db=_speech_level(playback, mask),
-            peak_db=_db_from_peak(playback),
-            level_match_gain_db=match_gain,
-            safety_gain_db=0.0,
-            simulation_backend=simulation_backend,
-        )
-
-    original = prepare("original", audio, reference_level_db, None)
+    prepared = comparison_prepare_clips(
+        audio,
+        current_audio,
+        proposed_audio,
+        mask,
+        level_match=bool(level_match),
+        max_level_match_db=MAX_LEVEL_MATCH_DB,
+        playback_peak_db=PLAYBACK_PEAK_DB,
+    )
+    reference_level_db = float(prepared["reference_level_db"])
     current_scope, current_stages = _render_scope(current_chain, current_settings)
     proposed_scope, proposed_stages = _render_scope(proposed_chain, proposed_settings)
-    current = replace(
-        prepare("current", current_audio, current_level_db, current_simulation),
-        render_scope=current_scope, rendered_stages=current_stages,
-    )
-    proposed = replace(
-        prepare("proposed", proposed_audio, proposed_level_db, proposed_simulation),
-        render_scope=proposed_scope, rendered_stages=proposed_stages,
-    )
-    clips = (original, current, proposed)
-    common_safety_gain_db = _common_safety_gain_db(
-        clip.samples for clip in clips
-    )
-    if common_safety_gain_db:
-        clips = tuple(
-            _apply_common_safety_gain(clip, common_safety_gain_db, mask)
-            for clip in clips
+
+    def wrap_clip(
+        key: str,
+        simulation_backend: str,
+        render_scope: str = "unaltered Original capture",
+        rendered_stages: tuple[str, ...] = (),
+    ) -> RenderedComparisonClip:
+        entry = prepared[key]
+        return RenderedComparisonClip(
+            label=str(entry["label"]),
+            samples=as_f32_array(entry["samples"]),
+            actual_level_db=float(entry["actual_level_db"]),
+            actual_level_delta_db=float(entry["actual_level_delta_db"]),
+            playback_level_db=float(entry["playback_level_db"]),
+            peak_db=float(entry["peak_db"]),
+            level_match_gain_db=float(entry["level_match_gain_db"]),
+            safety_gain_db=float(entry["safety_gain_db"]),
+            simulation_backend=simulation_backend,
+            render_scope=render_scope,
+            rendered_stages=rendered_stages,
         )
-    original, current, proposed = clips
+
+    original = wrap_clip("original", "capture")
+    current = wrap_clip(
+        "current",
+        str(current_simulation.get("simulation_backend", "unknown")),
+        current_scope,
+        current_stages,
+    )
+    proposed = wrap_clip(
+        "proposed",
+        str(proposed_simulation.get("simulation_backend", "unknown")),
+        proposed_scope,
+        proposed_stages,
+    )
     latencies = [
         int(value)
         for value in (
             current_simulation.get("chain_latency_samples", 0),
             proposed_simulation.get("chain_latency_samples", 0),
         )
-        if isinstance(value, (int, float)) and np.isfinite(float(value)) and value >= 0
+        if isinstance(value, (int, float)) and math.isfinite(float(value)) and value >= 0
     ]
     alignment_samples = max(latencies, default=0)
     native_authoritative = all(

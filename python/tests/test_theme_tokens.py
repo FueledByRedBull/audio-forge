@@ -7,7 +7,6 @@ from dataclasses import asdict, fields
 from pathlib import Path
 import re
 import sys
-import types
 from typing import cast
 
 import pytest
@@ -184,41 +183,21 @@ def test_reduced_motion_swaps_every_duration_for_a_short_fade(qapp, monkeypatch)
 
 
 def test_prefers_reduced_transparency_reads_env_override_and_registry(qapp, monkeypatch) -> None:
-    values: dict[str, int] = {"EnableTransparency": 0}
-    opened: list[str] = []
-
-    class Key:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            return False
-
-    def open_key(_root, path):
-        opened.append(path)
-        return Key()
-
-    def query(_key, name):
-        if name not in values:
-            raise FileNotFoundError(name)
-        return values[name], 4
-
-    winreg = types.SimpleNamespace(HKEY_CURRENT_USER=object(), OpenKey=open_key, QueryValueEx=query)
-    monkeypatch.setitem(sys.modules, "winreg", winreg)
+    state: dict[str, bool | None] = {"enabled": False}
+    monkeypatch.setattr(theme, "_windows_transparency_enabled", lambda: state["enabled"])
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.delenv("AUDIOFORGE_REDUCED_TRANSPARENCY", raising=False)
     assert prefers_reduced_transparency() is True
-    assert opened == [r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"]
     assert quick_theme()["reducedTransparency"] is True
-    values["EnableTransparency"] = 1
+    state["enabled"] = True
     assert prefers_reduced_transparency() is False
     # Windows writes the value only once the switch is used; until then transparency is on.
-    del values["EnableTransparency"]
+    state["enabled"] = None
     assert prefers_reduced_transparency() is False
 
     monkeypatch.setenv("AUDIOFORGE_REDUCED_TRANSPARENCY", "1")
     assert prefers_reduced_transparency() is True
-    values["EnableTransparency"] = 0
+    state["enabled"] = False
     monkeypatch.setenv("AUDIOFORGE_REDUCED_TRANSPARENCY", "0")
     assert prefers_reduced_transparency() is False
     monkeypatch.setattr(sys, "platform", "linux")

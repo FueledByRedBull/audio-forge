@@ -4,10 +4,10 @@ import QtQuick
 SwitchButton {
     id: toggle
     property var proxy
-    on: proxy ? proxy.checked : false
-    enabled: proxy ? proxy.enabled : false
-    onRequested: proxy.click()
-    Accessible.name: proxy && proxy.name !== "" ? proxy.name : text
-    Accessible.description: proxy ? proxy.toolTip : ""
-    Hint { text: toggle.proxy ? toggle.proxy.toolTip : "" }
+    on: Look.proxyChecked(proxy)
+    enabled: Look.proxyEnabled(proxy, false)
+    onRequested: if (proxy) proxy.click()
+    Accessible.name: Look.proxyName(proxy, text)
+    Accessible.description: Look.proxyTip(proxy)
+    Hint { text: Look.proxyTip(toggle.proxy) }
 }

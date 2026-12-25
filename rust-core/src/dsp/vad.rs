@@ -123,9 +123,8 @@ pub enum VadError {
     NotEnabled,
 }
 
-fn ensure_ort_telemetry_disabled() -> Result<(), VadError> {
-    crate::dsp::ort_init::ensure_ort_telemetry_disabled()
-        .map_err(|error| VadError::ModelLoadError(error.to_string()))
+fn ensure_ort_telemetry_disabled() -> Result<&'static ort::environment::Environment, VadError> {
+    crate::dsp::ort_init::ensure_ort_telemetry_disabled().map_err(VadError::ModelLoadError)
 }
 
 /// Silero VAD for voice activity detection
@@ -257,13 +256,13 @@ impl SileroVAD {
         if !(8_000..=192_000).contains(&sample_rate) || !has_integral_model_window {
             return Err(VadError::InvalidSampleRate(sample_rate));
         }
-        ensure_ort_telemetry_disabled()?;
+        let env = ensure_ort_telemetry_disabled()?;
         let model_path = Self::find_model_path(env::var("VAD_MODEL_PATH").ok())?;
         // Hash and load the same bytes so the file cannot change in between.
         let model_bytes = cached_pinned_silero_model(&model_path)?;
 
         // Create ONNX Runtime session with ort 2.0 API
-        let session = Session::builder()
+        let session = Session::builder(env)
             .map_err(|e| {
                 VadError::ModelLoadError(format!("Failed to create session builder: {}", e))
             })?

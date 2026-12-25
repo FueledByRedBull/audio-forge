@@ -4,17 +4,17 @@ import QtQuick
 KeyButton {
     id: link
     property var proxy
-    text: proxy ? proxy.text : ""
-    enabled: proxy ? proxy.enabled : false
-    readonly property bool hcDisabled: !enabled && Look.t.highContrast
+    text: Look.proxyText(proxy)
+    enabled: Look.proxyEnabled(proxy, false)
+    readonly property bool hcDisabled: Look.hcDisabled(enabled)
     opacity: Look.controlOpacity(enabled)
     implicitWidth: linkText.implicitWidth
     implicitHeight: 24
     onClicked: if (proxy) Scene.press(this, proxy)
     Accessible.role: Accessible.Button
     Accessible.name: text
-    Accessible.description: proxy ? proxy.toolTip : ""
-    Hint { text: link.proxy ? link.proxy.toolTip : "" }
+    Accessible.description: Look.proxyTip(proxy)
+    Hint { text: Look.proxyTip(link.proxy) }
     background: Item { FocusRing { control: link; outset: 0 } }
     contentItem: Text {
         id: linkText

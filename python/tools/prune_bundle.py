@@ -30,6 +30,26 @@ def is_unused_ffmpeg_payload(path: Path) -> bool:
     return _UNUSED_FFMPEG_PAYLOAD.fullmatch(path.name.casefold()) is not None
 
 
+_UNUSED_QTMULTIMEDIA_PAYLOAD = re.compile(
+    r"(?:qt6multimedia|qtmultimedia|windowsmediaplugin).*\.(?:dll|pyd)"
+)
+
+
+def is_unused_qtmultimedia_payload(path: Path) -> bool:
+    """Return whether *path* belongs to retired QtMultimedia payload."""
+
+    return _UNUSED_QTMULTIMEDIA_PAYLOAD.fullmatch(path.name.casefold()) is not None
+
+
+def is_unused_pywin32_payload(path: Path) -> bool:
+    """Return whether *path* belongs to retired runtime pywin32 (COM/Pythoncom)."""
+
+    name = path.name.casefold()
+    if name.startswith(("pythoncom", "pywintypes", "win32com", "win32timezone")):
+        return True
+    return any(part.casefold() in {"win32com", "win32comext"} for part in path.parts)
+
+
 _UNUSED_WINDOWS_OPENSSL_PAYLOAD = re.compile(
     r"(?:lib(?:ssl|crypto)-[^/\\]+\.dll|_(?:ssl|hashlib)(?:\.[^/\\]+)?\.pyd)"
 )
@@ -48,13 +68,12 @@ def _expected_extension_name() -> str:
 def missing_expected_payload(bundle_root: Path, removed: list[Path]) -> list[str]:
     """Return what a PyInstaller bundle must have held, and no longer does.
 
-    A pruning pass that found nothing to prune or keep means the bundle layout
+    A pruning pass that lost the native extension means the bundle layout
     changed, not that the bundle is clean.
     """
 
+    del removed
     missing: list[str] = []
-    if not any(is_unused_ffmpeg_payload(path) for path in removed):
-        missing.append("the Qt FFmpeg payload (avcodec-*.dll and the other FFmpeg libraries)")
     packaged_extension_dir = bundle_root / "_internal" / "mic_eq"
     if not packaged_extension_dir.is_dir():
         missing.append("_internal/mic_eq")
@@ -64,9 +83,10 @@ def missing_expected_payload(bundle_root: Path, removed: list[Path]) -> list[str
 
 
 # Kept on purpose: platforms qwindows/qoffscreen/qminimal, imageformats/qico,
-# styles/qmodernwindowsstyle and multimedia/windowsmediaplugin.
+# and styles/qmodernwindowsstyle.
 UNUSED_QT_PLUGIN_PATHS = (
     Path("_internal/PySide6/plugins/platforms/qdirect2d.dll"),
+    Path("_internal/PySide6/plugins/multimedia"),
     Path("_internal/PySide6/plugins/imageformats/qgif.dll"),
     Path("_internal/PySide6/plugins/imageformats/qicns.dll"),
     Path("_internal/PySide6/plugins/imageformats/qjpeg.dll"),
@@ -115,12 +135,21 @@ def prune_bundle(bundle_root: Path) -> list[Path]:
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed system UCRT/API-set payload: {candidate}")
         elif is_unused_ffmpeg_payload(candidate):
-            # AudioForge sends raw PCM through QAudioSink. The Windows
-            # multimedia backend is sufficient; the FFmpeg backend and its
-            # codec DLLs are not used by the application.
+            # AudioForge no longer uses QtMultimedia; FFmpeg backend and codec
+            # DLLs are never used by the application.
             candidate.unlink()
             removed.append(candidate.relative_to(bundle_root))
             print(f"Removed unused FFmpeg payload: {candidate}")
+        elif is_unused_qtmultimedia_payload(candidate):
+            # AudioForge retired QtMultimedia in favor of Rust-side audio playback.
+            candidate.unlink()
+            removed.append(candidate.relative_to(bundle_root))
+            print(f"Removed retired QtMultimedia payload: {candidate}")
+        elif is_unused_pywin32_payload(candidate):
+            # pywin32 is dev/MSI-smoke only and must not ship in the app bundle.
+            candidate.unlink()
+            removed.append(candidate.relative_to(bundle_root))
+            print(f"Removed retired pywin32 payload: {candidate}")
         elif is_unused_windows_openssl_payload(candidate):
             # Windows update checks use Qt Network over Schannel, not bundled OpenSSL.
             candidate.unlink()
@@ -146,8 +175,13 @@ def prune_bundle(bundle_root: Path) -> list[Path]:
         # The application never enables them, and one needs Qt Quick 3D.
         Path("_internal/PySide6/plugins/qmltooling"),
         Path("_internal/PySide6/Qt6Quick3DUtils.dll"),
+        Path("_internal/PySide6/Qt6Multimedia.dll"),
+        Path("_internal/PySide6/QtMultimedia.pyd"),
         Path("_internal/PySide6/Qt6MultimediaWidgets.dll"),
         Path("_internal/PySide6/QtMultimediaWidgets.pyd"),
+        Path("_internal/Pythonwin"),
+        Path("_internal/win32com"),
+        Path("_internal/win32comext"),
         *UNUSED_QT_PLUGIN_PATHS,
     ):
         candidate = bundle_root / relative_path

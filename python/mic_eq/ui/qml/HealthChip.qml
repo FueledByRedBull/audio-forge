@@ -34,9 +34,11 @@ Item {
         elide: Text.ElideRight
         Accessible.ignored: true
     }
-    StateMark {
+    StatusMark {
         id: mark
-        level: chip.level
+        objectName: "healthMark"
+        state_: chip.level
+        badge: true
         anchors.verticalCenter: parent.verticalCenter
     }
 }

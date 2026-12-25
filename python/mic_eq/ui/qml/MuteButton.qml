@@ -6,16 +6,16 @@ ModelButton {
     id: mute
     property var proxy
     property bool raised: false
-    readonly property bool hcDisabled: !enabled && Look.t.highContrast
-    on: proxy ? proxy.checked : false
-    enabled: proxy ? proxy.enabled : false
-    onRequested: proxy.click()
+    readonly property bool hcDisabled: Look.hcDisabled(enabled)
+    on: Look.proxyChecked(proxy)
+    enabled: Look.proxyEnabled(proxy, false)
+    onRequested: if (proxy) proxy.click()
     opacity: Look.controlOpacity(enabled)
     implicitWidth: muteMetrics.width + 28
     implicitHeight: 32
     Accessible.role: Accessible.Button
-    Accessible.name: proxy ? proxy.name : ""
-    Accessible.description: proxy ? proxy.toolTip : ""
+    Accessible.name: Look.proxyName(proxy, "")
+    Accessible.description: Look.proxyTip(proxy)
     // A button that stays pressed toggles, so assistive technology can switch it as a toggle too.
     Accessible.onToggleAction: click()
     // Measured bold, so pressing it does not change its width.

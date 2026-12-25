@@ -134,47 +134,11 @@ fn validate_stream_format(channels: u16, sample_rate: u32) -> Result<(), input::
     Ok(())
 }
 
-// Windows is pinned to cpal 0.17.3 and the other platforms use 0.18 (see
-// Cargo.toml); the few places the two APIs differ are the cfg pairs below.
-
-/// The error type of a stream's error callback.
-#[cfg(windows)]
-type StreamError = cpal::StreamError;
-#[cfg(not(windows))]
-type StreamError = cpal::Error;
-
-/// Whether the stream behind `error` can no longer deliver audio.
-#[cfg(windows)]
-fn stream_is_gone(error: &StreamError) -> bool {
-    matches!(
-        error,
-        cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated
-    )
-}
-#[cfg(not(windows))]
-fn stream_is_gone(error: &StreamError) -> bool {
-    matches!(
-        error.kind(),
-        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
-    )
-}
-
-/// The stream config argument of `build_input_stream` and `build_output_stream`:
-/// 0.17 borrows it, 0.18 takes it by value.
-#[cfg(windows)]
-fn stream_config_arg(config: &cpal::StreamConfig) -> &cpal::StreamConfig {
-    config
-}
-#[cfg(not(windows))]
-fn stream_config_arg(config: &cpal::StreamConfig) -> cpal::StreamConfig {
-    *config
-}
-
 /// Shared stream error callback: count the error, publish its code and, when
 /// the stream can no longer deliver audio, ask the supervisor for a restart
 /// instead of waiting for the callback-stall watchdog.
 fn handle_stream_error(
-    error: &StreamError,
+    error: &cpal::Error,
     code: RtErrorCode,
     error_count: &AtomicU64,
     rt_error_code: &AtomicU32,
@@ -182,7 +146,10 @@ fn handle_stream_error(
 ) {
     error_count.fetch_add(1, Ordering::Relaxed);
     store_rt_error(rt_error_code, code);
-    if stream_is_gone(error) {
+    if matches!(
+        error.kind(),
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+    ) {
         restart_requested.store(true, Ordering::Release);
     }
 }
@@ -224,6 +191,7 @@ pub mod device;
 pub mod input;
 pub(crate) mod monitor;
 pub mod output;
+pub mod preview_player;
 pub mod processor;
 pub(crate) mod realtime;
 pub mod rt;
@@ -240,6 +208,7 @@ pub use buffer::{AudioConsumer, AudioProducer, AudioRingBuffer};
 pub use device::{list_input_devices, list_output_devices, DeviceInfo};
 pub use input::{AudioDeviceInfo, AudioError, AudioInput, TARGET_SAMPLE_RATE};
 pub use output::AudioOutput;
+pub use preview_player::PreviewPlayer;
 pub use processor::{AudioProcessor, OfflineDspBlockProcessor, PyAudioProcessor};
 pub use rt::{FixedAudioBuffer, RtCommandQueue, RtErrorCode};
 
@@ -287,17 +256,7 @@ mod tests {
         assert!(validate_stream_format(2, 0).is_err());
     }
 
-    #[cfg(windows)]
-    fn stream_error_cases() -> Vec<(StreamError, bool)> {
-        vec![
-            (cpal::StreamError::DeviceNotAvailable, true),
-            (cpal::StreamError::StreamInvalidated, true),
-            (cpal::StreamError::BufferUnderrun, false),
-        ]
-    }
-
-    #[cfg(not(windows))]
-    fn stream_error_cases() -> Vec<(StreamError, bool)> {
+    fn stream_error_cases() -> Vec<(cpal::Error, bool)> {
         vec![
             (cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable), true),
             (cpal::Error::new(cpal::ErrorKind::StreamInvalidated), true),

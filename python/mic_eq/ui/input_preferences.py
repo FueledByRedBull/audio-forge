@@ -1,8 +1,6 @@
 """Input channel and cleanup preferences: which one a route or device has, and how one is stored.
 
-Nothing here touches Qt. The window finds the current route and device keys and
-applies the result to its controls and the engine; this module reads and writes
-the preferences in the configuration.
+Nothing here touches Qt. Decision and validation rules live in ``mic_eq_core``.
 """
 
 from __future__ import annotations
@@ -11,20 +9,16 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
+from .. import mic_eq_core
 from ..config import InputDevicePreference
-from .shell_specs import INPUT_CHANNEL_MODE_OPTIONS, INPUT_CLEANUP_MODE_OPTIONS
 
 
 def is_valid_channel_mode(mode: object) -> bool:
-    return isinstance(mode, str) and any(
-        mode == option_mode for _label, option_mode in INPUT_CHANNEL_MODE_OPTIONS
-    )
+    return bool(mic_eq_core.is_valid_input_channel_mode(mode))
 
 
 def is_valid_cleanup_mode(mode: object) -> bool:
-    return isinstance(mode, str) and any(
-        mode == option_mode for _label, option_mode in INPUT_CLEANUP_MODE_OPTIONS
-    )
+    return bool(mic_eq_core.is_valid_input_cleanup_mode(mode))
 
 
 class RouteSave(Enum):
@@ -42,15 +36,15 @@ class InputPreferences:
     def lookup(self, route_key: str | None, device_key: str | None) -> InputDevicePreference:
         """The route's preference, else the input device's, else the defaults."""
         route_preferences = getattr(self._config, "route_input_preferences", {})
-        if route_key is not None and route_key in route_preferences:
-            return route_preferences[route_key]
-
         device_preferences = getattr(self._config, "input_device_preferences", {})
-        if device_key is not None and device_key in device_preferences:
-            return device_preferences[device_key]
-
-        # An unmatched route or device is unbound; global settings never
-        # transfer to a different endpoint.
+        source = mic_eq_core.resolve_input_preference_source(
+            route_key, device_key, list(route_preferences.keys()), list(device_preferences.keys())
+        )
+        if source is not None:
+            kind, key = source
+            if kind == "route":
+                return route_preferences[key]
+            return device_preferences[key]
         return InputDevicePreference()
 
     def store(
@@ -70,10 +64,15 @@ class InputPreferences:
         route_preferences = getattr(self._config, "route_input_preferences", None)
         device_preferences = getattr(self._config, "input_device_preferences", None)
         if route_preferences is not None and device_preferences is not None:
-            if route_key in route_preferences:
-                route_preferences[route_key] = preference
-            elif device_key is not None:
-                device_preferences[device_key] = preference
+            target = mic_eq_core.store_input_preference_target(
+                route_key, device_key, list(route_preferences.keys())
+            )
+            if target is not None:
+                kind, key = target
+                if kind == "route":
+                    route_preferences[key] = preference
+                else:
+                    device_preferences[key] = preference
         self._config.input_channel_mode = channel_mode
         self._config.input_cleanup_mode = cleanup_mode
 
@@ -87,10 +86,11 @@ class InputPreferences:
     ) -> RouteSave:
         """Persist an exact-route override, restoring the previous one if ``save`` fails."""
         route_preferences = getattr(self._config, "route_input_preferences", None)
-        if route_key is None or route_preferences is None:
+        if route_preferences is None or not mic_eq_core.can_set_route_input_preference(
+            route_key, channel_mode, cleanup_mode
+        ):
             return RouteSave.REFUSED
-        if not (is_valid_channel_mode(channel_mode) and is_valid_cleanup_mode(cleanup_mode)):
-            return RouteSave.REFUSED
+        assert route_key is not None
         previous = route_preferences.get(route_key)
         route_preferences[route_key] = InputDevicePreference(
             channel_mode=channel_mode,

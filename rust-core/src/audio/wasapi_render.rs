@@ -13,7 +13,9 @@
 
 use super::bounded::{self, Unanswered};
 use super::monitor::MonitorRenderer;
-use super::output::{OutputDeviceBuffer, OutputFailure, OutputRenderer};
+use super::output::{
+    AtomicRawMode, OutputDeviceBuffer, OutputFailure, OutputRenderer, RawModeOutcome,
+};
 use super::scheduling::ProAudioThread;
 use cpal::SampleFormat;
 use std::ffi::c_void;
@@ -25,24 +27,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-pub(super) type Hresult = i32;
+pub(crate) type Hresult = i32;
 type Unused = usize;
 
 #[repr(C)]
-pub(super) struct Guid(
-    pub(super) u32,
-    pub(super) u16,
-    pub(super) u16,
-    pub(super) [u8; 8],
+pub(crate) struct Guid(
+    pub(crate) u32,
+    pub(crate) u16,
+    pub(crate) u16,
+    pub(crate) [u8; 8],
 );
 
-pub(super) const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid(
+pub(crate) const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid(
     0xBCDE0395,
     0xE52F,
     0x467C,
     [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
 );
-pub(super) const IID_MM_DEVICE_ENUMERATOR: Guid = Guid(
+pub(crate) const IID_MM_DEVICE_ENUMERATOR: Guid = Guid(
     0xA95664D2,
     0x9614,
     0x4F35,
@@ -62,22 +64,22 @@ const IID_AUDIO_RENDER_CLIENT: Guid = Guid(
 );
 
 const COINIT_MULTITHREADED: u32 = 0;
-pub(super) const CLSCTX_ALL: u32 = 23;
-pub(super) const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+pub(crate) const CLSCTX_ALL: u32 = 23;
+pub(crate) const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 pub(super) const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1;
-pub(super) const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
+pub(crate) const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
 const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
 /// `AUDCLNT_STREAMOPTIONS_RAW`: bypass endpoint signal processing when offered.
-const AUDCLNT_STREAMOPTIONS_RAW: u32 = 1;
+pub(crate) const AUDCLNT_STREAMOPTIONS_RAW: u32 = 1;
 /// `AudioCategory_Other`.
-const AUDIO_CATEGORY_OTHER: u32 = 0;
-/// The flags cpal opens its shared-mode streams with.
-pub(super) const CPAL_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+pub(crate) const AUDIO_CATEGORY_OTHER: u32 = 0;
+/// The flags cpal opens its shared-mode output streams with.
+const CPAL_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
 /// 100 ns units in a second, the unit of buffer durations and device periods.
-pub(super) const HNS_PER_SECOND: i64 = 10_000_000;
+pub(crate) const HNS_PER_SECOND: i64 = 10_000_000;
 /// Target shared-mode engine period for VB-Audio endpoints (~2.67 ms = 128 frames @ 48 kHz).
 pub(super) const TARGET_LOW_PERIOD_HNS: i64 = 26_667;
 /// Target shared-mode engine period for general hardware endpoints (~3.33 ms = 160 frames @ 48 kHz).
@@ -86,15 +88,16 @@ const TARGET_GENERAL_LOW_PERIOD_HNS: i64 = 33_334;
 const PREFERRED_48K_VBAUDIO_RAW_PERIODS: [u32; 2] = [96, 120];
 /// Exact divisors of 480 at 48 kHz preferred for general hardware endpoints (stability first).
 const PREFERRED_48K_GENERAL_RENDER_PERIODS: [u32; 4] = [160, 120, 240, 96];
-pub(super) const WAIT_OBJECT_0: u32 = 0;
-pub(super) const WAIT_OBJECT_1: u32 = 1;
-pub(super) const WAIT_TIMEOUT: u32 = 258;
+pub(crate) const WAIT_OBJECT_0: u32 = 0;
+pub(crate) const WAIT_OBJECT_1: u32 = 1;
+pub(crate) const WAIT_TIMEOUT: u32 = 258;
 pub(super) const WAIT_MS: u32 = 500;
 /// Waits with no event before the stream counts as dead: 2 s, under the watchdog's
 /// limit, and the watchdog does not run during a recording.
 pub(super) const MAX_SILENT_WAITS: u32 = 4;
-pub(super) const E_FAIL: Hresult = 0x8000_4005_u32 as Hresult;
-pub(super) const E_POINTER: Hresult = 0x8000_4003_u32 as Hresult;
+pub(crate) const E_FAIL: Hresult = 0x8000_4005_u32 as Hresult;
+pub(crate) const E_NOINTERFACE: Hresult = 0x8000_4002_u32 as Hresult;
+pub(crate) const E_POINTER: Hresult = 0x8000_4003_u32 as Hresult;
 const AUDCLNT_E_DEVICE_INVALIDATED: Hresult = 0x8889_0004_u32 as Hresult;
 const AUDCLNT_E_RESOURCES_INVALIDATED: Hresult = 0x8889_0026_u32 as Hresult;
 const AUDCLNT_E_SERVICE_NOT_RUNNING: Hresult = 0x8889_0010_u32 as Hresult;
@@ -104,10 +107,10 @@ pub(super) const E_INVALIDARG: Hresult = 0x8007_0057_u32 as Hresult;
 pub(super) const PROBE_TIMED_OUT: Hresult = 0x8007_05B4_u32 as Hresult;
 /// How long Start waits for the output-buffer probe, a display-only reading.
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-pub(super) const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-pub(super) const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-pub(super) const WAVEFORMATEX_LEN: usize = 18;
-pub(super) const WAVEFORMATEXTENSIBLE_LEN: usize = 40;
+pub(crate) const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+pub(crate) const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+pub(crate) const WAVEFORMATEX_LEN: usize = 18;
+pub(crate) const WAVEFORMATEXTENSIBLE_LEN: usize = 40;
 /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT as it lies in memory.
 pub(super) const FLOAT_SUBFORMAT: [u8; 16] = [
     0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
@@ -116,7 +119,7 @@ pub(super) const FLOAT_SUBFORMAT: [u8; 16] = [
 pub(super) const PCM_SUBFORMAT: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
-pub(super) const WAVE_FORMAT_PCM: u16 = 1;
+pub(crate) const WAVE_FORMAT_PCM: u16 = 1;
 
 #[link(name = "ole32")]
 unsafe extern "system" {
@@ -151,10 +154,11 @@ unsafe extern "system" {
 }
 
 #[repr(C)]
-pub(super) struct UnknownVtbl {
-    query_interface: Unused,
+pub(crate) struct UnknownVtbl {
+    pub(crate) query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult,
     add_ref: Unused,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub(crate) release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
 #[repr(C)]
@@ -180,11 +184,11 @@ pub(super) struct DeviceVtbl {
 
 /// `AudioClientProperties` passed to `IAudioClient2::SetClientProperties`.
 #[repr(C)]
-struct AudioClientProperties {
-    cb_size: u32,
-    is_offload: i32,
-    category: u32,
-    options: u32,
+pub(crate) struct AudioClientProperties {
+    pub(crate) cb_size: u32,
+    pub(crate) is_offload: i32,
+    pub(crate) category: u32,
+    pub(crate) options: u32,
 }
 
 #[repr(C)]
@@ -238,7 +242,7 @@ struct RenderClientVtbl {
 }
 
 /// An owned COM interface whose vtable is `V`, which starts with `UnknownVtbl`.
-pub(super) struct Com<V> {
+pub(crate) struct Com<V> {
     object: NonNull<c_void>,
     vtable: PhantomData<*const V>,
 }
@@ -248,7 +252,7 @@ impl<V> Com<V> {
     ///
     /// # Safety
     /// On success `object` must be an interface whose vtable is `V`.
-    pub(super) unsafe fn own(hresult: Hresult, object: *mut c_void) -> Result<Self, Hresult> {
+    pub(crate) unsafe fn own(hresult: Hresult, object: *mut c_void) -> Result<Self, Hresult> {
         check(hresult)?;
         let object = NonNull::new(object).ok_or(E_POINTER)?;
         Ok(Self {
@@ -257,11 +261,11 @@ impl<V> Com<V> {
         })
     }
 
-    pub(super) fn raw(&self) -> *mut c_void {
+    pub(crate) fn raw(&self) -> *mut c_void {
         self.object.as_ptr()
     }
 
-    pub(super) fn vtbl(&self) -> &V {
+    pub(crate) fn vtbl(&self) -> &V {
         // SAFETY: A COM object starts with its vtable pointer, and `own` requires
         // the interface `V` describes, which lives as long as `self`.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -280,7 +284,7 @@ impl<V> Drop for Com<V> {
     }
 }
 
-pub(super) fn check(hresult: Hresult) -> Result<(), Hresult> {
+pub(crate) fn check(hresult: Hresult) -> Result<(), Hresult> {
     if hresult >= 0 {
         Ok(())
     } else {
@@ -297,7 +301,8 @@ pub(crate) fn short_period_is_verified(_device_name: &str) -> bool {
 
 /// Best-effort opt into `AUDCLNT_STREAMOPTIONS_RAW` before querying engine
 /// periods or initializing the stream. Drivers that decline stay in default mode.
-pub(super) fn try_enable_raw_mode(audio: &Com<AudioClient3Vtbl>) {
+/// Returns the `HRESULT` from `IAudioClient2::SetClientProperties`.
+pub(super) fn try_enable_raw_mode(audio: &Com<AudioClient3Vtbl>) -> Hresult {
     let props = AudioClientProperties {
         cb_size: std::mem::size_of::<AudioClientProperties>() as u32,
         is_offload: 0,
@@ -306,7 +311,16 @@ pub(super) fn try_enable_raw_mode(audio: &Com<AudioClient3Vtbl>) {
     };
     // SAFETY: `audio` is live and `props` outlives the call, which copies it.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let _ = unsafe { (audio.vtbl().set_client_properties)(audio.raw(), &props) };
+    unsafe { (audio.vtbl().set_client_properties)(audio.raw(), &props) }
+}
+
+/// Classify a failure returned while activating `IID_AUDIO_CLIENT3` for RAW mode.
+pub(super) const fn classify_raw_mode_activate_err(hresult: Hresult) -> RawModeOutcome {
+    if hresult == E_NOINTERFACE {
+        RawModeOutcome::interface_unavailable(hresult)
+    } else {
+        RawModeOutcome::not_requested()
+    }
 }
 
 /// Best-effort query of `IAudioClient::GetStreamLatency` in microseconds.
@@ -510,7 +524,7 @@ fn remember_refused(endpoint_id: &str, hresult: Hresult) {
     }
 }
 
-pub(super) fn win32_hresult(error: &std::io::Error) -> Hresult {
+pub(crate) fn win32_hresult(error: &std::io::Error) -> Hresult {
     error.raw_os_error().map_or(E_FAIL, |code| {
         (0x8007_0000_u32 | (code as u32 & 0xFFFF)) as Hresult
     })
@@ -549,7 +563,7 @@ impl Drop for MixFormat {
     }
 }
 
-pub(super) struct Event(NonNull<c_void>);
+pub(crate) struct Event(NonNull<c_void>);
 
 // SAFETY: A kernel event handle may be used from any thread.
 // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -559,7 +573,7 @@ unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    pub(super) fn new() -> Result<Self, Hresult> {
+    pub(crate) fn new() -> Result<Self, Hresult> {
         // SAFETY: All pointers may be null: default security, unnamed, auto-reset.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
@@ -568,11 +582,11 @@ impl Event {
             .ok_or_else(|| win32_hresult(&std::io::Error::last_os_error()))
     }
 
-    pub(super) fn raw(&self) -> *mut c_void {
+    pub(crate) fn raw(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 
-    pub(super) fn set(&self) {
+    pub(crate) fn set(&self) {
         // SAFETY: The handle stays open until this value drops.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { SetEvent(self.raw()) };
@@ -636,14 +650,22 @@ pub(crate) struct Client {
 
 impl Client {
     /// `None` when the endpoint offers no short period or an unsuitable format.
-    fn open(
+    fn open_with_raw_mode(
         endpoint_id: &str,
         device_name: &str,
         sample_rate: u32,
         channels: u16,
+        raw_mode_slot: &AtomicRawMode,
     ) -> Result<Option<Self>, Hresult> {
-        let audio = Self::activate(endpoint_id)?;
-        try_enable_raw_mode(&audio);
+        let audio = match Self::activate(endpoint_id) {
+            Ok(audio) => audio,
+            Err(hresult) => {
+                raw_mode_slot.store(classify_raw_mode_activate_err(hresult));
+                return Err(hresult);
+            }
+        };
+        let raw_hr = try_enable_raw_mode(&audio);
+        raw_mode_slot.store(RawModeOutcome::from_set_client_properties(raw_hr));
         let format = MixFormat::of(&audio)?;
         if !is_float32_mix(format.bytes(), sample_rate, channels) {
             return Ok(None);
@@ -1019,6 +1041,7 @@ pub(crate) enum Opened {
     Declined {
         renderer: Box<OutputRenderer>,
         failure_code: u32,
+        raw_mode: RawModeOutcome,
     },
 }
 
@@ -1033,6 +1056,7 @@ pub(crate) struct LowPeriodStream {
     stop: Arc<Event>,
     thread: Option<JoinHandle<()>>,
     device_buffer: OutputDeviceBuffer,
+    raw_mode: RawModeOutcome,
 }
 
 /// The target waits here while the render thread sets up, so that a setup that
@@ -1047,13 +1071,19 @@ enum OpenedTarget {
     Declined {
         target: Box<RenderTarget>,
         failure_code: u32,
+        raw_mode: RawModeOutcome,
     },
 }
 
-fn declined_target(target: RenderTarget, failure_code: u32) -> OpenedTarget {
+fn declined_target(
+    target: RenderTarget,
+    failure_code: u32,
+    raw_mode: RawModeOutcome,
+) -> OpenedTarget {
     OpenedTarget::Declined {
         target: Box::new(target),
         failure_code,
+        raw_mode,
     }
 }
 
@@ -1080,13 +1110,24 @@ impl LowPeriodStream {
             return Opened::Declined {
                 renderer: Box::new(renderer),
                 failure_code,
+                raw_mode: RawModeOutcome::not_requested(),
             };
         }
+        let raw_mode_slot = Arc::new(AtomicRawMode::new());
         let open_client: OpenClient = {
             let endpoint_id = endpoint_id.clone();
-            Box::new(move || Client::open(&endpoint_id, &device_name, sample_rate, channels))
+            let raw_mode_slot = Arc::clone(&raw_mode_slot);
+            Box::new(move || {
+                Client::open_with_raw_mode(
+                    &endpoint_id,
+                    &device_name,
+                    sample_rate,
+                    channels,
+                    &raw_mode_slot,
+                )
+            })
         };
-        Self::open_with(endpoint_id, open_client, renderer, failure)
+        Self::open_with_raw_mode(endpoint_id, open_client, raw_mode_slot, renderer, failure)
     }
 
     /// Open a low-period `IAudioClient3` stream for the secondary headphone
@@ -1108,9 +1149,19 @@ impl LowPeriodStream {
                 renderer: Box::new(renderer),
             };
         }
+        let raw_mode_slot = Arc::new(AtomicRawMode::new());
         let open_client: OpenClient = {
             let endpoint_id = endpoint_id.clone();
-            Box::new(move || Client::open(&endpoint_id, &device_name, sample_rate, channels))
+            let raw_mode_slot = Arc::clone(&raw_mode_slot);
+            Box::new(move || {
+                Client::open_with_raw_mode(
+                    &endpoint_id,
+                    &device_name,
+                    sample_rate,
+                    channels,
+                    &raw_mode_slot,
+                )
+            })
         };
         let on_failure = Box::new(move |hresult: u32| {
             error_count.fetch_add(1, Ordering::Relaxed);
@@ -1134,6 +1185,7 @@ impl LowPeriodStream {
             "audioforge-monitor",
             endpoint_id,
             open_client,
+            raw_mode_slot,
             RenderTarget::Monitor(renderer),
             on_failure,
         ) {
@@ -1149,9 +1201,26 @@ impl LowPeriodStream {
 
     /// `open` with the render thread's client setup given. Anything that goes wrong
     /// before the thread reports ready declines and returns the renderer.
+    #[cfg(test)]
     pub(crate) fn open_with(
         endpoint_id: String,
         open_client: OpenClient,
+        renderer: OutputRenderer,
+        failure: OutputFailure,
+    ) -> Opened {
+        Self::open_with_raw_mode(
+            endpoint_id,
+            open_client,
+            Arc::new(AtomicRawMode::new()),
+            renderer,
+            failure,
+        )
+    }
+
+    fn open_with_raw_mode(
+        endpoint_id: String,
+        open_client: OpenClient,
+        raw_mode_slot: Arc<AtomicRawMode>,
         renderer: OutputRenderer,
         failure: OutputFailure,
     ) -> Opened {
@@ -1160,6 +1229,7 @@ impl LowPeriodStream {
             LOW_PERIOD_OPEN_TIMEOUT,
             endpoint_id,
             open_client,
+            raw_mode_slot,
             renderer,
             failure,
         )
@@ -1170,6 +1240,7 @@ impl LowPeriodStream {
         timeout: Duration,
         endpoint_id: String,
         open_client: OpenClient,
+        raw_mode_slot: Arc<AtomicRawMode>,
         renderer: OutputRenderer,
         failure: OutputFailure,
     ) -> Opened {
@@ -1180,6 +1251,7 @@ impl LowPeriodStream {
             "audioforge-output",
             endpoint_id,
             open_client,
+            raw_mode_slot,
             RenderTarget::Output(renderer),
             on_failure,
         ) {
@@ -1187,10 +1259,12 @@ impl LowPeriodStream {
             OpenedTarget::Declined {
                 target,
                 failure_code,
+                raw_mode,
             } => match *target {
                 RenderTarget::Output(renderer) => Opened::Declined {
                     renderer: Box::new(renderer),
                     failure_code,
+                    raw_mode,
                 },
                 RenderTarget::Monitor(_) => unreachable!("output open only wraps OutputTarget"),
             },
@@ -1204,6 +1278,7 @@ impl LowPeriodStream {
         thread_name: &str,
         endpoint_id: String,
         open_client: OpenClient,
+        raw_mode_slot: Arc<AtomicRawMode>,
         target: RenderTarget,
         on_failure: Box<dyn FnOnce(u32) + Send>,
     ) -> OpenedTarget {
@@ -1211,13 +1286,17 @@ impl LowPeriodStream {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return declined_target(target, LOW_PERIOD_OPEN_TIMED_OUT as u32);
+            return declined_target(
+                target,
+                LOW_PERIOD_OPEN_TIMED_OUT as u32,
+                RawModeOutcome::not_requested(),
+            );
         }
         let open_slot = ProbeSlot(outstanding);
         let (started, stop) = match (Event::new(), Event::new()) {
             (Ok(started), Ok(stop)) => (Arc::new(started), Arc::new(stop)),
             (Err(hresult), _) | (_, Err(hresult)) => {
-                return declined_target(target, hresult as u32);
+                return declined_target(target, hresult as u32, RawModeOutcome::not_requested());
             }
         };
         let slot = Arc::new(TargetSlot::new(Some(target)));
@@ -1243,7 +1322,11 @@ impl LowPeriodStream {
         let thread = match spawned {
             Ok(thread) => thread,
             Err(error) => {
-                return declined_target(take_target(&slot), win32_hresult(&error) as u32);
+                return declined_target(
+                    take_target(&slot),
+                    win32_hresult(&error) as u32,
+                    RawModeOutcome::not_requested(),
+                );
             }
         };
         match ready_rx.recv_timeout(timeout) {
@@ -1252,10 +1335,15 @@ impl LowPeriodStream {
                 stop,
                 thread: Some(thread),
                 device_buffer,
+                raw_mode: raw_mode_slot.load(),
             }),
             Ok(Err(failure_code)) => {
                 let _ = thread.join();
-                declined_target(take_target(&slot), failure_code)
+                declined_target(
+                    take_target(&slot),
+                    failure_code,
+                    raw_mode_slot.load().for_declined(),
+                )
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Take the target before signaling stop: if the slot still
@@ -1268,7 +1356,11 @@ impl LowPeriodStream {
                     // Do not block forever joining a wedged COM/WASAPI driver call;
                     // `open_slot` remains held until the wedged open exits so
                     // repeated Starts cannot pile up blocked driver threads.
-                    declined_target(target, LOW_PERIOD_OPEN_TIMED_OUT as u32)
+                    declined_target(
+                        target,
+                        LOW_PERIOD_OPEN_TIMED_OUT as u32,
+                        RawModeOutcome::not_requested(),
+                    )
                 } else {
                     match ready_rx.recv() {
                         Ok(Ok(device_buffer)) => OpenedTarget::Running(Self {
@@ -1276,23 +1368,36 @@ impl LowPeriodStream {
                             stop,
                             thread: Some(thread),
                             device_buffer,
+                            raw_mode: raw_mode_slot.load(),
                         }),
                         Ok(Err(failure_code)) => {
                             stop.set();
                             let _ = thread.join();
-                            declined_target(take_target(&slot), failure_code)
+                            declined_target(
+                                take_target(&slot),
+                                failure_code,
+                                raw_mode_slot.load().for_declined(),
+                            )
                         }
                         Err(_) => {
                             stop.set();
                             let _ = thread.join();
-                            declined_target(take_target(&slot), LOW_PERIOD_OPEN_TIMED_OUT as u32)
+                            declined_target(
+                                take_target(&slot),
+                                LOW_PERIOD_OPEN_TIMED_OUT as u32,
+                                raw_mode_slot.load().for_declined(),
+                            )
                         }
                     }
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
-                declined_target(take_target(&slot), E_FAIL as u32)
+                declined_target(
+                    take_target(&slot),
+                    E_FAIL as u32,
+                    raw_mode_slot.load().for_declined(),
+                )
             }
         }
     }
@@ -1312,6 +1417,10 @@ impl LowPeriodStream {
 
     pub(crate) fn device_buffer(&self) -> OutputDeviceBuffer {
         self.device_buffer
+    }
+
+    pub(crate) fn raw_mode_outcome(&self) -> RawModeOutcome {
+        self.raw_mode
     }
 }
 
@@ -1873,6 +1982,7 @@ mod tests {
                 let _ = release_rx.recv();
                 Ok(None)
             }),
+            Arc::new(AtomicRawMode::new()),
             make_renderer(),
             make_failure(),
         );
@@ -1893,6 +2003,7 @@ mod tests {
                 calls_second.fetch_add(1, Ordering::SeqCst);
                 Ok(None)
             }),
+            Arc::new(AtomicRawMode::new()),
             make_renderer(),
             make_failure(),
         );
@@ -1921,6 +2032,7 @@ mod tests {
                 calls_third.fetch_add(1, Ordering::SeqCst);
                 Ok(None)
             }),
+            Arc::new(AtomicRawMode::new()),
             make_renderer(),
             make_failure(),
         );
@@ -1929,5 +2041,45 @@ mod tests {
             Opened::Running(_) => panic!("expected Ok(None) decline"),
         }
         assert_eq!(open_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn raw_mode_outcome_classification_and_atomic_reset() {
+        use super::super::output::RawModeStatus;
+
+        assert_eq!(
+            classify_raw_mode_activate_err(E_NOINTERFACE),
+            RawModeOutcome {
+                status: RawModeStatus::InterfaceUnavailable,
+                hresult: Some(E_NOINTERFACE),
+            }
+        );
+        assert_eq!(
+            classify_raw_mode_activate_err(E_FAIL),
+            RawModeOutcome::not_requested()
+        );
+
+        let accepted = RawModeOutcome::from_set_client_properties(0);
+        assert_eq!(accepted.status, RawModeStatus::Accepted);
+        assert_eq!(accepted.status.as_str(), "raw_accepted");
+        assert_eq!(accepted.hresult, Some(0));
+        assert_eq!(accepted.for_declined(), RawModeOutcome::not_requested());
+
+        let rejected = RawModeOutcome::from_set_client_properties(0x8889_000E_u32 as i32);
+        assert_eq!(rejected.status, RawModeStatus::RejectedFallback);
+        assert_eq!(rejected.status.as_str(), "raw_rejected_fallback");
+        assert_eq!(rejected.hresult, Some(0x8889_000E_u32 as i32));
+        assert_eq!(rejected.for_declined(), rejected);
+
+        let unavail = RawModeOutcome::interface_unavailable(E_NOINTERFACE);
+        assert_eq!(unavail.status.as_str(), "raw_interface_unavailable");
+        assert_eq!(unavail.for_declined(), unavail);
+
+        let cell = AtomicRawMode::new();
+        assert_eq!(cell.load(), RawModeOutcome::not_requested());
+        cell.store(rejected);
+        assert_eq!(cell.load(), rejected);
+        cell.reset();
+        assert_eq!(cell.load(), RawModeOutcome::not_requested());
     }
 }

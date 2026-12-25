@@ -22,6 +22,7 @@ from jeepney.bus_messages import message_bus
 from jeepney.io.blocking import DBusConnection
 from PySide6.QtCore import QObject, Signal
 
+from .. import mic_eq_core
 from .session_bus import open_session_bus
 
 
@@ -52,7 +53,7 @@ INTROSPECTION = """<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Intro
 def object_path(app_id: str) -> str:
     """The object path the Desktop Entry spec derives from an app id."""
 
-    return "/" + app_id.replace(".", "/").replace("-", "_")
+    return mic_eq_core.dbus_object_path(app_id)
 
 
 class _Bridge(QObject):

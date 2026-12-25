@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import numpy as np
-
+from ..array_utils import FloatBuffer, zeros_f32
 from .eq_graph import EQGraphModel
 
 
@@ -17,8 +16,8 @@ class InputAnalyser:
 
     def __init__(self, graph: EQGraphModel) -> None:
         self._graph = graph
-        self._levels: np.ndarray | None = None
-        self._frequencies: np.ndarray | None = None
+        self._levels: FloatBuffer | None = None
+        self._frequencies: FloatBuffer | None = None
         self._sequence = 0
 
     def poll(self, processor) -> None:
@@ -30,9 +29,9 @@ class InputAnalyser:
         try:
             if self._levels is None or self._frequencies is None:
                 bands = int(processor.input_spectrum_bin_count())
-                frequencies = np.zeros(bands, dtype=np.float32)
+                frequencies = zeros_f32(bands)
                 processor.input_spectrum_bin_frequencies(frequencies)
-                self._levels, self._frequencies = np.zeros(bands, dtype=np.float32), frequencies
+                self._levels, self._frequencies = zeros_f32(bands), frequencies
             sequence = processor.read_input_spectrum(self._levels)
         except RuntimeError:
             self.clear()

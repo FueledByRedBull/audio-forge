@@ -220,8 +220,8 @@ def test_the_listening_comparison_stops_playback_and_rendering_when_closed(
     qapp.setProperty("audioforge_session_ending", ending)
     try:
         dialog.show()
-        sink, buffer = _Playback(), _Playback()
-        dialog._audio_sink, dialog._audio_buffer = sink, buffer
+        player = _Playback()
+        dialog._player = player
         worker = dialog._worker = _StoppableThread()
         worker.finished.connect(lambda: setattr(dialog, "_worker", None) or dialog._finish_close())
         worker.start()
@@ -232,7 +232,7 @@ def test_the_listening_comparison_stops_playback_and_rendering_when_closed(
             worker.wait()
         _settle(qapp)
 
-        assert sink.stopped and buffer.stopped
+        assert player.stopped
         if ending:
             assert closed and not dialog.isVisible() and not alive
             assert dialog.decision is False and dialog.result() == REJECTED

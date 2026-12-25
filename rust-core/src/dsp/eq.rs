@@ -110,7 +110,7 @@ impl EqFilterType {
         matches!(self, Self::HighPass | Self::LowPass)
     }
 
-    fn biquad_type(self) -> BiquadType {
+    pub(crate) fn biquad_type(self) -> BiquadType {
         match self {
             Self::LowShelf => BiquadType::LowShelf,
             Self::Bell => BiquadType::Peaking,
@@ -290,7 +290,7 @@ pub fn validate_eq_dynamic_release_ms(release_ms: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn butterworth_section_q(section_index: usize, section_count: usize) -> f64 {
+pub(crate) fn butterworth_section_q(section_index: usize, section_count: usize) -> f64 {
     let order = 2 * section_count;
     let angle = (2 * section_index + 1) as f64 * PI / (2 * order) as f64;
     1.0 / (2.0 * angle.cos())
@@ -310,7 +310,7 @@ fn pass_section_count(slope_db_per_octave: u8) -> Option<usize> {
 /// textbook `-20 / ln(10) ≈ -8.6859 dB` per `time_ms` (and matches true RMS
 /// for equal attack/release).
 #[inline]
-fn power_envelope_time_constant_to_coeff(time_ms: f64, sample_rate: f64) -> f64 {
+pub(crate) fn power_envelope_time_constant_to_coeff(time_ms: f64, sample_rate: f64) -> f64 {
     util::time_constant_to_coeff(0.5 * time_ms, sample_rate)
 }
 

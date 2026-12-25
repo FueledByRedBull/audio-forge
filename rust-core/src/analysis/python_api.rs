@@ -1,9 +1,6 @@
 //! PyO3 bindings for the offline analysis primitives.
 
-use numpy::{
-    Complex32, Complex64, Element, PyArray1, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods,
-    PyUntypedArray, PyUntypedArrayMethods,
-};
+use pyo3::buffer::{ElementType, PyUntypedBuffer};
 use pyo3::exceptions::{
     PyIndexError, PyOverflowError, PyRuntimeWarning, PyTypeError, PyValueError,
 };
@@ -12,27 +9,16 @@ use pyo3::types::{PyDict, PyInt};
 
 use super::latency::LatencyError;
 use crate::catch_panic;
+use crate::py_buffer;
 
-/// `np.asarray(value, dtype=T)` flattened in C order, with its original shape.
-fn flattened<T: Element + Copy>(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<T>)> {
-    let py = value.py();
-    let array = py
-        .import("numpy")?
-        .call_method1("asarray", (value, numpy::dtype::<T>(py)))?
-        .cast_into::<PyArrayDyn<T>>()?;
-    let shape = array.shape().to_vec();
-    let values = array.readonly().as_array().iter().copied().collect();
-    Ok((shape, values))
+/// Flatten any buffer, nested sequence, or scalar in C order as `f64`, with its original shape.
+pub(crate) fn flattened_f64(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<f64>)> {
+    py_buffer::flattened_f64(value)
 }
 
-fn vector<T: Element + Copy>(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<T>> {
-    let (shape, values) = flattened(value)?;
-    if shape.len() != 1 {
-        return Err(PyValueError::new_err(format!(
-            "{what} must be one-dimensional"
-        )));
-    }
-    Ok(values)
+/// Strictly require a 1D `f64` array or sequence.
+pub(crate) fn vec_f64_1d(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<f64>> {
+    py_buffer::vec_f64_1d(value, what)
 }
 
 #[pyfunction]
@@ -50,8 +36,8 @@ pub(crate) fn band_mean(
     catch_panic(|| {
         // The removed Python's mask paired equal shapes elementwise; other
         // shapes raised IndexError there whenever a bin fell in the band.
-        let (freqs_shape, freqs) = flattened::<f64>(freqs)?;
-        let (values_shape, values) = flattened::<f64>(values)?;
+        let (freqs_shape, freqs) = flattened_f64(freqs)?;
+        let (values_shape, values) = flattened_f64(values)?;
         if freqs_shape != values_shape {
             return Err(PyIndexError::new_err(
                 "freqs and values must have the same shape",
@@ -61,28 +47,55 @@ pub(crate) fn band_mean(
     })
 }
 
-/// SciPy `resample_poly`'s default filter for reduced rates, as the removed
-/// Python designed it in NumPy: `np.kaiser`'s `exp` is NumPy's own SIMD code
-/// on some CPUs, so only NumPy reproduces its bits.
-fn numpy_resample_taps(py: Python<'_>, up: usize, down: usize) -> PyResult<Vec<f64>> {
-    let np = py.import("numpy")?;
+/// Modified Bessel function of the first kind, order 0:
+/// `I0(x) = sum_{k>=0} ((x / 2)^k / k!)^2`.
+///
+/// Converges to `< 1e-15` relative error in under 25 iterations for `|x| <= 5.0`.
+fn bessel_i0(x: f64) -> f64 {
+    let half_x = 0.5 * x;
+    let half_x_sq = half_x * half_x;
+    let mut term = 1.0_f64;
+    let mut sum = 1.0_f64;
+    for k in 1..64 {
+        let kf = k as f64;
+        term *= half_x_sq / (kf * kf);
+        sum += term;
+        if term <= sum * 1e-17 {
+            break;
+        }
+    }
+    sum
+}
+
+/// Pure-Rust SciPy `resample_poly` default Kaiser-windowed sinc FIR taps
+/// (`beta = 5.0`, `half_length = 10 * max(up, down)`, normalized and scaled by `up`).
+fn kaiser_resample_taps(up: usize, down: usize) -> Vec<f64> {
     let max_rate = up.max(down);
     let half_length = 10 * max_rate;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", np.getattr("float64")?)?;
-    let positions = np
-        .call_method("arange", (2 * half_length + 1,), Some(&kwargs))?
-        .sub(half_length)?;
+    let count = 2 * half_length + 1;
     let cutoff = 1.0 / max_rate as f64;
-    let window = np.call_method1("kaiser", (positions.len()?, 5.0))?;
-    let taps = np
-        .call_method1("sinc", (positions.mul(cutoff)?,))?
-        .mul(cutoff)?
-        .mul(window)?;
-    let taps = taps.div(taps.call_method0("sum")?)?.mul(up)?;
-    let taps = taps.cast_into::<PyArray1<f64>>()?;
-    let taps = taps.readonly().as_slice()?.to_vec();
-    Ok(taps)
+    let alpha = half_length as f64;
+    let denom = bessel_i0(5.0);
+    let mut taps = Vec::with_capacity(count);
+    for i in 0..count {
+        let pos = i as f64 - alpha;
+        let x = pos * cutoff;
+        let sinc = if x == 0.0 {
+            1.0
+        } else {
+            let px = std::f64::consts::PI * x;
+            px.sin() / px
+        };
+        let ratio = pos / alpha;
+        let window = bessel_i0(5.0 * (1.0 - ratio * ratio).max(0.0).sqrt()) / denom;
+        taps.push(sinc * cutoff * window);
+    }
+    let total = super::numpy_sum(&taps);
+    let up_f = up as f64;
+    for tap in &mut taps {
+        *tap = (*tap / total) * up_f;
+    }
+    taps
 }
 
 /// `operator.index(rate)` as a positive integer; the removed Python raised
@@ -106,34 +119,21 @@ fn resample_rate(rate: &Bound<'_, PyAny>) -> PyResult<usize> {
     index.extract()
 }
 
-/// Resamples `array` in `T` and returns it as `output_dtype`, the dtype
-/// NumPy's matmul gave the removed Python's output.
-fn resample_as<'py, T>(
-    py: Python<'py>,
-    array: &Bound<'py, PyUntypedArray>,
-    up: usize,
-    down: usize,
-    output_dtype: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>>
-where
-    T: super::ResampleSample + Element + Send + Sync,
-{
-    let taps = numpy_resample_taps(py, up, down)?;
-    let values = vector::<T>(array.as_any(), "audio to resample")?;
-    let output = py
-        .detach(|| super::resample_poly(&values, up, down, &taps))
-        .map_err(PyValueError::new_err)?;
-    PyArray1::from_vec(py, output).call_method1("view", (output_dtype,))
+fn is_f32_buffer(value: &Bound<'_, PyAny>) -> bool {
+    let Ok(untyped) = PyUntypedBuffer::get(value) else {
+        return false;
+    };
+    ElementType::from_format(untyped.format()) == (ElementType::Float { bytes: 4 })
+        && untyped.item_size() == 4
 }
 
-/// Resamples in the precision the removed Python's NumPy arithmetic used.
+/// Resamples 1D real audio via pure-Rust Kaiser-windowed polyphase FIR filtering.
 ///
-/// Audio whose dtype equals float32, float64, complex64 or complex128 kept
-/// it (taps and output); real audio of any other dtype met float64 taps
-/// and took NumPy's promotion with float64. Extended precision, objects
-/// and byte-swapped complex audio, which NumPy computed its own way, raise
-/// TypeError. An identity ratio
-/// copies the array, and empty audio keeps a float or complex dtype.
+/// Accepts `array('f')` / native `float32` buffers (returning `array.array('f')`)
+/// and `array('d')`, integer buffers, or Python numeric sequences (returning
+/// `array.array('d')`). Strings, bytes, objects, complex, and non-native dtypes
+/// raise `TypeError`. Identity ratios return a fresh copy; empty audio returns
+/// an empty array preserving `f32` vs `f64`.
 #[pyfunction]
 pub(crate) fn resample_poly<'py>(
     py: Python<'py>,
@@ -142,62 +142,38 @@ pub(crate) fn resample_poly<'py>(
     down: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     catch_panic(|| {
-        let np = py.import("numpy")?;
-        let array = np
-            .call_method1("asarray", (samples,))?
-            .cast_into::<PyUntypedArray>()?;
-        if array.ndim() != 1 {
-            return Err(PyValueError::new_err(
-                "audio to resample must be one-dimensional",
-            ));
-        }
-        let up = resample_rate(up)?;
-        let down = resample_rate(down)?;
-        let (up, down) = super::reduced_rates(up, down).map_err(PyValueError::new_err)?;
-        let dtype = array.dtype();
-        if up == 1 && down == 1 {
-            return array.call_method0("copy");
-        }
-        if array.len() == 0 {
-            let kind = dtype.kind();
-            let empty_dtype = if kind == b'f' || kind == b'c' {
-                dtype.into_any()
-            } else {
-                np.getattr("float64")?
-            };
-            return np.call_method1("empty", (0, empty_dtype));
-        }
-
-        let kept = [
-            numpy::dtype::<f32>(py),
-            numpy::dtype::<f64>(py),
-            numpy::dtype::<Complex32>(py),
-            numpy::dtype::<Complex64>(py),
-        ]
-        .into_iter()
-        .map(|candidate| dtype.eq(candidate))
-        .collect::<PyResult<Vec<bool>>>()?;
-        // `dtype in (...)`, as the removed Python chose the taps' dtype.
-        let kept = kept.contains(&true);
-        let output_dtype = if kept {
-            dtype.clone().into_any()
+        if is_f32_buffer(samples) {
+            let values = py_buffer::vec_f32_1d(samples, "audio to resample")?;
+            let up = resample_rate(up)?;
+            let down = resample_rate(down)?;
+            let (up, down) = super::reduced_rates(up, down).map_err(PyValueError::new_err)?;
+            if up == 1 && down == 1 {
+                return py_buffer::to_py_f32_array(py, &values);
+            }
+            if values.is_empty() {
+                return py_buffer::to_py_f32_array(py, &[]);
+            }
+            let taps = kaiser_resample_taps(up, down);
+            let output = py
+                .detach(|| super::resample_poly(&values, up, down, &taps))
+                .map_err(PyValueError::new_err)?;
+            py_buffer::to_py_f32_array(py, &output)
         } else {
-            np.call_method1("result_type", (&dtype, np.getattr("float64")?))?
-        };
-        let output = output_dtype.cast::<numpy::PyArrayDescr>()?;
-        // Byte-swapped complex audio met NumPy's own cast-and-multiply path,
-        // whose sums the native loop does not reproduce.
-        match (output.kind(), output.itemsize(), kept) {
-            (b'f', 4, _) => resample_as::<f32>(py, &array, up, down, &output_dtype),
-            (b'f', 8, _) => resample_as::<f64>(py, &array, up, down, &output_dtype),
-            (b'c', 8, true) => resample_as::<Complex32>(py, &array, up, down, &output_dtype),
-            (b'c', 16, true) => resample_as::<Complex64>(py, &array, up, down, &output_dtype),
-            _ => Err(PyTypeError::new_err(format!(
-                "audio to resample must be float32, float64, complex64 or complex128 \
-                 in native byte order, or real numbers that convert to float64 exactly, \
-                 not {}",
-                dtype.str()?
-            ))),
+            let values = vec_f64_1d(samples, "audio to resample")?;
+            let up = resample_rate(up)?;
+            let down = resample_rate(down)?;
+            let (up, down) = super::reduced_rates(up, down).map_err(PyValueError::new_err)?;
+            if up == 1 && down == 1 {
+                return py_buffer::to_py_f64_array(py, &values);
+            }
+            if values.is_empty() {
+                return py_buffer::to_py_f64_array(py, &[]);
+            }
+            let taps = kaiser_resample_taps(up, down);
+            let output = py
+                .detach(|| super::resample_poly(&values, up, down, &taps))
+                .map_err(PyValueError::new_err)?;
+            py_buffer::to_py_f64_array(py, &output)
         }
     })
 }
@@ -209,37 +185,16 @@ pub(crate) fn find_peaks_distance_prominence<'py>(
     samples: &Bound<'py, PyAny>,
     distance: f64,
     prominence: f64,
-) -> PyResult<Bound<'py, PyArray1<isize>>> {
+) -> PyResult<Bound<'py, PyAny>> {
     catch_panic(|| {
-        let np = py.import("numpy")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("dtype", np.getattr("float64")?)?;
-        let array = np.call_method("asarray", (samples,), Some(&kwargs))?;
-        let values = vector::<f64>(&array, "peak detection input")?;
+        let values = vec_f64_1d(samples, "peak detection input")?;
         let candidates = super::peak_candidates(&values);
-        // np.argsort(values[peaks]) as the removed Python ranked peaks: its
-        // order among equal heights is NumPy's sort's, SIMD on some CPUs.
-        let order = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            let peaks =
-                PyArray1::from_vec(py, candidates.iter().map(|&peak| peak as isize).collect());
-            let order = np
-                .call_method1("argsort", (array.get_item(peaks)?,))?
-                .cast_into::<PyArray1<isize>>()?;
-            let order = order.readonly();
-            order
-                .as_slice()?
-                .iter()
-                .map(|&index| index as usize)
-                .collect()
-        };
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| values[candidates[a]].total_cmp(&values[candidates[b]]));
         let peaks = super::select_peaks(&values, &candidates, &order, distance, prominence)
             .map_err(PyValueError::new_err)?;
-        Ok(PyArray1::from_vec(
-            py,
-            peaks.into_iter().map(|peak| peak as isize).collect(),
-        ))
+        let peak_indices: Vec<isize> = peaks.into_iter().map(|peak| peak as isize).collect();
+        py_buffer::to_py_isize_array(py, &peak_indices)
     })
 }
 
@@ -266,7 +221,7 @@ pub(crate) fn map_causal_vad_probabilities<'py>(
     probabilities: Option<&Bound<'py, PyAny>>,
     positions: &Bound<'py, PyAny>,
     sample_rate: &Bound<'py, PyAny>,
-) -> PyResult<Option<Bound<'py, PyArray1<f32>>>> {
+) -> PyResult<Option<Bound<'py, PyAny>>> {
     catch_panic(|| {
         let Some(probabilities) = probabilities else {
             return Ok(None);
@@ -274,8 +229,8 @@ pub(crate) fn map_causal_vad_probabilities<'py>(
         if sample_rate.le(0)? {
             return Ok(None);
         }
-        let (_, probabilities) = flattened::<f64>(probabilities)?;
-        let (_, positions) = flattened::<i64>(positions)?;
+        let (_, probabilities) = flattened_f64(probabilities)?;
+        let (_, positions) = py_buffer::flattened_i64(positions)?;
         let mut whole_rate = None;
         let mapped = super::map_causal_vad_probabilities(&probabilities, &positions, || {
             let rate = whole_vad_rate(sample_rate)?;
@@ -291,7 +246,9 @@ pub(crate) fn map_causal_vad_probabilities<'py>(
                 1,
             )?;
         }
-        Ok(mapped.map(|mapped| PyArray1::from_vec(py, mapped)))
+        mapped
+            .map(|mapped| py_buffer::to_py_f32_array(py, &mapped))
+            .transpose()
     })
 }
 
@@ -350,7 +307,7 @@ pub(crate) fn analyze_offline_vad<'py>(
     sample_rate: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = float_argument)] threshold: FloatArgument<'py>,
     #[pyo3(from_py_with = float_argument)] pre_gain: FloatArgument<'py>,
-) -> PyResult<(Option<Bound<'py, PyArray1<f64>>>, &'static str)> {
+) -> PyResult<(Option<Bound<'py, PyAny>>, &'static str)> {
     const FALLBACK: &str = "energy_fallback";
     catch_panic(|| {
         let Some(pre_gain) = pre_gain
@@ -359,7 +316,7 @@ pub(crate) fn analyze_offline_vad<'py>(
         else {
             return Ok((None, FALLBACK));
         };
-        let (_, samples) = flattened::<f32>(audio)?;
+        let (_, samples) = py_buffer::flattened_f32(audio)?;
         if samples.is_empty() || sample_rate.le(0)? {
             return Ok((None, FALLBACK));
         }
@@ -377,7 +334,7 @@ pub(crate) fn analyze_offline_vad<'py>(
                     &samples,
                     sample_rate,
                     pre_gain,
-                    |up, down| Python::attach(|py| numpy_resample_taps(py, up, down)),
+                    |up, down| Ok::<_, PyErr>(kaiser_resample_taps(up, down)),
                     |prepared, rate| {
                         std::panic::catch_unwind(|| {
                             crate::audio::processor::silero_offline_probabilities(
@@ -394,7 +351,10 @@ pub(crate) fn analyze_offline_vad<'py>(
                 super::VadResampleError::Filter(message) => PyValueError::new_err(message),
             })?;
         Ok(match probabilities {
-            Some(probabilities) => (Some(PyArray1::from_vec(py, probabilities)), "silero"),
+            Some(probabilities) => (
+                Some(py_buffer::to_py_f64_array(py, &probabilities)?),
+                "silero",
+            ),
             None => (None, FALLBACK),
         })
     })
@@ -412,18 +372,9 @@ fn latency_error(error: LatencyError) -> PyErr {
     }
 }
 
-/// `np.hanning(size)`, computed by NumPy so the probe does not rest on Rust
-/// and NumPy reaching the same `cos`.
-fn numpy_hanning(size: usize) -> Result<Vec<f64>, LatencyError> {
-    Python::attach(|py| {
-        let window = py
-            .import("numpy")?
-            .call_method1("hanning", (size,))?
-            .cast_into::<PyArray1<f64>>()?;
-        let window = window.readonly().as_slice()?.to_vec();
-        Ok(window)
-    })
-    .map_err(|error: PyErr| LatencyError::Caller(Box::new(error)))
+/// Symmetric Hann window for the latency probe.
+fn rust_hanning(size: usize) -> Result<Vec<f64>, LatencyError> {
+    Ok(super::spectral_ops::hanning_window(size))
 }
 
 /// A latency sample rate: the 48 kHz default or what the caller passed.
@@ -453,16 +404,16 @@ pub(crate) fn generate_probe_signal<'py>(
     #[pyo3(from_py_with = latency_rate_argument)] sample_rate: LatencyRate<'py>,
     duration_ms: f64,
     amplitude: f64,
-) -> PyResult<Bound<'py, PyArray1<f32>>> {
+) -> PyResult<Bound<'py, PyAny>> {
     catch_panic(|| {
         let probe = super::latency::generate_probe_signal(
             sample_rate.to_float()?,
             duration_ms,
             amplitude,
-            &mut numpy_hanning,
+            &mut rust_hanning,
         )
         .map_err(latency_error)?;
-        Ok(PyArray1::from_vec(py, probe))
+        py_buffer::to_py_f32_array(py, &probe)
     })
 }
 
@@ -514,7 +465,7 @@ pub(crate) fn analyze_latency<'py>(
         let audio = |signal: Option<&Bound<'py, PyAny>>| {
             signal
                 .filter(|_| analyzed)
-                .map(|signal| flattened::<f64>(signal).map(|(_, values)| values))
+                .map(|signal| flattened_f64(signal).map(|(_, values)| values))
                 .transpose()
         };
         let reference = audio(reference_probe)?;
@@ -536,7 +487,7 @@ pub(crate) fn analyze_latency<'py>(
                     || sample_rate.map_err(|error| LatencyError::Caller(Box::new(error))),
                     window,
                     &route_kind,
-                    &mut numpy_hanning,
+                    &mut rust_hanning,
                 )
             })
             .map_err(latency_error)?;

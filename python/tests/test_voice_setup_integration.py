@@ -122,8 +122,8 @@ def _voice_setup_result(
         "capture_identity": {
             "generation": dialog.flow._workers.generation,
             "sample_rate": int(window.processor.sample_rate()),
-            "noise_samples": int(noise_audio.size),
-            "voice_samples": int(voice_audio.size),
+            "noise_samples": len(noise_audio),
+            "voice_samples": len(voice_audio),
             "context_key": window._calibration_context_key(),
         },
         "options": {

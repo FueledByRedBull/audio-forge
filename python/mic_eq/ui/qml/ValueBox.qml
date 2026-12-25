@@ -10,7 +10,7 @@ Rectangle {
     // Shown muted after the value, outside the text that is edited.
     property string unit: ""
     readonly property var source: display ? display : proxy
-    readonly property bool hcDisabled: !(proxy ? proxy.enabled : false) && Look.t.highContrast
+    readonly property bool hcDisabled: Look.hcDisabled(Look.proxyEnabled(proxy, false))
     implicitWidth: 92
     implicitHeight: 30
     radius: Look.t.radiusControl

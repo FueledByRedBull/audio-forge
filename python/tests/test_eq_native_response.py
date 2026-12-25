@@ -1,4 +1,7 @@
-"""Cross-language contracts for the native EQ response renderer."""
+"""Cross-language contracts for the native EQ response renderer.
+
+Pure Rust peaking center-gain tests live in ``rust-core/src/dsp/migrated_eq_tests.rs``.
+"""
 
 from __future__ import annotations
 
@@ -41,28 +44,6 @@ def test_native_eq_response_validates_contract():
         eq_magnitude_response_v2([1000.0], _typed(DEFAULT_BANDS), 0.0)
     with pytest.raises(ValueError, match="Nyquist"):
         eq_magnitude_response_v2([24_001.0], _typed(DEFAULT_BANDS), 48_000.0)
-
-
-@pytest.mark.parametrize(
-    ("band_index", "frequency_hz", "gain_db", "q"),
-    [
-        (1, 160.0, -12.0, 0.1),
-        (4, 1000.0, 6.0, 2.0),
-        (7, 8000.0, 12.0, 10.0),
-    ],
-)
-def test_native_peaking_response_reaches_configured_center_gain(
-    band_index: int,
-    frequency_hz: float,
-    gain_db: float,
-    q: float,
-):
-    bands = list(DEFAULT_BANDS)
-    bands[band_index] = (frequency_hz, gain_db, q)
-
-    response = eq_magnitude_response_v2([frequency_hz], _typed(bands), 48_000.0)
-
-    assert response[0] == pytest.approx(gain_db, abs=1.0e-8)
 
 
 @pytest.mark.parametrize("sample_rate", [44_100.0, 48_000.0, 96_000.0])

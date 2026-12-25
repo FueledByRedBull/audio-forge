@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import errno
-import json
-import math
 import os
-import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .. import __version__ as CURRENT_VERSION
 
@@ -35,70 +31,32 @@ class PresetTooOldError(PresetValidationError):
     """Raised for a preset in a format this build no longer converts."""
 
 
-def _reject_json_constant(value: str) -> None:
-    raise PresetValidationError(f"Invalid JSON constant in preset/config: {value}")
+def _native_core() -> Any:
+    """Return the native ``mic_eq_core`` module, or raise the standard missing-core error."""
+    try:
+        from .. import mic_eq_core
+    except ImportError as error:
+        raise ImportError(
+            "mic_eq_core is unavailable. Build it with: maturin develop --release. "
+            f"Native import error: {error}"
+        ) from error
+    return mic_eq_core
 
 
 def _version_tuple(version: str) -> tuple[int, int, int]:
     """Convert semantic version string to tuple for safe ordering."""
-    parts = str(version).split(".")
-    normalized: list[int] = []
-    for index in range(3):
-        try:
-            normalized.append(int(parts[index]))
-        except (IndexError, ValueError):
-            normalized.append(0)
-    return tuple(normalized)  # type: ignore[return-value]
+    major, minor, patch = _native_core().config_version_tuple(str(version))
+    return (int(major), int(minor), int(patch))
 
 
 def replace_file(source: Path, destination: Path) -> None:
     """os.replace that rides out a scanner or editor briefly holding the target open."""
-    attempts = 4
-    for attempt in range(1, attempts + 1):
-        try:
-            os.replace(source, destination)
-            return
-        except PermissionError:
-            # A read-only target stays refused; waiting would only stall the GUI thread.
-            if attempt == attempts or (destination.exists() and not os.access(destination, os.W_OK)):
-                raise
-            time.sleep(0.05 * attempt)
-
-
-# FAT, exFAT, and some FUSE and network mounts refuse hard links.
-_NO_HARD_LINKS = {errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP}
+    _native_core().config_replace_file(str(source), str(destination))
 
 
 def publish_exclusive(temporary_path: Path, destination: Path) -> None:
-    """Move temporary_path to destination, raising FileExistsError if it exists.
-
-    On Windows os.rename refuses an existing destination, is atomic, and needs no
-    hard-link support from the volume. POSIX rename silently replaces, so there a
-    hard link publishes atomically and refuses an existing name instead.
-    """
-    if sys.platform == "win32":
-        os.rename(temporary_path, destination)
-        return
-    try:
-        os.link(temporary_path, destination)
-    except OSError as error:
-        if error.errno not in _NO_HARD_LINKS:
-            raise
-        _publish_without_link(temporary_path, destination)
-        return
-    temporary_path.unlink()
-
-
-def _publish_without_link(temporary_path: Path, destination: Path) -> None:
-    # O_EXCL claims the name, so a competing writer gets FileExistsError as it would
-    # from a link; the rename then replaces only our own empty claim. Until it does, a
-    # reader sees an empty file.
-    os.close(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    try:
-        os.replace(temporary_path, destination)
-    except BaseException:
-        Path(destination).unlink(missing_ok=True)
-        raise
+    """Move temporary_path to destination, raising FileExistsError if it exists."""
+    _native_core().config_publish_exclusive(str(temporary_path), str(destination))
 
 
 def _config_base_dir() -> Path:
@@ -157,7 +115,7 @@ class DeviceIdentity:
     channels: int | None = None
     name_ordinal: int | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "is_default": self.is_default,
@@ -169,85 +127,20 @@ class DeviceIdentity:
             "name_ordinal": self.name_ordinal,
         }
 
-    def stable_dict(self) -> dict:
+    def stable_dict(self) -> dict[str, Any]:
         """Return rename-stable fields suitable for route/profile keys."""
-        if self.endpoint_id:
-            return {
-                "endpoint_id": self.endpoint_id,
-                "host_api": self.host_api.casefold(),
-                "direction": self.direction.casefold(),
-            }
-        result: dict[str, object] = {
-            "name": " ".join(self.name.casefold().split()),
-        }
-        if self.host_api:
-            result["host_api"] = self.host_api.casefold()
-        if self.direction:
-            result["direction"] = self.direction.casefold()
-        if self.name_ordinal is not None:
-            result["name_ordinal"] = self.name_ordinal
-        return result
+        return dict(_native_core().config_device_identity_stable_dict(self.to_dict()))
 
     @classmethod
     def from_dict(
-        cls, data: dict | str | DeviceIdentity | None
+        cls, data: dict[str, Any] | str | DeviceIdentity | None
     ) -> DeviceIdentity | None:
         if isinstance(data, cls):
             return data if data.name else None
-        if isinstance(data, str):
-            name = data.strip()
-            return cls(name=name) if name else None
-        if not isinstance(data, dict):
+        if data is None or not isinstance(data, (dict, str)):
             return None
-
-        raw_name = data.get("name", "")
-        if not isinstance(raw_name, str):
-            return None
-        name = raw_name.strip()
-        if not name:
-            return None
-
-        def optional_non_negative_int(
-            value: object,
-            maximum: int,
-        ) -> int | None:
-            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-                return None
-            try:
-                numeric = float(value)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            if not math.isfinite(numeric) or not numeric.is_integer():
-                return None
-            parsed = int(numeric)
-            return parsed if 0 <= parsed <= maximum else None
-
-        raw_direction = data.get("direction", "")
-        direction = (
-            raw_direction.strip().casefold()
-            if isinstance(raw_direction, str)
-            else ""
-        )
-        if direction not in {"", "input", "output"}:
-            direction = ""
-        endpoint_id = data.get("endpoint_id", "")
-        host_api = data.get("host_api", "")
-        return cls(
-            name=name,
-            is_default=(
-                data.get("is_default", False)
-                if isinstance(data.get("is_default", False), bool)
-                else False
-            ),
-            endpoint_id=(endpoint_id.strip() if isinstance(endpoint_id, str) else ""),
-            host_api=(host_api.strip() if isinstance(host_api, str) else ""),
-            direction=direction,
-            sample_rate=optional_non_negative_int(data.get("sample_rate"), 0xFFFFFFFF),
-            channels=optional_non_negative_int(data.get("channels"), 0xFFFF),
-            name_ordinal=optional_non_negative_int(
-                data.get("name_ordinal"), 0xFFFFFFFF
-            ),
-        )
+        normalized = _native_core().config_normalize_device_identity(data)
+        return cls(**normalized) if isinstance(normalized, dict) else None
 
 
 def coerce_device_identity(data: object) -> DeviceIdentity | None:
@@ -267,63 +160,23 @@ def build_device_route_key(
     output_device: DeviceIdentity | None,
 ) -> str:
     """Build a deterministic key for an input/output endpoint pair."""
-    payload = {
-        "input": input_device.stable_dict() if input_device is not None else None,
-        "output": output_device.stable_dict() if output_device is not None else None,
-    }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return str(
+        _native_core().config_build_device_route_key(
+            input_device.to_dict() if input_device is not None else None,
+            output_device.to_dict() if output_device is not None else None,
+        )
+    )
 
 
 def parse_latency_profile_key(
     key: str,
 ) -> tuple[DeviceIdentity | None, DeviceIdentity | None] | None:
     """Parse a latency profile key from either legacy or structured format."""
-    text = str(key)
-    try:
-        payload = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
-        payload = None
-
-    if isinstance(payload, dict) and set(payload) == {"input", "output"}:
-
-        def parse_route_identity(value: object) -> tuple[DeviceIdentity | None, bool]:
-            if value is None:
-                return None, True
-            candidate = value
-            if (
-                isinstance(value, dict)
-                and value.get("endpoint_id")
-                and not value.get("name")
-            ):
-                # Stable endpoint route keys intentionally omit rename-prone names.
-                # Supply a non-persisted placeholder so the ordinary identity
-                # validator can canonicalize the endpoint fields again.
-                candidate = {
-                    **value,
-                    "name": f"endpoint:{value['endpoint_id']}",
-                }
-            parsed = coerce_device_identity(candidate)
-            return parsed, parsed is not None
-
-        input_device, input_valid = parse_route_identity(payload.get("input"))
-        output_device, output_valid = parse_route_identity(payload.get("output"))
-        if (
-            not input_valid
-            or not output_valid
-            or input_device is None
-            or output_device is None
-        ):
-            return None
-        return input_device, output_device
-
-    if "||" not in text:
+    parsed = _native_core().config_parse_latency_profile_key(str(key))
+    if parsed is None:
         return None
-    input_name, output_name = text.split("||", 1)
-    input_device = coerce_device_identity(input_name)
-    output_device = coerce_device_identity(output_name)
-    if input_device is None or output_device is None:
-        return None
-    return input_device, output_device
+    raw_in, raw_out = parsed
+    return DeviceIdentity(**raw_in), DeviceIdentity(**raw_out)
 
 
 __all__ = [
@@ -335,7 +188,7 @@ __all__ = [
     "PRESET_FORMAT_VERSION",
     "PresetTooOldError",
     "PresetValidationError",
-    "_reject_json_constant",
+    "_native_core",
     "_version_tuple",
     "build_device_route_key",
     "coerce_device_identity",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import math
 
 import numpy as np
@@ -39,8 +40,8 @@ def test_resample_poly_matches_scipy_length_alignment_and_short_inputs(length, r
     actual = resample_poly(samples, *rates)
     expected = scipy_resample_poly(samples, *rates)
 
-    assert actual.shape == expected.shape
-    assert len(actual) == (length * rates[0] + rates[1] - 1) // rates[1]
+    assert (len(actual),) == expected.shape
+    assert len(actual) == len(expected)
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=2e-12)
 
 
@@ -51,7 +52,8 @@ def test_resample_poly_preserves_audio_precision_and_matches_scipy(dtype):
     actual = resample_poly(samples, 160, 147)
     expected = scipy_resample_poly(samples, 160, 147)
 
-    assert actual.dtype == expected.dtype
+    assert isinstance(actual, array)
+    assert actual.typecode == ("f" if dtype is np.float32 else "d")
     tolerance = 2e-6 if dtype is np.float32 else 2e-12
     np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=tolerance)
 
@@ -63,7 +65,7 @@ def test_resample_poly_preserves_dc_and_rejects_above_nyquist_energy():
     sample = np.arange(48_000)
     out_of_band = np.sin(2 * np.pi * 0.42 * sample)
     filtered = resample_poly(out_of_band, 1, 4)
-    assert np.sqrt(np.mean(filtered[100:-100] ** 2)) < 1e-4
+    assert np.sqrt(np.mean(np.asarray(filtered[100:-100]) ** 2)) < 1e-4
 
 
 def test_resample_poly_rejects_invalid_inputs_and_preserves_identity_copy():
@@ -73,16 +75,21 @@ def test_resample_poly_rejects_invalid_inputs_and_preserves_identity_copy():
         resample_poly(np.ones((2, 8)), 1, 2)
     with pytest.raises(TypeError):
         resample_poly(np.array(["1", "2", "3"]), 1, 3)
-    with pytest.raises(TypeError, match="float32, float64, complex64 or complex128"):
+    with pytest.raises(TypeError, match="unsupported buffer format"):
+        resample_poly((np.arange(16) * (1 + 0.5j)).astype(np.complex64), 1, 3)
+    with pytest.raises(TypeError, match="unsupported buffer format"):
+        resample_poly((np.arange(16) * (1 + 0.5j)).astype(np.complex128), 1, 3)
+    with pytest.raises(TypeError):
         resample_poly(np.array([1.0, 2.0], dtype=object), 1, 3)
-    with pytest.raises(TypeError, match="native byte order"):
+    with pytest.raises(TypeError, match="unsupported buffer format"):
         resample_poly((np.arange(64) * (1 + 0.5j)).astype(">c8"), 1, 3)
 
     samples = np.arange(12, dtype=np.float32)
     actual = resample_poly(samples, 2, 2)
     np.testing.assert_array_equal(actual, samples)
-    assert actual.dtype == samples.dtype
-    assert not np.shares_memory(actual, samples)
+    assert isinstance(actual, array)
+    assert actual.typecode == "f"
+    assert actual.buffer_info()[0] != samples.ctypes.data
 
 
 @pytest.mark.parametrize("length", [4096, 4097, 8192, 10_003])
@@ -159,8 +166,8 @@ def test_peak_detection_matches_scipy_distance_and_prominence(samples, distance)
 
 
 def test_peak_detection_edge_cases():
-    assert find_peaks_distance_prominence(np.zeros(0), distance=1, prominence=0.0).size == 0
-    assert find_peaks_distance_prominence(np.array([1.0]), distance=1, prominence=0.0).size == 0
+    assert len(find_peaks_distance_prominence(np.zeros(0), distance=1, prominence=0.0)) == 0
+    assert len(find_peaks_distance_prominence(np.array([1.0]), distance=1, prominence=0.0)) == 0
     assert np.array_equal(
         find_peaks_distance_prominence(np.array([0.0, 2.0, 2.0, 2.0, 0.0]), distance=1, prominence=0.5),
         np.array([2]),
@@ -207,8 +214,9 @@ def test_causal_vad_mapping_and_offline_vad_contracts():
     positions = np.array([0, 512, 1536, 3072, 6000, 100_000], dtype=np.int64)
     mapped = map_causal_vad_probabilities(probs, positions, 48_000)
     assert mapped is not None
-    assert mapped.dtype == np.float32
-    assert mapped.shape == positions.shape
+    assert isinstance(mapped, array)
+    assert mapped.typecode == "f"
+    assert (len(mapped),) == positions.shape
     assert float(mapped[0]) == 0.0
     assert float(mapped[2]) == pytest.approx(0.2)
     assert float(mapped[3]) == pytest.approx(0.8)
@@ -236,5 +244,5 @@ def test_causal_vad_mapping_and_offline_vad_contracts():
     out, backend = analyze_offline_vad(voice, 48_000)
     assert backend in ("silero", "energy_fallback")
     if backend == "silero":
-        assert out is not None and out.size > 0
-        assert np.all(np.isfinite(out)) and float(out.min()) >= 0.0 and float(out.max()) <= 1.0
+        assert out is not None and len(out) > 0
+        assert all(math.isfinite(v) for v in out) and min(out) >= 0.0 and max(out) <= 1.0

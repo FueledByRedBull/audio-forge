@@ -20,8 +20,8 @@ def test_vad_posterior_can_retain_quiet_speech_below_energy_gate():
 
     # Frames 1 and 2 are deliberately below the ordinary energy gate, but
     # strong Silero posterior evidence keeps them in the speech measurement.
-    assert mask[:4].tolist() == [True, True, True, True]
-    assert mask[4:].tolist() == [False, False]
+    assert mask[:4] == [True, True, True, True]
+    assert mask[4:] == [False, False]
 
 
 def test_robust_median_spectrum_rejects_shape_outlier():

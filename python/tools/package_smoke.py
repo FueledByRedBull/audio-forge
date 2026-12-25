@@ -14,6 +14,8 @@ from prune_bundle import (
     UNUSED_QT_PLUGIN_PATHS,
     is_app_local_system_ucrt,
     is_unused_ffmpeg_payload,
+    is_unused_pywin32_payload,
+    is_unused_qtmultimedia_payload,
     is_unused_windows_openssl_payload,
 )
 from verify_release_assets import load_asset_manifest
@@ -37,10 +39,6 @@ def qml_bundle_files(repo_root: Path = REPO_ROOT) -> tuple[str, ...]:
 
 REQUIRED_BUNDLE_FILES = (
     "AudioForge.exe",
-    "_internal/PySide6/QtMultimedia.pyd",
-    "_internal/PySide6/Qt6Multimedia.dll",
-    # Listening comparison sends raw PCM through QAudioSink on Windows.
-    "_internal/PySide6/plugins/multimedia/windowsmediaplugin.dll",
     # Update checks reach GitHub through Qt Network over Windows' Schannel.
     "_internal/PySide6/plugins/tls/qschannelbackend.dll",
     # The main window, the setup dialogs, Auto-EQ, Voice Setup and the listening comparison are Qt Quick scenes
@@ -71,9 +69,10 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/licenses/THIRD_PARTY_NOTICES.md",
     "_internal/licenses/QtForPython-6.11.1-NOTICES.txt",
 )
-# SciPy is a development-only dependency: nothing under python/mic_eq may import
-# it, and neither SciPy package directory may appear in the bundle.
+# SciPy and NumPy are development-only dependencies: nothing under python/mic_eq
+# may import them, and neither package nor bundled OpenBLAS may appear in the bundle.
 SCIPY_BUNDLE_DIRS = ("_internal/scipy", "_internal/scipy.libs")
+NUMPY_BUNDLE_DIRS = ("_internal/numpy", "_internal/numpy.libs")
 REQUIRED_MANIFEST_ASSETS = (
     "target/onnxruntime-cpu/lib/onnxruntime.dll",
     "target/onnxruntime-cpu/lib/onnxruntime.lib",
@@ -119,19 +118,32 @@ def _spec_list(spec_text: str, keyword: str) -> list[str]:
 
 def _spec_module_errors(spec_text: str) -> list[str]:
     excludes = _spec_list(spec_text, "excludes")
+    hiddenimports = _spec_list(spec_text, "hiddenimports")
     errors = [] if "scipy" in excludes else ["AudioForge.spec must exclude scipy"]
-    if "PySide6.QtOpenGL" in excludes or "PySide6.QtOpenGL" not in _spec_list(
-        spec_text, "hiddenimports"
-    ):
+    if "PySide6.QtOpenGL" in excludes or "PySide6.QtOpenGL" not in hiddenimports:
         errors.append(
             "AudioForge.spec must list PySide6.QtOpenGL in hiddenimports and not "
             "exclude it: libshiboken needs it to load the Qt Quick bindings"
         )
+    for retired in (
+        "PySide6.QtMultimedia",
+        "win32com",
+        "pythoncom",
+        "pywintypes",
+        "win32timezone",
+        "numpy",
+        "numpy.libs",
+    ):
+        if retired not in excludes or retired in hiddenimports:
+            errors.append(
+                f"AudioForge.spec must exclude {retired} and not list it in hiddenimports"
+            )
     return errors
 
 
-def _scipy_imports(repo_root: Path) -> list[str]:
+def _forbidden_package_imports(repo_root: Path, package: str) -> list[str]:
     found: list[str] = []
+    prefix = f"{package}."
     for source in sorted((repo_root / "python" / "mic_eq").rglob("*.py")):
         for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Import):
@@ -140,7 +152,7 @@ def _scipy_imports(repo_root: Path) -> list[str]:
                 names = [node.module, *(f"{node.module}.{a.name}" for a in node.names)]
             else:
                 continue
-            bad = next((n for n in names if n == "scipy" or n.startswith("scipy.")), None)
+            bad = next((n for n in names if n == package or n.startswith(prefix)), None)
             if bad:
                 found.append(
                     f"{source.relative_to(repo_root).as_posix()} imports {bad}, "
@@ -149,12 +161,31 @@ def _scipy_imports(repo_root: Path) -> list[str]:
     return found
 
 
+def _scipy_imports(repo_root: Path) -> list[str]:
+    return _forbidden_package_imports(repo_root, "scipy")
+
+
+def _numpy_imports(repo_root: Path) -> list[str]:
+    return _forbidden_package_imports(repo_root, "numpy")
+
+
+def _is_forbidden_numpy_or_blas_payload(relative: Path) -> bool:
+    parts = tuple(part.casefold() for part in relative.parts)
+    if not parts:
+        return False
+    if any(part in {"numpy", "numpy.libs"} for part in parts):
+        return True
+    name = parts[-1]
+    return "openblas" in name or name.startswith("libscipy_openblas")
+
+
 def check_source_packaging() -> list[str]:
     errors: list[str] = []
 
     spec_text = (REPO_ROOT / "AudioForge.spec").read_text(encoding="utf-8")
     errors.extend(_spec_module_errors(spec_text))
     errors.extend(_scipy_imports(REPO_ROOT))
+    errors.extend(_numpy_imports(REPO_ROOT))
 
     spec_expectations = [
         ("AudioForge.spec", "onnxruntime.dll"),
@@ -362,6 +393,28 @@ def check_dist_bundle(
             + ", ".join(ffmpeg_payloads)
         )
 
+    qtmultimedia_payloads = sorted(
+        path.relative_to(dist).as_posix()
+        for path in dist.rglob("*")
+        if path.is_file() and is_unused_qtmultimedia_payload(path)
+    )
+    if qtmultimedia_payloads:
+        errors.append(
+            f"{dist} contains retired QtMultimedia payload(s): "
+            + ", ".join(qtmultimedia_payloads)
+        )
+
+    pywin32_payloads = sorted(
+        path.relative_to(dist).as_posix()
+        for path in dist.rglob("*")
+        if path.is_file() and is_unused_pywin32_payload(path)
+    )
+    if pywin32_payloads:
+        errors.append(
+            f"{dist} contains retired pywin32 payload(s): "
+            + ", ".join(pywin32_payloads)
+        )
+
     pythonwin_payloads = sorted(
         path.relative_to(dist).as_posix()
         for path in dist.rglob("*")
@@ -404,12 +457,12 @@ def check_dist_bundle(
         if (dist / "_internal/PySide6/plugins/imageformats" / plugin).exists():
             errors.append(f"{dist} contains unused image plugin without its Qt module: {plugin}")
 
-    # These modules are covered by the selected qtbase, qtdeclarative and
-    # qtmultimedia sources and notices. New transitive modules need an explicit
+    # These modules are covered by the selected qtbase and qtdeclarative
+    # sources and notices. New transitive modules need an explicit
     # dependency/license review.
     selected_qt_dlls = {
         "qt6core.dll", "qt6gui.dll", "qt6widgets.dll",
-        "qt6network.dll", "qt6multimedia.dll", "qt6opengl.dll",
+        "qt6network.dll", "qt6opengl.dll",
         "qt6qml.dll", "qt6qmlmeta.dll", "qt6qmlmodels.dll",
         "qt6qmlworkerscript.dll", "qt6quick.dll",
         "qt6quickcontrols2.dll", "qt6quickcontrols2impl.dll",
@@ -441,6 +494,17 @@ def check_dist_bundle(
         errors.append(
             f"{dist} contains payload removed from the bundle: "
             + ", ".join(removed_payloads)
+        )
+
+    numpy_blas_payloads = sorted(
+        path.relative_to(dist).as_posix()
+        for path in dist.rglob("*")
+        if path.is_file() and _is_forbidden_numpy_or_blas_payload(path.relative_to(dist))
+    )
+    if numpy_blas_payloads:
+        errors.append(
+            f"{dist} contains forbidden NumPy/OpenBLAS payload(s): "
+            + ", ".join(numpy_blas_payloads)
         )
 
     openssl_payloads = sorted(

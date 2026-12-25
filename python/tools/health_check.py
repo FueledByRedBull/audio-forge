@@ -39,21 +39,54 @@ _RECOVERY_DIAGNOSTICS = frozenset(
     {"output_recovery_count", "output_recovery_event_count", "stream_restart_count"}
 )
 
-# DeepFilterNet inference runs at a worker thread, and the latency the engine
-# publishes adds a fixed share for the time a frame spends there. This is
-# WORKER_TRANSIT_SAMPLES in rust-core/src/dsp/deepfilter_ffi/worker.rs; a test
-# compares the two.
+# DeepFilterNet inference runs on a worker thread. The engine seeds its EWMA
+# transit estimate at WORKER_TRANSIT_SAMPLES (240 samples, 5 ms at 48 kHz) and
+# updates it from measured offer-to-take transit clamped to
+# [MIN_TRANSIT_EWMA_SAMPLES, 2400] (1 ms .. 50 ms). On native ONNX Runtime the
+# EWMA settles well below the initial 240-sample seed (around ~59 samples /
+# 1.23 ms), so the lower bound uses MIN_TRANSIT_EWMA_SAMPLES while the upper
+# backlog ceiling still anchors on the initial 240-sample seed. Both constants
+# mirror rust-core/src/dsp/deepfilter_ffi/worker.rs.
+MIN_TRANSIT_EWMA_SAMPLES = 48
 DEEPFILTER_WORKER_TRANSIT_SAMPLES = 240
 
-# What each suppressor publishes as `suppressor_latency_samples` when no input is
-# waiting for a frame: the model's latency, plus the worker's share for
-# DeepFilterNet. RNNoise runs inline. A worker that is behind adds a frame (480)
-# for each frame it has held longer than 10 ms, which takes the figure out of the
-# window of `_suppressor_latency_is_valid`: that is how the checks see a backlog.
-SUPPRESSOR_PUBLISHED_LATENCY_SAMPLES = {
+# Intrinsic model latencies in 48 kHz samples before worker transit or input
+# frame remainder.
+SUPPRESSOR_MODEL_LATENCY_SAMPLES = {
     "rnnoise": 480,
-    "deepfilter-ll": 480 + DEEPFILTER_WORKER_TRANSIT_SAMPLES,
-    "deepfilter": 1_440 + DEEPFILTER_WORKER_TRANSIT_SAMPLES,
+    "deepfilter-ll": 480,
+    "deepfilter": 1_440,
+}
+
+# Lower bound of valid `suppressor_latency_samples`: EWMA-backed DeepFilterNet
+# workers can settle down to MIN_TRANSIT_EWMA_SAMPLES (1 ms), while RNNoise runs
+# inline with no worker transit share.
+SUPPRESSOR_MIN_LATENCY_SAMPLES = {
+    "rnnoise": SUPPRESSOR_MODEL_LATENCY_SAMPLES["rnnoise"],
+    "deepfilter-ll": (
+        SUPPRESSOR_MODEL_LATENCY_SAMPLES["deepfilter-ll"] + MIN_TRANSIT_EWMA_SAMPLES
+    ),
+    "deepfilter": (
+        SUPPRESSOR_MODEL_LATENCY_SAMPLES["deepfilter"] + MIN_TRANSIT_EWMA_SAMPLES
+    ),
+}
+
+# Initial nominal `suppressor_latency_samples` published before the worker EWMA
+# settles (model latency plus the initial WORKER_TRANSIT_SAMPLES seed for
+# DeepFilterNet; RNNoise runs inline). A worker that is behind adds a frame
+# (480) for each frame it has held longer than 10 ms, pushing the figure out of
+# the window of `_suppressor_latency_is_valid`: that is how the checks see a
+# backlog.
+SUPPRESSOR_PUBLISHED_LATENCY_SAMPLES = {
+    "rnnoise": SUPPRESSOR_MODEL_LATENCY_SAMPLES["rnnoise"],
+    "deepfilter-ll": (
+        SUPPRESSOR_MODEL_LATENCY_SAMPLES["deepfilter-ll"]
+        + DEEPFILTER_WORKER_TRANSIT_SAMPLES
+    ),
+    "deepfilter": (
+        SUPPRESSOR_MODEL_LATENCY_SAMPLES["deepfilter"]
+        + DEEPFILTER_WORKER_TRANSIT_SAMPLES
+    ),
 }
 
 
@@ -127,6 +160,7 @@ def _selected_noise_model_failures(
         if not _suppressor_latency_is_valid(
             diagnostics.get("suppressor_latency_samples"),
             SUPPRESSOR_PUBLISHED_LATENCY_SAMPLES["deepfilter"],
+            min_samples=SUPPRESSOR_MIN_LATENCY_SAMPLES["deepfilter"],
         ):
             failures.append(
                 "suppressor_latency_samples="
@@ -148,13 +182,19 @@ def _selected_noise_model_failures(
     return failures
 
 
-def _suppressor_latency_is_valid(value: object, base_samples: int) -> bool:
-    """Allow the bounded input-frame remainder added to the published base latency."""
+def _suppressor_latency_is_valid(
+    value: object,
+    base_samples: int,
+    *,
+    min_samples: int | None = None,
+) -> bool:
+    """Allow EWMA transit down to `min_samples` and one frame above `base_samples`."""
+    lower = base_samples if min_samples is None else min_samples
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
         and math.isfinite(float(value))
-        and base_samples <= float(value) < base_samples + 480
+        and lower <= float(value) < base_samples + 480
     )
 
 

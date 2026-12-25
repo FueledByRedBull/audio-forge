@@ -373,6 +373,7 @@ def _patch_spectral_renderer(monkeypatch, *, suppressor_cut_db: float, damage: d
     noise_size = _room().size
 
     def simulate(audio, sample_rate, eq_settings, chain):
+        audio = np.asarray(audio, dtype=np.float32)
         suppressed = chain["suppressor"]["enabled"]
         freqs = np.fft.rfftfreq(audio.size, 1 / sample_rate)
         gain_db = np.zeros_like(freqs)

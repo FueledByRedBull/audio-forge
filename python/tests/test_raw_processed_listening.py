@@ -10,7 +10,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from PySide6.QtGui import QWindow
-from PySide6.QtMultimedia import QMediaDevices
 
 from mic_eq.analysis import listening_comparison as comparison
 from mic_eq.config import DeviceIdentity
@@ -28,7 +27,7 @@ from engine_fakes import fake_session
 @pytest.fixture
 def dialog(qapp, monkeypatch):
     # No render thread and no playback device: nothing here opens real audio.
-    monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [])
+    monkeypatch.setattr(module, "list_output_devices", lambda: [])
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: None)
     dialog = RawProcessedDialog(
         audio_data=np.full(1024, 0.05, dtype=np.float32),
@@ -54,16 +53,15 @@ def test_two_clip_dialog_marks_the_playing_clip_and_toggles_it_off(dialog):
     assert "Stages applied to the processed clip" in dialog.view_model.shown["scopeWarning"]
     assert "Proposed" not in dialog.view_model.shown["scopeWarning"]
 
-    # Stand in for a started sink; the state logic does not touch the device.
-    dialog._audio_sink = Mock()
+    # Stand in for a playing clip; the state logic does not touch the device.
     dialog._playing_clip_key = "current"
+    dialog.view_model.set_page(stopEnabled=True)
     dialog._update_playback_buttons()
     assert scene_text(dialog, "currentPlayButton") == "Stop Processed"
     assert scene_text(dialog, "originalPlayButton") == "Play Raw"
     assert dialog.view_model.status_text == "Playing: Processed"
 
     dialog._play_clip("current")
-    assert dialog._audio_sink is None
     assert dialog._playing_clip_key is None
     assert scene_text(dialog, "currentPlayButton") == "Play Processed"
     assert dialog.view_model.status_text == "Playback stopped."

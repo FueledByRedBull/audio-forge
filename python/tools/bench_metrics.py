@@ -288,7 +288,8 @@ def tone_error_db(clean: np.ndarray, output: np.ndarray, labels: np.ndarray) -> 
     if spectra[0] is None or spectra[1] is None:
         return float("nan")
     delta = np.median(spectra[1][1], axis=0) - np.median(spectra[0][1], axis=0)
-    band = delta[(spectra[0][0] >= 80.0) & (spectra[0][0] <= 12_000.0)]
+    freqs = np.asarray(spectra[0][0], dtype=np.float64)
+    band = delta[(freqs >= 80.0) & (freqs <= 12_000.0)]
     return float(np.sqrt(np.mean(np.square(band - np.median(band)))))
 
 
@@ -616,7 +617,7 @@ def make_context(mix: dict[str, Any]) -> dict[str, Any]:
     from mic_eq.ui.calibration_support import filtered_capture_for_analysis
 
     def filtered(audio: np.ndarray) -> np.ndarray:
-        return filtered_capture_for_analysis(audio, SAMPLE_RATE).astype(np.float64)
+        return np.asarray(filtered_capture_for_analysis(audio, SAMPLE_RATE), dtype=np.float64)
 
     during_take = mix["raw"].astype(np.float64) - mix["clean"]
     retakes = [during_take[int(s * SAMPLE_RATE) : int((s + NOISE_S) * SAMPLE_RATE)].astype(np.float32)
@@ -635,7 +636,7 @@ def retake_statuses(ctx: dict[str, Any], vad_available: bool) -> list[str]:
     from mic_eq.analysis.vad import analyze_offline_vad
 
     def vad(audio: np.ndarray) -> np.ndarray | None:
-        return analyze_offline_vad(audio, SAMPLE_RATE)[0] if vad_available else None
+        return np.asarray(analyze_offline_vad(audio, SAMPLE_RATE)[0], dtype=np.float64) if vad_available else None
 
     setup = ctx["noisy"].astype(np.float32)
     speech_vad = vad(setup)

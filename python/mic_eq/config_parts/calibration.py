@@ -2,72 +2,27 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Mapping, TypeGuard
+from typing import Any
 
-from .shared import CURRENT_VERSION
+from .shared import CURRENT_VERSION, _native_core
 
 CALIBRATION_SCHEMA_VERSION = 2
 CALIBRATION_COMPATIBILITY = "capture-eq-v1"
 
 
 def calibration_fingerprint(value: object) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _is_digest(value: object) -> TypeGuard[str]:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(char in "0123456789abcdef" for char in value)
-    )
+    return str(_native_core().calibration_fingerprint(value))
 
 
 def calibration_settings_parts(
     settings: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Split correction identity from settings that affect output verification.
-
-    Schema-3 EQ records have independent correction and tone layers. A combined
-    EQ stays conservative: the whole EQ remains part of both identities because
-    the two stages cannot be separated truthfully.
-    """
-    if not isinstance(settings, Mapping):
-        raise TypeError("calibration settings must be an object")
-    payload = dict(settings)
-    raw_eq = payload.get("eq")
-    if not isinstance(raw_eq, Mapping):
-        raise ValueError("calibration settings must contain an EQ object")
-    eq = dict(raw_eq)
-    layers = eq.get("layers")
-    if (
-        isinstance(layers, Mapping)
-        and set(layers) == {"correction", "tone"}
-    ):
-        common_eq = {
-            "schema_version": eq.get("schema_version"),
-            "enabled": eq.get("enabled"),
-        }
-        correction_eq = {
-            **common_eq,
-            "bands": layers["correction"],
-        }
-        downstream_eq = {
-            **common_eq,
-            "bands": layers["tone"],
-        }
-        correction = {"eq": correction_eq}
-        verification = dict(payload)
-        verification["eq"] = downstream_eq
-        return correction, verification
-
-    # A combined EQ has no honest correction-vs-tone boundary.
-    return {"eq": eq}, payload
+    """Split correction identity from settings that affect output verification."""
+    correction, verification = _native_core().calibration_settings_parts(settings)
+    return dict(correction), dict(verification)
 
 
 @dataclass(frozen=True)
@@ -90,84 +45,22 @@ class CalibrationResult:
 
     @classmethod
     def from_value(cls, value: object) -> CalibrationResult | None:
-        if (
-            not isinstance(value, dict)
-            or type(value.get("version")) is not int
-            or value.get("version") != CALIBRATION_SCHEMA_VERSION
-        ):
-            return None
-        if value.get("scope") not in ("eq_only", "full_voice_setup"):
-            return None
-        for name in ("context_hash", "settings_hash"):
-            if not _is_digest(value.get(name)):
-                return None
-        correction_hash = value.get("correction_hash")
-        verification_hash = value.get("verification_hash")
-        compatibility = value.get("compatibility")
-        if not _is_digest(correction_hash) or not _is_digest(verification_hash):
-            return None
-        if not isinstance(compatibility, str) or not 1 <= len(compatibility) <= 80:
-            return None
-        stages = value.get("verified_stages")
-        scope = value.get("scope")
-        # Voice Setup's "Keep & Finish" applies settings without a second
-        # verification recording, leaving `verified_stages` empty. Auto-EQ
-        # records always require at least one verified stage.
-        if (
-            not isinstance(stages, (list, tuple))
-            or len(stages) > 7
-            or (not stages and scope != "full_voice_setup")
-        ):
-            return None
-        if any(
-            not isinstance(stage, str)
-            or stage
-            not in {
-                "input_cleanup",
-                "eq",
-                "gate",
-                "suppression",
-                "deesser",
-                "compressor",
-                "limiter",
-            }
-            for stage in stages
-        ):
-            return None
-        curve = value.get("target_curve")
-        if not isinstance(curve, str) or not 1 <= len(curve) <= 80:
-            return None
-        app_version = value.get("app_version")
-        if not isinstance(app_version, str) or not 1 <= len(app_version) <= 40:
-            return None
-        try:
-            stamp = value["created_at"]
-            if not isinstance(stamp, str) or len(stamp) > 40:
-                return None
-            if datetime.fromisoformat(stamp).tzinfo is None:
-                return None
-            reliability = value.get("noise_reference_reliability", 0.0)
-            if isinstance(reliability, bool) or not isinstance(
-                reliability, (int, float)
-            ):
-                return None
-            if not math.isfinite(reliability) or not 0.0 <= reliability <= 1.0:
-                return None
-        except (KeyError, TypeError, ValueError, OverflowError):
+        normalized = _native_core().calibration_validate_result(value)
+        if not isinstance(normalized, dict):
             return None
         return cls(
-            scope=value["scope"],
-            context_hash=value["context_hash"],
-            settings_hash=value["settings_hash"],
-            created_at=stamp,
-            target_curve=curve,
-            verified_stages=tuple(stages),
-            noise_reference_reliability=float(reliability),
-            version=CALIBRATION_SCHEMA_VERSION,
-            app_version=app_version,
-            correction_hash=correction_hash,
-            verification_hash=verification_hash,
-            compatibility=compatibility,
+            scope=normalized["scope"],
+            context_hash=normalized["context_hash"],
+            settings_hash=normalized["settings_hash"],
+            created_at=normalized["created_at"],
+            target_curve=normalized["target_curve"],
+            verified_stages=tuple(normalized["verified_stages"]),
+            noise_reference_reliability=float(normalized["noise_reference_reliability"]),
+            version=int(normalized["version"]),
+            app_version=normalized["app_version"],
+            correction_hash=normalized["correction_hash"],
+            verification_hash=normalized["verification_hash"],
+            compatibility=normalized["compatibility"],
         )
 
     @classmethod
@@ -175,7 +68,7 @@ class CalibrationResult:
         cls,
         scope: str,
         context: str,
-        settings: dict,
+        settings: dict[str, Any],
         target_curve: str,
         verified_stages: tuple[str, ...],
         reliability: float = 0.0,
@@ -233,10 +126,9 @@ class CalibrationResult:
 
 
 def parse_calibration_results(value: object) -> list[CalibrationResult]:
-    if not isinstance(value, list):
-        return []
+    parsed = _native_core().calibration_parse_results(value)
     return [
         result
-        for item in value[-16:]
+        for item in parsed
         if (result := CalibrationResult.from_value(item)) is not None
     ]

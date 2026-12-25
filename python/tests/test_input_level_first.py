@@ -399,6 +399,19 @@ def test_the_destructive_peak_getters_are_called_from_exactly_one_function():
                 ]
                 if any(name.startswith("take_") and name.endswith("_since_read") for name in names):
                     callers.add((path.name, scope))
+                if callee == "get_live_telemetry":
+                    pos_consume = (
+                        len(child.args) >= 1
+                        and isinstance(child.args[0], ast.Constant)
+                        and child.args[0].value is True
+                    )
+                    kw_consume = any(
+                        kw.arg == "consume_peaks"
+                        and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+                        for kw in child.keywords
+                    )
+                    if pos_consume or kw_consume:
+                        callers.add((path.name, scope))
             visit(child, path, inner)
 
     for path in source_root.rglob("*.py"):

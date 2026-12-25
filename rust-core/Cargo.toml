@@ -1,6 +1,6 @@
 [package]
 name = "mic_eq_core"
-version = "1.27.0"
+version = "1.28.0"
 edition = "2021"
 rust-version = "1.94"
 description = "High-performance DSP engine for AudioForge - real-time noise suppression and equalization"
@@ -25,7 +25,6 @@ nnnoiseless = { version = "0.5", default-features = false }
 
 # Python bindings
 pyo3 = "0.29"
-numpy = "0.29"
 
 # Lock-free ring buffers
 ringbuf = "0.6.0"
@@ -44,17 +43,16 @@ ndarray = { version = "0.17", optional = true }
 # ort 2.x is still published on the rc line; pin the exact version until a stable
 # release exists and we intentionally validate an upgrade.
 ort = {
-    version = "=2.0.0-rc.11",
+    version = "=2.0.0-rc.15",
     optional = true,
     default-features = false,
-    features = ["std", "ndarray", "tracing"],
+    features = ["api-23", "std", "ndarray", "tracing"],
 }
 
-# Audio I/O. Windows stays on 0.17.3: 0.18 opens WASAPI capture without
-# AUTOCONVERTPCM (so no 48 kHz format on microphones that mix at another rate)
-# and only raises its WASAPI thread priority under the `realtime` feature.
+# Audio I/O. Windows uses cpal 0.18.2 with the `realtime` feature (MMCSS Audio priority);
+# capture streams open at the device's native mix rate and resample via rubato.
 [target.'cfg(windows)'.dependencies]
-cpal = "=0.17.3"
+cpal = { version = "=0.18.2", features = ["realtime"] }
 
 # Windows uses MMCSS (audio/scheduling.rs) and Linux RTKit; thread-priority covers other targets.
 [target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
@@ -76,7 +74,7 @@ audio_thread_priority = { version = "=0.35.1", default-features = false, feature
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 # Ignoring SIGXCPU before the first realtime promotion (audio/processor/dsp_loop.rs).
 libc = "0.2"
-ort = { version = "=2.0.0-rc.11", optional = true, default-features = false, features = ["load-dynamic"] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic"] }
 
 [features]
 default = ["deepfilter", "vad"]

@@ -42,10 +42,10 @@ Rectangle {
         Component.onDestruction: if (Scene.menu === actionMenu) Scene.menu = null
     }
 
-    // The shortcut that opened the window closes it again while this window is active.
+    // The shortcut that opened the window closes it again while this window has focus.
     Shortcut {
         sequence: root.host.closeControl.shortcut
-        enabled: root.host.closeControl.enabled && root.Window.active
+        enabled: root.host.closeControl.enabled && root.host.focused
         autoRepeat: root.host.closeControl.autoRepeat
         context: Qt.WindowShortcut
         onActivated: root.host.closeControl.click()

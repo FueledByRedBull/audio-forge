@@ -56,7 +56,7 @@ impl Sha256 {
         self.filled = rest.len();
     }
 
-    pub(crate) fn finish_hex(mut self) -> String {
+    pub(crate) fn finish_bytes(mut self) -> [u8; 32] {
         let bits = self.length.wrapping_mul(8);
         let mut padding = [0_u8; 72];
         padding[0] = 0x80;
@@ -64,11 +64,26 @@ impl Sha256 {
         let padded_to = if self.filled < 56 { 56 } else { 120 };
         self.update(&padding[..padded_to - self.filled]);
         self.update(&bits.to_be_bytes());
-        self.state
-            .iter()
-            .map(|word| format!("{word:08x}"))
-            .collect()
+        let mut out = [0_u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
+
+    pub(crate) fn finish_hex(self) -> String {
+        bytes_to_hex(&self.finish_bytes())
+    }
+}
+
+pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -111,11 +126,43 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 }
 
 /// Lowercase hex SHA-256 of `data`.
-#[cfg(any(feature = "vad", test))]
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finish_hex()
+}
+
+/// Raw 32-byte SHA-256 of `data`.
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish_bytes()
+}
+
+/// HMAC-SHA256 (RFC 2104 / FIPS 198-1), returning lowercase hex.
+pub(crate) fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let mut key_block = [0_u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5c_u8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(message);
+    let inner_digest = inner.finish_bytes();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finish_hex()
 }
 
 #[cfg(test)]
@@ -164,5 +211,27 @@ mod tests {
             }
             assert_eq!(hasher.finish_hex(), whole, "{split}-byte pieces");
         }
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vectors() {
+        // Test Case 1
+        assert_eq!(
+            hmac_sha256_hex(&[0x0b; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 6 (key > 64 bytes)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 }

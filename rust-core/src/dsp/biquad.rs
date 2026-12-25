@@ -64,6 +64,101 @@ fn sanitized_parameters(
     )
 }
 
+/// Unnormalized RBJ Audio EQ Cookbook biquad coefficients `(b0, b1, b2, a0, a1, a2)`.
+pub(crate) fn rbj_biquad_coeffs_raw(
+    filter_type: BiquadType,
+    frequency: f64,
+    gain_db: f64,
+    q: f64,
+    sample_rate: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let omega = 2.0 * PI * frequency / sample_rate;
+    let sin_omega = omega.sin();
+    let cos_omega = omega.cos();
+    let q = q.max(MIN_BIQUAD_Q);
+    let alpha = sin_omega / (2.0 * q);
+    let a = 10.0_f64.powf(gain_db / 40.0); // sqrt(10^(dB/20))
+
+    match filter_type {
+        BiquadType::Peaking => {
+            let b0 = 1.0 + alpha * a;
+            let b1 = -2.0 * cos_omega;
+            let b2 = 1.0 - alpha * a;
+            let a0 = 1.0 + alpha / a;
+            let a1 = -2.0 * cos_omega;
+            let a2 = 1.0 - alpha / a;
+            (b0, b1, b2, a0, a1, a2)
+        }
+        BiquadType::LowShelf => {
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            let b0 = a * ((a + 1.0) - (a - 1.0) * cos_omega + two_sqrt_a_alpha);
+            let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_omega);
+            let b2 = a * ((a + 1.0) - (a - 1.0) * cos_omega - two_sqrt_a_alpha);
+            let a0 = (a + 1.0) + (a - 1.0) * cos_omega + two_sqrt_a_alpha;
+            let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_omega);
+            let a2 = (a + 1.0) + (a - 1.0) * cos_omega - two_sqrt_a_alpha;
+            (b0, b1, b2, a0, a1, a2)
+        }
+        BiquadType::HighShelf => {
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            let b0 = a * ((a + 1.0) + (a - 1.0) * cos_omega + two_sqrt_a_alpha);
+            let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_omega);
+            let b2 = a * ((a + 1.0) + (a - 1.0) * cos_omega - two_sqrt_a_alpha);
+            let a0 = (a + 1.0) - (a - 1.0) * cos_omega + two_sqrt_a_alpha;
+            let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_omega);
+            let a2 = (a + 1.0) - (a - 1.0) * cos_omega - two_sqrt_a_alpha;
+            (b0, b1, b2, a0, a1, a2)
+        }
+        BiquadType::Notch => {
+            let b0 = 1.0;
+            let b1 = -2.0 * cos_omega;
+            let b2 = 1.0;
+            let a0 = 1.0 + alpha;
+            let a1 = -2.0 * cos_omega;
+            let a2 = 1.0 - alpha;
+            (b0, b1, b2, a0, a1, a2)
+        }
+        BiquadType::BandPass => {
+            // Constant 0 dB peak gain band-pass filter (for sidechain detection).
+            let b0 = alpha;
+            let b1 = 0.0;
+            let b2 = -alpha;
+            let a0 = 1.0 + alpha;
+            let a1 = -2.0 * cos_omega;
+            let a2 = 1.0 - alpha;
+            (b0, b1, b2, a0, a1, a2)
+        }
+        BiquadType::HighPass => {
+            // High-pass filter - cuts frequencies below the cutoff.
+            // Use sin^2(omega/2) to avoid low-frequency cancellation in 1 + cos(omega).
+            let sin_half = (0.5 * omega).sin();
+            let sin_half_sq = sin_half * sin_half;
+            let cos_half_sq = 1.0 - sin_half_sq;
+            let b0 = cos_half_sq;
+            let b1 = -2.0 * cos_half_sq;
+            let b2 = cos_half_sq;
+            let a0 = 1.0 + alpha;
+            let a1 = -2.0 * cos_omega;
+            let a2 = 1.0 - alpha;
+            (b0, b1, b2, a0, a1, a2)
+        }
+        BiquadType::LowPass => {
+            // Low-pass filter - cuts frequencies above the cutoff.
+            // Use sin^2(omega/2) to avoid low-frequency cancellation in 1 - cos(omega).
+            let sin_half = (0.5 * omega).sin();
+            let sin_half_sq = sin_half * sin_half;
+            let b0 = sin_half_sq;
+            let b1 = 2.0 * sin_half_sq;
+            let b2 = sin_half_sq;
+            let a0 = 1.0 + alpha;
+            let a1 = -2.0 * cos_omega;
+            let a2 = 1.0 - alpha;
+            (b0, b1, b2, a0, a1, a2)
+        }
+        BiquadType::Bypass => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+    }
+}
+
 /// Biquad filter types
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BiquadType {
@@ -199,87 +294,21 @@ impl Biquad {
     /// Calculate filter coefficients based on current parameters
     /// Uses Robert Bristow-Johnson's Audio EQ Cookbook formulas
     fn calculate_coefficients_values(&self) -> (f64, f64, f64, f64, f64) {
-        let omega = 2.0 * PI * self.frequency / self.sample_rate;
-        let sin_omega = omega.sin();
-        let cos_omega = omega.cos();
-        let q = self.q.max(MIN_BIQUAD_Q);
-        let alpha = sin_omega / (2.0 * q);
-        let a = 10.0_f64.powf(self.gain_db / 40.0); // sqrt(10^(dB/20))
-
-        let (b0, b1, b2, a0, a1, a2) = match self.filter_type {
-            BiquadType::Peaking => {
-                let b0 = 1.0 + alpha * a;
-                let b1 = -2.0 * cos_omega;
-                let b2 = 1.0 - alpha * a;
-                let a0 = 1.0 + alpha / a;
-                let a1 = -2.0 * cos_omega;
-                let a2 = 1.0 - alpha / a;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::LowShelf => {
-                let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-                let b0 = a * ((a + 1.0) - (a - 1.0) * cos_omega + two_sqrt_a_alpha);
-                let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_omega);
-                let b2 = a * ((a + 1.0) - (a - 1.0) * cos_omega - two_sqrt_a_alpha);
-                let a0 = (a + 1.0) + (a - 1.0) * cos_omega + two_sqrt_a_alpha;
-                let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_omega);
-                let a2 = (a + 1.0) + (a - 1.0) * cos_omega - two_sqrt_a_alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::HighShelf => {
-                let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-                let b0 = a * ((a + 1.0) + (a - 1.0) * cos_omega + two_sqrt_a_alpha);
-                let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_omega);
-                let b2 = a * ((a + 1.0) + (a - 1.0) * cos_omega - two_sqrt_a_alpha);
-                let a0 = (a + 1.0) - (a - 1.0) * cos_omega + two_sqrt_a_alpha;
-                let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_omega);
-                let a2 = (a + 1.0) - (a - 1.0) * cos_omega - two_sqrt_a_alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::Notch => {
-                let b0 = 1.0;
-                let b1 = -2.0 * cos_omega;
-                let b2 = 1.0;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_omega;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::BandPass => {
-                // Constant 0 dB peak gain band-pass filter (for sidechain detection).
-                let b0 = alpha;
-                let b1 = 0.0;
-                let b2 = -alpha;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_omega;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::HighPass => {
-                // High-pass filter - cuts frequencies below the cutoff
-                let b0 = (1.0 + cos_omega) / 2.0;
-                let b1 = -(1.0 + cos_omega);
-                let b2 = (1.0 + cos_omega) / 2.0;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_omega;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::LowPass => {
-                // Low-pass filter - cuts frequencies above the cutoff
-                let b0 = (1.0 - cos_omega) / 2.0;
-                let b1 = 1.0 - cos_omega;
-                let b2 = (1.0 - cos_omega) / 2.0;
-                let a0 = 1.0 + alpha;
-                let a1 = -2.0 * cos_omega;
-                let a2 = 1.0 - alpha;
-                (b0, b1, b2, a0, a1, a2)
-            }
-            BiquadType::Bypass => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
-        };
-
+        let (b0, b1, b2, a0, a1, a2) = rbj_biquad_coeffs_raw(
+            self.filter_type,
+            self.frequency,
+            self.gain_db,
+            self.q,
+            self.sample_rate,
+        );
         // Normalize coefficients
         (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    }
+
+    /// Return the active normalized coefficients `(b0, b1, b2, a1, a2)` with `a0 = 1`.
+    #[cfg(test)]
+    pub(crate) fn normalized_coefficients(&self) -> (f64, f64, f64, f64, f64) {
+        (self.b0, self.b1, self.b2, self.a1, self.a2)
     }
 
     fn coefficient_magnitude_response_db(

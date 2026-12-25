@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import re
 import sys
 from dataclasses import asdict, fields
@@ -285,16 +284,12 @@ def test_a_white_contrast_theme_keeps_the_peak_line_and_band_numbers_readable() 
 
 
 def _fake_windows(monkeypatch, *, contrast_on: bool) -> None:
-    def parameters(_action, _size, reference, _flags) -> int:
-        reference._obj.dwFlags = 1 if contrast_on else 0
-        return 1
-
-    def sys_color(index: int) -> int:  # 0x00BBGGRR
-        return {5: 0x302010, 8: 0xD0E0F0, 17: 0x80FF80, 13: 0x00EEFF, 14: 0x110000}[index]
-
-    user32 = SimpleNamespace(SystemParametersInfoW=parameters, GetSysColor=sys_color)
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=user32), raising=False)
+    monkeypatch.setattr(
+        theme,
+        "_read_windows_contrast_colors",
+        lambda: SYSTEM_COLORS if contrast_on else None,
+    )
 
 
 def test_windows_contrast_colors_are_read_only_while_a_contrast_theme_is_on(monkeypatch) -> None:

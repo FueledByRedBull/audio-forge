@@ -82,18 +82,20 @@ def test_least_squares_matches_scipy(name):
 
 
 @pytest.mark.parametrize("name", sorted(PROBLEMS))
-def test_least_squares_is_bit_identical_to_scipy_with_scipys_svd(name, monkeypatch):
-    """The port itself is exact: only the BLAS/LAPACK build behind svd differs."""
+def test_least_squares_matches_scipy_trajectory(name):
+    """The Rust TRF port matches SciPy's status, evaluation counts, and solution tightly."""
     scipy_optimize = pytest.importorskip("scipy.optimize")
-    import scipy.linalg
 
-    monkeypatch.setattr(np.linalg, "svd", lambda a, full_matrices=True: scipy.linalg.svd(a, full_matrices=full_matrices))
     fun, x0, lb, ub, kw = PROBLEMS[name]
     expected = scipy_optimize.least_squares(fun, x0, bounds=(lb, ub), method="trf", **kw)
     actual = bounded_least_squares(fun, x0, (lb, ub), **kw)
-    np.testing.assert_array_equal(actual.x, expected.x)
-    assert (actual.status, actual.nfev, actual.njev, actual.cost) == (
-        expected.status, expected.nfev, expected.njev, expected.cost)
+    assert (actual.status, actual.nfev, actual.njev) == (
+        expected.status,
+        expected.nfev,
+        expected.njev,
+    )
+    np.testing.assert_allclose(actual.x, expected.x, rtol=1e-7, atol=1e-8)
+    assert actual.cost == pytest.approx(expected.cost, rel=1e-7, abs=1e-12)
 
 
 def test_least_squares_x_scale_array_is_accepted():
@@ -200,7 +202,7 @@ def test_least_squares_rejects_a_non_finite_start_before_any_jacobian_evaluation
     calls = []
 
     def residual(x):
-        calls.append(x.copy())
+        calls.append(list(x))
         return np.array([np.nan if len(calls) == 1 else x[0] - 0.25])
 
     with pytest.raises(ValueError, match="not finite"):
@@ -274,11 +276,11 @@ def test_gain_projection_is_feasible_optimal_idempotent():
         g0 = rng.uniform(-15, 15, 10)
         solved = project_gains(g0, lower, upper, limits)
         assert solved.success
-        x = solved.x
+        x = np.asarray(solved.x)
         assert np.all(x >= lower - 1e-11) and np.all(x <= upper + 1e-11)
         assert np.all(np.abs(np.diff(x)) <= limits + 1e-11)
         for _ in range(4):
-            y = project_gains(rng.uniform(-15, 15, 10), lower, upper, limits).x
+            y = np.asarray(project_gains(rng.uniform(-15, 15, 10), lower, upper, limits).x)
             assert (g0 - x) @ (y - x) <= 1e-8
         np.testing.assert_allclose(project_gains(x, lower, upper, limits).x, x, atol=1e-12)
 
@@ -336,7 +338,7 @@ def test_gain_projection_with_tight_and_degenerate_bounds():
 
 def cubic_residual(target, cubic):
     target = np.asarray(target, dtype=float)
-    return lambda g: (g - target) + cubic * g**3
+    return lambda g: (np.asarray(g) - target) + cubic * np.asarray(g) ** 3
 
 
 def test_refinement_of_linear_residual_equals_projection():
@@ -361,14 +363,15 @@ def test_refinement_of_nonlinear_residual_matches_projected_gradient_optimum():
     x = np.zeros(n)
     for _ in range(20000):  # reference: projected gradient descent with the exact projection
         r = (x - target) + cubic * x**3
-        step = project_gains(x - 0.02 * 2.0 * r * (1.0 + 3.0 * cubic * x**2), lower, upper, limits).x
+        step = np.asarray(project_gains(x - 0.02 * 2.0 * r * (1.0 + 3.0 * cubic * x**2), lower, upper, limits).x)
         converged = np.max(np.abs(step - x)) < 1e-13
         x = step
         if converged:
             break
 
     def cost(g):
-        return float(np.sum(((g - target) + cubic * g**3) ** 2))
+        g_arr = np.asarray(g)
+        return float(np.sum(((g_arr - target) + cubic * g_arr**3) ** 2))
 
     assert cost(solved.x) <= cost(x) + 1e-9
     np.testing.assert_allclose(solved.x, x, atol=1e-4)
@@ -379,7 +382,7 @@ def test_refinement_cap_is_failure_and_no_free_variables_is_success():
                           max_iter=1)
     assert not solved.success and solved.iterations == 1
     frozen = refine_gains(cubic_residual([5] * 4, 0.0), np.zeros(4), [0] * 4, [0] * 4, [3.0] * 3)
-    assert frozen.success and np.all(frozen.x == 0.0)
+    assert frozen.success and np.all(np.asarray(frozen.x) == 0.0)
     conflict = refine_gains(cubic_residual([5, 5], 0.0), [0.0, 5.0], [0.0, 5.0], [0.0, 5.0], [1.0])
     assert not conflict.success
 
@@ -399,12 +402,12 @@ def test_refinement_propagates_exceptions_from_residual_and_callback():
         calls.append(1)
         if len(calls) == 7:
             raise Cancelled("residual")
-        return g - 4.0
+        return np.asarray(g) - 4.0
 
     with pytest.raises(Cancelled, match="residual"):
         refine_gains(residual, np.zeros(4), [-12] * 4, [12] * 4, [3.0] * 3)
     with pytest.raises(Cancelled, match="callback"):
-        refine_gains(lambda g: g - 4.0, np.zeros(4), [-12] * 4, [12] * 4, [3.0] * 3,
+        refine_gains(lambda g: np.asarray(g) - 4.0, np.zeros(4), [-12] * 4, [12] * 4, [3.0] * 3,
                      lambda x: (_ for _ in ()).throw(Cancelled("callback")))
 
 
@@ -421,7 +424,8 @@ def test_refinement_rejects_residual_length_change_and_bad_start():
 
     def residual(g):
         calls.append(1)
-        return g - 4.0 if len(calls) < 4 else (g - 4.0)[:2]
+        g_arr = np.asarray(g, dtype=np.float64)
+        return g_arr - 4.0 if len(calls) < 4 else (g_arr - 4.0)[:2]
 
     with pytest.raises(ValueError):
         refine_gains(residual, np.zeros(4), [-12] * 4, [12] * 4, [3.0] * 3)
@@ -521,15 +525,15 @@ def _slsqp_refinement(problem):
     from mic_eq.analysis.auto_eq_parts.response import _predict_eq_response
 
     gains, dense, measured, target, qs, centers, weights, lower, upper = problem
-    limits = _adjacent_gain_limits(centers)
+    limits = np.asarray(_adjacent_gain_limits(centers))
     log_centers = np.log10(np.clip(centers, 1e-6, None))
     centered = log_centers - float(np.mean(log_centers))
     denominator = float(np.sum(centered**2))
 
     def objective(candidate):
-        response = _predict_eq_response(dense, candidate, qs, centers, sample_rate=48000.0)
+        response = np.asarray(_predict_eq_response(dense, candidate, qs, centers, sample_rate=48000.0))
         error = target - (measured + response)
-        curvature = _log_frequency_gain_curvature(candidate, centers)
+        curvature = np.asarray(_log_frequency_gain_curvature(candidate, centers))
         tilt = float(np.dot(centered, candidate) / denominator)
         return float(
             np.sum(weights * error * error)

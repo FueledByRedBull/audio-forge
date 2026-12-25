@@ -408,10 +408,10 @@ impl DeepFilterOrt {
         let pkg = parse_afdf(bytes)?;
         let meta = pkg.metadata;
 
-        crate::dsp::ort_init::ensure_ort_telemetry_disabled().map_err(|error| error.to_string())?;
-        let enc = build_session("enc", pkg.enc_onnx)?;
-        let erb_dec = build_session("erb_dec", pkg.erb_dec_onnx)?;
-        let df_dec = build_session("df_dec", pkg.df_dec_onnx)?;
+        let env = crate::dsp::ort_init::ensure_ort_telemetry_disabled()?;
+        let enc = build_session(env, "enc", pkg.enc_onnx)?;
+        let erb_dec = build_session(env, "erb_dec", pkg.erb_dec_onnx)?;
+        let df_dec = build_session(env, "df_dec", pkg.df_dec_onnx)?;
 
         validate_io(
             "enc",
@@ -930,8 +930,12 @@ fn update_states(
     Ok(())
 }
 
-fn build_session(name: &str, model_bytes: &[u8]) -> Result<Session, String> {
-    Session::builder()
+fn build_session(
+    env: &ort::environment::Environment,
+    name: &str,
+    model_bytes: &[u8],
+) -> Result<Session, String> {
+    Session::builder(env)
         .map_err(|e| format!("Failed to create {name} session builder: {e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| format!("Failed to set {name} optimization level: {e}"))?

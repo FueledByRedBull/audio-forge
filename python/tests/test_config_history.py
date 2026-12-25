@@ -294,8 +294,9 @@ def test_main_window_wires_manual_preset_auto_eq_undo_and_redo(
     dialog = CalibrationDialog(window, configuration=configuration)
     dialog.recording_state = "analyzing"
     dialog._candidate_target_metadata = ("broadcast", "adaptive", "conservative")
-    dialog.audio_data = np.zeros(16, dtype=np.float32)
-    dialog.preview_audio_data = dialog.audio_data.copy()
+    audio = np.zeros(16, dtype=np.float32)
+    dialog.audio_data = audio
+    dialog.preview_audio_data = audio.copy()
     dialog._workers.generation = 1
     incumbent_preset = configuration.current
     dialog._analysis_incumbent_preset = incumbent_preset

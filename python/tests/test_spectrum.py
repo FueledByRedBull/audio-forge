@@ -39,8 +39,9 @@ def test_voiced_frame_selection_reduces_background_hum_bias():
     speech[speech_start:] = 0.18 * np.sin(2.0 * np.pi * 1000.0 * speech_t)
 
     freqs, spectrum_db = compute_voice_spectrum(hum + speech, fs=fs, nperseg=2048)
-    idx_60 = int(np.argmin(np.abs(freqs - 60.0)))
-    idx_1k = int(np.argmin(np.abs(freqs - 1000.0)))
+    freqs_arr = np.asarray(freqs)
+    idx_60 = int(np.argmin(np.abs(freqs_arr - 60.0)))
+    idx_1k = int(np.argmin(np.abs(freqs_arr - 1000.0)))
 
     assert spectrum_db[idx_1k] > spectrum_db[idx_60] + 3.0
 
@@ -52,7 +53,7 @@ def test_compute_voice_spectrum_keeps_valid_output_when_voiced_mask_is_sparse():
     audio[-nperseg // 4:] = 0.005
 
     freqs, spectrum_db = compute_voice_spectrum(audio, fs=fs, nperseg=nperseg)
-    assert freqs.shape == spectrum_db.shape
+    assert len(freqs) == len(spectrum_db)
     assert len(freqs) > 0
 
 
@@ -90,7 +91,7 @@ def test_explicit_noise_capture_produces_frequency_dependent_snr():
     assert result.noise_reference_source == "explicit_capture"
     assert result.spectral_snr_db is not None
     assert result.noise_spectrum_db is not None
-    assert result.spectral_snr_db.shape == result.freqs.shape
+    assert len(result.spectral_snr_db) == len(result.freqs)
     assert result.snr_db > 10.0
 
 
@@ -163,10 +164,10 @@ def test_sparse_fallback_snr_uses_the_same_power_scale_as_noise_reference():
     assert sparse_result.noise_reference_source == "explicit_capture"
     assert sparse_result.spectral_snr_db is not None
     assert sparse_result.noise_spectrum_db is not None
-    mask = (sparse_result.freqs >= 80.0) & (sparse_result.freqs <= 8000.0)
-    noise_power = np.power(10.0, sparse_result.noise_spectrum_db[mask] / 10.0)
+    mask = (np.asarray(sparse_result.freqs) >= 80.0) & (np.asarray(sparse_result.freqs) <= 8000.0)
+    noise_power = np.power(10.0, np.asarray(sparse_result.noise_spectrum_db)[mask] / 10.0)
     signal_power = noise_power * np.power(
-        10.0, sparse_result.spectral_snr_db[mask] / 10.0
+        10.0, np.asarray(sparse_result.spectral_snr_db)[mask] / 10.0
     )
     matched_snr = 10.0 * np.log10(np.sum(signal_power) / np.sum(noise_power))
     assert sparse_result.snr_db == pytest.approx(matched_snr, abs=1e-3)
@@ -255,8 +256,8 @@ def test_find_octave_spaced_peaks_handles_degenerate_frequency_grids():
         np.array([100.0, 100.0]),
     ):
         peak_freqs, peak_values = find_octave_spaced_peaks(np.zeros(len(freqs)), freqs)
-        assert peak_freqs.size == 0
-        assert peak_values.size == 0
+        assert len(peak_freqs) == 0
+        assert len(peak_values) == 0
 
 
 def test_perceptual_smoothing_off_is_exact_and_unknown_mode_fails():
@@ -298,11 +299,12 @@ def test_octave_reconstruction_interpolates_on_log_frequency(monkeypatch, fresh_
 
 def _per_spectrum_perceptual(freqs, values, strength):
     wide, medium, fine, very_wide = (
-        smooth_spectrum_octave(freqs, values, fraction=n) for n in (3, 6, 12, 2)
+        np.asarray(smooth_spectrum_octave(freqs, values, fraction=n), dtype=np.float64)
+        for n in (3, 6, 12, 2)
     )
-    b_low_mid = spectrum._raised_cosine_blend(freqs, 180.0, 0.25)
-    b_mid_sib = spectrum._raised_cosine_blend(freqs, 3500.0, 0.25)
-    b_sib_high = spectrum._raised_cosine_blend(freqs, 9000.0, 0.25)
+    b_low_mid = np.asarray(spectrum._raised_cosine_blend(freqs, 180.0, 0.25), dtype=np.float64)
+    b_mid_sib = np.asarray(spectrum._raised_cosine_blend(freqs, 3500.0, 0.25), dtype=np.float64)
+    b_sib_high = np.asarray(spectrum._raised_cosine_blend(freqs, 9000.0, 0.25), dtype=np.float64)
     w_mid = b_low_mid * (1.0 - b_mid_sib)
     w_sib = b_mid_sib * (1.0 - b_sib_high)
     w_wide = np.maximum(0.0, 1.0 - w_mid - w_sib)
@@ -403,7 +405,7 @@ def _outcome(call):
 def _same_outcome(a, b):
     if isinstance(a, type) or isinstance(b, type):
         return a is b
-    return a.dtype == b.dtype and np.array_equal(a, b, equal_nan=True)
+    return np.asarray(a).dtype == np.asarray(b).dtype and np.array_equal(a, b, equal_nan=True)
 
 
 @pytest.mark.parametrize("strength", ["balanced", "conservative", "broad"])

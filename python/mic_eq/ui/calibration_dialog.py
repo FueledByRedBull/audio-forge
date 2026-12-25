@@ -11,7 +11,8 @@ from functools import partial
 from typing import Any
 
 from PySide6.QtCore import QCoreApplication, QTimer, Signal
-import numpy as np
+
+from ..array_utils import FloatInput, all_finite, as_f32_array, rms_and_peak_db
 
 from ..config import (
     EQSettings,
@@ -114,7 +115,7 @@ def _headroom_declined(headroom: Mapping[str, Any]) -> bool:
     return headroom.get("status") == "risk_worse"
 
 
-def _analyze_capture(raw_audio: np.ndarray, sample_rate: int) -> CaptureAnalysis:
+def _analyze_capture(raw_audio: FloatInput, sample_rate: int) -> CaptureAnalysis:
     """The slow half of a finished take; it runs on a worker thread."""
     audio = _filtered_capture_for_analysis(raw_audio, sample_rate)
     return CaptureAnalysis(audio, capture_is_silent(audio))
@@ -171,8 +172,8 @@ class CalibrationDialog(SceneDialog):
 
         # Recording state
         self.recording_state = "idle"  # idle, recording, analyzing, ready
-        self.audio_data: np.ndarray | None = None
-        self.preview_audio_data: np.ndarray | None = None
+        self.audio_data: FloatInput | None = None
+        self.preview_audio_data: FloatInput | None = None
         self.eq_settings: dict | None = None
         self._candidate_target_metadata: tuple[str, str, str] | None = None
         self._candidate_metadata: dict[str, Any] | None = None
@@ -522,7 +523,7 @@ class CalibrationDialog(SceneDialog):
             return "Auto-EQ capture identity is missing"
         if self.audio_data is None:
             return "Auto-EQ recording is missing"
-        if capture.get("sample_count") != int(self.audio_data.size):
+        if capture.get("sample_count") != len(self.audio_data):
             return "Auto-EQ recording changed after analysis"
         try:
             if capture.get("sample_rate") != _processor_sample_rate(parent):
@@ -686,7 +687,7 @@ class CalibrationDialog(SceneDialog):
                 if audio is None:
                     self._on_recording_failed(plain_error("Recording failed - no audio data"))
                     return
-                audio_array = np.asarray(audio, dtype=np.float32)
+                audio_array = as_f32_array(audio)
                 self._on_recording_complete(audio_array)
         except Exception as e:
             self.recording_timer.stop()
@@ -727,10 +728,10 @@ class CalibrationDialog(SceneDialog):
             logger.warning("Processor sample rate unreadable (%s); assuming 48000 Hz", error)
             return 48_000
 
-    def _finish_level_check(self, audio_data: np.ndarray) -> None:
+    def _finish_level_check(self, audio_data: FloatInput) -> None:
         """Judge the check from its samples and offer the next step the verdict allows."""
         sample_rate = self._sample_rate_or_default()
-        verdict = verdict_from_audio(np.asarray(audio_data, dtype=np.float32), sample_rate)
+        verdict = verdict_from_audio(as_f32_array(audio_data), sample_rate)
         choices = level_choices(verdict, "Record Passage")
         self._level_verdict = verdict
         self.recording_state = "level_result"
@@ -746,7 +747,7 @@ class CalibrationDialog(SceneDialog):
             **({} if choices.override is None else {"overrideText": choices.override}),
         )
 
-    def _on_recording_complete(self, audio_data: np.ndarray):
+    def _on_recording_complete(self, audio_data: FloatInput):
         """Handle recording completion."""
         if self.recording_state == "level_check":
             self._finish_level_check(audio_data)
@@ -754,17 +755,13 @@ class CalibrationDialog(SceneDialog):
         if DEBUG:
             logger.debug("Recording complete: %d samples", len(audio_data))
 
-            rms = np.mean(audio_data**2) ** 0.5
-            peak_db = 20 * np.log10(max(np.abs(audio_data).max(), 1e-6))
-            rms_db = 20 * np.log10(max(rms, 1e-6))
+            rms_db, peak_db = rms_and_peak_db(audio_data)
             logger.debug("Audio stats - Peak: %.1f dB, RMS: %.1f dB", peak_db, rms_db)
 
-        raw_audio = np.ascontiguousarray(
-            np.asarray(audio_data, dtype=np.float32).reshape(-1).copy()
-        )
+        raw_audio = as_f32_array(audio_data, copy=True)
         sample_rate = self._sample_rate_or_default()
         # Say so now, while the fix is obvious, as Voice Setup does for the same takes.
-        if not np.isfinite(raw_audio).all():
+        if not all_finite(raw_audio):
             self._reject_capture(
                 "The recording held invalid audio data, which usually means the audio "
                 "driver glitched. Restart processing and record again."
@@ -792,7 +789,7 @@ class CalibrationDialog(SceneDialog):
         self._on_recording_failed(plain_error(f"Recording error: {error}"))
 
     def _on_capture_analyzed(
-        self, analysis: CaptureAnalysis, raw_audio: np.ndarray, generation: int
+        self, analysis: CaptureAnalysis, raw_audio: FloatInput, generation: int
     ) -> None:
         """Decide about a finished take once its post-processing is done."""
         if not self._workers.is_current(generation) or self._close_requested:
@@ -881,7 +878,7 @@ class CalibrationDialog(SceneDialog):
             },
             capture={
                 "sample_rate": sample_rate,
-                "sample_count": int(self.audio_data.size),
+                "sample_count": len(self.audio_data),
                 "context_key": self._capture_context_key,
             },
             options={

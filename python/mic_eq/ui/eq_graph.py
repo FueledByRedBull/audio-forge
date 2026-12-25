@@ -7,7 +7,6 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from functools import lru_cache
 
-import numpy as np
 from PySide6.QtCore import Property, QLineF, QObject, QPointF, QRect, QRectF, Qt, Signal, Slot
 from PySide6.QtGui import (
     QFont,
@@ -19,13 +18,18 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 
-from mic_eq import eq_magnitude_response_v2, input_prefilter_response_db
+from mic_eq import (
+    compute_eq_graph_curves,
+    eq_magnitude_response_v2,
+    input_prefilter_response_db,
+)
 from mic_eq.analysis.eq_quality import (
     MAX_BOOST_WARNING_DB,
     EqInteractionWarning,
     evaluate_eq_quality,
     max_boost_warning_severity,
 )
+from mic_eq.array_utils import FloatInput, empty_f32
 from mic_eq.config import EQSettings
 from .chain_presentation import PREFILTER_HIGHPASS_HZ
 from .eq_state import EQ_FILTER_OPTIONS
@@ -94,7 +98,7 @@ def graph_view(show: str) -> GraphView:
         raise ValueError(f"unknown EQ graph layer: {show!r}") from None
 
 
-NO_BANDS = np.empty(0, dtype=np.float32)
+NO_BANDS = empty_f32()
 ANALYSER_DESCRIPTION = "The input analyser shows the microphone spectrum behind the curves."
 GRAPH_HELP = (
     "Click and drag a band handle. Left and right change frequency; "
@@ -372,8 +376,8 @@ class EQGraphModel(QObject):
         self.total_response_db: list[float] = []
         self.interaction_warnings: list[EqInteractionWarning] = []
         # The input analyser behind the curves: a level in dBFS for each band centre, or None.
-        self.input_spectrum_db: np.ndarray | None = None
-        self.input_spectrum_hz: np.ndarray = NO_BANDS
+        self.input_spectrum_db: FloatInput | None = None
+        self.input_spectrum_hz: FloatInput = NO_BANDS
         self._selected_band_index: int | None = None
         self._drag_band_index: int | None = None
         self._drag_origin: tuple[float, float] | None = None
@@ -482,7 +486,11 @@ class EQGraphModel(QObject):
         str, _announced_description, notify=accessibleDescriptionChanged
     )
 
-    def set_input_spectrum(self, levels_db: np.ndarray, frequencies_hz: np.ndarray) -> None:
+    def set_input_spectrum(
+        self,
+        levels_db: FloatInput,
+        frequencies_hz: FloatInput,
+    ) -> None:
         """Show the input analyser: a level in dBFS for each band centre.
 
         The model keeps both arrays as given, not copies, so the caller may
@@ -991,25 +999,33 @@ class EQGraphModel(QObject):
         )
 
     def _update_response(self) -> None:
-        # Each band's own frequency is sampled, so a narrow peak or notch is
-        # drawn at its true height and not at the nearest of 100 points.
-        self.freq_points = sorted(
-            {
-                *self._base_freq_points,
-                *(
-                    band[1]
-                    for stage in (self.bands, self.correction_bands)
-                    for band in stage
-                    if band[5]
-                ),
-            }
+        # Compute every static curve, handle height, input filter, and dynamic
+        # excursion response in one native call.
+        curves = compute_eq_graph_curves(
+            self._base_freq_points,
+            self.bands,
+            self.sample_rate,
+            correction_bands=self.correction_bands or None,
+            cleanup_mode=self.cleanup_mode,
+            engine_mode=self.engine_mode,
+            eq_enabled=self.eq_enabled,
+            dynamic_gains_db=self.dynamic_gains_db,
+            handle_min_db=self.GEOMETRY.GAIN_MIN_DB,
+            handle_max_db=self.GEOMETRY.GAIN_MAX_DB,
         )
-        self.static_tone_response_db = self._response(self.bands)
-        self.correction_response_db = (
-            self._response(self.correction_bands) if self.correction_bands else []
-        )
-        if self.correction_response_db:
-            static_response_db = [
+        self.freq_points = curves.freq_points
+        self.static_tone_response_db = curves.static_tone_response_db
+        self.correction_response_db = curves.correction_response_db
+        self.static_band_curves_db = curves.static_band_curves_db
+        self.band_curves_db = curves.band_curves_db
+        self.tone_response_db = curves.tone_response_db
+        self.response_db = curves.response_db
+        self.handle_db = curves.handle_db
+        self.input_filter_db = curves.input_filter_db
+        self.static_total_response_db = curves.static_total_response_db
+        self.total_response_db = curves.total_response_db
+        static_response_db = (
+            [
                 tone + measured
                 for tone, measured in zip(
                     self.static_tone_response_db,
@@ -1017,29 +1033,9 @@ class EQGraphModel(QObject):
                     strict=True,
                 )
             ]
-        else:
-            static_response_db = self.static_tone_response_db
-        self.static_band_curves_db = [
-            self._response(self._band_alone(index, source=self.bands)) if band[5] else []
-            for index, band in enumerate(self.bands)
-        ]
-        self.handle_db = [
-            min(
-                self.GEOMETRY.GAIN_MAX_DB,
-                max(
-                    self.GEOMETRY.GAIN_MIN_DB,
-                    eq_magnitude_response_v2(
-                        [band[1]], self._band_alone(index, enabled=True), self.sample_rate
-                    )[0],
-                ),
-            )
-            for index, band in enumerate(self.bands)
-        ]
-        self.input_filter_db = self._input_filter(self.freq_points)
-        self.static_total_response_db = [
-            conditioning + (tone if self.eq_running else 0.0)
-            for conditioning, tone in zip(self.input_filter_db, static_response_db)
-        ]
+            if self.correction_response_db
+            else self.static_tone_response_db
+        )
         warnings = []
         for stage in (self.bands, self.correction_bands):
             if not stage:
@@ -1072,7 +1068,6 @@ class EQGraphModel(QObject):
             )
         warnings.sort(key=lambda warning: warning.severity, reverse=True)
         self.interaction_warnings = warnings
-        self._update_dynamic_response()
 
     def _input_filter(self, frequencies: list[float]) -> list[float]:
         """The input conditioning as the engine applies it in the current mode."""

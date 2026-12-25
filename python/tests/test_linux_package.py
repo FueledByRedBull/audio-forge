@@ -60,6 +60,7 @@ def test_ffmpeg_and_a_bundle_without_the_xcb_libraries_are_refused(tmp_path):
     bundle = _bundle(tmp_path)
     (bundle / "_internal/PySide6/Qt/lib").mkdir(parents=True)
     (bundle / "_internal/PySide6/Qt/lib/libavcodec.so.61").write_bytes(b"")
+    (bundle / "_internal/PySide6/Qt/lib/libQt6Multimedia.so.6").write_bytes(b"")
     (bundle / "_internal/libswresample.so.5").write_bytes(b"")
     (bundle / "_internal/libxcb-cursor.so.0").unlink()
 
@@ -67,8 +68,9 @@ def test_ffmpeg_and_a_bundle_without_the_xcb_libraries_are_refused(tmp_path):
 
     assert "missing _internal/libxcb-cursor.so.0" in errors
     assert "bundles FFmpeg, which the app never uses: _internal/PySide6/Qt/lib/libavcodec.so.61" in errors
+    assert "bundles QtMultimedia, which the app never uses: _internal/PySide6/Qt/lib/libQt6Multimedia.so.6" in errors
     assert "bundles FFmpeg, which the app never uses: _internal/libswresample.so.5" in errors
-    assert len(errors) == 3
+    assert len(errors) == 4
 
 
 def test_copyleft_libraries_need_a_corresponding_source_entry(tmp_path, monkeypatch):
@@ -77,8 +79,6 @@ def test_copyleft_libraries_need_a_corresponding_source_entry(tmp_path, monkeypa
         "PySide6/Qt/lib/libQt6Core.so.6", "PySide6/Qt/lib/libQt6Svg.so.6",
         "PySide6/Qt/lib/libQt6QuickControls2.so.6", "PySide6/Qt/lib/libQt6WaylandClient.so.6",
         "PySide6/libpyside6.abi3.so.6.11", "libz.so.1",
-        "numpy.libs/libgfortran-83c28eba-b4027c22.so.5.0.0",
-        "numpy.libs/libquadmath-2284e583-a9307bba.so.0.0.0",
     )
     for relative in shipped:
         (bundle / "_internal" / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -88,13 +88,12 @@ def test_copyleft_libraries_need_a_corresponding_source_entry(tmp_path, monkeypa
 
     (bundle / "_internal/PySide6/Qt/lib/libQt6ShaderTools.so.6").write_bytes(b"")
     record = license_inventory.corresponding_source_record()
-    without = [entry for entry in record["sources"] if not entry["id"].startswith(("gcc-runtime-", "qt-qtsvg-"))]
+    without = [entry for entry in record["sources"] if not entry["id"].startswith("qt-qtsvg-")]
     monkeypatch.setattr(linux_package, "corresponding_source_record", lambda: {"sources": without})
 
     errors = linux_package.check_bundle(bundle, "1.2.3")
 
-    uncovered = ("PySide6/Qt/lib/libQt6ShaderTools.so.6", "PySide6/Qt/lib/libQt6Svg.so.6",
-                 *(relative for relative in shipped if relative.startswith("numpy.libs/")))
+    uncovered = ("PySide6/Qt/lib/libQt6ShaderTools.so.6", "PySide6/Qt/lib/libQt6Svg.so.6")
     assert sorted(errors) == sorted(
         f"bundles copyleft _internal/{relative}, which no CORRESPONDING-SOURCE.json entry covers"
         for relative in uncovered
@@ -153,7 +152,7 @@ def test_library_search_paths_outside_the_bundle_are_refused(tmp_path):
     _elf(bundle / "_internal/libpython3.13.so.1.0", ("RUNPATH", "/opt/hostedtoolcache/Python/3.13.17/x64/lib"))
     _elf(bundle / "_internal/PySide6/Qt/lib/libQt6Core.so.6", ("RUNPATH", "$ORIGIN"))
     _elf(bundle / "_internal/PySide6/Qt/plugins/platforms/libqxcb.so", ("RUNPATH", "${ORIGIN}/../../lib"))
-    _elf(bundle / "_internal/numpy/core/_umath.so", ("RPATH", "$ORIGIN/../../../../lib"))
+    _elf(bundle / "_internal/pkg/sub/_helper.so", ("RPATH", "$ORIGIN/../../../../lib"))
     (bundle / "_internal/libtruncated.so").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(11))
     # An empty entry is the working directory.
     _elf(bundle / "_internal/libempty.so", ("RUNPATH", "$ORIGIN::"))
@@ -167,7 +166,7 @@ def test_library_search_paths_outside_the_bundle_are_refused(tmp_path):
         errors[2],
         f"_internal/mic_eq/mic_eq_core.cpython-313-x86_64-linux-gnu.so has RPATH entries outside the bundle: "
         f"/usr/lib/x86_64-linux-gnu:{leaked}",
-        "_internal/numpy/core/_umath.so has RPATH entries outside the bundle: $ORIGIN/../../../../lib",
+        "_internal/pkg/sub/_helper.so has RPATH entries outside the bundle: $ORIGIN/../../../../lib",
     ]
     assert errors[2].startswith("cannot read the library search paths of _internal/libtruncated.so: ")
 

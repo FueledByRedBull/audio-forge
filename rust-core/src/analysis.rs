@@ -11,11 +11,31 @@ use std::ops::{AddAssign, Mul};
 
 use realfft::num_complex::Complex;
 
-pub(crate) mod headroom;
+pub mod compressor_cal;
+pub mod deesser_fusion;
+pub mod dynamic_bands;
+pub mod dynamic_mud;
+pub mod eq_fit;
+pub mod eq_quality;
+pub mod eq_response;
+pub mod failure_detection;
+pub mod headroom;
+pub mod joint_tuning;
 pub mod latency;
+pub(crate) mod listening_comparison;
+pub mod noise_reference;
+pub mod optimizer;
+pub mod pipeline;
 pub(crate) mod python_api;
+pub mod qpc_latency;
+pub mod spectral_ops;
+pub mod spectrum;
+pub mod target;
 #[cfg(test)]
 mod tests;
+pub mod voice_setup;
+pub mod voice_setup_features;
+pub mod voice_setup_verify;
 
 const SILERO_WINDOW_SAMPLES: i64 = 512;
 const SILERO_SAMPLE_RATE: i64 = 16_000;

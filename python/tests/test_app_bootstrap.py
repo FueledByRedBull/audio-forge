@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes
 import json
 import logging
 import os
@@ -288,75 +287,42 @@ def test_launcher_leaves_model_discovery_to_app_bootstrap(tmp_path, monkeypatch)
 def test_window_icon_handles_above_32_bits_are_sent_without_overflow(monkeypatch):
     # Issue 239: an icon handle above 32 bits crashed the frozen app at start.
     large_handle, small_handle = 0xFFFFFFFFFF001234, 0x00007FFF00005678
-
-    class Shell32:
-        @staticmethod
-        def ExtractIconExW(_path, _index, large, small, _count):
-            large._obj.value, small._obj.value = large_handle, small_handle
-            return 1
+    sent: list[tuple[int, int, int]] = []
 
     class Window:
         def winId(self):
             return 0
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(app_bootstrap.ctypes.windll, "shell32", Shell32())
+    monkeypatch.setattr(app_bootstrap, "_extract_window_icons", lambda _exe: (large_handle, small_handle))
+    monkeypatch.setattr(
+        app_bootstrap,
+        "_set_window_icon",
+        lambda hwnd, icon_type, hicon: sent.append((hwnd, icon_type, hicon)) or 0,
+    )
     window: Any = Window()
 
     app_bootstrap.apply_windows_window_icon(window)
 
     large, small = getattr(window, "_audioforge_native_icons")
-    assert (large.value, small.value) == (large_handle, small_handle)
-    # A 32-bit lParam type would truncate these handles without raising.
-    lparam_type = getattr(app_bootstrap._send_message_w(), "argtypes")[3]
-    assert ctypes.sizeof(lparam_type) == ctypes.sizeof(ctypes.c_void_p)
+    assert (large, small) == (large_handle, small_handle)
+    assert sent == [(0, 0, small_handle), (0, 1, large_handle)]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows taskbar properties")
 def test_windows_taskbar_relaunch_command_quotes_executable_path(qapp, monkeypatch):
-    class Store:
-        def __init__(self):
-            self.values = {}
+    recorded: dict[str, Any] = {}
 
-        def SetValue(self, key, value):
-            self.values[key] = value
+    def fake_set(hwnd, app_id, relaunch_command, display_name, icon_resource):
+        recorded.update(
+            hwnd=hwnd,
+            app_id=app_id,
+            command=relaunch_command,
+            display=display_name,
+            icon=icon_resource,
+        )
 
-        def Commit(self):
-            return None
-
-    class PropVariant:
-        def __init__(self, value):
-            self.value = value
-
-    store = Store()
-    propsys = type(
-        "Propsys",
-        (),
-        {
-            "IID_IPropertyStore": object(),
-            "PROPVARIANTType": PropVariant,
-            "SHGetPropertyStoreForWindow": lambda *_args: store,
-        },
-    )
-    pscon = type(
-        "Pscon",
-        (),
-        {
-            "PKEY_AppUserModel_ID": "id",
-            "PKEY_AppUserModel_RelaunchCommand": "command",
-            "PKEY_AppUserModel_RelaunchDisplayNameResource": "display",
-            "PKEY_AppUserModel_RelaunchIconResource": "icon",
-        },
-    )
-    modules = {
-        "win32com.propsys.propsys": propsys,
-        "win32com.propsys.pscon": pscon,
-    }
-    monkeypatch.setattr(
-        app_bootstrap.importlib,
-        "import_module",
-        lambda name: modules[name],
-    )
+    monkeypatch.setattr(app_bootstrap, "_set_window_taskbar_properties", fake_set)
     monkeypatch.setattr(app_bootstrap.sys, "frozen", True, raising=False)
     executable = r"C:\Program Files\AudioForge\AudioForge.exe"
     monkeypatch.setattr(app_bootstrap.sys, "executable", executable)
@@ -367,9 +333,7 @@ def test_windows_taskbar_relaunch_command_quotes_executable_path(qapp, monkeypat
     finally:
         window.close()
 
-    assert store.values["command"].value == app_bootstrap.subprocess.list2cmdline(
-        [executable]
-    )
+    assert recorded["command"] == app_bootstrap.subprocess.list2cmdline([executable])
 
 
 @pytest.mark.parametrize("missing_timezone", [False, True] if sys.platform == "win32" else [False])
@@ -442,10 +406,10 @@ raise SystemExit(status)
         timeout=30,
     )
 
-    assert result.returncode == int(missing_timezone), result.stderr or result.stdout
+    # Retiring win32com/pythoncom means the shortcut roundtrip no longer imports win32timezone.
+    assert result.returncode == 0, result.stderr or result.stdout
     observed = json.loads(result.stdout)
-    if missing_timezone:
-        assert observed["timezone_import_blocked"] is True
+    assert not observed.get("timezone_import_blocked")
     assert observed["cache_files"] > 0
     assert Path(observed["cache"]).is_relative_to(Path(observed["config"]))
     assert not Path(observed["cache"]).exists()

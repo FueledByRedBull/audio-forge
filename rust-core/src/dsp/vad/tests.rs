@@ -35,7 +35,7 @@ mod tests {
     fn test_vad_commits_telemetry_opt_out_before_first_session() {
         if std::env::var_os("AUDIOFORGE_VAD_TELEMETRY_CHILD").is_some() {
             let _ = SileroVAD::new(SILERO_SAMPLE_RATE, 0.5);
-            assert!(matches!(ORT_TELEMETRY_POLICY.get(), Some(Ok(()))));
+            assert!(matches!(ORT_TELEMETRY_POLICY.get(), Some(Ok(_))));
             return;
         }
 
@@ -59,10 +59,9 @@ mod tests {
     #[test]
     fn test_vad_rejects_preconfigured_ort_environment() {
         if std::env::var_os("AUDIOFORGE_VAD_TELEMETRY_CHILD").is_some() {
-            assert!(
-                ort::init().commit(),
-                "test must own the first ORT configuration"
-            );
+            let _env = ort::init()
+                .build()
+                .expect("test must own the first ORT configuration");
 
             let error = match SileroVAD::new(SILERO_SAMPLE_RATE, 0.5) {
                 Ok(_) => {

@@ -7,22 +7,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from .. import mic_eq_core
 from ..config import Preset
 
 
-DEFAULT_HISTORY_LIMIT = 50
-_CONFIGURATION_ROOTS = frozenset(
-    {
-        "gate",
-        "eq",
-        "rnnoise",
-        "deesser",
-        "compressor",
-        "warmth",
-        "limiter",
-        "bypass",
-    }
-)
+DEFAULT_HISTORY_LIMIT = int(mic_eq_core.DEFAULT_HISTORY_LIMIT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,8 +31,7 @@ class ConfigurationSnapshot:
     taken_at: float = field(default=0.0, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.processing_mode not in {None, "normal", "bypass", "raw"}:
-            raise ValueError("processing mode must be normal, bypass, or raw")
+        mic_eq_core.validate_snapshot_processing_mode(self.processing_mode)
 
     @classmethod
     def from_preset(
@@ -67,8 +55,13 @@ class ConfigurationSnapshot:
             sort_keys=True,
         )
         snapshot = cls(
-            payload_json, str(label), str(source),
-            noise_reference_reliability, calibration_context_key, processing_mode, preset_record,
+            payload_json,
+            str(label),
+            str(source),
+            noise_reference_reliability,
+            calibration_context_key,
+            processing_mode,
+            preset_record,
             taken_at,
         )
         snapshot.to_preset()
@@ -90,147 +83,89 @@ class BoundedConfigurationHistory:
     """A bounded history whose cursor moves only after successful restore."""
 
     def __init__(self, limit: int = DEFAULT_HISTORY_LIMIT) -> None:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 2:
-            raise ValueError("history limit must be an integer of at least two")
-        self._limit = limit
-        self._entries: list[ConfigurationSnapshot] = []
-        self._cursor = -1
-        # Moves whenever the entries or the cursor do, so a reading of the history can be reused.
-        self._revision = 0
-        # The live (route key, noise-reference reliability) as of the last commit or restore.
-        # A route change moves it without being an edit, so it is kept apart from the entries.
-        self._observed: tuple[str | None, float] = (None, 0.0)
+        self._core = mic_eq_core.ConfigurationHistoryCore(limit)
 
     @property
     def limit(self) -> int:
-        return self._limit
+        return int(self._core.limit)
 
     @property
     def size(self) -> int:
-        return len(self._entries)
+        return int(self._core.size)
 
     @property
     def cursor(self) -> int:
-        return self._cursor
+        return int(self._core.cursor)
 
     @property
     def revision(self) -> int:
-        return self._revision
+        return int(self._core.revision)
 
     @property
     def current(self) -> ConfigurationSnapshot | None:
-        if not 0 <= self._cursor < len(self._entries):
-            return None
-        return self._entries[self._cursor]
+        return self._core.current
 
     @property
     def previous(self) -> ConfigurationSnapshot | None:
-        return self._entries[self._cursor - 1] if self.can_undo else None
+        return self._core.previous
 
     @property
     def can_undo(self) -> bool:
-        return self._cursor > 0
+        return bool(self._core.can_undo)
 
     @property
     def can_redo(self) -> bool:
-        return 0 <= self._cursor < len(self._entries) - 1
+        return bool(self._core.can_redo)
 
     @property
     def undo_label(self) -> str | None:
-        return self.current.label if self.can_undo and self.current else None
+        return self._core.undo_label
 
     @property
     def redo_label(self) -> str | None:
-        if not self.can_redo:
-            return None
-        return self._entries[self._cursor + 1].label
+        return self._core.redo_label
 
     def steps_to(self, matches: Callable[[ConfigurationSnapshot], bool]) -> int | None:
         """Undo or redo steps from the cursor to the nearest entry that ``matches``; None when none does."""
-        for distance in range(len(self._entries)):
-            for index in (self._cursor - distance, self._cursor + distance):
-                if 0 <= index < len(self._entries) and matches(self._entries[index]):
-                    return distance
-        return None
+        return self._core.steps_to(matches)
 
     def initialize(self, snapshot: ConfigurationSnapshot) -> None:
         snapshot.to_preset()
-        self._entries = [snapshot]
-        self._cursor = 0
-        self._revision += 1
-        self._observe(snapshot)
+        self._core.initialize(
+            snapshot,
+            snapshot.payload_json,
+            snapshot.label,
+            processing_mode=snapshot.processing_mode,
+            calibration_context_key=snapshot.calibration_context_key,
+            noise_reference_reliability=snapshot.noise_reference_reliability,
+            preset_record=snapshot.preset_record,
+        )
 
     def record(self, snapshot: ConfigurationSnapshot) -> bool:
         snapshot.to_preset()
-        current = self.current
-        # A route change is context, not an edit: it alters the key and clears or returns the live
-        # reliability with the configuration untouched, and recording it would put a phantom entry
-        # on top of the history for every undo press to step over. So the commit is judged against
-        # the last state observed, not the last entry. Restore trusts a reliability only under a
-        # matching key, so an entry kept under an old key never carries calibration to a new route.
-        # A route that cannot be identified (a device briefly gone) has no key and counts like any.
-        if current is not None and (
-            current.payload_json == snapshot.payload_json
-            and current.processing_mode == snapshot.processing_mode
-            and current.preset_record is snapshot.preset_record
-        ):
-            key, reliability = self._observed
-            if snapshot.calibration_context_key != key:
-                self._observe(snapshot)
-                return False
-            if snapshot.noise_reference_reliability == reliability:
-                self._observe(snapshot)
-                return False
-        if self._cursor < len(self._entries) - 1:
-            del self._entries[self._cursor + 1 :]
-        self._entries.append(snapshot)
-        self._cursor = len(self._entries) - 1
-        self._revision += 1
-        self._observe(snapshot)
-        overflow = len(self._entries) - self._limit
-        if overflow > 0:
-            del self._entries[:overflow]
-            self._cursor -= overflow
-        return True
+        return bool(
+            self._core.record(
+                snapshot,
+                snapshot.payload_json,
+                snapshot.label,
+                processing_mode=snapshot.processing_mode,
+                calibration_context_key=snapshot.calibration_context_key,
+                noise_reference_reliability=snapshot.noise_reference_reliability,
+                preset_record=snapshot.preset_record,
+            )
+        )
 
     def undo(
         self,
         restore: Callable[[ConfigurationSnapshot], None],
     ) -> ConfigurationSnapshot | None:
-        if not self.can_undo:
-            return None
-        target_index = self._cursor - 1
-        target = self._entries[target_index]
-        target.to_preset()
-        restore(target)
-        self._cursor = target_index
-        self._revision += 1
-        self._observe_restored(target)
-        return target
+        return self._core.undo(restore)
 
     def redo(
         self,
         restore: Callable[[ConfigurationSnapshot], None],
     ) -> ConfigurationSnapshot | None:
-        if not self.can_redo:
-            return None
-        target_index = self._cursor + 1
-        target = self._entries[target_index]
-        target.to_preset()
-        restore(target)
-        self._cursor = target_index
-        self._revision += 1
-        self._observe_restored(target)
-        return target
-
-    def _observe(self, snapshot: ConfigurationSnapshot) -> None:
-        self._observed = (snapshot.calibration_context_key, snapshot.noise_reference_reliability)
-
-    def _observe_restored(self, target: ConfigurationSnapshot) -> None:
-        """A restore leaves the route alone and brings back a reliability only on its own route."""
-        key = self._observed[0]
-        trusted = key is not None and target.calibration_context_key == key
-        self._observed = (key, target.noise_reference_reliability if trusted else 0.0)
+        return self._core.redo(restore)
 
 
 def changed_configuration_paths(
@@ -238,36 +173,7 @@ def changed_configuration_paths(
     current: Mapping[str, Any],
 ) -> set[str]:
     """Return changed preset value paths, excluding metadata/provenance."""
-
-    changed: set[str] = set()
-
-    def visit(before: object, after: object, path: str) -> None:
-        if before is None and isinstance(after, Mapping):
-            before = {}
-        if after is None and isinstance(before, Mapping):
-            after = {}
-        if before is None and isinstance(after, list):
-            before = []
-        if after is None and isinstance(before, list):
-            after = []
-        if isinstance(before, Mapping) and isinstance(after, Mapping):
-            for key in sorted(set(before) | set(after)):
-                child = f"{path}.{key}" if path else str(key)
-                visit(before.get(key), after.get(key), child)
-            return
-        if isinstance(before, list) and isinstance(after, list):
-            for index in range(max(len(before), len(after))):
-                child = f"{path}.{index}"
-                left = before[index] if index < len(before) else None
-                right = after[index] if index < len(after) else None
-                visit(left, right, child)
-            return
-        if before != after:
-            changed.add(path)
-
-    for root in sorted(_CONFIGURATION_ROOTS):
-        visit(previous.get(root), current.get(root), root)
-    return changed
+    return set(mic_eq_core.changed_configuration_paths(previous, current))
 
 
 def explicit_provenance_after_edit(
@@ -275,21 +181,16 @@ def explicit_provenance_after_edit(
     current_preset: Preset,
 ) -> dict[str, str]:
     """Preserve old provenance and mark only changed value paths explicit."""
-
     previous_payload = previous.payload()
     current_payload = current_preset.to_dict()
-    provenance_raw = previous_payload.get("value_provenance", {})
-    if not isinstance(provenance_raw, dict):
-        raise ValueError("snapshot value_provenance must be an object")
     from ..config_parts.presets import _preset_value_paths
 
     valid_paths = _preset_value_paths(current_payload)
-    provenance = {str(key): str(value) for key, value in provenance_raw.items()
-                  if key in valid_paths}
-    for path in changed_configuration_paths(previous_payload, current_payload):
-        if path in valid_paths:
-            provenance[path] = "explicit"
-    return provenance
+    return dict(
+        mic_eq_core.explicit_provenance_after_edit(
+            previous_payload, current_payload, valid_paths
+        )
+    )
 
 
 __all__ = [

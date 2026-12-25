@@ -26,9 +26,7 @@ the wheel `.dist-info` notices and this inventory when redistributing.
 | CPython runtime and standard library | PSF license and bundled third-party notices |
 | PySide6-Essentials, PySide6-Addons and shiboken6 | LGPLv3 and included third-party notices in `QtForPython-6.11.1-NOTICES.txt` |
 | Bundled Qt6 modules and plugins | LGPLv3 and included third-party notices in the same collection; no GPL-only module is selected |
-| NumPy, including its BLAS/native payloads | Its complete retained wheel license collection |
-| Portions derived from SciPy | BSD-3-Clause; the notice is reproduced below and in `eq_fit.py` |
-| pywin32 | PSF license |
+| Portions derived from SciPy | BSD-3-Clause; the notice is reproduced below and in `rust-core/src/analysis/eq_fit.rs` |
 | jeepney (Linux) | MIT license |
 | PyInstaller bootloader | GPLv2 with the upstream bootloader exception; retained upstream license |
 | Rust dependencies | Per-component Cargo license declarations and retained notice files |
@@ -42,7 +40,6 @@ included:
 | `silero_vad.onnx` | Silero VAD | `Silero-VAD-LICENSE.txt` | https://github.com/snakers4/silero-vad |
 | `onnxruntime.dll`, `onnxruntime_providers_shared.dll` | ONNX Runtime 1.23.2 CPU package | `ONNXRuntime-LICENSE.txt` and complete `ONNXRuntime-ThirdPartyNotices.txt` | https://github.com/microsoft/onnxruntime/commit/a83fc4d58cb48eb68890dd689f94f28288cf2278 |
 | `libssl.so.3`, `libcrypto.so.3` (Linux only) | OpenSSL 3.x from the Linux build host, used by Python's `ssl` module for HTTPS update checks; the Windows builds use Schannel and ship no OpenSSL | Apache-2.0, `licenses/system/libssl3t64/copyright` | https://www.openssl.org/ |
-| `numpy.libs/libgfortran-*.so.5.0.0`, `numpy.libs/libquadmath-*.so.0.0.0` and their copies in `_internal/` (Linux only) | GCC 8.5.0 runtime libraries from AlmaLinux 8 (`gcc-8.5.0-28.el8_10.alma.1`), shipped in NumPy's Linux wheel with OpenBLAS | GPL-3.0-or-later with the GCC Runtime Library Exception 3.1 (libgfortran) and LGPL-2.1-or-later (libquadmath); the notices are in NumPy's retained wheel `LICENSE.txt` | `gcc-8.5.0-28.el8_10.alma.1.src.rpm`; see "Corresponding source" |
 | Runtime executable at the start of the AppImage (AppImage only) | AppImage type2-runtime 20251108 | MIT, `LICENSE` in the source archive | https://github.com/AppImage/type2-runtime/tree/20251108 |
 | Linked statically into that runtime (AppImage only) | libfuse 3.15.0 | LGPL-2.1-only, `LICENSE` and `LGPL2.txt` | https://github.com/libfuse/libfuse/releases/tag/fuse-3.15.0 |
 | Same | squashfuse 0.5.2 | BSD-2-Clause, `LICENSE` | https://github.com/vasi/squashfuse/tree/0.5.2 |
@@ -81,10 +78,10 @@ permissive licenses; their copyright files are in `licenses/system/`.
 
 ## Replacing the LGPL libraries
 
-AudioForge loads Qt, Qt for Python and, on Linux, libquadmath dynamically and
-does not prohibit modification or reverse engineering for debugging
-modifications to those libraries. Close AudioForge and test modified libraries
-in a separate copy of the application; keep the original copy for recovery.
+AudioForge loads Qt and Qt for Python dynamically and does not prohibit
+modification or reverse engineering for debugging modifications to those
+libraries. Close AudioForge and test modified libraries in a separate copy of
+the application; keep the original copy for recovery.
 
 Windows portable folder: copy the complete `AudioForge` folder. In the copy,
 replace the applicable `Qt6*.dll` files in `_internal/PySide6/` and their
@@ -106,17 +103,15 @@ the `libQt6*.so.6` files in `_internal/PySide6/Qt/lib/` and the copies directly
 in `_internal/`, and their plugins under `_internal/PySide6/Qt/plugins/`, with
 a compatible x86_64 Qt build of the same version. The Qt for Python libraries
 are `libpyside6*.abi3.so.6.11` and `libshiboken6.abi3.so.6.11` in
-`_internal/PySide6/`, `_internal/shiboken6/` and `_internal/`. libquadmath is
-`_internal/numpy.libs/libquadmath-*.so.0.0.0` with a copy in `_internal/`;
-replace both with a compatible x86_64 build under the same file name. Then run
+`_internal/PySide6/`, `_internal/shiboken6/` and `_internal/`. Then run
 `AudioForge --smoke-test` in the copy.
 
 ## Portions derived from SciPy
 
 SciPy is not bundled. The Auto-EQ least-squares solver in
-`python/mic_eq/analysis/auto_eq_parts/eq_fit.py` is a NumPy port of SciPy's
-trust-region reflective algorithm (`scipy.optimize.least_squares`). SciPy is
-distributed under this license:
+`rust-core/src/analysis/eq_fit.rs` is a Rust port of SciPy's trust-region
+reflective algorithm (`scipy.optimize.least_squares`). SciPy is distributed
+under this license:
 
 ```text
 Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers.
@@ -174,9 +169,9 @@ description. The two `noise-*.wav` files are therefore also offered under
 
 ## Corresponding source
 
-The source archives of the copyleft components, Qt for Python 6.11.1, the Qt
-6.11.1 modules it ships and, for the Linux bundle, the GCC runtimes, are hosted
-on this project's GitHub release `third-party-sources-2026-12`:
+The source archives of the copyleft components, Qt for Python 6.11.1 and the Qt
+6.11.1 modules it ships, are hosted on this project's GitHub release
+`third-party-sources-2026-12`:
 https://github.com/FueledByRedBull/audio-forge/releases/tag/third-party-sources-2026-12
 
 Each AudioForge GitHub Release attaches `CORRESPONDING-SOURCE.json`, which lists

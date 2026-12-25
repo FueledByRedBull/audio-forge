@@ -45,7 +45,7 @@ def test_stationary_matching_reference_is_usable():
     assert result.status == "usable"
     assert result.usable is True
     assert result.quality_score >= 0.60
-    assert result.conservative_spectrum_db.shape == result.frequencies.shape
+    assert len(result.conservative_spectrum_db) == len(result.frequencies)
     assert result.metrics["in_capture_noise_frame_count"] >= 3
 
 
@@ -231,8 +231,8 @@ def test_mismatched_in_capture_noise_uses_conservative_spectrum():
     assert result.status in {"questionable", "invalid"}
     assert result.in_capture_spectrum_db is not None
     assert np.all(
-        result.conservative_spectrum_db
-        >= result.explicit_spectrum_db - 1e-9
+        np.asarray(result.conservative_spectrum_db)
+        >= np.asarray(result.explicit_spectrum_db) - 1e-9
     )
     assert result.conservative_noise_rms_db > float(result.metrics["noise_rms_db"])
 

@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from mic_eq.analysis import listening_comparison as comparison
-from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+from mic_eq.ui import listening_comparison_dialog as dialog_module
 from mic_eq.ui.listening_comparison_dialog import (
-    _pcm_bytes,
     _preview_samples,
     _preview_safety_gain,
 )
 from mic_eq.analysis.listening_comparison import RenderedComparisonClip
+
+
+def _fake_output_device(
+    name: str = "Test Speakers",
+    endpoint_id: str | None = "test-endpoint-1",
+    name_ordinal: int = 0,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        name=name,
+        endpoint_id=endpoint_id,
+        name_ordinal=name_ordinal,
+        is_default=True,
+        host_api="WASAPI",
+        direction="output",
+        sample_rate=48_000,
+        channels=2,
+    )
 
 
 def _settings(gain: float = 0.0) -> dict:
@@ -31,7 +49,7 @@ def test_native_comparison_renders_aligned_finite_audio():
     settings = Preset().eq.to_dict()
     result = comparison.render_comparison(capture, 48000, settings, settings)
     assert result.native_authoritative
-    assert all(clip.samples.shape == capture.shape for clip in result.clips)
+    assert all(len(clip.samples) == len(capture) for clip in result.clips)
     np.testing.assert_array_equal(result.current.samples, result.proposed.samples)
     assert np.isfinite(result.current.samples).all()
 
@@ -90,7 +108,7 @@ def test_comparison_describes_each_native_render_scope(current_scope, proposed_s
 def test_rendered_proposal_can_be_kept_without_playback_device(qapp, monkeypatch):
     from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog
 
-    monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [])
+    monkeypatch.setattr(dialog_module, "list_output_devices", lambda: [])
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: None)
     capture = np.full(1024, 0.05, dtype=np.float32)
     dialog = ListeningComparisonDialog(
@@ -116,46 +134,50 @@ def test_native_stopped_audio_state_releases_preview_resources(qapp, monkeypatch
     from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog
 
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: None)
+    monkeypatch.setattr(dialog_module, "list_output_devices", lambda: [])
     dialog = ListeningComparisonDialog(
         audio_data=np.zeros(480, dtype=np.float32), sample_rate=48_000,
         current_settings=_settings(), proposed_settings=_settings(),
     )
-    audio_format = QAudioFormat()
-    audio_format.setSampleRate(48_000)
-    audio_format.setChannelCount(1)
-    audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-    sink = QAudioSink(audio_format, dialog)
-    dialog._audio_sink = sink
     dialog._playing_clip_key = "original"
+    dialog.view_model.set_page(stopEnabled=True)
+    dialog._poll_timer.start()
     try:
-        # The state comes from the real binding; aliased Python enums can be
-        # distinct types even when their names and numeric values match.
-        dialog._on_audio_state_changed()
-        assert dialog._audio_sink is None
+        # Native PreviewPlayer reports finished/stopped via state polling.
+        dialog._poll_playback_state()
         assert dialog._playing_clip_key is None
         assert not dialog.view_model.shown["stopEnabled"]
+        assert not dialog._poll_timer.isActive()
     finally:
         dialog.close()
 
 
-@pytest.mark.parametrize("sample_format,dtype", [
-    (QAudioFormat.SampleFormat.Int16, "<i2"),
-    (QAudioFormat.SampleFormat.Int32, "<i4"),
-    (QAudioFormat.SampleFormat.Float, "<f4"),
-    (QAudioFormat.SampleFormat.UInt8, "u1"),
-])
-def test_preview_pcm_fades_duplicates_channels_and_preserves_positive_peak(sample_format, dtype):
-    audio_format = QAudioFormat()
-    audio_format.setSampleRate(48000)
-    audio_format.setChannelCount(2)
-    audio_format.setSampleFormat(sample_format)
-    source = np.ones(4800, dtype=np.float32)
-    output = np.frombuffer(_pcm_bytes(source, audio_format, 48000), dtype=dtype).reshape(-1, 2)
-    np.testing.assert_array_equal(output[:, 0], output[:, 1])
-    assert output[2400, 0] > 0
-    assert output[0, 0] < output[2400, 0]
-    assert output[-1, 0] < output[2400, 0]
-    assert np.all(source == 1.0)
+def test_preview_player_supports_crossfade_switch_and_level_match_without_rerendering():
+    from mic_eq.mic_eq_core import PreviewPlayer
+
+    player = PreviewPlayer()
+    clip = np.full(4800, 0.25, dtype=np.float32)
+    player.load_clips(
+        {"original": clip, "current": clip * 0.5, "proposed": clip * 2.0},
+        48_000,
+        level_match_gains_db={"original": 0.0, "current": 6.0, "proposed": -6.0},
+    )
+    assert player.clip_names() == ["original", "current", "proposed"]
+    assert player.duration_seconds() == pytest.approx(0.1)
+    assert player.state() == "stopped"
+    player.set_level_match(True)
+    assert player.level_match() is True
+    player.set_level_match(False)
+    assert player.level_match() is False
+    player.set_volume(0.5)
+    assert player.volume() == pytest.approx(0.5)
+    player.set_looping(True)
+    assert player.looping() is True
+    player.seek(0.05)
+    assert player.position_seconds() == pytest.approx(0.05, abs=0.001)
+    player.switch_clip("proposed")
+    assert player.active_clip() == "proposed"
+    player.close()
 
 
 def test_render_comparison_keeps_one_capture_and_reports_native_delay(monkeypatch):
@@ -172,7 +194,7 @@ def test_render_comparison_keeps_one_capture_and_reports_native_delay(monkeypatc
     monkeypatch.setattr(
         comparison,
         "_speech_mask",
-        lambda audio, sample_rate: (np.ones(audio.size, dtype=bool), "test"),
+        lambda audio, sample_rate: (np.ones(len(audio), dtype=bool), "test"),
     )
     capture = np.sin(np.linspace(0.0, 50.0, 4096, dtype=np.float32)) * 0.1
 
@@ -184,7 +206,7 @@ def test_render_comparison_keeps_one_capture_and_reports_native_delay(monkeypatc
     )
 
     assert [clip.label for clip in result.clips] == ["original", "current", "proposed"]
-    assert all(clip.samples.size == capture.size for clip in result.clips)
+    assert all(len(clip.samples) == len(capture) for clip in result.clips)
     assert all(np.isfinite(clip.samples).all() for clip in result.clips)
     assert result.alignment_samples == 240
     assert result.alignment_ms == pytest.approx(5.0)
@@ -206,7 +228,7 @@ def test_level_match_preserves_actual_difference_and_matches_preview_level(monke
     monkeypatch.setattr(
         comparison,
         "_speech_mask",
-        lambda audio, sample_rate: (np.ones(audio.size, dtype=bool), "test"),
+        lambda audio, sample_rate: (np.ones(len(audio), dtype=bool), "test"),
     )
     capture = np.full(1024, 0.1, dtype=np.float32)
 
@@ -302,7 +324,7 @@ def test_peak_safety_uses_one_attenuation_for_all_level_matched_clips(monkeypatc
     monkeypatch.setattr(
         comparison,
         "_speech_mask",
-        lambda audio, sample_rate: (np.ones(audio.size, dtype=bool), "test"),
+        lambda audio, sample_rate: (np.ones(len(audio), dtype=bool), "test"),
     )
     capture = np.full(1024, 0.95, dtype=np.float32)
 
@@ -439,10 +461,9 @@ def test_capture_validation_rejects_unsafe_or_unbounded_input(
 
 
 def test_no_playback_device_notice_clears_when_a_device_appears(qapp, monkeypatch):
-    from PySide6.QtMultimedia import QAudioDevice
     from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog
 
-    monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [])
+    monkeypatch.setattr(dialog_module, "list_output_devices", lambda: [])
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: None)
     dialog = ListeningComparisonDialog(
         audio_data=np.zeros(480, dtype=np.float32), sample_rate=48_000,
@@ -452,7 +473,9 @@ def test_no_playback_device_notice_clears_when_a_device_appears(qapp, monkeypatc
         assert "No playback device is available" in dialog.view_model.status_text
         assert not dialog.view_model.shown["outputEnabled"]
 
-        monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [QAudioDevice()])
+        monkeypatch.setattr(
+            dialog_module, "list_output_devices", lambda: [_fake_output_device()]
+        )
         dialog._on_audio_outputs_changed()
 
         assert dialog.view_model.status_text == ""

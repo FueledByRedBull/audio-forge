@@ -21,14 +21,14 @@ from mic_eq.analysis.signal_processing import resample_poly
 
 
 def _resample_probe(
-    probe: np.ndarray, source_rate: int, output_rate: int
+    probe: Any, source_rate: int, output_rate: int
 ) -> np.ndarray:
     if source_rate == output_rate:
         return np.ascontiguousarray(probe, dtype=np.float32)
     divisor = gcd(source_rate, output_rate)
     return np.ascontiguousarray(
         resample_poly(
-            probe.astype(np.float64, copy=False),
+            np.asarray(probe, dtype=np.float64),
             output_rate // divisor,
             source_rate // divisor,
         ),

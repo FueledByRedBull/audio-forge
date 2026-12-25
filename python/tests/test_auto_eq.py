@@ -172,7 +172,7 @@ def test_constrained_gain_projection_preserves_feasible_material_correction():
 
     assert success is True
     assert np.max(np.abs(refined)) > 5.0
-    assert np.all(np.abs(np.diff(refined)) <= limits + 1.0e-6)
+    assert np.all(np.abs(np.diff(refined)) <= np.asarray(limits) + 1.0e-6)
 
 
 def test_constrained_refinement_can_recover_from_an_undersized_initial_fit():
@@ -618,7 +618,7 @@ def test_15f_log_frequency_curvature_is_zero_for_linear_tilt():
 
     curvature = _log_frequency_gain_curvature(gains, centers)
 
-    assert curvature.shape == (8,)
+    assert len(curvature) == 8
     assert np.max(np.abs(curvature)) < 1e-10
 
 
@@ -654,7 +654,7 @@ def test_15h_unknown_evidence_cannot_authorize_narrow_q_or_large_boosts():
 
 def test_16_snr_aware_boost_caps_are_bounded_and_monotonic():
     snr_db = np.array([-5.0, 0.0, 3.0, 8.0, 12.0, 18.0, 30.0], dtype=float)
-    caps = _snr_aware_gain_upper_bounds(snr_db)
+    caps = np.asarray(_snr_aware_gain_upper_bounds(snr_db))
 
     assert np.all(caps >= 1.5)
     assert np.all(caps <= 12.0)
@@ -794,7 +794,7 @@ def test_16c_unsupported_band_abstains_locally_and_response_is_reprojected():
         gains[np.asarray(eq["local_abstained_band_indices"], dtype=int)],
         0.0,
     )
-    assert np.all(np.abs(np.diff(gains)) <= limits + 1.0e-9)
+    assert np.all(np.abs(np.diff(gains)) <= np.asarray(limits) + 1.0e-9)
 
 
 def test_17_dynamic_center_tracks_non_default_problem_frequency():
@@ -893,7 +893,7 @@ def test_18b_target_modes_are_explicit_and_bounded():
 
     assert np.allclose(static_target, catalog_target)
     assert np.max(np.abs(adaptive_target)) <= 2.0 + 1e-9
-    assert np.max(np.abs(adaptive_target - static_target)) > 0.25
+    assert np.max(np.abs(np.asarray(adaptive_target) - np.asarray(static_target))) > 0.25
 
 
 def test_18c_broadcast_target_is_labelled_as_a_house_style_not_a_standard():
@@ -2196,6 +2196,7 @@ def test_failure_detection_emits_specific_retake_hints_and_preserves_headroom():
     }
     res = validate_analysis(eq_with_headroom, flat_spectrum, freqs)
     assert res.passed is False
+    assert res.reason is not None
     assert "background noise was too close" in res.reason or "quiet or noise-like" in res.reason
     assert "uneven to correct safely" in res.reason
     assert "headroom" in res.reason.lower() or "gain" in res.reason.lower()

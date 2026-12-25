@@ -1,8 +1,6 @@
 """The processing mode (normal, bypass, raw): what is selected, what the engine runs, and how a change fails.
 
-Nothing here touches Qt. The mode is not preset state, and raw is never stored,
-so it stays outside the six stage states. A failed change mutes the output and
-keeps the audio running.
+Nothing here touches Qt. Mode transition and status rules live in ``mic_eq_core``.
 """
 
 from __future__ import annotations
@@ -10,16 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from .processing_configuration import PROCESSING_MODES
-
-_STATUS_TEXT = {
-    "normal": "Processing active",
-    "bypass": (
-        "Voice effects bypassed; input conditioning and configured "
-        "output protection remain"
-    ),
-    "raw": "Raw monitor enabled for this session; it is not stored in presets",
-}
+from .. import mic_eq_core
 
 
 class ModeChoice(Protocol):
@@ -49,14 +38,11 @@ class ProcessingModeState:
 
     def selected(self) -> str:
         """The mode the choice shows, or the last applied one if it shows none."""
-        mode = self._choice.currentData()
-        if isinstance(mode, str) and mode in PROCESSING_MODES:
-            return mode
-        return self.applied
+        return str(mic_eq_core.normalize_processing_mode(self._choice.currentData(), self.applied))
 
     def select(self, mode: str, *, notify: bool = False) -> None:
         """Show ``mode`` and apply it; raises RuntimeError, leaving ``applied`` unchanged, if the engine refuses."""
-        target = mode if mode in PROCESSING_MODES else "normal"
+        target, raw_enabled, bypass_enabled, status_text = mic_eq_core.processing_mode_transition(mode)
         index = self._choice.findData(target)
         if index >= 0 and self._choice.currentIndex() != index:
             self._choice.blockSignals(True)
@@ -65,23 +51,20 @@ class ProcessingModeState:
 
         try:
             if hasattr(self.processor, "set_raw_monitor_enabled"):
-                self.processor.set_raw_monitor_enabled(target == "raw")
+                self.processor.set_raw_monitor_enabled(raw_enabled)
             if hasattr(self.processor, "set_bypass"):
-                self.processor.set_bypass(target == "bypass")
+                self.processor.set_bypass(bypass_enabled)
         except Exception as error:
-            raise RuntimeError(f"Processing mode could not be applied: {error}") from error
+            message, _timeout = mic_eq_core.processing_mode_error_message(str(error), "refused")
+            raise RuntimeError(message) from error
         self.applied = target
 
         if notify:
-            self._show_status(_STATUS_TEXT[target], 0)
+            self._show_status(status_text, 0)
         self._on_changed()
 
     def choose(self) -> bool:
-        """Apply the mode the user picked; return False if it was refused.
-
-        A refused mode restores the previous one; if that fails too the output is
-        muted and audio keeps running.
-        """
+        """Apply the mode the user picked; return False if it was refused."""
         previous = self.applied
         try:
             self.select(self.selected(), notify=True)
@@ -90,9 +73,11 @@ class ProcessingModeState:
                 self.select(previous)
             except RuntimeError:
                 self._hold_mute(True)
-                self._show_status(f"{error}; output muted because restoration failed", 0)
+                message, timeout = mic_eq_core.processing_mode_error_message(str(error), "mute_failed")
+                self._show_status(message, timeout)
                 return False
-            self._show_status(f"{error}; previous mode restored", 6000)
+            message, timeout = mic_eq_core.processing_mode_error_message(str(error), "restored")
+            self._show_status(message, timeout)
             return False
         self._hold_mute(False)
         return True

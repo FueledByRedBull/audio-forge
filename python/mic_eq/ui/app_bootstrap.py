@@ -1,10 +1,7 @@
 """Application bootstrap helpers for the AudioForge UI."""
 
 import contextlib
-import ctypes
 import faulthandler
-import functools
-import importlib
 import logging
 import os
 import signal
@@ -12,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-from ctypes import wintypes
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable, Iterator, Type, cast
@@ -23,7 +19,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QGuiApplication, QIcon, QWindow
 
-from .. import configure_deepfilter_runtime_paths
+from .. import configure_deepfilter_runtime_paths, mic_eq_core
 from ..app_logging import configure_app_logging, get_log_file
 from . import dialogs
 from .desktop_integration import (
@@ -32,7 +28,7 @@ from .desktop_integration import (
     SingleInstanceCoordinator,
     activate_window,
 )
-from .login_startup import APP_ID, LOGIN_STARTUP_ARGUMENT
+from .login_startup import APP_ID, LOGIN_STARTUP_ARGUMENT, _read_shell_link, _write_shell_link
 from .quick_scene import keep_import_paths, refresh_theme
 from .system_preferences import watch_system_preferences
 from .virtual_microphone import VirtualMicrophoneWatch
@@ -105,8 +101,6 @@ def configure_virtual_microphone() -> None:
     if not sys.platform.startswith("linux"):
         return
     try:
-        from .. import mic_eq_core
-
         mic_eq_core.create_virtual_microphone()
     except (ImportError, RuntimeError):
         logging.getLogger(__name__).warning(
@@ -188,9 +182,7 @@ def configure_windows_app_id() -> None:
         return
 
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            WINDOWS_APP_USER_MODEL_ID
-        )
+        mic_eq_core.set_windows_app_user_model_id(WINDOWS_APP_USER_MODEL_ID)
     except Exception:
         pass
 
@@ -211,15 +203,14 @@ def _application_icon() -> QIcon:
     return QIcon()
 
 
-@functools.cache
-def _send_message_w() -> Callable[..., int]:
-    # Without argtypes ctypes passes Python ints as C int, and an icon handle
-    # above 32 bits fails with OverflowError (issue 239). A private handle keeps
-    # these argtypes off the shared ctypes.windll.user32.
-    send_message = ctypes.WinDLL("user32").SendMessageW
-    send_message.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.HANDLE]
-    send_message.restype = wintypes.LPARAM
-    return send_message
+def _extract_window_icons(exe_path: str) -> tuple[int, int] | None:
+    return mic_eq_core.extract_win32_icons(exe_path, 0)
+
+
+def _set_window_icon(hwnd: int, icon_type: int, hicon: int) -> int:
+    # Rust uses pointer-width HWND/WPARAM/LPARAM so 64-bit icon handles never
+    # overflow (issue 239).
+    return mic_eq_core.set_win32_window_icon(hwnd, icon_type, hicon)
 
 
 def apply_windows_window_icon(window: QWindow) -> None:
@@ -229,30 +220,33 @@ def apply_windows_window_icon(window: QWindow) -> None:
     if getattr(window, "_audioforge_native_icons", None) is not None:
         return
 
-    hicon_large = ctypes.c_void_p()
-    hicon_small = ctypes.c_void_p()
-    extracted = ctypes.windll.shell32.ExtractIconExW(
-        str(Path(sys.executable).resolve()),
-        0,
-        ctypes.byref(hicon_large),
-        ctypes.byref(hicon_small),
-        1,
-    )
-    if extracted <= 0:
+    icons = _extract_window_icons(str(Path(sys.executable).resolve()))
+    if icons is None:
         return
 
+    hicon_large, hicon_small = icons
     hwnd = int(window.winId())
-    send_message = _send_message_w()
-    wm_seticon = 0x0080
     icon_small = 0
     icon_big = 1
 
-    if hicon_small.value:
-        send_message(hwnd, wm_seticon, icon_small, hicon_small.value)
-    if hicon_large.value:
-        send_message(hwnd, wm_seticon, icon_big, hicon_large.value)
+    if hicon_small:
+        _set_window_icon(hwnd, icon_small, hicon_small)
+    if hicon_large:
+        _set_window_icon(hwnd, icon_big, hicon_large)
 
     setattr(window, "_audioforge_native_icons", (hicon_large, hicon_small))
+
+
+def _set_window_taskbar_properties(
+    hwnd: int,
+    app_id: str,
+    relaunch_command: str,
+    display_name: str,
+    icon_resource: str,
+) -> None:
+    mic_eq_core.set_windows_taskbar_properties(
+        hwnd, app_id, relaunch_command, display_name, icon_resource
+    )
 
 
 def apply_windows_taskbar_properties(window: QWindow) -> None:
@@ -261,69 +255,50 @@ def apply_windows_taskbar_properties(window: QWindow) -> None:
         return
 
     try:
-        propsys = importlib.import_module("win32com.propsys.propsys")
-        pscon = importlib.import_module("win32com.propsys.pscon")
-
         exe_path = str(Path(sys.executable).resolve())
-        store = propsys.SHGetPropertyStoreForWindow(
+        _set_window_taskbar_properties(
             int(window.winId()),
-            propsys.IID_IPropertyStore,
+            WINDOWS_APP_USER_MODEL_ID,
+            subprocess.list2cmdline([exe_path]),
+            "AudioForge",
+            f"{exe_path},0",
         )
-        store.SetValue(
-            pscon.PKEY_AppUserModel_ID,
-            propsys.PROPVARIANTType(WINDOWS_APP_USER_MODEL_ID),
-        )
-        store.SetValue(
-            pscon.PKEY_AppUserModel_RelaunchCommand,
-            propsys.PROPVARIANTType(subprocess.list2cmdline([exe_path])),
-        )
-        store.SetValue(
-            pscon.PKEY_AppUserModel_RelaunchDisplayNameResource,
-            propsys.PROPVARIANTType("AudioForge"),
-        )
-        store.SetValue(
-            pscon.PKEY_AppUserModel_RelaunchIconResource,
-            propsys.PROPVARIANTType(f"{exe_path},0"),
-        )
-        store.Commit()
     except Exception:
         pass
 
 
 def _check_windows_shortcut_roundtrip() -> None:
-    """Exercise native COM imports without registering anything at login."""
+    """Exercise native COM ShellLink roundtrip without registering anything at login."""
     if sys.platform != "win32":
         return
-    import pythoncom
-    from win32com.shell import shell  # pyright: ignore[reportMissingModuleSource]
-
-    from .login_startup import _shell_link
 
     with tempfile.TemporaryDirectory(prefix="audioforge-shortcut-smoke-") as directory:
         path = Path(directory) / "probe.lnk"
-        link = _shell_link()
-        link.SetPath(sys.executable)
-        link.SetArguments(LOGIN_STARTUP_ARGUMENT)
-        link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(path), True)
-        loaded = _shell_link()
-        loaded.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
-        target, _ = loaded.GetPath(shell.SLGP_RAWPATH)
+        _write_shell_link(
+            path,
+            sys.executable,
+            LOGIN_STARTUP_ARGUMENT,
+            "AudioForge shortcut smoke",
+            str(Path(sys.executable).parent),
+        )
+        target, arguments, _description = _read_shell_link(path)
         if (
             os.path.normcase(target) != os.path.normcase(sys.executable)
-            or loaded.GetArguments() != LOGIN_STARTUP_ARGUMENT
+            or arguments != LOGIN_STARTUP_ARGUMENT
         ):
             raise RuntimeError("Windows shortcut roundtrip failed")
 
 
 def _check_auto_eq_solvers() -> None:
     """Fit a synthetic bassy mic so the Auto-EQ solvers must load and converge."""
-    import numpy as np
+    from array import array
 
     from ..analysis.auto_eq import NUM_EQ_BANDS, calculate_eq_bands
+    from ..array_utils import all_finite, geomspace, zeros_f64
 
-    freqs = np.geomspace(20.0, 20_000.0, 64)
-    measured_db = -70.0 + 10.0 / (1.0 + (freqs / 200.0) ** 2)
-    fit = calculate_eq_bands(freqs, measured_db, np.zeros_like(freqs))
+    freqs = geomspace(20.0, 20_000.0, 64)
+    measured_db = array("d", (-70.0 + 10.0 / (1.0 + (f / 200.0) ** 2) for f in freqs))
+    fit = calculate_eq_bands(freqs, measured_db, zeros_f64(len(freqs)))
     gains = fit["band_gains"]
     # Both the nonlinear and the constraint solve converged, and the low bands
     # were cut as a bassy mic requires.
@@ -331,7 +306,7 @@ def _check_auto_eq_solvers() -> None:
         fit["nonlinear_solver_success"]
         and fit["constraint_solver_success"]
         and len(gains) == NUM_EQ_BANDS
-        and np.all(np.isfinite(gains))
+        and all_finite(gains)
         and min(gains[:2]) < -1.0
     ):
         raise RuntimeError(

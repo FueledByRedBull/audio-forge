@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
 from math import gcd
 from typing import Any
 
-import numpy as np
 from PySide6.QtCore import QCoreApplication, QThread, QTimer, Signal, Slot
 from PySide6.QtQml import QQmlProperty
 from ..analysis.latency_calibration import (
@@ -26,6 +26,7 @@ from ..analysis.wasapi_qpc_latency import (
     RAW_MODE_REJECTED_FALLBACK,
     measure_live_route_qpc,
 )
+from ..array_utils import FloatBuffer, FloatInput, as_f32_array, as_f64_array, median_float
 from ..runtime_snapshot import RuntimeSnapshot
 from . import dialogs
 from .components import session_is_ending
@@ -54,17 +55,17 @@ DEBUG = False
 
 
 def _resample_probe(
-    probe: np.ndarray, source_rate: int, output_rate: int
-) -> np.ndarray:
+    probe: FloatInput, source_rate: int, output_rate: int
+) -> FloatBuffer:
     if source_rate == output_rate:
-        return np.ascontiguousarray(probe, dtype=np.float32)
+        return as_f32_array(probe)
     divisor = gcd(source_rate, output_rate)
     resampled = resample_poly(
-        probe.astype(np.float64, copy=False),
+        as_f64_array(probe),
         output_rate // divisor,
         source_rate // divisor,
     )
-    return np.ascontiguousarray(resampled, dtype=np.float32)
+    return as_f32_array(resampled)
 
 
 def engine_config_signature(processor: Any) -> str:
@@ -90,8 +91,8 @@ class LatencyCalibrationWorker(QThread):
 
     def __init__(
         self,
-        probe: np.ndarray,
-        recording: np.ndarray,
+        probe: FloatInput,
+        recording: FloatInput,
         sample_rate: int,
         expected_playback_start_ms: float | None = None,
         expected_playback_jitter_ms: float | None = None,
@@ -268,8 +269,8 @@ class LatencyCalibrationDialog(SceneDialog):
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(50)
         self._capture_timer.timeout.connect(self._poll_capture)
-        self._probe: np.ndarray | None = None
-        self._playback_probe: np.ndarray | None = None
+        self._probe: FloatInput | None = None
+        self._playback_probe: FloatInput | None = None
         self._capture_started_at = 0.0
         self._capture_sample_rate = 0
         self._recording_duration_s = 2.5
@@ -525,7 +526,7 @@ class LatencyCalibrationDialog(SceneDialog):
             fallback_engine_ms = 0.0
             try:
                 raw_engine_ms = float(owner.processor.get_engine_latency_ms())
-                if np.isfinite(raw_engine_ms) and raw_engine_ms >= 0.0:
+                if math.isfinite(raw_engine_ms) and raw_engine_ms >= 0.0:
                     fallback_engine_ms = raw_engine_ms
             except Exception:
                 pass
@@ -582,7 +583,7 @@ class LatencyCalibrationDialog(SceneDialog):
         try:
             elapsed = time.monotonic() - self._capture_started_at
             engine_latency = float(owner.processor.get_engine_latency_ms())
-            if np.isfinite(engine_latency) and engine_latency >= 0.0:
+            if math.isfinite(engine_latency) and engine_latency >= 0.0:
                 self._engine_latency_samples.append(engine_latency)
             if (not self._probe_started) and elapsed >= self._playback_delay_s:
                 self.view_model.set_status("Playing probe signal...")
@@ -623,7 +624,7 @@ class LatencyCalibrationDialog(SceneDialog):
                 self._on_worker_failed("Failed to capture recording for calibration.")
                 return
 
-            recording = np.asarray(raw, dtype=np.float32)
+            recording = as_f32_array(raw)
             if self._probe_started_at is not None:
                 expected_start_ms = max(
                     0.0, (self._probe_started_at - self._capture_started_at) * 1000.0
@@ -641,7 +642,7 @@ class LatencyCalibrationDialog(SceneDialog):
                 expected_playback_start_ms=expected_start_ms,
                 expected_playback_jitter_ms=expected_jitter_ms,
                 engine_latency_ms=(
-                    float(np.median(self._engine_latency_samples))
+                    median_float(self._engine_latency_samples)
                     if self._engine_latency_samples
                     else float(owner.processor.get_engine_latency_ms())
                 ),

@@ -7,8 +7,6 @@ Qt single-instance activation channel.
 
 from __future__ import annotations
 
-import ctypes
-import functools
 import getpass
 import logging
 import os
@@ -18,7 +16,6 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from ctypes import wintypes
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +25,7 @@ from PySide6.QtCore import (
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QWindow
 
+from .. import mic_eq_core
 from .login_startup import APP_ID, LOGIN_STARTUP_ARGUMENT
 
 if TYPE_CHECKING:
@@ -44,42 +42,7 @@ TRAY_TOOLTIP_LIMIT = 127
 def _windows_user_sid() -> str:
     """Return the account SID of this process, which no environment variable can change."""
 
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-    advapi32.OpenProcessToken.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
-    ]
-    advapi32.GetTokenInformation.argtypes = [
-        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    advapi32.ConvertSidToStringSidW.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
-    ]
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-
-    token = wintypes.HANDLE()
-    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        size = wintypes.DWORD()
-        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))  # TokenUser
-        buffer = ctypes.create_string_buffer(size.value)
-        if not advapi32.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        # TOKEN_USER starts with the SID pointer.
-        sid = ctypes.c_void_p.from_buffer(buffer).value
-        text = ctypes.c_void_p()
-        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            return ctypes.wstring_at(text.value or 0)
-        finally:
-            kernel32.LocalFree(text)
-    finally:
-        kernel32.CloseHandle(token)
+    return mic_eq_core.windows_user_sid()
 
 
 def _user_scope() -> str:
@@ -108,34 +71,7 @@ MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
-_HOTKEY_MODIFIERS = {
-    "ALT": MOD_ALT,
-    "CTRL": MOD_CONTROL,
-    "CONTROL": MOD_CONTROL,
-    "SHIFT": MOD_SHIFT,
-    "WIN": MOD_WIN,
-    "WINDOWS": MOD_WIN,
-    "META": MOD_WIN,
-}
-_SPECIAL_KEYS = {
-    "BACKSPACE": 0x08,
-    "TAB": 0x09,
-    "ENTER": 0x0D,
-    "RETURN": 0x0D,
-    "ESC": 0x1B,
-    "ESCAPE": 0x1B,
-    "SPACE": 0x20,
-    "DELETE": 0x2E,
-    "INSERT": 0x2D,
-    "HOME": 0x24,
-    "END": 0x23,
-    "PAGEUP": 0x21,
-    "PAGEDOWN": 0x22,
-    "UP": 0x26,
-    "DOWN": 0x28,
-    "LEFT": 0x25,
-    "RIGHT": 0x27,
-}
+MOD_NOREPEAT = 0x4000
 # How often a held Win32 shortcut is checked for its release; RegisterHotKey reports only the press.
 HOLD_POLL_MS = 40
 # The names a captured key gets, in the form parse_global_hotkey reads.
@@ -170,39 +106,10 @@ _QT_MODIFIER_NAMES = (
 )
 
 
-@functools.cache
-def _user32() -> ctypes.WinDLL:
-    # Only a handle opened with use_last_error keeps the error code of the failing call.
-    return ctypes.WinDLL("user32", use_last_error=True)
-
-
 def parse_global_hotkey(shortcut: str) -> tuple[int, int]:
     """Parse a compact ``Ctrl+Alt+M`` shortcut into Win32 constants."""
 
-    parts = [part.strip().upper() for part in str(shortcut).split("+")]
-    if len(parts) < 2 or any(not part for part in parts):
-        raise ValueError("shortcut must contain a modifier and a key")
-
-    modifiers = 0
-    for part in parts[:-1]:
-        modifier = _HOTKEY_MODIFIERS.get(part)
-        if modifier is None:
-            raise ValueError(f"unsupported hotkey modifier: {part}")
-        modifiers |= modifier
-
-    key = parts[-1]
-    if len(key) == 1 and (key.isascii() and key.isalnum()):
-        virtual_key = ord(key)
-    elif key in _SPECIAL_KEYS:
-        virtual_key = _SPECIAL_KEYS[key]
-    elif key.startswith("F") and key[1:].isdigit():
-        function_number = int(key[1:])
-        if not 1 <= function_number <= 24:
-            raise ValueError("function key must be F1 through F24")
-        virtual_key = 0x70 + function_number - 1
-    else:
-        raise ValueError(f"unsupported hotkey key: {key}")
-    return modifiers, virtual_key
+    return mic_eq_core.parse_global_hotkey(str(shortcut))
 
 
 def shortcut_from_key(key: int, modifiers: int) -> str | None:
@@ -233,19 +140,19 @@ def shortcut_from_key(key: int, modifiers: int) -> str | None:
     return shortcut
 
 
-@functools.cache
-def _get_async_key_state():
-    get_async_key_state = _user32().GetAsyncKeyState
-    get_async_key_state.argtypes = [wintypes.INT]
-    get_async_key_state.restype = wintypes.SHORT
-    return get_async_key_state
+def _register_hotkey(hotkey_id: int, modifiers: int, virtual_key: int) -> None:
+    mic_eq_core.register_win32_hotkey(hotkey_id, modifiers, virtual_key)
+
+
+def _unregister_hotkey(hotkey_id: int) -> bool:
+    return mic_eq_core.unregister_win32_hotkey(hotkey_id)
 
 
 def _key_down(virtual_key: int) -> bool:
     """Whether a key is down now, whichever window has focus."""
 
     # The high bit; it reads up while another desktop, such as the lock screen, has the input.
-    return bool(_get_async_key_state()(virtual_key) & 0x8000)
+    return mic_eq_core.win32_key_down(virtual_key)
 
 
 def toggle_mute_command() -> str:
@@ -270,8 +177,8 @@ class _WindowsHotkeyFilter(QAbstractNativeEventFilter):
         if event_type not in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             return False, 0
         try:
-            msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
-            if msg.message == WM_HOTKEY and int(msg.wParam) == self.hotkey_id:
+            msg_id, w_param, _l_param = mic_eq_core.read_win32_msg(int(message))
+            if msg_id == WM_HOTKEY and w_param == self.hotkey_id:
                 self.callback()
                 return True, 0
         except Exception:
@@ -364,11 +271,10 @@ class GlobalMuteHotkey:
             return False, "Qt application is not running"
 
         hotkey_id = self._allocate_id()
-        register_hot_key = _user32().RegisterHotKey
-        register_hot_key.argtypes = [wintypes.HWND, wintypes.INT, wintypes.UINT, wintypes.UINT]
-        register_hot_key.restype = wintypes.BOOL
-        if not register_hot_key(None, hotkey_id, modifiers | 0x4000, virtual_key):
-            return False, str(ctypes.WinError(ctypes.get_last_error()))
+        try:
+            _register_hotkey(hotkey_id, modifiers | MOD_NOREPEAT, virtual_key)
+        except OSError as error:
+            return False, str(error)
 
         event_filter = _WindowsHotkeyFilter(hotkey_id, self._pressed)
         app.installNativeEventFilter(event_filter)
@@ -461,7 +367,7 @@ class GlobalMuteHotkey:
             app.removeNativeEventFilter(self._event_filter)
         try:
             if os.name == "nt":
-                _user32().UnregisterHotKey(None, hotkey_id)
+                _unregister_hotkey(hotkey_id)
         finally:
             self._hotkey_id = None
             self._event_filter = None

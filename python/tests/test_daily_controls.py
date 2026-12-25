@@ -190,8 +190,8 @@ def test_a_toggle_key_never_polls(qapp, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 RegisterHotKey backend")
 def test_the_win32_hotkey_message_starts_the_hold(qapp, monkeypatch):
-    monkeypatch.setattr(desktop_integration._user32(), "RegisterHotKey", Mock(return_value=True))
-    monkeypatch.setattr(desktop_integration._user32(), "UnregisterHotKey", Mock(return_value=True))
+    monkeypatch.setattr(desktop_integration, "_register_hotkey", Mock())
+    monkeypatch.setattr(desktop_integration, "_unregister_hotkey", Mock(return_value=True))
     hotkey, events = _held_hotkey(monkeypatch, [True])
     try:
         assert hotkey.register() == (True, None)

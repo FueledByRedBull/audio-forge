@@ -4,8 +4,8 @@ import QtQuick
 KeyButton {
     id: btn
     property string look: "plain"
-    readonly property bool hcDisabled: !enabled && Look.t.highContrast
-    opacity: enabled || Look.t.highContrast ? 1 : 0.45
+    readonly property bool hcDisabled: Look.hcDisabled(enabled)
+    opacity: Look.controlOpacity(enabled)
     // Pressed sinks the face; where motion is reduced it takes a darker fill instead.
     readonly property bool tinted: pressed && Look.reducedMotion && !hcDisabled
     implicitHeight: 32

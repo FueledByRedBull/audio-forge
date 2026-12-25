@@ -27,6 +27,46 @@ if TYPE_CHECKING:
     from ..main_window import MainWindow
 
 
+def _finite_float(value: object) -> float | None:
+    """Return ``value`` as a finite float, or ``None`` if unavailable or non-finite."""
+    if value is None:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _has_native_live_telemetry(processor) -> bool:
+    """True when ``processor``'s own class defines ``get_live_telemetry`` (not via ``__getattr__``)."""
+    return callable(getattr(type(processor), "get_live_telemetry", None))
+
+
+def _apply_meter_peaks(
+    window: "MainWindow",
+    input_peak: float | None,
+    pre_limiter_peak: float | None,
+    output_peak: float | None,
+    input_count: int | None,
+    output_count: int | None,
+    *,
+    resumed: bool = False,
+) -> None:
+    if resumed:
+        input_peak = pre_limiter_peak = output_peak = None
+        window.input_meter.forget_full_scale_count()
+        window.output_meter.forget_full_scale_count()
+    window.input_meter.note_peak(input_peak, input_peak, input_count)
+    window.output_meter.note_peak(pre_limiter_peak, output_peak, output_count)
+    if window.limiter_state.get_applied_settings()["enabled"]:
+        # Health calls a limiter holding the output at its ceiling normal, so the
+        # marker means a full-scale output only while the limiter is off. Bypass
+        # and Raw monitor skip the lookahead limiter, but the final true-peak
+        # limiter and the ceiling still apply there.
+        window.output_meter.clear_clip_marker()
+
+
 def _level_reading(processor, name: str) -> float | None:
     """One finite number from the audio engine, or ``None`` when it cannot be read."""
     try:
@@ -99,35 +139,100 @@ class DiagnosticsMixin:
         """Refresh available live measurements; keep recovery on its own timer."""
         if self.engine_session.view.in_use:
             return
-        try:
-            running = self.processor.is_running()
-        except (AttributeError, OSError, RuntimeError):
-            running = False
-        if not running:
-            self._invalidate_live_meters()
-            self.health_monitor.memory = replace(self.health_monitor.memory, backend_warning=None)
-            self._reset_health_labels()
-            return
-        if self.__dict__.get("_hidden_to_tray") and not self.isVisible() and not _compact_shown(self):
-            return
-        self._live_meters_invalidated = False
+        if self.__dict__.get("_hidden_to_tray"):
+            is_visible = getattr(self, "isVisible", None)
+            visible = bool(is_visible()) if callable(is_visible) else False
+            if not visible and not _compact_shown(self):
+                try:
+                    running = self.processor.is_running()
+                except (AttributeError, OSError, RuntimeError):
+                    running = False
+                if not running:
+                    self._invalidate_live_meters()
+                    self.health_monitor.memory = replace(
+                        self.health_monitor.memory, backend_warning=None
+                    )
+                    self._reset_health_labels()
+                return
 
-        reading = partial(_level_reading, self.processor)
-        self.input_meter.set_levels(reading("get_input_rms_db"), reading("get_input_peak_db"))
-        self.output_meter.set_levels(reading("get_output_rms_db"), reading("get_output_peak_db"))
-        self._note_meter_peaks(reading)
-        self.processing_meters.compressor_gr.set_gain_reduction(reading("get_compressor_gain_reduction_db"))
-        self.processing_meters.deesser_gr.set_gain_reduction(reading("get_deesser_gain_reduction_db"))
-        self.processing_meters.update_current_release()
-        try:
-            auto_makeup_enabled = self.processor.get_compressor_auto_makeup_enabled()
-        except (AttributeError, OSError, RuntimeError):
-            auto_makeup_enabled = False
-        self.processing_meters.update_auto_makeup(
-            reading("get_compressor_current_lufs") if auto_makeup_enabled else None,
-            reading("get_compressor_current_makeup_gain") if auto_makeup_enabled else None,
-        )
-        self.gate_state.update_vad_confidence(reading("get_vad_probability"))
+        if _has_native_live_telemetry(self.processor):
+            snapshot = self._note_meter_peaks(None, return_snapshot=True)
+            if snapshot is None or not snapshot.running:
+                self._invalidate_live_meters()
+                self.health_monitor.memory = replace(self.health_monitor.memory, backend_warning=None)
+                self._reset_health_labels()
+                return
+            self._live_meters_invalidated = False
+            self._last_live_telemetry = snapshot
+            self.input_meter.set_levels(
+                _finite_float(snapshot.input_rms_db),
+                _finite_float(snapshot.input_peak_db),
+            )
+            self.output_meter.set_levels(
+                _finite_float(snapshot.output_rms_db),
+                _finite_float(snapshot.output_peak_db),
+            )
+            _apply_meter_peaks(
+                self,
+                _finite_float(snapshot.input_peak_since_read),
+                _finite_float(snapshot.output_pre_limiter_peak_since_read),
+                _finite_float(snapshot.output_peak_since_read),
+                int(snapshot.input_full_scale_count),
+                int(snapshot.output_full_scale_count),
+                resumed=False,
+            )
+            self.processing_meters.compressor_gr.set_gain_reduction(
+                _finite_float(snapshot.compressor_gain_reduction_db)
+            )
+            self.processing_meters.deesser_gr.set_gain_reduction(
+                _finite_float(snapshot.deesser_gain_reduction_db)
+            )
+            release_active = (
+                bool(snapshot.compressor_enabled)
+                and not bool(snapshot.bypass)
+                and not bool(snapshot.raw_monitor)
+            )
+            release_value = (
+                _finite_float(snapshot.compressor_current_release_ms) if release_active else None
+            )
+            self.processing_meters.text_states["current_release"].update(
+                text=f"{release_value:.0f} ms" if release_value is not None else "--"
+            )
+            auto_makeup_enabled = bool(snapshot.compressor_auto_makeup_enabled)
+            self.processing_meters.update_auto_makeup(
+                _finite_float(snapshot.compressor_current_lufs) if auto_makeup_enabled else None,
+                _finite_float(snapshot.compressor_current_makeup_gain) if auto_makeup_enabled else None,
+            )
+            self.gate_state.update_vad_confidence(_finite_float(snapshot.vad_probability))
+        else:
+            try:
+                running = self.processor.is_running()
+            except (AttributeError, OSError, RuntimeError):
+                running = False
+            if not running:
+                self._invalidate_live_meters()
+                self.health_monitor.memory = replace(self.health_monitor.memory, backend_warning=None)
+                self._reset_health_labels()
+                return
+            self._live_meters_invalidated = False
+
+            reading = partial(_level_reading, self.processor)
+            self.input_meter.set_levels(reading("get_input_rms_db"), reading("get_input_peak_db"))
+            self.output_meter.set_levels(reading("get_output_rms_db"), reading("get_output_peak_db"))
+            self._note_meter_peaks(reading)
+            self.processing_meters.compressor_gr.set_gain_reduction(reading("get_compressor_gain_reduction_db"))
+            self.processing_meters.deesser_gr.set_gain_reduction(reading("get_deesser_gain_reduction_db"))
+            self.processing_meters.update_current_release()
+            try:
+                auto_makeup_enabled = self.processor.get_compressor_auto_makeup_enabled()
+            except (AttributeError, OSError, RuntimeError):
+                auto_makeup_enabled = False
+            self.processing_meters.update_auto_makeup(
+                reading("get_compressor_current_lufs") if auto_makeup_enabled else None,
+                reading("get_compressor_current_makeup_gain") if auto_makeup_enabled else None,
+            )
+            self.gate_state.update_vad_confidence(reading("get_vad_probability"))
+
         # Every other tick: the analyser needs about 30 readings a second, not 60.
         self._analyser_tick = not self.__dict__.get("_analyser_tick", False)
         if self._analyser_tick:
@@ -152,14 +257,38 @@ class DiagnosticsMixin:
         if analyser is not None:
             analyser.clear()
 
-    def _note_meter_peaks(self: "MainWindow", reading, *, resumed: bool = False) -> None:
+    def _note_meter_peaks(
+        self: "MainWindow",
+        reading,
+        *,
+        resumed: bool = False,
+        return_snapshot: bool = False,
+    ):
         """Take the held peaks and full-scale counts into the meter models.
 
-        The ``take_*`` getters reset what they return, so this is the only
-        caller in the app; dialogs and Health read the meter models. With
+        Destructive peak reads (``get_live_telemetry(consume_peaks=True)`` and
+        the legacy ``take_*`` getters) reset what they return, so this is the
+        only caller in the app; dialogs and Health read the meter models. With
         ``resumed`` the peaks are taken and dropped and the counts only set a
         new baseline.
         """
+        if _has_native_live_telemetry(self.processor):
+            try:
+                snapshot = self.processor.get_live_telemetry(consume_peaks=True)
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
+                return None
+            if return_snapshot:
+                return snapshot
+            _apply_meter_peaks(
+                self,
+                _finite_float(snapshot.input_peak_since_read),
+                _finite_float(snapshot.output_pre_limiter_peak_since_read),
+                _finite_float(snapshot.output_peak_since_read),
+                int(snapshot.input_full_scale_count),
+                int(snapshot.output_full_scale_count),
+                resumed=resumed,
+            )
+            return None
 
         def count(name: str) -> int | None:
             value = reading(name)
@@ -168,18 +297,16 @@ class DiagnosticsMixin:
         input_peak = reading("take_input_peak_since_read")
         pre_limiter_peak = reading("take_output_pre_limiter_peak_since_read")
         output_peak = reading("take_output_peak_since_read")
-        if resumed:
-            input_peak = pre_limiter_peak = output_peak = None
-            self.input_meter.forget_full_scale_count()
-            self.output_meter.forget_full_scale_count()
-        self.input_meter.note_peak(input_peak, input_peak, count("get_input_full_scale_count"))
-        self.output_meter.note_peak(pre_limiter_peak, output_peak, count("get_output_full_scale_count"))
-        if self.limiter_state.get_applied_settings()["enabled"]:
-            # Health calls a limiter holding the output at its ceiling normal, so the
-            # marker means a full-scale output only while the limiter is off. Bypass
-            # and Raw monitor skip the lookahead limiter, but the final true-peak
-            # limiter and the ceiling still apply there.
-            self.output_meter.clear_clip_marker()
+        _apply_meter_peaks(
+            self,
+            input_peak,
+            pre_limiter_peak,
+            output_peak,
+            count("get_input_full_scale_count"),
+            count("get_output_full_scale_count"),
+            resumed=resumed,
+        )
+        return None
 
     def _update_diagnostics(self: "MainWindow"):
         """Update slower diagnostics and service recovery."""

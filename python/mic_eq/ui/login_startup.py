@@ -13,8 +13,9 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
-from typing import Any, Literal
+from typing import Literal
 
+from .. import mic_eq_core
 from ..config_parts.shared import publish_exclusive
 
 
@@ -45,27 +46,27 @@ def launch_executable() -> Path:
 def startup_shortcut_path() -> Path:
     if sys.platform != "win32":
         return _autostart_dir() / f"{APP_ID}.desktop"
-    from win32com.shell import shell, shellcon  # pyright: ignore[reportMissingModuleSource]
-
-    return Path(shell.SHGetKnownFolderPath(shellcon.FOLDERID_Startup)) / "AudioForge Login.lnk"
+    return Path(mic_eq_core.windows_startup_dir()) / "AudioForge Login.lnk"
 
 
-def _shell_link() -> Any:
-    import pythoncom
-    from win32com.shell import shell  # pyright: ignore[reportMissingModuleSource]
+def _read_shell_link(path: Path) -> tuple[str, str, str]:
+    return mic_eq_core.read_windows_shortcut(str(path))
 
-    return pythoncom.CoCreateInstance(
-        shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink
-    )
+
+def _write_shell_link(
+    path: Path,
+    target: str,
+    arguments: str,
+    description: str,
+    working_directory: str,
+) -> None:
+    mic_eq_core.write_windows_shortcut(str(path), target, arguments, description, working_directory)
 
 
 def registration_state(executable: Path) -> RegistrationState:
     """Inspect our stable filename without resolving targets or changing Windows state."""
     if sys.platform != "win32":
         return _autostart_state(executable)
-    import pythoncom
-    from win32com.shell import shell  # pyright: ignore[reportMissingModuleSource]
-
     try:
         path = startup_shortcut_path()
         try:
@@ -76,15 +77,13 @@ def registration_state(executable: Path) -> RegistrationState:
             getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
             return "unreadable"
-        link = _shell_link()
-        link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
-        target, _ = link.GetPath(shell.SLGP_RAWPATH)
+        target, arguments, description = _read_shell_link(path)
         matches = (
             Path(target).is_absolute()
             and os.path.normcase(os.path.normpath(target))
             == os.path.normcase(str(executable.absolute()))
-            and link.GetArguments() == LOGIN_STARTUP_ARGUMENT
-            and link.GetDescription() == _DESCRIPTION
+            and arguments == LOGIN_STARTUP_ARGUMENT
+            and description == _DESCRIPTION
         )
         return "configured" if matches else "other"
     except Exception:
@@ -118,41 +117,24 @@ def set_login_startup(executable: Path, enabled: bool) -> bool:
         _write_autostart_entry(executable)
         return True
 
-    import pythoncom
-
     path = startup_shortcut_path()
-    link = _shell_link()
-    link.SetPath(str(executable))
-    link.SetArguments(LOGIN_STARTUP_ARGUMENT)
-    link.SetDescription(_DESCRIPTION)
-    link.SetWorkingDirectory(str(executable.parent))
-    fd, temporary_name = tempfile.mkstemp(suffix=".lnk", dir=path.parent)
-    os.close(fd)
-    temporary = Path(temporary_name)
-    try:
-        link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(temporary), True)
-        # Windows rename fails if another process created the destination first.
-        temporary.rename(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_shell_link(
+        path,
+        str(executable),
+        LOGIN_STARTUP_ARGUMENT,
+        _DESCRIPTION,
+        str(executable.parent),
+    )
     return True
 
 
 def _autostart_dir() -> Path:
-    # The XDG Base Directory spec ignores a relative XDG_CONFIG_HOME.
-    config_home = os.environ.get("XDG_CONFIG_HOME", "")
-    base = Path(config_home) if os.path.isabs(config_home) else Path.home() / ".config"
-    return base / "autostart"
+    return Path(mic_eq_core.autostart_dir())
 
 
 def _desktop_exec_argument(value: str) -> str:
-    """Quote one Exec argument as the Desktop Entry spec requires.
-
-    The quoting escapes come first; the string escape then doubles every
-    backslash, and ``%`` is doubled so it is not read as a field code.
-    """
-    quoted = "".join("\\" + char if char in '"`$\\' else char for char in value)
-    return '"' + quoted.replace("\\", "\\\\").replace("%", "%%") + '"'
+    """Quote one Exec argument as the Desktop Entry spec requires."""
+    return mic_eq_core.desktop_exec_argument(value)
 
 
 def _autostart_exec(executable: Path) -> str:
@@ -186,15 +168,7 @@ def _autostart_state(executable: Path) -> RegistrationState:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return "unreadable"
-    keys: dict[str, str] = {}
-    in_entry = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("["):
-            in_entry = stripped == "[Desktop Entry]"
-        elif in_entry and "=" in stripped:
-            key, _, value = stripped.partition("=")
-            keys.setdefault(key.strip(), value.strip())
+    keys = mic_eq_core.parse_desktop_entry_keys(text)
     matches = (
         keys.get("Exec") == _autostart_exec(executable.absolute())
         and keys.get("Comment") == _DESCRIPTION

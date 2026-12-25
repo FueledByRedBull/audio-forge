@@ -10,9 +10,13 @@ use pyo3::types::PyModule;
 use std::time::Instant;
 
 pub mod analysis;
+pub mod app_logic;
 pub mod audio;
+pub mod config;
 pub(crate) mod config_ranges;
 pub mod dsp;
+pub mod platform;
+pub(crate) mod py_buffer;
 
 #[cfg(test)]
 pub(crate) mod test_alloc {
@@ -257,10 +261,13 @@ pub(crate) fn validate_sample_rate(sample_rate: f64) -> PyResult<()> {
     Ok(())
 }
 
-type PyEqBandV2 = (String, f64, f64, f64, u8, bool);
+pub(crate) type PyEqBandV2 = (String, f64, f64, f64, u8, bool);
 pub(crate) type PyEqBandDynamic = (bool, f64, f64, f64, f64);
 
-fn parse_eq_v2_bands(bands: &[PyEqBandV2], sample_rate: f64) -> PyResult<Vec<dsp::EqBandConfig>> {
+pub(crate) fn parse_eq_v2_bands(
+    bands: &[PyEqBandV2],
+    sample_rate: f64,
+) -> PyResult<Vec<dsp::EqBandConfig>> {
     validate_sample_rate(sample_rate)?;
     if bands.len() != dsp::eq::NUM_BANDS {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -354,7 +361,7 @@ fn eq_magnitude_response_v2(
 #[pyo3(signature = (audio, sample_rate, bands, return_output_audio=false, dynamic_bands=None))]
 fn simulate_eq_v2(
     py: Python<'_>,
-    audio: numpy::PyReadonlyArray1<'_, f32>,
+    audio: &Bound<'_, PyAny>,
     sample_rate: f64,
     bands: Vec<PyEqBandV2>,
     return_output_audio: bool,
@@ -365,7 +372,7 @@ fn simulate_eq_v2(
         if let Some(ref dyn_bands) = dynamic_bands {
             apply_eq_dynamic_bands(&mut configs, dyn_bands, sample_rate)?;
         }
-        let input = audio.as_slice()?.to_vec();
+        let input = crate::py_buffer::vec_f32_1d(audio, "audio")?;
         if input.iter().any(|sample| !sample.is_finite()) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "audio must contain only finite samples",
@@ -453,24 +460,24 @@ fn simulate_eq_v2(
         diagnostics.set_item("algorithmic_latency_samples", 0)?;
         diagnostics.set_item("non_finite_output", non_finite_output)?;
         if return_output_audio {
-            diagnostics.set_item("output_audio", numpy::PyArray1::from_vec(py, output))?;
+            diagnostics.set_item(
+                "output_audio",
+                crate::py_buffer::to_py_f32_array(py, &output)?,
+            )?;
         }
         Ok(diagnostics.into_any().unbind())
     })
 }
 
 #[pyfunction]
-fn _k_weighted_48k<'py>(
-    py: Python<'py>,
-    audio: numpy::PyReadonlyArray1<'py, f64>,
-) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+fn _k_weighted_48k<'py>(py: Python<'py>, audio: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     catch_panic(|| {
-        let mut samples: Vec<f64> = audio.as_array().iter().copied().collect();
+        let mut samples = crate::py_buffer::vec_f64_1d(audio, "audio")?;
         let output = py.detach(move || {
             dsp::loudness::k_weighted_48k_inplace(&mut samples);
             samples
         });
-        Ok(numpy::PyArray1::from_vec(py, output))
+        crate::py_buffer::to_py_f64_array(py, &output)
     })
 }
 
@@ -479,13 +486,17 @@ fn _k_weighted_48k<'py>(
 fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Main audio processor
     m.add_class::<audio::PyAudioProcessor>()?;
+    m.add_class::<audio::processor::LiveTelemetrySnapshot>()?;
+    m.add_class::<audio::processor::LevelMeterTracker>()?;
+    m.add_class::<audio::processor::EqGraphCurves>()?;
 
     // VAD Gate Mode enum (VAD feature only)
     #[cfg(feature = "vad")]
     m.add_class::<audio::PyGateMode>()?;
 
-    // Device enumeration
+    // Device enumeration & preview playback
     m.add_class::<audio::DeviceInfo>()?;
+    m.add_class::<audio::PreviewPlayer>()?;
     m.add_function(wrap_pyfunction!(audio::list_input_devices, m)?)?;
     m.add_function(wrap_pyfunction!(audio::list_output_devices, m)?)?;
     m.add_function(wrap_pyfunction!(
@@ -510,6 +521,10 @@ fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(eq_magnitude_response_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        audio::processor::compute_eq_graph_curves,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(
         audio::processor::input_prefilter_response_db,
         m
@@ -538,6 +553,29 @@ fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(config_ranges::noise_model_ids, m)?)?;
 
     analysis::headroom::register(m)?;
+    analysis::qpc_latency::register(m)?;
+    analysis::eq_response::register(m)?;
+    analysis::dynamic_mud::register(m)?;
+    analysis::spectral_ops::register(m)?;
+    analysis::spectrum::register(m)?;
+    analysis::noise_reference::register(m)?;
+    analysis::listening_comparison::register(m)?;
+    analysis::eq_fit::register(m)?;
+    analysis::target::register(m)?;
+    analysis::dynamic_bands::register(m)?;
+    analysis::eq_quality::register(m)?;
+    analysis::failure_detection::register(m)?;
+    analysis::deesser_fusion::register(m)?;
+    analysis::compressor_cal::register(m)?;
+    analysis::joint_tuning::register(m)?;
+    analysis::optimizer::register(m)?;
+    analysis::pipeline::register(m)?;
+    analysis::voice_setup_features::register(m)?;
+    analysis::voice_setup_verify::register(m)?;
+    analysis::voice_setup::register(m)?;
+    platform::register(m)?;
+    config::register(m)?;
+    app_logic::register(m)?;
 
     #[cfg(feature = "vad")]
     m.add_function(wrap_pyfunction!(
@@ -662,17 +700,70 @@ mod boundary_tests",
         let api = include_str!("audio/processor/python_api.rs");
         let device = include_str!("audio/device.rs");
         let resampling = include_str!("audio/processor/resampling.rs");
+        let telemetry = include_str!("audio/processor/telemetry.rs");
+        let qpc_latency = include_str!("analysis/qpc_latency.rs");
+        let eq_response = include_str!("analysis/eq_response.rs");
+        let dynamic_mud = include_str!("analysis/dynamic_mud.rs");
+        let spectral_ops = include_str!("analysis/spectral_ops.rs");
+        let spectrum = include_str!("analysis/spectrum.rs");
+        let noise_reference = include_str!("analysis/noise_reference.rs");
+        let listening_comparison = include_str!("analysis/listening_comparison.rs");
+        let eq_fit = include_str!("analysis/eq_fit.rs");
+        let target = include_str!("analysis/target.rs");
+        let dynamic_bands = include_str!("analysis/dynamic_bands.rs");
+        let eq_quality = include_str!("analysis/eq_quality.rs");
+        let failure_detection = include_str!("analysis/failure_detection.rs");
+        let deesser_fusion = include_str!("analysis/deesser_fusion.rs");
+        let compressor_cal = include_str!("analysis/compressor_cal.rs");
+        let joint_tuning = include_str!("analysis/joint_tuning.rs");
+        let headroom = include_str!("analysis/headroom.rs");
+        let optimizer = include_str!("analysis/optimizer.rs");
+        let pipeline = include_str!("analysis/pipeline.rs");
+        let voice_setup_features = include_str!("analysis/voice_setup_features.rs");
+        let voice_setup_verify = include_str!("analysis/voice_setup_verify.rs");
+        let voice_setup = include_str!("analysis/voice_setup.rs");
+        let platform = include_str!("platform/mod.rs");
+        let config_mod = include_str!("config/mod.rs");
         let mut checked = 0;
-        for source in [production, api, device, resampling] {
-            // Also `#[pyfunction(name = ...)]`.
-            for chunk in source.split("#[pyfunction").skip(1) {
-                let body = &chunk[..chunk
-                    .find(
-                        "
-}
-",
-                    )
-                    .unwrap()];
+        for source in [
+            production,
+            api,
+            device,
+            resampling,
+            telemetry,
+            qpc_latency,
+            eq_response,
+            dynamic_mud,
+            spectral_ops,
+            spectrum,
+            noise_reference,
+            listening_comparison,
+            eq_fit,
+            target,
+            dynamic_bands,
+            eq_quality,
+            failure_detection,
+            deesser_fusion,
+            compressor_cal,
+            joint_tuning,
+            headroom,
+            optimizer,
+            pipeline,
+            voice_setup_features,
+            voice_setup_verify,
+            voice_setup,
+            platform,
+            config_mod,
+        ] {
+            // Also `#[pyfunction(name = ...)]` (only real attribute lines, not doc comments).
+            let normalized = source.replace("\r\n", "\n");
+            for chunk in normalized.split("\n#[pyfunction").skip(1) {
+                let body = match chunk.find("\n}\n") {
+                    Some(end) => &chunk[..end],
+                    None => chunk
+                        .strip_suffix("\n}")
+                        .expect("pyfunction missing closing brace"),
+                };
                 let name = body.split("fn ").nth(1).unwrap().split('(').next().unwrap();
                 assert!(
                     body.contains("catch_panic"),

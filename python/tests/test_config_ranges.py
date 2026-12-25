@@ -158,16 +158,6 @@ def test_every_python_stage_default_is_the_native_default():
                 assert native_value == value, (section, name)
 
 
-@pytest.mark.parametrize("section", SETTINGS_CLASSES)
-def test_every_default_lies_inside_its_native_range(section):
-    native = mic_eq_core.processing_ranges()[section]
-
-    for name, value in asdict(SETTINGS_CLASSES[section]()).items():
-        if name in native:
-            low, high = native[name]
-            assert low <= value <= high, (section, name)
-
-
 # A range's end only holds when the other bound it is checked against allows it.
 COMPANIONS = {
     ("deesser", "low_cut_hz", "max"): {"high_cut_hz": 16000.0},

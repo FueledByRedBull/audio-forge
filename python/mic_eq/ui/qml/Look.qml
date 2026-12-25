@@ -14,6 +14,25 @@ QtObject {
     function controlOpacity(enabled: bool): real {
         return enabled || t.highContrast ? 1 : disabledOpacity
     }
+    function hcDisabled(enabled: bool): bool {
+        return !enabled && t.highContrast
+    }
+    // Shared adapters for action/command proxy objects passed to buttons and switches.
+    function proxyEnabled(proxy, fallback: bool): bool {
+        return proxy ? proxy.enabled : fallback
+    }
+    function proxyText(proxy): string {
+        return proxy ? proxy.text : ""
+    }
+    function proxyChecked(proxy): bool {
+        return proxy ? proxy.checked : false
+    }
+    function proxyTip(proxy): string {
+        return proxy ? proxy.toolTip : ""
+    }
+    function proxyName(proxy, fallback: string): string {
+        return proxy && proxy.name ? proxy.name : fallback
+    }
     // The check drawn wherever something passed, on LineIcon's 12-unit grid.
     readonly property string checkPath: "M2.5 6.5L5 9l4.5-5.5"
     // The fill of a raised control in the top bar, lit from above; one object every such

@@ -1,11 +1,16 @@
-"""Typed native EQ filter, slope, and compatibility contracts."""
+"""PyO3 boundary contracts for typed native EQ filters and asset-backed simulators.
+
+Pure Rust EQ filter-type, slope, offline-chain, and RNNoise gate/suppressor
+tests live in ``rust-core/src/dsp/migrated_eq_tests.rs`` and
+``rust-core/src/dsp/eq.rs``.
+"""
 
 from __future__ import annotations
 
 import math
 import os
-from typing import Any
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -14,13 +19,13 @@ from mic_eq import (
     AudioProcessor,
     eq_magnitude_response_v2,
 )
+from mic_eq.config import EQSettings
 from mic_eq.mic_eq_core import (
     configure_deepfilter_runtime_paths,
     simulate_auto_eq_chain,
     simulate_eq_v2,
     simulate_gate_suppressor_order,
 )
-from mic_eq.config import EQSettings
 
 
 def _typed_default_bands() -> list[tuple[str, float, float, float, int, bool]]:
@@ -123,17 +128,6 @@ def test_typed_eq_entrypoints_accept_every_filter(entrypoint, filter_type):
         assert result[4] == bands[4]
 
 
-def test_raw_preview_measures_intersample_peak() -> None:
-    audio = (0.8 * np.sin(2 * np.pi * 0.25 * np.arange(4800) + np.pi / 4)).astype(np.float32)
-    bands = [(band.frequency_hz, 0.0, band.q) for band in EQSettings().bands]
-    result = simulate_auto_eq_chain(
-        audio, 48_000.0, bands,
-        {"full_chain": True, "processing_mode": "raw", "limiter_enabled": False},
-    )
-    assert result["output_true_peak_db"] > result["output_sample_peak_db"] + 2.0
-    np.testing.assert_array_equal(result["output_audio"], audio)
-
-
 def test_typed_native_eq_api_round_trips_every_runtime_field() -> None:
     processor = AudioProcessor()
     bands = _typed_default_bands()
@@ -159,234 +153,11 @@ def test_typed_native_eq_api_rejects_unknown_type_and_odd_slope() -> None:
         processor.apply_eq_settings_v2(bands)
 
 
-@pytest.mark.parametrize("filter_type", ["high_pass", "low_pass"])
-@pytest.mark.parametrize("slope", [12, 24, 36, 48])
-def test_typed_pass_response_is_minus_three_db_at_cutoff(
-    filter_type: str,
-    slope: int,
-) -> None:
-    bands = _typed_default_bands()
-    bands[4] = (filter_type, 2000.0, 0.0, 1.0, slope, True)
-
-    response = eq_magnitude_response_v2([2000.0], bands, 48_000.0)
-
-    assert response[0] == pytest.approx(-20.0 * math.log10(math.sqrt(2.0)), abs=1e-8)
-
-
-def test_typed_notch_response_ignores_gain_and_nulls_center() -> None:
-    bands = _typed_default_bands()
-    bands[4] = ("notch", 1000.0, 12.0, 8.0, 12, True)
-
-    response = eq_magnitude_response_v2(
-        [100.0, 1000.0, 10_000.0],
-        bands,
-        48_000.0,
-    )
-
-    assert response[1] < -150.0
-    assert abs(response[0]) < 0.1
-    assert abs(response[2]) < 0.1
-
-
-def test_disabled_typed_band_is_flat_and_finite() -> None:
-    bands = _typed_default_bands()
-    bands[4] = ("high_pass", 20_000.0, 12.0, 10.0, 48, False)
-
-    response = eq_magnitude_response_v2(
-        np.geomspace(20.0, 20_000.0, 100).tolist(),
-        bands,
-        48_000.0,
-    )
-
-    np.testing.assert_allclose(response, 0.0, rtol=0.0, atol=1e-12)
-
-
-def test_native_typed_eq_simulator_preserves_default_audio_exactly() -> None:
-    phase = np.arange(48_000, dtype=np.float32)
-    audio = (
-        0.2 * np.sin(phase * np.float32(2.0 * np.pi * 997.0 / 48_000.0))
-    ).astype(np.float32)
-
-    result = simulate_eq_v2(
-        audio,
-        48_000.0,
-        _typed_default_bands(),
-        return_output_audio=True,
-    )
-
-    np.testing.assert_array_equal(
-        np.asarray(result["output_audio"], dtype=np.float32),
-        audio,
-    )
-    assert result["algorithmic_latency_samples"] == 0
-    assert result["non_finite_output"] is False
-    assert result["max_response_db"] == pytest.approx(0.0, abs=1e-12)
-
-
-def test_native_eq_enabled_switch_bypasses_typed_eq() -> None:
-    sample_rate = 48_000.0
-    time = np.arange(48_000, dtype=np.float64) / sample_rate
-    audio = (0.05 * np.sin(2.0 * np.pi * 1_000.0 * time)).astype(np.float32)
-    typed = _typed_default_bands()
-    typed[4] = ("bell", 1_000.0, 9.0, 8.0, 12, True)
-    legacy = [
-        (band.frequency_hz, band.gain_db, band.q)
-        for band in EQSettings().bands
-    ]
-    base = {
-        "eq_bands_v2": typed,
-        "compressor_enabled": False,
-        "limiter_enabled": False,
-        "deesser_enabled": False,
-        "return_output_audio": True,
-    }
-
-    disabled = simulate_auto_eq_chain(
-        audio, sample_rate, legacy, {**base, "eq_enabled": False}
-    )
-    enabled = simulate_auto_eq_chain(
-        audio, sample_rate, legacy, {**base, "eq_enabled": True}
-    )
-
-    np.testing.assert_allclose(
-        np.asarray(disabled["output_audio"], dtype=np.float32), audio, atol=1e-6
-    )
-    assert not np.allclose(
-        np.asarray(enabled["output_audio"], dtype=np.float32), audio, atol=1e-4
-    )
-
-
-def test_bypass_respects_already_prefiltered_capture() -> None:
-    audio = np.full(4_800, 0.1, dtype=np.float32)
-    bands = [
-        (band.frequency_hz, band.gain_db, band.q)
-        for band in EQSettings().bands
-    ]
-    common = {
-        "full_chain": True,
-        "processing_mode": "bypass",
-        "limiter_enabled": False,
-        "return_output_audio": True,
-    }
-
-    filtered = simulate_auto_eq_chain(
-        audio, 48_000.0, bands, {**common, "input_pre_filtered": False}
-    )
-    already_filtered = simulate_auto_eq_chain(
-        audio, 48_000.0, bands, {**common, "input_pre_filtered": True}
-    )
-
-    np.testing.assert_allclose(
-        np.asarray(already_filtered["output_audio"], dtype=np.float32), audio, atol=1e-6
-    )
-    assert not np.allclose(
-        np.asarray(filtered["output_audio"], dtype=np.float32), audio, atol=1e-4
-    )
-
-
 def test_native_typed_eq_simulator_rejects_non_finite_audio() -> None:
     audio = np.asarray([0.0, np.nan], dtype=np.float32)
 
     with pytest.raises(ValueError, match="finite samples"):
         simulate_eq_v2(audio, 48_000.0, _typed_default_bands())
-
-
-def test_native_typed_eq_simulator_handles_steep_pass_filter() -> None:
-    rng = np.random.default_rng(0xA0D10)
-    audio = rng.normal(0.0, 0.1, 48_000).astype(np.float32)
-    bands = _typed_default_bands()
-    bands[0] = ("high_pass", 80.0, 0.0, 1.41, 48, True)
-
-    result = simulate_eq_v2(audio, 48_000.0, bands)
-
-    assert result["sample_count"] == audio.size
-    assert result["runtime_ms"] > 0.0
-    assert result["algorithmic_latency_samples"] == 0
-    assert result["non_finite_output"] is False
-    assert math.isfinite(float(result["output_true_peak"]))
-
-
-def test_typed_eq_full_chain_engages_limiter_and_respects_true_peak_ceiling() -> None:
-    sample_rate = 48_000
-    time = np.arange(sample_rate * 2, dtype=np.float64) / sample_rate
-    audio = (0.5 * np.sin(2.0 * np.pi * 1000.0 * time)).astype(np.float32)
-    typed = [
-        ("bell", 1000.0 + index * 10.0, 12.0, 10.0, 12, True)
-        for index in range(10)
-    ]
-    legacy = [
-        (band.frequency_hz, band.gain_db, band.q)
-        for band in EQSettings().bands
-    ]
-
-    result = simulate_auto_eq_chain(
-        audio,
-        float(sample_rate),
-        legacy,
-        {
-            "eq_bands_v2": typed,
-            "deesser_enabled": False,
-            "compressor_enabled": False,
-            "limiter_enabled": True,
-            "limiter_careful_output_enabled": True,
-        },
-    )
-
-    assert result["non_finite_output"] is False
-    assert result["limiter_gain_reduction_db"] > 1.0
-    assert result["output_true_peak_db"] <= (
-        result["limiter_effective_ceiling_db"] + 0.05
-    )
-
-
-def test_full_chain_flushes_latency_and_returns_source_aligned_audio() -> None:
-    audio = np.zeros(4096, dtype=np.float32)
-    audio[0] = 0.25
-    bands = [
-        (band.frequency_hz, band.gain_db, band.q)
-        for band in EQSettings().bands
-    ]
-
-    result = simulate_auto_eq_chain(
-        audio,
-        48_000.0,
-        bands,
-        {
-            "deesser_enabled": False,
-            "compressor_enabled": False,
-            "limiter_enabled": True,
-            "return_output_audio": True,
-        },
-    )
-    output = np.asarray(result["output_audio"], dtype=np.float32)
-
-    assert output.size == audio.size
-    assert result["processed_samples"] == audio.size
-    assert result["chain_latency_samples"] > 0
-    assert result["tail_flush_samples"] > result["chain_latency_samples"]
-    assert int(np.argmax(np.abs(output))) == 0
-    assert output[0] == pytest.approx(audio[0], abs=1e-6)
-
-
-@pytest.mark.parametrize("suppressor_before_gate", [False, True])
-def test_gate_suppressor_simulator_preserves_source_alignment(
-    suppressor_before_gate: bool,
-) -> None:
-    audio = np.zeros(4 * 480 + 123, dtype=np.float32)
-    audio[500:700] = 0.1
-    vad_probabilities = [0.9] * math.ceil(audio.size / 480)
-
-    result = simulate_gate_suppressor_order(
-        audio,
-        vad_probabilities,
-        suppressor_before_gate,
-        0.0,
-        {"gate_threshold_db": -100.0},
-    )
-
-    assert len(result["output_audio"]) == audio.size
-    assert len(result["gate_gain"]) == len(vad_probabilities)
-    assert result["suppressor_latency_samples"] == 480
 
 
 def test_yell_pause_speech_recovers_for_every_gate_and_suppressor(monkeypatch) -> None:

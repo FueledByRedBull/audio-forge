@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from array import array
+
 import numpy as np
 import pytest
 from PySide6.QtGui import QImage, QPainter
@@ -167,13 +169,13 @@ class FakeEngine:
         return len(FREQUENCIES)
 
     def input_spectrum_bin_frequencies(self, out) -> None:
-        out[:] = FREQUENCIES
+        out[:] = array("f", FREQUENCIES)
 
     def read_input_spectrum(self, out) -> int:
         if self.failure is not None:
             raise self.failure
         self.buffers.append(out)
-        out[:] = -45.0
+        out[:] = array("f", [-45.0] * len(out))
         return self.sequence
 
 
@@ -244,12 +246,12 @@ class RunningProcessor:
         return len(FREQUENCIES)
 
     def input_spectrum_bin_frequencies(self, out) -> None:
-        out[:] = FREQUENCIES
+        out[:] = array("f", FREQUENCIES)
 
     def read_input_spectrum(self, out) -> int:
         self.reads += 1
         self.buffers.append(out)
-        out[:] = -45.0
+        out[:] = array("f", [-45.0] * len(out))
         return self.reads
 
 

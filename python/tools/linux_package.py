@@ -75,13 +75,13 @@ HOST_LIBRARY_PACKAGES = {
     "libxcb-shm0": "MIT", "libxcb-sync1": "MIT", "libxcb-util1": "MIT", "libxcb-xfixes0": "MIT",
     "libxcb-xkb1": "MIT", "libzstd1": "BSD-3-Clause", "zlib1g": "Zlib",
 }
-# Copyleft shared libraries (LGPL Qt and Qt for Python, the GCC runtimes in
-# NumPy's wheel) by name up to the first "." or "-", and the corresponding-source
-# entry id prefix whose archive holds their source. A library of these families
-# that is not listed has no known source entry and fails the check until it is
-# added here and in license_inventory.py. Qt plugins and the PySide6 modules are
-# not named: each links its Qt module's libQt6 library, which is.
-COPYLEFT_FAMILIES = ("libQt6", "libpyside6", "libshiboken6", "libgfortran", "libquadmath")
+# Copyleft shared libraries (LGPL Qt and Qt for Python) by name up to the first
+# "." or "-", and the corresponding-source entry id prefix whose archive holds
+# their source. A library of these families that is not listed has no known
+# source entry and fails the check until it is added here and in
+# license_inventory.py. Qt plugins and the PySide6 modules are not named: each
+# links its Qt module's libQt6 library, which is.
+COPYLEFT_FAMILIES = ("libQt6", "libpyside6", "libshiboken6")
 COPYLEFT_LIBRARY_SOURCES = {
     **dict.fromkeys(("libpyside6", "libpyside6qml", "libshiboken6"), "python-pyside6-"),
     **dict.fromkeys(
@@ -97,12 +97,9 @@ COPYLEFT_LIBRARY_SOURCES = {
          "libQt6QuickLayouts", "libQt6QuickTemplates2"),
         "qt-qtdeclarative-",
     ),
-    "libQt6Multimedia": "qt-qtmultimedia-",
     "libQt6Svg": "qt-qtsvg-",
     "libQt6WaylandClient": "qt-qtwayland-",
     "libQt6WlShellIntegration": "qt-qtwayland-",
-    "libgfortran": "gcc-runtime-",
-    "libquadmath": "gcc-runtime-",
 }
 
 
@@ -115,8 +112,8 @@ def uncovered_copyleft_library(name: str, source_ids: Collection[str]) -> bool:
 
 
 # Qt plugins the app never loads; the GTK theme alone drags in GTK's stack.
-# QAudioSink and QMediaDevices work without a multimedia backend, and the
-# FFmpeg one would ship FFmpeg's LGPL libraries for nothing.
+# AudioForge no longer uses QtMultimedia, and its FFmpeg backend would ship
+# FFmpeg's LGPL libraries for nothing.
 UNUSED_QT_PLUGINS = (
     "multimedia/",
     "platformthemes/libqgtk3.so",
@@ -347,7 +344,9 @@ def check_bundle(bundle: Path, version: str) -> list[str]:
     source_ids = [str(entry["id"]) for entry in corresponding_source_record()["sources"]]
     for path in sorted(internal.rglob("*.so*")):
         relative = path.relative_to(bundle).as_posix()
-        if uncovered_copyleft_library(path.name, source_ids):
+        if path.name.startswith("libQt6Multimedia"):
+            errors.append(f"bundles QtMultimedia, which the app never uses: {relative}")
+        elif uncovered_copyleft_library(path.name, source_ids):
             errors.append(f"bundles copyleft {relative}, which no CORRESPONDING-SOURCE.json entry covers")
         if path.name.startswith(SYSTEM_LIBRARIES):
             errors.append(f"bundles a library that must come from the system: {relative}")

@@ -468,8 +468,9 @@ def _healthy_runtime_diagnostics(**overrides):
 def test_calibration_analysis_uses_processor_sample_rate(window, monkeypatch):
     _use_processor(window, _FakeProcessor(sample_rate=44_100))
     dialog = CalibrationDialog(parent=window, configuration=window.configuration)
-    dialog.audio_data = np.ones(256, dtype=np.float32)
-    dialog.preview_audio_data = dialog.audio_data.copy()
+    audio = np.ones(256, dtype=np.float32)
+    dialog.audio_data = audio
+    dialog.preview_audio_data = audio.copy()
     monkeypatch.setattr(
         "mic_eq.ui.calibration_dialog.AnalysisWorker", _CaptureWorkerStub
     )
@@ -556,8 +557,9 @@ def test_analysis_close_waits_for_a_slow_worker_and_ignores_its_result(
     )
     _use_processor(window, _FakeProcessor())
     dialog = CalibrationDialog(parent=window, configuration=window.configuration)
-    dialog.audio_data = np.ones(256, dtype=np.float32)
-    dialog.preview_audio_data = dialog.audio_data.copy()
+    audio = np.ones(256, dtype=np.float32)
+    dialog.audio_data = audio
+    dialog.preview_audio_data = audio.copy()
     dialog._start_analysis()
     worker = dialog._workers.current
     assert worker is not None and worker.isRunning()
@@ -750,11 +752,16 @@ def test_latency_calibration_keeps_capture_and_output_rates_distinct(window):
 
 
 def test_latency_calibration_resamples_selected_route_probe():
+    from array import array
+
     probe = np.linspace(-0.5, 0.5, 480, dtype=np.float32)
     resampled = _resample_probe(probe, 48_000, 44_100)
 
-    assert resampled.dtype == np.float32
-    assert resampled.flags.c_contiguous
+    assert isinstance(resampled, array)
+    assert resampled.typecode == "f"
+    with memoryview(resampled) as view:
+        assert view.format == "f"
+        assert view.c_contiguous
     assert abs(len(resampled) - 441) <= 1
     assert np.all(np.isfinite(resampled))
 

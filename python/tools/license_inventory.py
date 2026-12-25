@@ -28,7 +28,7 @@ SOURCE_RELEASE_TAG = "third-party-sources-2026-12"
 SOURCE_RELEASE_URL = (
     f"https://github.com/FueledByRedBull/audio-forge/releases/download/{SOURCE_RELEASE_TAG}/"
 )
-# Larger than any hosted archive (the biggest, GCC's source RPM, is about 66 MB).
+# Larger than any hosted copyleft source archive (e.g. qtbase / qtdeclarative).
 MAX_SOURCE_ARCHIVE_BYTES = 256 * 1024 * 1024
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _USER_AGENT = "AudioForge-Release-Check/1.0"
@@ -73,11 +73,6 @@ QT_SHIPPED_MODULES = (
         {"6.11.1": "b2bf6c6845ac175ed7f819145483ba4676f617aaa6a5012c8efee63c8bbac413"},
     ),
     (
-        "qtmultimedia",
-        "Qt Multimedia core and audio backends",
-        {"6.11.1": "390f8e52ddee3aca5c4de7eead900c84c4fa61ff6d1f0ebea9c7543365c09b0a"},
-    ),
-    (
         "qtsvg",
         "Qt SVG and icon/image plugins",
         {"6.11.1": "7f3cf02f4824bf03c2c5859ea6db173bf1482a1daf24e6cdf7bc78cfa26a8a94"},
@@ -88,19 +83,6 @@ QT_SHIPPED_MODULES = (
         {"6.11.1": "95788aa502f75441d4edf65932b235f76523084e13dbbb7b9ee2d207b32bd9b3"},
     ),
 )
-# NumPy's manylinux wheel ships libgfortran and libquadmath in numpy.libs. Their
-# debug links name AlmaLinux 8's gcc 8.5.0-28.el8_10.alma.1 build, whose source
-# RPM is recorded here per NumPy version; a new NumPy pin needs its own check.
-GCC_RUNTIME_SOURCE_BY_NUMPY = {
-    "2.5.1": {
-        "version": "8.5.0-28.el8_10.alma.1",
-        "upstream_url": (
-            "https://repo.almalinux.org/vault/8.10/BaseOS/Source/Packages/"
-            "gcc-8.5.0-28.el8_10.alma.1.src.rpm"
-        ),
-        "sha256": "c94dbbd2cd6d5d01a5a6822ea18f8ce34942c25a80e17b4682d547d5e652dbd0",
-    },
-}
 # The Cargo target each release platform builds, for resolving its dependency graph.
 CARGO_TARGETS = {"windows": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}
 
@@ -114,13 +96,6 @@ def corresponding_source_record() -> dict[str, Any]:
     """Return exact release-scoped corresponding source URLs for LGPL/copyleft components."""
     pyside_version = _pinned_pyside_version()
     minor_series = ".".join(pyside_version.split(".")[:2])
-    numpy_version = _pinned_version("numpy", "NumPy")
-    gcc_runtime = GCC_RUNTIME_SOURCE_BY_NUMPY.get(numpy_version)
-    if gcc_runtime is None:
-        raise ValueError(
-            f"No GCC runtime source is recorded for NumPy {numpy_version}; check which "
-            "libgfortran and libquadmath its manylinux wheel ships in numpy.libs"
-        )
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     app_version = str(project["project"]["version"])
 
@@ -154,18 +129,6 @@ def corresponding_source_record() -> dict[str, Any]:
                 "notice": f"licenses/QtForPython-{pyside_version}-NOTICES.txt",
             }
         )
-    sources.append(
-        {
-            "id": f"gcc-runtime-{gcc_runtime['version']}",
-            "name": "GCC (libgfortran and libquadmath runtimes)",
-            "description": f"Source of the copies in NumPy {numpy_version}'s Linux wheel; Linux bundle only",
-            "version": gcc_runtime["version"],
-            "license": "GPL-3.0-or-later WITH GCC-exception-3.1; LGPL-2.1-or-later (libquadmath)",
-            **_hosted(gcc_runtime["upstream_url"]),
-            "sha256": gcc_runtime["sha256"],
-            "notice": "licenses/THIRD_PARTY_NOTICES.md",
-        }
-    )
 
     assets_manifest = load_asset_manifest(ROOT / "release-assets.json")
     df_entry = assets_manifest.entries.get("models/DeepFilterNet3_ort.afdf")
@@ -316,8 +279,8 @@ def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
         if not marker or Marker(marker).evaluate(target)
     }
     names = set(locked)
-    # These supply the frozen bootloader and Windows taskbar extension payloads.
-    names.update(("pyinstaller", "pywin32") if platform == "windows" else ("pyinstaller",))
+    # PyInstaller supplies the frozen bootloader.
+    names.add("pyinstaller")
     python_components = []
     for name in sorted(names, key=str.casefold):
         dist = metadata.distribution(name)

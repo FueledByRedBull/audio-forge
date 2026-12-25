@@ -8,17 +8,18 @@
 
 use super::bounded::{self, Unanswered};
 use super::input::{InputCapturer, InputDeviceBuffer, InputFailure};
+use super::output::{AtomicRawMode, RawModeOutcome};
 use super::scheduling::ProAudioThread;
 use super::wasapi_render::{
-    buffer_duration_hns, check, hns_to_frames, is_float32_mix, query_stream_latency_us,
-    short_period_frames, try_enable_raw_mode, wave_format, win32_hresult, Apartment,
-    AudioClient3Vtbl, Client as RenderClient, Com, EnginePeriods, Event, Guid, Hresult, MixFormat,
-    ProbeSlot, RunFailure, RunProgress, UnknownVtbl, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
+    buffer_duration_hns, check, classify_raw_mode_activate_err, hns_to_frames, is_float32_mix,
+    query_stream_latency_us, short_period_frames, try_enable_raw_mode, wave_format, win32_hresult,
+    Apartment, AudioClient3Vtbl, Client as RenderClient, Com, EnginePeriods, Event, Guid, Hresult,
+    MixFormat, ProbeSlot, RunFailure, RunProgress, UnknownVtbl, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
     AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    CPAL_STREAM_FLAGS, E_FAIL, E_INVALIDARG, E_POINTER, FLOAT_SUBFORMAT, HNS_PER_SECOND,
-    MAX_SILENT_WAITS, PCM_SUBFORMAT, PROBE_TIMED_OUT, PROBE_TIMEOUT, TARGET_LOW_PERIOD_HNS,
-    WAIT_MS, WAIT_OBJECT_0, WAIT_OBJECT_1, WAIT_TIMEOUT, WAVEFORMATEXTENSIBLE_LEN,
-    WAVEFORMATEX_LEN, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_PCM,
+    E_FAIL, E_INVALIDARG, E_POINTER, FLOAT_SUBFORMAT, HNS_PER_SECOND, MAX_SILENT_WAITS,
+    PCM_SUBFORMAT, PROBE_TIMED_OUT, PROBE_TIMEOUT, TARGET_LOW_PERIOD_HNS, WAIT_MS, WAIT_OBJECT_0,
+    WAIT_OBJECT_1, WAIT_TIMEOUT, WAVEFORMATEXTENSIBLE_LEN, WAVEFORMATEX_LEN,
+    WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_PCM,
 };
 use cpal::SampleFormat;
 use std::ffi::c_void;
@@ -284,7 +285,7 @@ fn read_standard_capture_buffer(
         check((audio.vtbl().initialize)(
             audio.raw(),
             AUDCLNT_SHAREMODE_SHARED,
-            CPAL_STREAM_FLAGS,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             buffer_duration_hns(fixed_frames, sample_rate),
             0,
             format.as_ptr(),
@@ -343,9 +344,21 @@ pub(crate) struct CaptureClient {
 }
 
 impl CaptureClient {
-    fn open(endpoint_id: &str, sample_rate: u32, channels: u16) -> Result<Option<Self>, Hresult> {
-        let audio = RenderClient::activate(endpoint_id)?;
-        try_enable_raw_mode(&audio);
+    fn open_with_raw_mode(
+        endpoint_id: &str,
+        sample_rate: u32,
+        channels: u16,
+        raw_mode_slot: &AtomicRawMode,
+    ) -> Result<Option<Self>, Hresult> {
+        let audio = match RenderClient::activate(endpoint_id) {
+            Ok(audio) => audio,
+            Err(hresult) => {
+                raw_mode_slot.store(classify_raw_mode_activate_err(hresult));
+                return Err(hresult);
+            }
+        };
+        let raw_hr = try_enable_raw_mode(&audio);
+        raw_mode_slot.store(RawModeOutcome::from_set_client_properties(raw_hr));
         let format = MixFormat::of(&audio)?;
         if !is_float32_mix(format.bytes(), sample_rate, channels) {
             return Ok(None);
@@ -684,6 +697,7 @@ pub(crate) enum CaptureOpened {
     Declined {
         capturer: Box<InputCapturer>,
         failure_code: u32,
+        raw_mode: RawModeOutcome,
     },
 }
 
@@ -692,6 +706,7 @@ pub(crate) struct LowPeriodCaptureStream {
     stop: Arc<Event>,
     thread: Option<JoinHandle<()>>,
     device_buffer: InputDeviceBuffer,
+    raw_mode: RawModeOutcome,
     exclusive: bool,
 }
 
@@ -699,10 +714,11 @@ type CapturerSlot = Mutex<Option<InputCapturer>>;
 type Ready = Result<(InputDeviceBuffer, bool), u32>;
 type OpenCaptureClient = Box<dyn FnOnce() -> Result<Option<CaptureClient>, Hresult> + Send>;
 
-fn declined(capturer: InputCapturer, failure_code: u32) -> CaptureOpened {
+fn declined(capturer: InputCapturer, failure_code: u32, raw_mode: RawModeOutcome) -> CaptureOpened {
     CaptureOpened::Declined {
         capturer: Box::new(capturer),
         failure_code,
+        raw_mode,
     }
 }
 
@@ -724,11 +740,20 @@ impl LowPeriodCaptureStream {
         failure: InputFailure,
     ) -> CaptureOpened {
         if let Some(code) = refused_code(&endpoint_id) {
-            return declined(capturer, code);
+            return declined(capturer, code, RawModeOutcome::not_requested());
         }
+        let raw_mode_slot = Arc::new(AtomicRawMode::new());
         let open_client: OpenCaptureClient = {
             let endpoint_id = endpoint_id.clone();
-            Box::new(move || CaptureClient::open(&endpoint_id, sample_rate, channels))
+            let raw_mode_slot = Arc::clone(&raw_mode_slot);
+            Box::new(move || {
+                CaptureClient::open_with_raw_mode(
+                    &endpoint_id,
+                    sample_rate,
+                    channels,
+                    &raw_mode_slot,
+                )
+            })
         };
         Self::open_with_guard(
             &LOW_PERIOD_CAPTURE_OUTSTANDING,
@@ -736,6 +761,7 @@ impl LowPeriodCaptureStream {
             endpoint_id,
             false,
             open_client,
+            raw_mode_slot,
             capturer,
             failure,
         )
@@ -749,7 +775,7 @@ impl LowPeriodCaptureStream {
         failure: InputFailure,
     ) -> CaptureOpened {
         if let Some(code) = refused_exclusive_code(&endpoint_id) {
-            return declined(capturer, code);
+            return declined(capturer, code, RawModeOutcome::not_requested());
         }
         let open_client: OpenCaptureClient = {
             let endpoint_id = endpoint_id.clone();
@@ -761,17 +787,20 @@ impl LowPeriodCaptureStream {
             endpoint_id,
             true,
             open_client,
+            Arc::new(AtomicRawMode::new()),
             capturer,
             failure,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_with_guard(
         outstanding: &'static AtomicBool,
         timeout: Duration,
         endpoint_id: String,
         exclusive_attempt: bool,
         open_client: OpenCaptureClient,
+        raw_mode_slot: Arc<AtomicRawMode>,
         capturer: InputCapturer,
         failure: InputFailure,
     ) -> CaptureOpened {
@@ -779,12 +808,18 @@ impl LowPeriodCaptureStream {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return declined(capturer, PROBE_TIMED_OUT as u32);
+            return declined(
+                capturer,
+                PROBE_TIMED_OUT as u32,
+                RawModeOutcome::not_requested(),
+            );
         }
         let open_slot = ProbeSlot(outstanding);
         let (started, stop) = match (Event::new(), Event::new()) {
             (Ok(started), Ok(stop)) => (Arc::new(started), Arc::new(stop)),
-            (Err(hr), _) | (_, Err(hr)) => return declined(capturer, hr as u32),
+            (Err(hr), _) | (_, Err(hr)) => {
+                return declined(capturer, hr as u32, RawModeOutcome::not_requested());
+            }
         };
         let slot = Arc::new(CapturerSlot::new(Some(capturer)));
         let (ready_tx, ready_rx) = sync_channel::<Ready>(1);
@@ -809,7 +844,13 @@ impl LowPeriodCaptureStream {
         };
         let thread = match spawned {
             Ok(thread) => thread,
-            Err(error) => return declined(take_capturer(&slot), win32_hresult(&error) as u32),
+            Err(error) => {
+                return declined(
+                    take_capturer(&slot),
+                    win32_hresult(&error) as u32,
+                    RawModeOutcome::not_requested(),
+                );
+            }
         };
         match ready_rx.recv_timeout(timeout) {
             Ok(Ok((device_buffer, exclusive))) => CaptureOpened::Running(Self {
@@ -817,16 +858,25 @@ impl LowPeriodCaptureStream {
                 stop,
                 thread: Some(thread),
                 device_buffer,
+                raw_mode: raw_mode_slot.load(),
                 exclusive,
             }),
             Ok(Err(failure_code)) => {
                 let _ = thread.join();
-                declined(take_capturer(&slot), failure_code)
+                declined(
+                    take_capturer(&slot),
+                    failure_code,
+                    raw_mode_slot.load().for_declined(),
+                )
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(capturer) = try_take_capturer(&slot) {
                     stop.set();
-                    declined(capturer, PROBE_TIMED_OUT as u32)
+                    declined(
+                        capturer,
+                        PROBE_TIMED_OUT as u32,
+                        RawModeOutcome::not_requested(),
+                    )
                 } else {
                     match ready_rx.recv() {
                         Ok(Ok((device_buffer, exclusive))) => CaptureOpened::Running(Self {
@@ -834,24 +884,37 @@ impl LowPeriodCaptureStream {
                             stop,
                             thread: Some(thread),
                             device_buffer,
+                            raw_mode: raw_mode_slot.load(),
                             exclusive,
                         }),
                         Ok(Err(failure_code)) => {
                             stop.set();
                             let _ = thread.join();
-                            declined(take_capturer(&slot), failure_code)
+                            declined(
+                                take_capturer(&slot),
+                                failure_code,
+                                raw_mode_slot.load().for_declined(),
+                            )
                         }
                         Err(_) => {
                             stop.set();
                             let _ = thread.join();
-                            declined(take_capturer(&slot), PROBE_TIMED_OUT as u32)
+                            declined(
+                                take_capturer(&slot),
+                                PROBE_TIMED_OUT as u32,
+                                raw_mode_slot.load().for_declined(),
+                            )
                         }
                     }
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
-                declined(take_capturer(&slot), E_FAIL as u32)
+                declined(
+                    take_capturer(&slot),
+                    E_FAIL as u32,
+                    raw_mode_slot.load().for_declined(),
+                )
             }
         }
     }
@@ -870,6 +933,10 @@ impl LowPeriodCaptureStream {
 
     pub(crate) fn device_buffer(&self) -> InputDeviceBuffer {
         self.device_buffer
+    }
+
+    pub(crate) fn raw_mode_outcome(&self) -> RawModeOutcome {
+        self.raw_mode
     }
 
     pub(crate) fn is_exclusive(&self) -> bool {

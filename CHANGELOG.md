@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.28.0
+
+### Native Rust core and smaller footprint
+
+- Moved the Auto-EQ solver, Auto Voice Setup, spectral and noise-reference analysis, live-route WASAPI latency measurement, listening comparison playback, live meter and EQ-curve telemetry, configuration and preset persistence, UI state logic, and OS platform helpers into the native Rust core.
+- Removed NumPy, bundled OpenBLAS, `QtMultimedia`, and runtime `pywin32` from shipped packages, shrinking the installer and portable downloads and cutting startup memory use.
+- Replaced Qt preview playback in **Compare Recording** with a native Rust CPAL player that crossfades cleanly between original, current, and proposed clips, toggles level matching and volume live without re-rendering, and resamples automatically to the output device rate.
+
+### Windows audio, diagnostics, and dependencies
+
+- Upgraded Windows audio I/O to `cpal` 0.18.2 with MMCSS realtime thread priority and native-rate microphone capture resampled inside AudioForge.
+- Surfaced live engine WASAPI RAW-mode status and HRESULT codes for input and output streams in **Health** and **Export diagnostics**, matching **Measure live route** reporting.
+- Updated the ONNX Runtime Rust binding (`ort` 2.0.0-rc.15) to match the pinned ONNX Runtime 1.23.2 engine.
+- Settings (`config.json` schema 4) and presets (`1.12.0`–`1.27.0`) carry over unchanged with no migration required.
+
+### Interface and shortcuts
+
+- Gated **Compact window** keyboard shortcuts on actual window focus so open child dialogs do not trigger background shortcuts.
+- Unified shared button, toggle, and status badge styling across the QML shell.
+
 ## v1.27.0
 
 ### Noise suppression, speech detection, and Dynamic EQ

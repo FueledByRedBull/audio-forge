@@ -6,10 +6,6 @@ import os
 from pathlib import Path
 import sys
 
-# Avoid OpenBLAS reserving ~225 MB of multi-thread virtual commit buffers for
-# NumPy when AudioForge only uses small 1D analysis arrays.
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _ORT_DLL_DIRECTORY_HANDLES: list[object] = []
@@ -70,14 +66,18 @@ def _configure_linux_ort_library() -> None:
     os.environ["ORT_DYLIB_PATH"] = str(root / _LINUX_ORT_LIBRARY)
 
 
-__version__ = "1.27.0"
+__version__ = "1.28.0"
 
 try:
     _configure_ort_dll_directory()
     from .mic_eq_core import (
         AudioProcessor,
         DeviceInfo,
+        EqGraphCurves,
+        LevelMeterTracker,
+        LiveTelemetrySnapshot,
         analyze_vad_probabilities,
+        compute_eq_graph_curves,
         configure_deepfilter_runtime_paths,
         eq_magnitude_response_v2,
         input_prefilter_response_db,
@@ -104,10 +104,16 @@ except ImportError as error:
 
     AudioProcessor = type("AudioProcessor", (_MissingCoreType,), {"__module__": __name__})
     DeviceInfo = type("DeviceInfo", (_MissingCoreType,), {"__module__": __name__})
+    EqGraphCurves = type("EqGraphCurves", (_MissingCoreType,), {"__module__": __name__})
+    LevelMeterTracker = type("LevelMeterTracker", (_MissingCoreType,), {"__module__": __name__})
+    LiveTelemetrySnapshot = type(
+        "LiveTelemetrySnapshot", (_MissingCoreType,), {"__module__": __name__}
+    )
     list_input_devices = _missing_core
     list_output_devices = _missing_core
     configure_deepfilter_runtime_paths = _missing_core
     analyze_vad_probabilities = _missing_core
+    compute_eq_graph_curves = _missing_core
     eq_magnitude_response_v2 = _missing_core
     input_prefilter_response_db = _missing_core
     noise_model_ids = _missing_core
@@ -124,8 +130,12 @@ from .config import (  # noqa: E402
 __all__ = [
     "AudioProcessor",
     "DeviceInfo",
+    "EqGraphCurves",
+    "LevelMeterTracker",
+    "LiveTelemetrySnapshot",
     "list_input_devices",
     "list_output_devices",
+    "compute_eq_graph_curves",
     "eq_magnitude_response_v2",
     "input_prefilter_response_db",
     "noise_model_ids",

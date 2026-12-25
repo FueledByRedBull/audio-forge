@@ -9,9 +9,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
-
 from .. import CORE_AVAILABLE
+from ..array_utils import FloatBuffer, FloatInput, all_finite, as_f32_array
 from ..config import EQSettings, Preset
 
 logger = logging.getLogger(__name__)
@@ -162,13 +161,13 @@ def chain_settings(
 
 
 def filtered_capture_for_analysis(
-    audio_data: np.ndarray,
+    audio_data: FloatInput,
     sample_rate: int,
-) -> np.ndarray:
+) -> FloatBuffer:
     """Apply only the live fixed pre-filter used by the analysis paths."""
-    audio = np.ascontiguousarray(np.asarray(audio_data, dtype=np.float32).reshape(-1))
-    if audio.size == 0:
-        return audio.copy()
+    audio = as_f32_array(audio_data)
+    if len(audio) == 0:
+        return as_f32_array(audio, copy=True)
     if not CORE_AVAILABLE:
         raise RuntimeError("Native input conditioning is unavailable")
     from ..mic_eq_core import simulate_auto_eq_chain
@@ -184,10 +183,13 @@ def filtered_capture_for_analysis(
             "return_output_audio": True,
         },
     )
-    output = np.asarray(result.get("output_audio"), dtype=np.float32).reshape(-1)
-    if output.size != audio.size or not np.isfinite(output).all():
+    raw_output = result.get("output_audio")
+    if raw_output is None:
         raise ValueError("fixed pre-filter returned invalid audio")
-    return np.ascontiguousarray(output, dtype=np.float32)
+    output = as_f32_array(raw_output)
+    if len(output) != len(audio) or not all_finite(output):
+        raise ValueError("fixed pre-filter returned invalid audio")
+    return output
 
 
 def format_percent(value: Any) -> str:
@@ -202,12 +204,4 @@ def format_db(value: Any) -> str:
         return f"{float(value):.1f} dB"
     except (TypeError, ValueError):
         return "--"
-
-
-def diagnostic_state(confidence: float) -> str:
-    if confidence >= 0.72:
-        return "ok"
-    if confidence >= 0.45:
-        return "warn"
-    return "bad"
 

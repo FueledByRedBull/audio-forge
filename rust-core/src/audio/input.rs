@@ -17,13 +17,14 @@ use thiserror::Error;
 use super::buffer::AudioProducer;
 use super::clock::now_micros;
 use super::device::{device_for_endpoint_id, device_name, persisted_endpoint_id};
+use super::output::RawModeOutcome;
 #[cfg(windows)]
 use super::rt::store_rt_error;
 use super::rt::RtErrorCode;
 #[cfg(windows)]
 use super::wasapi_capture::{probe_standard_capture_buffer, CaptureOpened, LowPeriodCaptureStream};
 use super::{
-    find_48khz_config, handle_stream_error, requested_fixed_buffer_frames, stream_config_arg,
+    find_48khz_config, handle_stream_error, requested_fixed_buffer_frames,
     supported_fixed_buffer_frames, validate_stream_format,
 };
 
@@ -505,6 +506,7 @@ pub struct AudioInput {
     device_info: AudioDeviceInfo,
     fixed_buffer_frames: Option<u32>,
     device_buffer: InputDeviceBuffer,
+    raw_mode_outcome: RawModeOutcome,
     exclusive_active: bool,
     exclusive_failure_code: u32,
 }
@@ -541,7 +543,7 @@ impl AudioInput {
     {
         device
             .build_input_stream(
-                stream_config_arg(config),
+                *config,
                 |_data: &[T], _: &cpal::InputCallbackInfo| {},
                 |_error| {},
                 None,
@@ -1144,6 +1146,7 @@ impl AudioInput {
         device_info: AudioDeviceInfo,
         fixed_buffer_frames: Option<u32>,
         device_buffer: InputDeviceBuffer,
+        raw_mode_outcome: RawModeOutcome,
         exclusive_failure_code: u32,
     ) -> Result<Self, AudioError>
     where
@@ -1152,7 +1155,7 @@ impl AudioInput {
     {
         let stream = device
             .build_input_stream(
-                stream_config_arg(&stream_config),
+                stream_config,
                 move |data: &[T], _: &cpal::InputCallbackInfo| capturer.capture(data),
                 move |err| {
                     handle_stream_error(
@@ -1172,6 +1175,7 @@ impl AudioInput {
             device_info,
             fixed_buffer_frames,
             device_buffer,
+            raw_mode_outcome,
             exclusive_active: false,
             exclusive_failure_code,
         })
@@ -1245,12 +1249,13 @@ impl AudioInput {
         #[cfg(not(windows))]
         let _ = exclusive_requested;
         #[cfg(not(windows))]
-        let exclusive_failure_code = 0_u32;
+        let (exclusive_failure_code, raw_mode_outcome) = (0_u32, RawModeOutcome::not_requested());
 
         #[cfg(windows)]
-        let (capturer, exclusive_failure_code) = {
+        let (capturer, exclusive_failure_code, raw_mode_outcome) = {
             let mut capturer = capturer;
             let mut exclusive_failure_code = 0_u32;
+            let mut raw_mode_outcome = RawModeOutcome::not_requested();
             let opted_out = std::env::var_os("AUDIOFORGE_FIXED_INPUT_BUFFER_FRAMES").is_some();
             if let Some(endpoint_id) = device_info.endpoint_id.clone().filter(|_| !opted_out) {
                 if exclusive_requested {
@@ -1269,12 +1274,14 @@ impl AudioInput {
                                 );
                             }
                             let device_buffer = stream.device_buffer();
+                            let raw_mode_outcome = stream.raw_mode_outcome();
                             let exclusive_active = stream.is_exclusive();
                             return Ok(Self {
                                 stream: InputBackend::LowPeriod(stream),
                                 device_info,
                                 fixed_buffer_frames: None,
                                 device_buffer,
+                                raw_mode_outcome,
                                 exclusive_active,
                                 exclusive_failure_code: 0,
                             });
@@ -1282,6 +1289,7 @@ impl AudioInput {
                         CaptureOpened::Declined {
                             capturer: returned,
                             failure_code,
+                            ..
                         } => {
                             capturer = *returned;
                             exclusive_failure_code = failure_code;
@@ -1303,23 +1311,28 @@ impl AudioInput {
                             );
                         }
                         let device_buffer = stream.device_buffer();
+                        let raw_mode_outcome = stream.raw_mode_outcome();
                         return Ok(Self {
                             stream: InputBackend::LowPeriod(stream),
                             device_info,
                             fixed_buffer_frames: None,
                             device_buffer,
+                            raw_mode_outcome,
                             exclusive_active: false,
                             exclusive_failure_code,
                         });
                     }
                     CaptureOpened::Declined {
-                        capturer: returned, ..
+                        capturer: returned,
+                        raw_mode,
+                        ..
                     } => {
                         capturer = *returned;
+                        raw_mode_outcome = raw_mode;
                     }
                 }
             }
-            (capturer, exclusive_failure_code)
+            (capturer, exclusive_failure_code, raw_mode_outcome)
         };
 
         #[cfg(windows)]
@@ -1350,6 +1363,7 @@ impl AudioInput {
                 device_info,
                 fixed_buffer_frames,
                 device_buffer,
+                raw_mode_outcome,
                 exclusive_failure_code,
             ),
             _ => Err(AudioError::UnsupportedSampleFormat(sample_format.to_string()))
@@ -1396,6 +1410,11 @@ impl AudioInput {
     /// The capture device buffering read when the stream opened.
     pub fn device_buffer(&self) -> InputDeviceBuffer {
         self.device_buffer
+    }
+
+    /// Outcome of the engine-side `AUDCLNT_STREAMOPTIONS_RAW` attempt, if any.
+    pub(crate) fn raw_mode_outcome(&self) -> RawModeOutcome {
+        self.raw_mode_outcome
     }
 
     /// Whether capture is running in WASAPI exclusive mode.

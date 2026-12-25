@@ -17,12 +17,12 @@ SpinBox {
     property real number: 0
     signal modified(real number)
     readonly property real factor: Math.pow(10, decimals)
-    readonly property bool hcDisabled: !enabled && Look.t.highContrast
+    readonly property bool hcDisabled: Look.hcDisabled(enabled)
     from: Math.round(low * factor)
     to: Math.round(high * factor)
     stepSize: factor
     editable: true
-    opacity: enabled || Look.t.highContrast ? 1 : 0.45
+    opacity: Look.controlOpacity(enabled)
     implicitHeight: 32
     implicitWidth: 170
     leftPadding: 30

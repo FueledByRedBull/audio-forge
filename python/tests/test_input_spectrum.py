@@ -36,9 +36,8 @@ def test_bin_frequencies_rise_from_about_20_hz_to_about_20_khz(processor):
     assert np.all(np.diff(frequencies) > 0)
     assert 20.0 <= frequencies[0] < 22.0
     assert 18_000.0 < frequencies[-1] <= 20_000.0
-    # Log-spaced: every band is the same ratio above the one before.
-    ratios = frequencies[1:] / frequencies[:-1]
-    assert np.allclose(ratios, ratios[0], rtol=1e-4)
+    # Log-spacing ratio invariant across rates is tested in Rust
+    # (`rust-core/src/dsp/migrated_dsp_tests.rs::input_spectrum_tests`).
 
 
 def test_zero_comes_back_before_a_frame_exists(processor):

@@ -10,10 +10,10 @@ from typing import Any
 
 import numpy as np
 import pytest
-from PySide6.QtMultimedia import QAudioDevice, QMediaDevices
 
 from capture_helpers import wired_latency_dialog
 from mic_eq.ui.calibration_dialog import CalibrationDialog
+from mic_eq.ui import listening_comparison_dialog as listening_module
 from mic_eq.ui.listening_comparison_dialog import ListeningComparisonDialog, RawProcessedDialog
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from test_auto_eq_candidate_lifecycle import _Owner as _CalibrationOwner
@@ -42,7 +42,11 @@ def _headers(dialog: Any) -> list[Any]:
 def dialogs(qapp, monkeypatch):
     """Each dialog scene, opened the way its tests open it."""
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: None)
-    monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [QAudioDevice()])
+    monkeypatch.setattr(
+        listening_module,
+        "list_output_devices",
+        lambda: [SimpleNamespace(name="Output", endpoint_id="fake-0", name_ordinal=0)],
+    )
     made: list[Any] = []
     owners: list[Any] = []
     first_run = opening_setup_dialogs(qapp)
@@ -99,7 +103,11 @@ def test_every_dialog_scene_has_a_dialog_header(dialogs) -> None:
 
 def test_test_my_sound_keeps_its_own_title_in_the_header(qapp, monkeypatch) -> None:
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: None)
-    monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [QAudioDevice()])
+    monkeypatch.setattr(
+        listening_module,
+        "list_output_devices",
+        lambda: [SimpleNamespace(name="Output", endpoint_id="fake-0", name_ordinal=0)],
+    )
     dialog = RawProcessedDialog(
         settings=_settings(), audio_data=np.zeros(480, dtype=np.float32), sample_rate=48_000
     )

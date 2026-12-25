@@ -8,15 +8,7 @@ import math
 import threading
 from typing import Any
 
-import numpy as np
-from PySide6.QtCore import QByteArray, QBuffer, QCoreApplication, QIODevice, QThread, QTimer, Signal, Slot
-from PySide6.QtMultimedia import (
-    QtAudio,
-    QAudioDevice,
-    QAudioFormat,
-    QAudioSink,
-    QMediaDevices,
-)
+from PySide6.QtCore import QCoreApplication, QThread, QTimer, Signal
 
 from ..analysis.cancellation import AnalysisCancelled
 from ..analysis.listening_comparison import (
@@ -27,7 +19,9 @@ from ..analysis.listening_comparison import (
     _playback_safe,
     render_comparison,
 )
+from ..array_utils import FloatBuffer, FloatInput, as_f32_array, clip_scalar, empty_f32
 from ..config import save_config
+from ..mic_eq_core import DeviceInfo, PreviewPlayer, list_output_devices
 from . import dialogs
 from .calibration_support import chain_settings
 from .capture_session import (
@@ -48,13 +42,17 @@ _NO_PLAYBACK_DEVICE_TEXT = (
 )
 
 
-def _device_key(device: QAudioDevice | None) -> bytes | None:
+def _device_key(device: DeviceInfo | Any | None) -> str | None:
     if device is None:
         return None
-    try:
-        return bytes(device.id().data())
-    except (AttributeError, TypeError):
-        return None
+    endpoint_id = getattr(device, "endpoint_id", None)
+    if isinstance(endpoint_id, str) and endpoint_id.strip():
+        return endpoint_id.strip()
+    name = getattr(device, "name", None)
+    if isinstance(name, str) and name.strip():
+        ordinal = int(getattr(device, "name_ordinal", 0) or 0)
+        return f"name:{name.strip()}#{ordinal}"
+    return None
 
 
 def _parent_config(widget: Any) -> Any:
@@ -79,13 +77,13 @@ def _stored_preview_device_key(widget: Any) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _persist_preview_device(widget: Any, device: QAudioDevice | None) -> bool | None:
+def _persist_preview_device(widget: Any, device: DeviceInfo | Any | None) -> bool | None:
     """Persist the preview route without changing the live output route."""
     config = _parent_config(widget)
     if config is None or not hasattr(config, "preview_playback_device_id"):
         return None
     key = _device_key(device)
-    setattr(config, "preview_playback_device_id", key.hex() if key else "")
+    setattr(config, "preview_playback_device_id", key or "")
     try:
         return bool(save_config(config))
     except (OSError, TypeError, ValueError):
@@ -101,9 +99,9 @@ def _preview_level_match_gain(
     if not level_match or rendered_level_matched or clip.label == "original":
         return 0.0
     gain = clip.level_match_gain_db
-    if not gain and np.isfinite(clip.actual_level_delta_db):
+    if not gain and math.isfinite(clip.actual_level_delta_db):
         gain = -float(clip.actual_level_delta_db)
-    return float(np.clip(gain, -MAX_LEVEL_MATCH_DB, MAX_LEVEL_MATCH_DB))
+    return clip_scalar(gain, -MAX_LEVEL_MATCH_DB, MAX_LEVEL_MATCH_DB)
 
 
 def _preview_samples(
@@ -112,10 +110,10 @@ def _preview_samples(
     level_match: bool,
     common_safety_gain_db: float | None = None,
     rendered_level_matched: bool = False,
-) -> np.ndarray:
+) -> FloatBuffer:
     """Prepare one already-rendered clip for playback without rerendering."""
     if not level_match and common_safety_gain_db is None:
-        return np.ascontiguousarray(clip.samples, dtype=np.float32)
+        return as_f32_array(clip.samples)
     match_gain = _preview_level_match_gain(
         clip,
         level_match=level_match,
@@ -148,63 +146,6 @@ def _preview_safety_gain(
     return _common_safety_gain_db(prepared)
 
 
-def _format_for_device(
-    device: QAudioDevice,
-    sample_rate: int,
-) -> tuple[QAudioFormat, int, int]:
-    """Prefer a mono 16-bit format, then use the device's native format."""
-    requested = QAudioFormat()
-    requested.setSampleRate(int(sample_rate))
-    requested.setChannelCount(1)
-    requested.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-    try:
-        if device.isFormatSupported(requested):
-            return requested, int(sample_rate), 1
-    except RuntimeError:
-        pass
-
-    preferred = device.preferredFormat()
-    preferred_rate = int(preferred.sampleRate()) or int(sample_rate)
-    preferred_channels = max(1, int(preferred.channelCount()))
-    if preferred.sampleFormat() == QAudioFormat.SampleFormat.Unknown:
-        preferred.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-    return preferred, preferred_rate, preferred_channels
-
-
-def _pcm_bytes(samples: np.ndarray, audio_format: QAudioFormat, source_rate: int) -> bytes:
-    """Convert bounded float samples to the selected device's PCM format."""
-    audio = np.asarray(samples, dtype=np.float32)
-    audio = audio.copy()
-    ramp = min(audio.size // 2, max(1, int(source_rate * 0.005)))
-    if ramp:
-        audio[:ramp] *= np.linspace(0.0, 1.0, ramp)
-        audio[-ramp:] *= np.linspace(1.0, 0.0, ramp)
-    target_rate = int(audio_format.sampleRate()) or int(source_rate)
-    if target_rate != int(source_rate):
-        from ..analysis.signal_processing import resample_poly
-
-        divisor = math.gcd(target_rate, int(source_rate))
-        audio = np.asarray(
-            resample_poly(audio, target_rate // divisor, int(source_rate) // divisor),
-            dtype=np.float32,
-        )
-
-    channels = max(1, int(audio_format.channelCount()))
-    if channels > 1:
-        audio = np.repeat(audio[:, None], channels, axis=1).reshape(-1)
-    audio = np.clip(audio, -1.0, 1.0)
-    sample_format = audio_format.sampleFormat()
-    if sample_format == QAudioFormat.SampleFormat.Int16:
-        return np.asarray(np.round(audio * 32767.0), dtype="<i2").tobytes()
-    if sample_format == QAudioFormat.SampleFormat.Int32:
-        return np.asarray(np.round(audio.astype(np.float64) * 2147483647.0), dtype="<i4").tobytes()
-    if sample_format == QAudioFormat.SampleFormat.Float:
-        return np.asarray(audio, dtype="<f4").tobytes()
-    if sample_format == QAudioFormat.SampleFormat.UInt8:
-        return np.asarray(np.round((audio + 1.0) * 127.5), dtype="u1").tobytes()
-    raise RuntimeError("selected playback device has no supported PCM format")
-
-
 class ListeningComparisonWorker(QThread):
     """Render the three clips away from the Qt event loop."""
 
@@ -215,7 +156,7 @@ class ListeningComparisonWorker(QThread):
 
     def __init__(
         self,
-        audio_data: np.ndarray,
+        audio_data: FloatInput,
         sample_rate: int,
         current_settings: Mapping[str, Any],
         proposed_settings: Mapping[str, Any],
@@ -226,7 +167,7 @@ class ListeningComparisonWorker(QThread):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.audio_data = np.ascontiguousarray(audio_data, dtype=np.float32).copy()
+        self.audio_data = as_f32_array(audio_data, copy=True)
         self.sample_rate = int(sample_rate)
         self.current_settings = dict(current_settings)
         self.proposed_settings = dict(proposed_settings)
@@ -287,17 +228,17 @@ class ListeningComparisonDialog(SceneDialog):
         self,
         parent=None,
         *,
-        audio_data: np.ndarray,
+        audio_data: FloatInput,
         sample_rate: int,
         current_settings: Mapping[str, Any],
         proposed_settings: Mapping[str, Any],
         current_chain_settings: Mapping[str, Any] | None = None,
         proposed_chain_settings: Mapping[str, Any] | None = None,
-        playback_device: QAudioDevice | None = None,
+        playback_device: DeviceInfo | Any | None = None,
         playback_device_key: str | None = None,
     ) -> None:
         super().__init__(parent, self._TITLE)
-        self._audio_data = np.ascontiguousarray(audio_data, dtype=np.float32).copy()
+        self._audio_data = as_f32_array(audio_data, copy=True)
         self._sample_rate = int(sample_rate)
         self._current_settings = dict(current_settings)
         self._proposed_settings = dict(proposed_settings)
@@ -313,32 +254,28 @@ class ListeningComparisonDialog(SceneDialog):
         self._requested_playback_device_key = (
             playback_device_key or _stored_preview_device_key(self)
         )
-        self._outputs: list[QAudioDevice] = []
+        self._outputs: list[DeviceInfo] = []
         self._result: ComparisonRenderResult | None = None
         self._worker: ListeningComparisonWorker | None = None
         self._restart_after_cancel = False
         self._close_requested = False
         self._close_result = False
         self._decision: bool | None = None
-        self._audio_sink: QAudioSink | None = None
-        self._audio_buffer = None
-        self._fade_timer = QTimer(self)
-        self._fade_timer.setInterval(4)
-        self._fade_timer.timeout.connect(self._fade_playback)
-        self._pending_clip: str | None = None
+        self._player = PreviewPlayer()
+        self._player_loaded_result: ComparisonRenderResult | None = None
+        self._opened_device_key: str | None = None
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(50)
+        self._poll_timer.timeout.connect(self._poll_playback_state)
         self._playing_clip_key: str | None = None
-        self._playback_start_sample = 0
-        self._playback_sample_rate = self._sample_rate
-        self._media_devices = QMediaDevices(self)
         # The device behind each choice of the output list; the prompt and the notice are None.
-        self._choice_devices: list[QAudioDevice | None] = []
+        self._choice_devices: list[DeviceInfo | None] = []
 
         self._load_error = self._setup_ui()
         if self._load_error is not None:
             # Nothing renders or plays; exec() says why and closes.
             logger.error("Listening comparison did not open: %s", self._load_error)
             return
-        self._media_devices.audioOutputsChanged.connect(self._on_audio_outputs_changed)
         # The scene's own minimum grows with the text size; the dialog opens at least that wide.
         minimum_width = max(480, int(self.rootObject().property("minimumWidth")))
         self.fit_to_screen(
@@ -393,21 +330,23 @@ class ListeningComparisonDialog(SceneDialog):
     def _refresh_playback_devices(self) -> None:
         self._stop_playback()
         requested_key = _device_key(self._requested_playback_device)
-        requested_key_text = (
-            requested_key.hex().lower() if requested_key is not None else None
-        )
+        requested_key_text = requested_key.lower() if requested_key is not None else None
         if requested_key_text is None and self._requested_playback_device_key:
             requested_key_text = self._requested_playback_device_key.strip().lower()
         choices = ["Choose headphones or speakers…"]
-        devices: list[QAudioDevice | None] = [None]
-        self._outputs = list(QMediaDevices.audioOutputs())
+        devices: list[DeviceInfo | None] = [None]
+        try:
+            self._outputs = list(list_output_devices())
+        except Exception:
+            logger.warning("Failed to enumerate output devices", exc_info=True)
+            self._outputs = []
         selected_index = 0
         for index, device in enumerate(self._outputs):
-            choices.append(device.description())
+            choices.append(device.name)
             devices.append(device)
             device_key = _device_key(device)
             if requested_key_text is not None and device_key is not None and (
-                device_key.hex().lower() == requested_key_text
+                device_key.lower() == requested_key_text
             ):
                 selected_index = index + 1
         if not self._outputs:
@@ -427,7 +366,7 @@ class ListeningComparisonDialog(SceneDialog):
         self.view_model.set_outputs(choices, selected_index)
         self._update_playback_buttons()
 
-    def _current_playback_device(self) -> QAudioDevice | None:
+    def _current_playback_device(self) -> DeviceInfo | None:
         index = self.view_model.output_index
         return self._choice_devices[index] if 0 <= index < len(self._choice_devices) else None
 
@@ -436,10 +375,8 @@ class ListeningComparisonDialog(SceneDialog):
         device = self._current_playback_device()
         if device is not None:
             self._requested_playback_device = device
-            device_key = _device_key(device)
-            self._requested_playback_device_key = (
-                device_key.hex() if device_key is not None else None
-            )
+            self._requested_playback_device_key = _device_key(device)
+            self._opened_device_key = None
             saved = _persist_preview_device(self, device)
             if saved is False:
                 self.view_model.set_status(
@@ -452,7 +389,10 @@ class ListeningComparisonDialog(SceneDialog):
 
     def _update_playback_buttons(self) -> None:
         enabled = self._result is not None and self._current_playback_device() is not None
-        self.view_model.set_page(playEnabled=enabled, stopEnabled=self._audio_sink is not None)
+        self.view_model.set_page(
+            playEnabled=enabled,
+            stopEnabled=self._playing_clip_key is not None,
+        )
 
     def _start_render(self) -> None:
         if self._close_requested:
@@ -486,8 +426,12 @@ class ListeningComparisonDialog(SceneDialog):
         worker.finished.connect(lambda finished_worker=worker: self._on_worker_finished(finished_worker))
         worker.start()
 
-    def _on_level_match_changed(self, _enabled: bool) -> None:
+    def _on_level_match_changed(self, enabled: bool) -> None:
         self._stop_playback()
+        try:
+            self._player.set_level_match(bool(enabled))
+        except Exception:
+            logger.debug("Failed to update preview level match", exc_info=True)
         if self._result is not None:
             self._show_clip_details(self._result)
             self.view_model.set_status(
@@ -511,10 +455,35 @@ class ListeningComparisonDialog(SceneDialog):
     def _on_render_progress(self, message: str, percentage: int) -> None:
         self.view_model.set_page(progressText=message, progress=int(percentage))
 
+    def _load_player_clips(self, result: ComparisonRenderResult) -> None:
+        gains_db = {
+            clip.label: _preview_level_match_gain(
+                clip,
+                level_match=True,
+                rendered_level_matched=result.level_match,
+            )
+            for clip in result.clips
+        }
+        level_match_safety = _preview_safety_gain(result, level_match=True)
+        raw_safety = _preview_safety_gain(result, level_match=False)
+        self._player.load_clips(
+            {clip.label: clip.samples for clip in result.clips},
+            int(result.sample_rate),
+            level_match_gains_db=gains_db,
+            level_match_safety_gain_db=level_match_safety,
+            raw_safety_gain_db=raw_safety,
+        )
+        self._player.set_level_match(bool(self.view_model.level_match))
+        self._player_loaded_result = result
+
     def _on_render_ready(self, result: ComparisonRenderResult) -> None:
         if self._close_requested or self._restart_after_cancel:
             return
         self._result = result
+        try:
+            self._load_player_clips(result)
+        except Exception:
+            logger.debug("Failed to preload preview clips", exc_info=True)
         self.view_model.set_page(progress=100, progressText="Comparison ready", keepEnabled=True)
         self._show_clip_details(result)
         self._update_playback_buttons()
@@ -590,103 +559,71 @@ class ListeningComparisonDialog(SceneDialog):
             f"playback peak {clip.peak_db:.1f} dBFS"
         )
 
-    def _current_playback_sample(self) -> int:
-        if self._audio_sink is None or self._playing_clip_key is None:
-            return int(self._playback_start_sample)
-        try:
-            elapsed_us = max(0, int(self._audio_sink.processedUSecs()))
-        except (AttributeError, RuntimeError, TypeError, ValueError):
-            return int(self._playback_start_sample)
-        offset = int(round(elapsed_us * self._playback_sample_rate / 1_000_000.0))
-        if self._result is not None:
-            try:
-                clip = self._result.clip(self._playing_clip_key)
-                offset = min(offset + self._playback_start_sample, int(clip.samples.size))
-            except (KeyError, TypeError, ValueError):
-                pass
-        return max(0, offset)
-
     def _play_clip(self, key: str, *, start_sample: int = 0) -> None:
-        if self._audio_sink is not None:
-            self._pending_clip = key
-            self._fade_timer.start()
-            return
         result = self._result
         device = self._current_playback_device()
         if result is None or device is None:
             return
         clip = result.clip(key)
-        self._stop_playback()
         try:
-            audio_format, _, _ = _format_for_device(device, result.sample_rate)
-            level_match = self.view_model.level_match
-            safety_gain = _preview_safety_gain(result, level_match=level_match)
-            samples = _preview_samples(
-                clip,
-                level_match=level_match,
-                common_safety_gain_db=safety_gain,
-                rendered_level_matched=result.level_match,
+            if self._playing_clip_key is not None and self._player.is_playing():
+                self._player.switch_clip(key)
+                self._playing_clip_key = key
+                self.view_model.set_status(
+                    f"Playing {clip.label} on {device.name}.", "info"
+                )
+                self._update_playback_buttons()
+                return
+
+            if self._player_loaded_result is not result:
+                self._load_player_clips(result)
+            device_key = _device_key(device)
+            if self._opened_device_key != device_key:
+                self._player.open_device(
+                    endpoint_id=getattr(device, "endpoint_id", None),
+                    device_name=getattr(device, "name", None),
+                    name_ordinal=int(getattr(device, "name_ordinal", 0) or 0),
+                )
+                self._opened_device_key = device_key
+            self._player.set_level_match(bool(self.view_model.level_match))
+            start_sec = (
+                max(0, int(start_sample)) / float(result.sample_rate)
+                if start_sample > 0
+                else 0.0
             )
-            start = min(max(0, int(start_sample)), int(samples.size))
-            payload = _pcm_bytes(samples[start:], audio_format, result.sample_rate)
-            audio_buffer = QBuffer(self)
-            audio_buffer.setData(QByteArray(payload))
-            if not audio_buffer.open(QIODevice.OpenModeFlag.ReadOnly):
-                raise RuntimeError("could not open preview buffer")
-            sink = QAudioSink(device, audio_format, self)
-            sink.setVolume(1.0)
-            sink.stateChanged.connect(self._on_audio_state_changed)
-            self._audio_buffer = audio_buffer
-            self._audio_sink = sink
+            self._player.play(key, start_seconds=start_sec)
             self._playing_clip_key = key
-            self._playback_start_sample = start
-            self._playback_sample_rate = int(result.sample_rate)
-            sink.start(audio_buffer)
-            if sink.error() != QtAudio.Error.NoError:
-                raise RuntimeError(f"audio output failed ({sink.error().name})")
-            self.view_model.set_status(f"Playing {clip.label} on {device.description()}.", "info")
+            self._poll_timer.start()
+            self.view_model.set_status(f"Playing {clip.label} on {device.name}.", "info")
             self._update_playback_buttons()
         except Exception as error:
             self._stop_playback()
             self.view_model.set_status(f"Playback failed: {error}", "bad")
 
-    @Slot()
-    def _on_audio_state_changed(self) -> None:
-        if self._audio_sink is None:
+    def _poll_playback_state(self) -> None:
+        if self._playing_clip_key is None:
+            self._poll_timer.stop()
             return
-        if self._audio_sink.state() in (
-            QtAudio.State.IdleState,
-            QtAudio.State.StoppedState,
-        ):
+        try:
+            state = self._player.state()
+            if state == "error":
+                error = self._player.last_error() or "audio output failed"
+                self._stop_playback()
+                self.view_model.set_status(f"Playback failed: {error}", "bad")
+            elif state in ("finished", "stopped"):
+                self._stop_playback()
+        except Exception as error:
             self._stop_playback()
+            self.view_model.set_status(f"Playback failed: {error}", "bad")
 
     def _stop_playback(self) -> None:
-        self._fade_timer.stop()
-        self._pending_clip = None
-        sink, buffer = self._audio_sink, self._audio_buffer
-        self._audio_sink = None
-        self._audio_buffer = None
+        self._poll_timer.stop()
+        try:
+            self._player.stop()
+        except Exception:
+            logger.debug("Failed to stop preview player", exc_info=True)
         self._playing_clip_key = None
-        self._playback_start_sample = 0
-        self._playback_sample_rate = self._sample_rate
-        if sink is not None:
-            sink.stop()
-            sink.deleteLater()
-        if buffer is not None:
-            buffer.close()
-            buffer.deleteLater()
         self.view_model.set_page(stopEnabled=False)
-
-    def _fade_playback(self) -> None:
-        sink = self._audio_sink
-        if sink is not None and sink.volume() > 0.21:
-            sink.setVolume(sink.volume() - 0.2)
-            return
-        key = self._pending_clip
-        start_sample = self._current_playback_sample()
-        self._stop_playback()
-        if key is not None:
-            self._play_clip(key, start_sample=start_sample)
 
     def _wait_for_worker(self) -> None:
         self._request_close(False)
@@ -715,7 +652,13 @@ class ListeningComparisonDialog(SceneDialog):
             return
         if self._worker is not None and self._worker.isRunning():
             return
-        self._audio_data = np.empty(0, dtype=np.float32)
+        try:
+            self._player.close()
+        except Exception:
+            logger.debug("Failed to close preview player", exc_info=True)
+        self._opened_device_key = None
+        self._player_loaded_result = None
+        self._audio_data = empty_f32()
         self._result = None
         self._decision = self._close_result
         self._close_requested = False
@@ -757,11 +700,11 @@ class RawProcessedDialog(ListeningComparisonDialog):
         self,
         parent=None,
         *,
-        audio_data: np.ndarray,
+        audio_data: FloatInput,
         sample_rate: int,
         settings: Mapping[str, Any],
         chain_settings: Mapping[str, Any] | None = None,
-        playback_device: QAudioDevice | None = None,
+        playback_device: DeviceInfo | Any | None = None,
         playback_device_key: str | None = None,
     ) -> None:
         # shortcut: the shared worker renders the same settings twice (current
@@ -864,7 +807,7 @@ def _show_recording_progress(dialog: SceneDialog) -> RecordingProgressView:
     return view
 
 
-def _record_test_clip(window: Any, lease: AudioLease) -> np.ndarray | None:
+def _record_test_clip(window: Any, lease: AudioLease) -> FloatBuffer | None:
     """Record one raw clip behind a modal progress dialog; None when canceled."""
     session = CaptureSession(window.processor, lease)
     session.start(TEST_CAPTURE_SECONDS, before_cleanup=True)
@@ -899,7 +842,7 @@ def _record_test_clip(window: Any, lease: AudioLease) -> np.ndarray | None:
         if not accepted:
             return None
         audio = session.stop_recording()
-        return np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
+        return as_f32_array(audio)
     finally:
         timer.stop()
         session.cleanup()
@@ -952,7 +895,7 @@ def open_test_my_sound(window: Any) -> None:
         return
     if audio is None:
         return
-    if audio.size == 0:
+    if len(audio) == 0:
         fail("The recording was empty. Check the microphone and try again.")
         return
 

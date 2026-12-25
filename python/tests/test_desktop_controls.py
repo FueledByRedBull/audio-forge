@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -142,16 +141,16 @@ def test_tray_close_keeps_audio_running_until_explicit_quit() -> None:
 
 @_WIN32_HOTKEY
 def test_hotkey_registration_is_idempotent_and_released(qapp, monkeypatch):
-    register = Mock(return_value=True)
+    register = Mock()
     unregister = Mock(return_value=True)
-    monkeypatch.setattr(desktop_integration._user32(), "RegisterHotKey", register)
-    monkeypatch.setattr(desktop_integration._user32(), "UnregisterHotKey", unregister)
+    monkeypatch.setattr(desktop_integration, "_register_hotkey", register)
+    monkeypatch.setattr(desktop_integration, "_unregister_hotkey", unregister)
     hotkey = desktop_integration.GlobalMuteHotkey("Ctrl+Alt+M", lambda: None)
     try:
         assert hotkey.register() == (True, None)
         assert hotkey.register() == (True, None)
         register.assert_called_once()
-        assert register.call_args.args[2] & 0x4000
+        assert register.call_args.args[1] & desktop_integration.MOD_NOREPEAT
     finally:
         hotkey.unregister()
     hotkey.unregister()
@@ -162,10 +161,9 @@ def test_hotkey_registration_is_idempotent_and_released(qapp, monkeypatch):
 @_WIN32_HOTKEY
 def test_failed_hotkey_registration_reports_the_error_of_the_failing_call(qapp, monkeypatch):
     def refuse(*_args):
-        ctypes.set_last_error(1409)  # ERROR_HOTKEY_ALREADY_REGISTERED
-        return 0
+        raise OSError(1409, "Hot key is already registered")
 
-    monkeypatch.setattr(desktop_integration._user32(), "RegisterHotKey", refuse)
+    monkeypatch.setattr(desktop_integration, "_register_hotkey", refuse)
 
     registered, error = desktop_integration.GlobalMuteHotkey("Ctrl+Alt+M", lambda: None).register()
 
@@ -174,13 +172,24 @@ def test_failed_hotkey_registration_reports_the_error_of_the_failing_call(qapp, 
 
 
 @_WIN32_HOTKEY
-def test_user32_handle_keeps_the_error_code_of_a_failing_call():
-    ctypes.set_last_error(0)
-
-    # A null window handle is rejected with ERROR_INVALID_WINDOW_HANDLE.
-    assert desktop_integration._user32().GetWindowTextLengthW(None) == 0
-
-    assert ctypes.get_last_error() == 1400
+def test_native_register_hotkey_keeps_the_os_error_code():
+    mods = (
+        desktop_integration.MOD_ALT
+        | desktop_integration.MOD_CONTROL
+        | desktop_integration.MOD_SHIFT
+        | desktop_integration.MOD_WIN
+        | desktop_integration.MOD_NOREPEAT
+    )
+    first_id, second_id = 0xBFE1, 0xBFE2
+    desktop_integration._unregister_hotkey(first_id)
+    try:
+        desktop_integration._register_hotkey(first_id, mods, 0x7B)
+        with pytest.raises(OSError) as exc_info:
+            desktop_integration._register_hotkey(second_id, mods, 0x7B)
+        assert exc_info.value.winerror == 1409 or "1409" in str(exc_info.value)
+    finally:
+        desktop_integration._unregister_hotkey(first_id)
+        desktop_integration._unregister_hotkey(second_id)
 
 
 def test_failed_hotkey_registration_is_not_shown_or_saved_as_enabled(monkeypatch):

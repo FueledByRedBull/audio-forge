@@ -42,7 +42,7 @@ UNUSED_QT_PLUGIN_FILES = (
     f"{QT_PLUGINS}/generic/qtuiotouchplugin.dll",
     f"{QT_PLUGINS}/networkinformation/qnetworklistmanager.dll",
 )
-# The Qt files and NumPy BLAS that the trimmed bundle must keep.
+# The Qt files that the trimmed bundle must keep.
 KEPT_PAYLOAD_FILES = (
     "_internal/PySide6/Qt6OpenGL.dll",
     "_internal/PySide6/QtOpenGL.pyd",
@@ -51,9 +51,6 @@ KEPT_PAYLOAD_FILES = (
     f"{QT_PLUGINS}/platforms/qminimal.dll",
     f"{QT_PLUGINS}/imageformats/qico.dll",
     f"{QT_PLUGINS}/styles/qmodernwindowsstyle.dll",
-    f"{QT_PLUGINS}/multimedia/windowsmediaplugin.dll",
-    # NumPy ships its BLAS under a scipy-openblas name; it is not SciPy payload.
-    "_internal/numpy.libs/libscipy_openblas64_-b788215d9d47792bcba3a2e2a7114320.dll",
 )
 REMOVED_BUNDLE_FILES = (
     *UNUSED_QT_PLUGIN_FILES,
@@ -173,6 +170,33 @@ def test_package_smoke_rejects_spec_that_excludes_or_drops_the_qtopengl_binding(
 
 
 @pytest.mark.parametrize(
+    "retired",
+    [
+        "PySide6.QtMultimedia",
+        "win32com",
+        "pythoncom",
+        "pywintypes",
+        "win32timezone",
+        "numpy",
+        "numpy.libs",
+    ],
+)
+def test_package_smoke_requires_spec_to_exclude_retired_modules(retired):
+    spec = (REPO_ROOT / "AudioForge.spec").read_text(encoding="utf-8")
+    target = f'        "{retired}",\n'
+    assert spec.count(target) == 1
+
+    without = spec.replace(target, "", 1)
+    assert package_smoke._spec_module_errors(without) == [
+        f"AudioForge.spec must exclude {retired} and not list it in hiddenimports"
+    ]
+    hidden = spec.replace('"json",', f'"json", "{retired}",', 1)
+    assert package_smoke._spec_module_errors(hidden) == [
+        f"AudioForge.spec must exclude {retired} and not list it in hiddenimports"
+    ]
+
+
+@pytest.mark.parametrize(
     "statement",
     [
         "import scipy",
@@ -187,7 +211,7 @@ def test_package_smoke_rejects_app_imports_of_scipy(tmp_path, statement):
     package = tmp_path / "python" / "mic_eq" / "analysis"
     package.mkdir(parents=True)
     (package / "fine.py").write_text(
-        "import numpy\nfrom mic_eq.analysis import signal_processing\n",
+        "from mic_eq.analysis import signal_processing\n",
         encoding="utf-8",
     )
     assert package_smoke._scipy_imports(tmp_path) == []
@@ -198,6 +222,40 @@ def test_package_smoke_rejects_app_imports_of_scipy(tmp_path, statement):
     assert len(errors) == 1
     assert errors[0].startswith("python/mic_eq/analysis/bad.py imports scipy")
     assert errors[0].endswith("which is a development-only dependency")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import numpy",
+        "import numpy.linalg",
+        "from numpy import array",
+        "from numpy.fft import rfft",
+        "import numpy as np",
+    ],
+)
+def test_package_smoke_rejects_app_imports_of_numpy(tmp_path, statement):
+    package = tmp_path / "python" / "mic_eq" / "analysis"
+    package.mkdir(parents=True)
+    (package / "fine.py").write_text(
+        "from array import array\n",
+        encoding="utf-8",
+    )
+    assert package_smoke._numpy_imports(tmp_path) == []
+
+    (package / "bad.py").write_text(f"def fit():\n    {statement}\n", encoding="utf-8")
+
+    errors = package_smoke._numpy_imports(tmp_path)
+    assert len(errors) == 1
+    assert errors[0].startswith("python/mic_eq/analysis/bad.py imports numpy")
+    assert errors[0].endswith("which is a development-only dependency")
+
+
+def test_runtime_lock_excludes_numpy_while_dev_lock_retains_it():
+    runtime_lock = (REPO_ROOT / "requirements" / "runtime.txt").read_text(encoding="utf-8")
+    dev_lock = (REPO_ROOT / "requirements" / "dev.txt").read_text(encoding="utf-8")
+    assert "numpy" not in runtime_lock.casefold()
+    assert "\nnumpy==" in f"\n{dev_lock}"
 
 
 def test_qml_hook_keeps_runtime_modules_without_editor_type_descriptions():
@@ -212,7 +270,7 @@ def test_qml_hook_keeps_runtime_modules_without_editor_type_descriptions():
         assert any(Path(source).parent == module_source for source, _ in hook["binaries"])
 
 
-def test_runtime_imports_work_without_scipy_and_optional_development_packages():
+def test_runtime_imports_work_without_numpy_scipy_and_optional_development_packages():
     result = subprocess.run(
         [sys.executable, "-c", """
 import importlib.abc
@@ -222,17 +280,14 @@ class ExcludeOptional(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         package = fullname.split('.')[0]
         if package in {
-            'scipy', 'cffi', 'pycparser', 'charset_normalizer', 'typing_extensions', 'yaml'
+            'numpy', 'scipy', 'cffi', 'pycparser', 'charset_normalizer', 'typing_extensions', 'yaml'
         }:
             raise ModuleNotFoundError(fullname, name=fullname)
 
 sys.meta_path.insert(0, ExcludeOptional())
 from mic_eq.ui.main_window import MainWindow
-import numpy as np
-from mic_eq.analysis.signal_processing import resample_poly
 
-x = np.random.default_rng(42).normal(size=480)
-assert resample_poly(x, 1, 3).shape == (160,)
+assert 'numpy' not in sys.modules
 assert 'scipy' not in sys.modules
 assert MainWindow is not None
 """],
@@ -387,20 +442,12 @@ def test_package_smoke_accepts_required_assets_and_metadata(tmp_path):
     assert package_smoke.check_dist_bundle(bundle) == []
 
 
-@pytest.mark.parametrize(
-    ("omitted", "name"),
-    [
-        ("windowsmediaplugin.dll", "windowsmediaplugin.dll"),
-        ("_internal/licenses/ONNXRuntime-LICENSE.txt", "ONNXRuntime-LICENSE.txt"),
-    ],
-    ids=["windows-audio-backend", "onnxruntime-license-notice"],
-)
-def test_package_smoke_requires_the_windows_audio_backend_and_licence_notice(tmp_path, omitted, name):
+def test_package_smoke_requires_the_onnxruntime_license_notice(tmp_path):
     bundle = tmp_path / "AudioForge"
     (bundle / "AudioForge.exe").parent.mkdir(parents=True)
     (bundle / "AudioForge.exe").write_bytes(b"x")
     for relative_path in package_smoke.REQUIRED_BUNDLE_FILES[1:]:
-        if relative_path.endswith(omitted):
+        if relative_path.endswith("_internal/licenses/ONNXRuntime-LICENSE.txt"):
             continue
         _write_bundle_file(bundle, relative_path)
     _write_valid_build_info(bundle)
@@ -408,7 +455,7 @@ def test_package_smoke_requires_the_windows_audio_backend_and_licence_notice(tmp
 
     errors = package_smoke.check_dist_bundle(bundle)
 
-    assert any(name in error for error in errors)
+    assert any("ONNXRuntime-LICENSE.txt" in error for error in errors)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows bundle layout (.pyd)")
@@ -437,8 +484,31 @@ def test_package_smoke_rejects_duplicate_native_extension(tmp_path):
             ("_internal/PySide6/avcodec-61.dll", "_internal/PySide6/plugins/multimedia/ffmpegmediaplugin.dll"),
             "unused Qt FFmpeg payload",
         ),
+        (
+            (
+                "_internal/PySide6/Qt6Multimedia.dll",
+                "_internal/PySide6/QtMultimedia.pyd",
+                "_internal/PySide6/plugins/multimedia/windowsmediaplugin.dll",
+            ),
+            "retired QtMultimedia payload",
+        ),
+        (
+            (
+                "_internal/pythoncom313.dll",
+                "_internal/pywintypes313.dll",
+                "_internal/win32com/__init__.pyc",
+            ),
+            "retired pywin32 payload",
+        ),
     ],
-    ids=["foreign-python-abi-extension", "directml-payload", "directml-notice", "qt-ffmpeg-payload"],
+    ids=[
+        "foreign-python-abi-extension",
+        "directml-payload",
+        "directml-notice",
+        "qt-ffmpeg-payload",
+        "qtmultimedia-payload",
+        "pywin32-payload",
+    ],
 )
 def test_package_smoke_rejects_foreign_or_retired_bundle_payloads(tmp_path, extra_files, message):
     bundle = tmp_path / "AudioForge"
@@ -518,7 +588,7 @@ def test_prune_bundle_keeps_top_level_native_extension_without_packaged_copy(tmp
     ).is_file()
 
 
-def test_prune_bundle_removes_unused_qt_ffmpeg_payload_and_keeps_windows_backend(tmp_path):
+def test_prune_bundle_removes_unused_qt_ffmpeg_and_multimedia_payload(tmp_path):
     bundle = tmp_path / "AudioForge"
     relative_paths = (
         "_internal/PySide6/avcodec-61.dll",
@@ -526,18 +596,43 @@ def test_prune_bundle_removes_unused_qt_ffmpeg_payload_and_keeps_windows_backend
         "_internal/PySide6/avutil-59.dll",
         "_internal/PySide6/swresample-5.dll",
         "_internal/PySide6/swscale-8.dll",
+        "_internal/PySide6/Qt6Multimedia.dll",
+        "_internal/PySide6/QtMultimedia.pyd",
         "_internal/PySide6/plugins/multimedia/ffmpegmediaplugin.dll",
+        "_internal/PySide6/plugins/multimedia/windowsmediaplugin.dll",
     )
     for relative_path in relative_paths:
         _write_bundle_file(bundle, relative_path)
-    windows_backend = bundle / "_internal/PySide6/plugins/multimedia/windowsmediaplugin.dll"
-    windows_backend.parent.mkdir(parents=True, exist_ok=True)
-    windows_backend.write_bytes(b"x")
 
     removed = prune_bundle.prune_bundle(bundle)
 
     _assert_pruned(bundle, removed, relative_paths)
-    assert windows_backend.is_file()
+    assert not (bundle / "_internal/PySide6/plugins/multimedia").exists()
+
+
+def test_prune_bundle_removes_unused_pywin32_payload(tmp_path):
+    bundle = tmp_path / "AudioForge"
+    pywin32_files = (
+        "_internal/pythoncom313.dll",
+        "_internal/pywintypes313.dll",
+        "_internal/win32com/__init__.pyc",
+        "_internal/win32comext/propsys/propsys.pyd",
+        "_internal/win32timezone.py",
+    )
+    pythonwin_files = (
+        "_internal/Pythonwin/win32ui.pyd",
+        "_internal/Pythonwin/mfc140u.dll",
+    )
+    for relative_path in (*pywin32_files, *pythonwin_files):
+        _write_bundle_file(bundle, relative_path)
+
+    removed = prune_bundle.prune_bundle(bundle)
+
+    _assert_pruned(bundle, removed, pywin32_files)
+    assert not any((bundle / path).exists() for path in pythonwin_files)
+    assert not (bundle / "_internal/Pythonwin").exists()
+    assert not (bundle / "_internal/win32com").exists()
+    assert not (bundle / "_internal/win32comext").exists()
 
 
 def test_prune_bundle_matches_the_ffmpeg_payload_whatever_its_soname_version(tmp_path):
@@ -561,7 +656,6 @@ def test_prune_bundle_matches_the_ffmpeg_payload_whatever_its_soname_version(tmp
 def _prunable_bundle(bundle: Path) -> None:
     _write_bundle_file(bundle, "AudioForge.exe")
     _write_bundle_file(bundle, f"_internal/mic_eq/{_native_extension_name()}")
-    _write_bundle_file(bundle, "_internal/PySide6/avcodec-61.dll")
 
 
 def test_prune_bundle_cli_accepts_a_bundle_with_every_expected_payload(
@@ -572,29 +666,21 @@ def test_prune_bundle_cli_accepts_a_bundle_with_every_expected_payload(
     monkeypatch.setattr(sys, "argv", ["prune_bundle.py", str(bundle)])
 
     assert prune_bundle.main() == 0
-    assert not (bundle / "_internal/PySide6/avcodec-61.dll").exists()
 
 
-@pytest.mark.parametrize(
-    ("missing", "message"),
-    [
-        ("_internal/PySide6/avcodec-61.dll", "FFmpeg"),
-        (f"_internal/mic_eq/{_native_extension_name()}", "mic_eq_core"),
-    ],
-)
 def test_prune_bundle_cli_fails_when_an_expected_payload_is_absent(
-    tmp_path, monkeypatch, capsys, missing, message
+    tmp_path, monkeypatch, capsys
 ):
     bundle = tmp_path / "AudioForge"
     _prunable_bundle(bundle)
-    (bundle / missing).unlink()
+    (bundle / f"_internal/mic_eq/{_native_extension_name()}").unlink()
     monkeypatch.setattr(sys, "argv", ["prune_bundle.py", str(bundle)])
 
     with pytest.raises(SystemExit) as raised:
         prune_bundle.main()
 
     assert raised.value.code == 1
-    assert message in capsys.readouterr().err
+    assert "mic_eq_core" in capsys.readouterr().err
 
 
 def test_prune_bundle_cli_fails_when_the_packaged_extension_folder_is_absent(
@@ -642,8 +728,13 @@ def test_prune_removes_image_plugins_with_excluded_qt_modules(tmp_path):
 def test_qt_inventory_rejects_unselected_modules_and_prunes_virtual_keyboard(tmp_path):
     bundle = tmp_path / "AudioForge"
     unused = (
-        "Qt6VirtualKeyboard.dll", "Qt6MultimediaWidgets.dll",
-        "QtMultimediaWidgets.pyd", "Qt6Quick3DUtils.dll",
+        "Qt6VirtualKeyboard.dll",
+        "Qt6Multimedia.dll",
+        "QtMultimedia.pyd",
+        "Qt6MultimediaWidgets.dll",
+        "QtMultimediaWidgets.pyd",
+        "Qt6Quick3DUtils.dll",
+        "plugins/multimedia/windowsmediaplugin.dll",
         "plugins/qmltooling/qmldbg_debugger.dll",
         "plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
     )
@@ -679,10 +770,33 @@ def test_package_smoke_rejects_payload_removed_from_the_bundle(tmp_path, returne
 
     _write_bundle_file(bundle, returned)
 
-    (error,) = package_smoke.check_dist_bundle(bundle)
-    assert "payload removed from the bundle" in error
+    errors = package_smoke.check_dist_bundle(bundle)
+    error = next(item for item in errors if "payload removed from the bundle" in item)
     listed = error.split("payload removed from the bundle: ", 1)[1].split(", ")
     assert any(returned == item or returned.startswith(f"{item}/") for item in listed)
+
+
+@pytest.mark.parametrize(
+    "forbidden",
+    [
+        "_internal/numpy/__init__.py",
+        "_internal/numpy.libs/libscipy_openblas64_-b788215d9d47792bcba3a2e2a7114320.dll",
+        "_internal/libopenblas.dll",
+        "_internal/libscipy_openblas64_.so",
+    ],
+)
+def test_package_smoke_rejects_numpy_and_openblas_payloads(tmp_path, forbidden):
+    bundle = tmp_path / "AudioForge"
+    _write_valid_bundle(bundle)
+    assert package_smoke.check_dist_bundle(bundle) == []
+
+    _write_bundle_file(bundle, forbidden)
+
+    errors = package_smoke.check_dist_bundle(bundle)
+    assert any(
+        "forbidden NumPy/OpenBLAS payload(s)" in error and forbidden in error
+        for error in errors
+    )
 
 
 @pytest.mark.parametrize(

@@ -132,6 +132,7 @@ fn py_dict_f64_in(
 #[cfg(feature = "vad")]
 pub(super) struct PyGate {
     gate: NoiseGate,
+    #[allow(dead_code)]
     mode: GateMode,
     enabled: bool,
     pub(super) vad_threshold: f32,
@@ -739,7 +740,7 @@ pub(super) fn simulate_input_frontend_with_activity(
 ))]
 pub fn simulate_auto_makeup_control(
     py: Python<'_>,
-    audio: numpy::PyReadonlyArray1<'_, f32>,
+    audio: &Bound<'_, PyAny>,
     sample_rate: f64,
     vad_probabilities: Vec<f64>,
     noise_floor_db: f64,
@@ -765,7 +766,7 @@ pub fn simulate_auto_makeup_control(
             ));
         }
 
-        let audio = audio.as_slice()?.to_vec();
+        let audio = crate::py_buffer::vec_f32_1d(audio, "audio")?;
         if audio.iter().any(|sample| !sample.is_finite()) {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "audio must contain only finite samples",
@@ -950,9 +951,272 @@ pub fn simulate_auto_makeup_control(
                 .unwrap_or(0.0),
         )?;
         if return_output_audio {
-            diagnostics.set_item("output_audio", numpy::PyArray1::from_vec(py, output_audio))?;
+            diagnostics.set_item(
+                "output_audio",
+                crate::py_buffer::to_py_f32_array(py, &output_audio)?,
+            )?;
         }
         Ok(diagnostics.into_any().unbind())
+    })
+}
+
+/// Pure-Rust parameters for [`run_simulate_gate_suppressor_order`].
+#[cfg(feature = "vad")]
+#[derive(Debug, Clone)]
+pub(crate) struct GateSuppressorOrderParams {
+    pub(crate) suppressor_before_gate: bool,
+    pub(crate) suppressor_strength: f32,
+    pub(crate) noise_model: NoiseModel,
+    pub(crate) attenuation_limit_db: f32,
+    pub(crate) vad_available: bool,
+    pub(crate) return_dry_audio: bool,
+    pub(crate) return_auto_makeup_activity: bool,
+    pub(crate) gate_enabled: bool,
+    pub(crate) gate_mode: GateMode,
+    pub(crate) gate_threshold_db: f64,
+    pub(crate) gate_attack_ms: f64,
+    pub(crate) gate_release_ms: f64,
+    pub(crate) gate_range_db: f64,
+    pub(crate) gate_vad_threshold: f32,
+    pub(crate) gate_vad_hold_time_ms: f32,
+    #[allow(dead_code)]
+    pub(crate) gate_vad_pre_gain: f32,
+    pub(crate) gate_auto_threshold_enabled: bool,
+    pub(crate) gate_margin_db: f32,
+}
+
+/// Pure-Rust outputs from [`run_simulate_gate_suppressor_order`].
+#[cfg(feature = "vad")]
+#[derive(Debug, Clone)]
+pub(crate) struct GateSuppressorOrderMetrics {
+    pub(crate) output_audio: Vec<f32>,
+    pub(crate) dry_audio: Option<Vec<f32>>,
+    pub(crate) gate_gain: Vec<f32>,
+    pub(crate) gate_chatter_event_count: u64,
+    pub(crate) gate_noise_floor_db: f32,
+    pub(crate) gate_noise_floor_reliability: f32,
+    pub(crate) noise_model: &'static str,
+    pub(crate) gate_mode: u8,
+    pub(crate) suppressor_latency_samples: usize,
+    pub(crate) runtime_ms: f64,
+    pub(crate) auto_makeup_activity: Option<Vec<AutoMakeupActivityInput>>,
+}
+
+#[cfg(feature = "vad")]
+fn build_offline_gate_from_params(
+    params: &GateSuppressorOrderParams,
+    sample_rate: f64,
+) -> NoiseGate {
+    let vad_threshold = params
+        .gate_vad_threshold
+        .clamp(VAD_THRESHOLD_MIN, VAD_THRESHOLD_MAX);
+    let mut gate = NoiseGate::new(
+        params
+            .gate_threshold_db
+            .clamp(GATE_THRESHOLD_MIN_DB, GATE_THRESHOLD_MAX_DB),
+        params
+            .gate_attack_ms
+            .clamp(GATE_ATTACK_MIN_MS, GATE_ATTACK_MAX_MS),
+        params
+            .gate_release_ms
+            .clamp(GATE_RELEASE_MIN_MS, GATE_RELEASE_MAX_MS),
+        sample_rate,
+    );
+    gate.set_range_db(
+        params
+            .gate_range_db
+            .clamp(defaults::GATE_RANGE_MIN_DB, defaults::GATE_RANGE_MAX_DB),
+    );
+    gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(
+        sample_rate as u32,
+        vad_threshold,
+    )));
+    gate.set_gate_mode(params.gate_mode);
+    gate.set_enabled(params.gate_enabled);
+    gate.set_vad_threshold(vad_threshold);
+    gate.set_hold_time(params.gate_vad_hold_time_ms);
+    gate.set_auto_threshold(params.gate_auto_threshold_enabled);
+    gate.set_margin(params.gate_margin_db);
+    gate
+}
+
+/// Pure-Rust offline gate/suppressor order simulator (zero Python/GIL interaction).
+#[cfg(feature = "vad")]
+pub(crate) fn run_simulate_gate_suppressor_order(
+    audio: &[f32],
+    vad_probabilities: &[f32],
+    params: &GateSuppressorOrderParams,
+) -> Result<GateSuppressorOrderMetrics, String> {
+    if !params.suppressor_strength.is_finite() || !(0.0..=1.0).contains(&params.suppressor_strength)
+    {
+        return Err("suppressor_strength must be finite and between 0 and 1".to_string());
+    }
+    if audio.iter().any(|sample| !sample.is_finite()) {
+        return Err("audio must contain only finite samples".to_string());
+    }
+    let block_count = audio.len().div_ceil(RNNOISE_FRAME_SIZE);
+    if vad_probabilities.len() != block_count
+        || vad_probabilities
+            .iter()
+            .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+    {
+        return Err(format!(
+            "expected {block_count} finite VAD probabilities at the 10 ms RNNoise cadence"
+        ));
+    }
+    if params.return_dry_audio && params.suppressor_before_gate {
+        return Err("return_dry_audio requires suppressor_before_gate=false".to_string());
+    }
+
+    let mut gate = build_offline_gate_from_params(params, 48_000.0);
+    let strength = Arc::new(AtomicU32::new(params.suppressor_strength.to_bits()));
+    let mut suppressor = new_noise_suppression_engine(params.noise_model, strength);
+    suppressor.set_attenuation_limit_db(params.attenuation_limit_db);
+    if !suppressor.backend_available() {
+        return Err(suppressor
+            .backend_error()
+            .unwrap_or("noise suppressor backend unavailable")
+            .to_string());
+    }
+    let latency_samples = suppressor.latency_samples();
+    let latency_frames = latency_samples.div_ceil(RNNOISE_FRAME_SIZE);
+    let started = Instant::now();
+    let mut output = Vec::with_capacity(audio.len() + latency_samples);
+    let mut gate_gain = Vec::with_capacity(block_count);
+    let mut dry_audio = params
+        .return_dry_audio
+        .then(|| Vec::with_capacity(audio.len()));
+    let mut activity_evidence = Vec::with_capacity(block_count);
+    let suppressor_before_gate = params.suppressor_before_gate;
+    let vad_available = params.vad_available;
+    let gate_enabled = params.gate_enabled;
+
+    for (block_index, chunk) in audio.chunks(RNNOISE_FRAME_SIZE).enumerate() {
+        let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+        frame[..chunk.len()].copy_from_slice(chunk);
+        if suppressor_before_gate {
+            if suppressor.push_samples(&frame) != RNNOISE_FRAME_SIZE {
+                return Err("suppressor rejected a complete input frame".to_string());
+            }
+            suppressor.process_frames();
+            if suppressor.pop_samples_into(&mut frame) != RNNOISE_FRAME_SIZE {
+                return Err("suppressor did not produce a complete output frame".to_string());
+            }
+            if block_index >= latency_frames {
+                let source_index = block_index - latency_frames;
+                gate.set_external_vad_probability(vad_probabilities[source_index], vad_available);
+                gate.process_block_inplace(&mut frame);
+                gate_gain.push(gate.current_gain());
+                activity_evidence.push(gate_auto_makeup_activity(
+                    &gate,
+                    vad_probabilities[source_index],
+                    if vad_available { 1.0 } else { 0.0 },
+                    gate_enabled,
+                ));
+                output.extend_from_slice(&frame);
+            }
+        } else {
+            let mut gate_controls = [GateControl::BYPASS; RNNOISE_FRAME_SIZE];
+            gate.set_external_vad_probability(vad_probabilities[block_index], vad_available);
+            gate.process_block_with_gate_control(&mut frame, &mut gate_controls);
+            gate_gain.push(gate.current_gain());
+            activity_evidence.push(gate_auto_makeup_activity(
+                &gate,
+                vad_probabilities[block_index],
+                if vad_available { 1.0 } else { 0.0 },
+                gate_enabled,
+            ));
+            if let Some(dry_audio) = dry_audio.as_mut() {
+                dry_audio.extend_from_slice(&frame);
+            }
+            if suppressor.push_controlled_samples(&frame, &gate_controls) != RNNOISE_FRAME_SIZE {
+                return Err("suppressor rejected a complete input frame".to_string());
+            }
+            suppressor.process_frames();
+            if suppressor.pop_samples_into(&mut frame) != RNNOISE_FRAME_SIZE {
+                return Err("suppressor did not produce a complete output frame".to_string());
+            }
+            if block_index >= latency_frames {
+                output.extend_from_slice(&frame);
+            }
+        }
+    }
+
+    let gate_diagnostics_before_flush = (
+        gate.chatter_event_count(),
+        gate.noise_floor(),
+        gate.noise_floor_reliability(),
+    );
+    for flush_index in 0..latency_frames {
+        let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+        let accepted = if suppressor_before_gate {
+            suppressor.push_samples(&frame)
+        } else {
+            let mut gate_controls = [GateControl::BYPASS; RNNOISE_FRAME_SIZE];
+            gate.process_block_with_gate_control(&mut frame, &mut gate_controls);
+            suppressor.push_controlled_samples(&frame, &gate_controls)
+        };
+        if accepted != RNNOISE_FRAME_SIZE {
+            return Err("suppressor rejected the flush frame".to_string());
+        }
+        suppressor.process_frames();
+        if suppressor.pop_samples_into(&mut frame) != RNNOISE_FRAME_SIZE {
+            return Err("suppressor did not produce the flush frame".to_string());
+        }
+        let output_frame_index = block_count + flush_index;
+        if output_frame_index >= latency_frames && block_count > 0 {
+            if suppressor_before_gate {
+                let source_index = output_frame_index - latency_frames;
+                gate.set_external_vad_probability(vad_probabilities[source_index], vad_available);
+                gate.process_block_inplace(&mut frame);
+                gate_gain.push(gate.current_gain());
+                activity_evidence.push(gate_auto_makeup_activity(
+                    &gate,
+                    vad_probabilities[source_index],
+                    if vad_available { 1.0 } else { 0.0 },
+                    gate_enabled,
+                ));
+            }
+            output.extend_from_slice(&frame);
+        }
+    }
+    if suppressor.backend_failed() {
+        return Err(suppressor
+            .backend_error()
+            .unwrap_or("noise suppressor failed during offline rendering")
+            .to_string());
+    }
+    output.truncate(audio.len());
+    if let Some(dry_audio) = dry_audio.as_mut() {
+        dry_audio.truncate(audio.len());
+    }
+
+    Ok(GateSuppressorOrderMetrics {
+        output_audio: output,
+        dry_audio,
+        gate_gain,
+        gate_chatter_event_count: if suppressor_before_gate {
+            gate.chatter_event_count()
+        } else {
+            gate_diagnostics_before_flush.0
+        },
+        gate_noise_floor_db: if suppressor_before_gate {
+            gate.noise_floor()
+        } else {
+            gate_diagnostics_before_flush.1
+        },
+        gate_noise_floor_reliability: if suppressor_before_gate {
+            gate.noise_floor_reliability()
+        } else {
+            gate_diagnostics_before_flush.2
+        },
+        noise_model: params.noise_model.id(),
+        gate_mode: params.gate_mode as u8,
+        suppressor_latency_samples: latency_samples,
+        runtime_ms: started.elapsed().as_secs_f64() * 1000.0,
+        auto_makeup_activity: params
+            .return_auto_makeup_activity
+            .then_some(activity_evidence),
     })
 }
 
@@ -968,7 +1232,7 @@ pub fn simulate_auto_makeup_control(
 ))]
 pub fn simulate_gate_suppressor_order(
     py: Python<'_>,
-    audio: numpy::PyReadonlyArray1<'_, f32>,
+    audio: &Bound<'_, PyAny>,
     vad_probabilities: Vec<f32>,
     suppressor_before_gate: bool,
     suppressor_strength: f32,
@@ -980,7 +1244,7 @@ pub fn simulate_gate_suppressor_order(
                 "suppressor_strength must be finite and between 0 and 1",
             ));
         }
-        let audio = audio.as_slice()?.to_vec();
+        let audio = crate::py_buffer::vec_f32_1d(audio, "audio")?;
         if audio.iter().any(|sample| !sample.is_finite()) {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "audio must contain only finite samples",
@@ -997,15 +1261,69 @@ pub fn simulate_gate_suppressor_order(
             )));
         }
 
-        let PyGate {
-            mut gate,
-            mode: gate_mode,
-            enabled: gate_enabled,
-            ..
-        } = py_gate(settings, 48_000.0, 1)?;
-        let strength = Arc::new(AtomicU32::new(suppressor_strength.to_bits()));
+        let gate_mode_u8 = py_dict_u8(settings, "gate_mode", 1)?;
+        let gate_mode = GateMode::from_u8(gate_mode_u8).ok_or_else(|| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "unknown gate mode {gate_mode_u8}; use 0, 1, or 2"
+            ))
+        })?;
+        let gate_enabled = py_dict_bool(settings, "gate_enabled", defaults::GATE_ENABLED_DEFAULT)?;
+        let gate_vad_threshold = py_dict_f64_in(
+            settings,
+            "gate_vad_threshold",
+            defaults::VAD_THRESHOLD_DEFAULT,
+            f64::from(VAD_THRESHOLD_MIN),
+            f64::from(VAD_THRESHOLD_MAX),
+        )? as f32;
+        let gate_vad_pre_gain = py_dict_f64_in(
+            settings,
+            "gate_vad_pre_gain",
+            defaults::VAD_PRE_GAIN_DEFAULT,
+            f64::from(VAD_PRE_GAIN_MIN),
+            f64::from(VAD_PRE_GAIN_MAX),
+        )? as f32;
+        let gate_threshold_db = py_dict_f64_in(
+            settings,
+            "gate_threshold_db",
+            defaults::GATE_THRESHOLD_DEFAULT_DB,
+            GATE_THRESHOLD_MIN_DB,
+            GATE_THRESHOLD_MAX_DB,
+        )?;
+        let gate_attack_ms = py_dict_f64_in(
+            settings,
+            "gate_attack_ms",
+            defaults::GATE_ATTACK_DEFAULT_MS,
+            GATE_ATTACK_MIN_MS,
+            GATE_ATTACK_MAX_MS,
+        )?;
+        let gate_release_ms = py_dict_f64_in(
+            settings,
+            "gate_release_ms",
+            defaults::GATE_RELEASE_DEFAULT_MS,
+            GATE_RELEASE_MIN_MS,
+            GATE_RELEASE_MAX_MS,
+        )?;
+        let gate_range_db = py_dict_f64_in(
+            settings,
+            "gate_range_db",
+            defaults::GATE_RANGE_DEFAULT_DB,
+            defaults::GATE_RANGE_MIN_DB,
+            defaults::GATE_RANGE_MAX_DB,
+        )?;
+        let gate_vad_hold_time_ms = py_dict_f64(
+            settings,
+            "gate_vad_hold_time_ms",
+            defaults::VAD_HOLD_DEFAULT_MS,
+        )? as f32;
+        let gate_auto_threshold_enabled = py_dict_bool(
+            settings,
+            "gate_auto_threshold_enabled",
+            defaults::GATE_AUTO_THRESHOLD_DEFAULT,
+        )?;
+        let gate_margin_db =
+            py_dict_f64(settings, "gate_margin_db", defaults::GATE_MARGIN_DEFAULT_DB)? as f32;
         let model_id = py_dict_string(settings, "noise_model", defaults::NOISE_MODEL_DEFAULT.id())?;
-        let model = NoiseModel::from_id(&model_id).ok_or_else(|| {
+        let noise_model = NoiseModel::from_id(&model_id).ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "unknown noise model {model_id:?}"
             ))
@@ -1020,228 +1338,663 @@ pub fn simulate_gate_suppressor_order(
                 "return_dry_audio requires suppressor_before_gate=false",
             ));
         }
-        let (
-            output,
-            gate_gain,
-            gate_chatter_event_count,
-            gate_noise_floor,
-            gate_noise_floor_reliability,
-            runtime_ms,
-            latency_samples,
-            dry_audio,
-            activity_evidence,
-        ) = py
-            .detach(move || -> Result<_, String> {
-                let mut suppressor = new_noise_suppression_engine(model, strength);
-                suppressor.set_attenuation_limit_db(attenuation_limit_db);
-                if !suppressor.backend_available() {
-                    return Err(suppressor
-                        .backend_error()
-                        .unwrap_or("noise suppressor backend unavailable")
-                        .to_string());
-                }
-                let latency_samples = suppressor.latency_samples();
-                let latency_frames = latency_samples.div_ceil(RNNOISE_FRAME_SIZE);
-                let started = Instant::now();
-                let mut output = Vec::with_capacity(audio.len() + latency_samples);
-                let mut gate_gain = Vec::with_capacity(block_count);
-                let mut dry_audio = return_dry_audio.then(|| Vec::with_capacity(audio.len()));
-                let mut activity_evidence = Vec::with_capacity(block_count);
 
-                for (block_index, chunk) in audio.chunks(RNNOISE_FRAME_SIZE).enumerate() {
-                    let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
-                    frame[..chunk.len()].copy_from_slice(chunk);
-                    if suppressor_before_gate {
-                        if suppressor.push_samples(&frame) != RNNOISE_FRAME_SIZE {
-                            return Err("suppressor rejected a complete input frame".to_string());
-                        }
-                        suppressor.process_frames();
-                        if suppressor.pop_samples_into(&mut frame) != RNNOISE_FRAME_SIZE {
-                            return Err(
-                                "suppressor did not produce a complete output frame".to_string()
-                            );
-                        }
-                        if block_index >= latency_frames {
-                            let source_index = block_index - latency_frames;
-                            gate.set_external_vad_probability(
-                                vad_probabilities[source_index],
-                                vad_available,
-                            );
-                            gate.process_block_inplace(&mut frame);
-                            gate_gain.push(gate.current_gain());
-                            activity_evidence.push(gate_auto_makeup_activity(
-                                &gate,
-                                vad_probabilities[source_index],
-                                if vad_available { 1.0 } else { 0.0 },
-                                gate_enabled,
-                            ));
-                            output.extend_from_slice(&frame);
-                        }
-                    } else {
-                        let mut gate_controls = [GateControl::BYPASS; RNNOISE_FRAME_SIZE];
-                        gate.set_external_vad_probability(
-                            vad_probabilities[block_index],
-                            vad_available,
-                        );
-                        gate.process_block_with_gate_control(&mut frame, &mut gate_controls);
-                        gate_gain.push(gate.current_gain());
-                        activity_evidence.push(gate_auto_makeup_activity(
-                            &gate,
-                            vad_probabilities[block_index],
-                            if vad_available { 1.0 } else { 0.0 },
-                            gate_enabled,
-                        ));
-                        if let Some(dry_audio) = dry_audio.as_mut() {
-                            dry_audio.extend_from_slice(&frame);
-                        }
-                        if suppressor.push_controlled_samples(&frame, &gate_controls)
-                            != RNNOISE_FRAME_SIZE
-                        {
-                            return Err("suppressor rejected a complete input frame".to_string());
-                        }
-                        suppressor.process_frames();
-                        if suppressor.pop_samples_into(&mut frame) != RNNOISE_FRAME_SIZE {
-                            return Err(
-                                "suppressor did not produce a complete output frame".to_string()
-                            );
-                        }
-                        if block_index >= latency_frames {
-                            output.extend_from_slice(&frame);
-                        }
-                    }
-                }
-
-                let gate_diagnostics_before_flush = (
-                    gate.chatter_event_count(),
-                    gate.noise_floor(),
-                    gate.noise_floor_reliability(),
-                );
-                for flush_index in 0..latency_frames {
-                    let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
-                    let accepted = if suppressor_before_gate {
-                        suppressor.push_samples(&frame)
-                    } else {
-                        let mut gate_controls = [GateControl::BYPASS; RNNOISE_FRAME_SIZE];
-                        gate.process_block_with_gate_control(&mut frame, &mut gate_controls);
-                        suppressor.push_controlled_samples(&frame, &gate_controls)
-                    };
-                    if accepted != RNNOISE_FRAME_SIZE {
-                        return Err("suppressor rejected the flush frame".to_string());
-                    }
-                    suppressor.process_frames();
-                    if suppressor.pop_samples_into(&mut frame) != RNNOISE_FRAME_SIZE {
-                        return Err("suppressor did not produce the flush frame".to_string());
-                    }
-                    let output_frame_index = block_count + flush_index;
-                    if output_frame_index >= latency_frames && block_count > 0 {
-                        if suppressor_before_gate {
-                            let source_index = output_frame_index - latency_frames;
-                            gate.set_external_vad_probability(
-                                vad_probabilities[source_index],
-                                vad_available,
-                            );
-                            gate.process_block_inplace(&mut frame);
-                            gate_gain.push(gate.current_gain());
-                            activity_evidence.push(gate_auto_makeup_activity(
-                                &gate,
-                                vad_probabilities[source_index],
-                                if vad_available { 1.0 } else { 0.0 },
-                                gate_enabled,
-                            ));
-                        }
-                        output.extend_from_slice(&frame);
-                    }
-                }
-                if suppressor.backend_failed() {
-                    return Err(suppressor
-                        .backend_error()
-                        .unwrap_or("noise suppressor failed during offline rendering")
-                        .to_string());
-                }
-                output.truncate(audio.len());
-                if let Some(dry_audio) = dry_audio.as_mut() {
-                    dry_audio.truncate(audio.len());
-                }
-
-                Ok((
-                    output,
-                    gate_gain,
-                    if suppressor_before_gate {
-                        gate.chatter_event_count()
-                    } else {
-                        gate_diagnostics_before_flush.0
-                    },
-                    if suppressor_before_gate {
-                        gate.noise_floor()
-                    } else {
-                        gate_diagnostics_before_flush.1
-                    },
-                    if suppressor_before_gate {
-                        gate.noise_floor_reliability()
-                    } else {
-                        gate_diagnostics_before_flush.2
-                    },
-                    started.elapsed().as_secs_f64() * 1000.0,
-                    latency_samples,
-                    dry_audio,
-                    activity_evidence,
-                ))
-            })
+        let params = GateSuppressorOrderParams {
+            suppressor_before_gate,
+            suppressor_strength,
+            noise_model,
+            attenuation_limit_db,
+            vad_available,
+            return_dry_audio,
+            return_auto_makeup_activity,
+            gate_enabled,
+            gate_mode,
+            gate_threshold_db,
+            gate_attack_ms,
+            gate_release_ms,
+            gate_range_db,
+            gate_vad_threshold,
+            gate_vad_hold_time_ms,
+            gate_vad_pre_gain,
+            gate_auto_threshold_enabled,
+            gate_margin_db,
+        };
+        let metrics = py
+            .detach(move || run_simulate_gate_suppressor_order(&audio, &vad_probabilities, &params))
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
         let diagnostics = pyo3::types::PyDict::new(py);
-        diagnostics.set_item("output_audio", numpy::PyArray1::from_vec(py, output))?;
-        diagnostics.set_item("gate_gain", gate_gain)?;
-        diagnostics.set_item("gate_chatter_event_count", gate_chatter_event_count)?;
-        diagnostics.set_item("gate_noise_floor_db", gate_noise_floor)?;
-        diagnostics.set_item("gate_noise_floor_reliability", gate_noise_floor_reliability)?;
-        diagnostics.set_item("noise_model", model.id())?;
-        diagnostics.set_item("gate_mode", gate_mode as u8)?;
-        diagnostics.set_item("suppressor_latency_samples", latency_samples)?;
-        diagnostics.set_item("runtime_ms", runtime_ms)?;
-        if return_auto_makeup_activity {
+        diagnostics.set_item(
+            "output_audio",
+            crate::py_buffer::to_py_f32_array(py, &metrics.output_audio)?,
+        )?;
+        diagnostics.set_item("gate_gain", metrics.gate_gain)?;
+        diagnostics.set_item("gate_chatter_event_count", metrics.gate_chatter_event_count)?;
+        diagnostics.set_item("gate_noise_floor_db", metrics.gate_noise_floor_db)?;
+        diagnostics.set_item(
+            "gate_noise_floor_reliability",
+            metrics.gate_noise_floor_reliability,
+        )?;
+        diagnostics.set_item("noise_model", metrics.noise_model)?;
+        diagnostics.set_item("gate_mode", metrics.gate_mode)?;
+        diagnostics.set_item(
+            "suppressor_latency_samples",
+            metrics.suppressor_latency_samples,
+        )?;
+        diagnostics.set_item("runtime_ms", metrics.runtime_ms)?;
+        if let Some(activity_evidence) = metrics.auto_makeup_activity {
             diagnostics.set_item(
                 "auto_makeup_activity",
                 serialize_auto_makeup_activity(&activity_evidence),
             )?;
         }
-        if let Some(dry_audio) = dry_audio {
-            diagnostics.set_item("dry_audio", numpy::PyArray1::from_vec(py, dry_audio))?;
+        if let Some(dry_audio) = metrics.dry_audio {
+            diagnostics.set_item(
+                "dry_audio",
+                crate::py_buffer::to_py_f32_array(py, &dry_audio)?,
+            )?;
         }
         Ok(diagnostics.into_any().unbind())
     })
 }
 
-struct AutoEqSimulationResult {
-    input_sample_peak_db: f32,
-    input_rms_db: f32,
-    output_sample_peak_db: f32,
-    pre_limiter_true_peak_db: f32,
-    true_peak_limiter_input_db: Option<f32>,
-    output_true_peak_db: f32,
-    output_rms_db: f32,
-    limiter_peak_gain_reduction_db: f32,
-    true_peak_limiter_gain_reduction_db: f32,
-    true_peak_limited_events: u64,
-    compressor_gain_reduction_db: f32,
-    deesser_gain_reduction_db: f32,
-    compressor_reduction_median_db: f32,
-    compressor_reduction_p95_db: f32,
-    compressor_active_ratio: f32,
-    active_output_gain_db: f32,
-    silence_analysis_block_count: usize,
-    silence_level_delta_db: Option<f32>,
-    analysis_block_samples: usize,
-    compressor_pumping_score_db: f32,
-    non_finite_output: bool,
-    candidate_runtime_ms: f64,
-    deesser_reduction_median_db: f32,
-    deesser_reduction_p95_db: f32,
-    chain_latency_samples: usize,
-    tail_flush_samples: usize,
-    active_threshold_db: f32,
-    active_block_count: usize,
-    rendered_audio: Vec<f32>,
+/// Pure-Rust parameters for [`run_simulate_auto_eq_chain`].
+#[derive(Debug, Clone)]
+pub(crate) struct OfflineChainParams {
+    pub(crate) full_chain: bool,
+    pub(crate) processing_mode: String,
+    pub(crate) input_pre_filtered: bool,
+    pub(crate) frontend_latency_samples: usize,
+    pub(crate) frontend_activity_evidence: Option<Vec<AutoMakeupActivityInput>>,
+    pub(crate) eq_enabled: bool,
+    pub(crate) bands: [(f64, f64, f64); NUM_BANDS],
+    pub(crate) correction_bands: Option<[EqBandConfig; NUM_BANDS]>,
+    pub(crate) tone_bands: Option<[EqBandConfig; NUM_BANDS]>,
+    pub(crate) deesser_enabled: bool,
+    pub(crate) deesser_auto_enabled: bool,
+    pub(crate) deesser_auto_amount: f64,
+    pub(crate) deesser_low_cut_hz: f64,
+    pub(crate) deesser_high_cut_hz: f64,
+    pub(crate) deesser_threshold_db: f64,
+    pub(crate) deesser_ratio: f64,
+    pub(crate) deesser_attack_ms: f64,
+    pub(crate) deesser_release_ms: f64,
+    pub(crate) deesser_max_reduction_db: f64,
+    pub(crate) compressor_enabled: bool,
+    pub(crate) compressor_threshold_db: f64,
+    pub(crate) compressor_ratio: f64,
+    pub(crate) compressor_attack_ms: f64,
+    pub(crate) compressor_release_ms: f64,
+    pub(crate) compressor_makeup_gain_db: f64,
+    pub(crate) compressor_adaptive_release: bool,
+    pub(crate) compressor_base_release_ms: f64,
+    pub(crate) compressor_auto_makeup_enabled: bool,
+    pub(crate) compressor_target_lufs: f64,
+    pub(crate) compressor_noise_reference_reliability: f64,
+    pub(crate) compressor_sidechain_highpass_enabled: bool,
+    pub(crate) warmth_enabled: bool,
+    pub(crate) warmth_drive_db: f64,
+    pub(crate) warmth_character: f64,
+    pub(crate) warmth_mix: f64,
+    pub(crate) limiter_enabled: bool,
+    pub(crate) limiter_lookahead_ms: f64,
+    pub(crate) limiter_ceiling_db: f64,
+    pub(crate) limiter_release_ms: f64,
+    pub(crate) limiter_careful_output_enabled: bool,
+    pub(crate) return_output_audio: bool,
+    pub(crate) return_auto_makeup_activity: bool,
+}
+
+impl Default for OfflineChainParams {
+    fn default() -> Self {
+        Self {
+            full_chain: false,
+            processing_mode: "normal".to_string(),
+            input_pre_filtered: false,
+            frontend_latency_samples: 0,
+            frontend_activity_evidence: None,
+            eq_enabled: defaults::EQ_ENABLED_DEFAULT,
+            bands: std::array::from_fn(|index| {
+                let d = EqBandConfig::default_for_index(index);
+                (d.frequency_hz, d.gain_db, d.q)
+            }),
+            correction_bands: None,
+            tone_bands: None,
+            deesser_enabled: defaults::DEESSER_ENABLED_DEFAULT,
+            deesser_auto_enabled: defaults::DEESSER_AUTO_ENABLED_DEFAULT,
+            deesser_auto_amount: defaults::DEESSER_AUTO_AMOUNT_DEFAULT,
+            deesser_low_cut_hz: defaults::DEESSER_LOW_CUT_DEFAULT_HZ,
+            deesser_high_cut_hz: defaults::DEESSER_HIGH_CUT_DEFAULT_HZ,
+            deesser_threshold_db: defaults::DEESSER_THRESHOLD_DEFAULT_DB,
+            deesser_ratio: defaults::DEESSER_RATIO_DEFAULT,
+            deesser_attack_ms: defaults::DEESSER_ATTACK_DEFAULT_MS,
+            deesser_release_ms: defaults::DEESSER_RELEASE_DEFAULT_MS,
+            deesser_max_reduction_db: defaults::DEESSER_MAX_REDUCTION_DEFAULT_DB,
+            compressor_enabled: defaults::COMPRESSOR_ENABLED_DEFAULT,
+            compressor_threshold_db: defaults::COMPRESSOR_THRESHOLD_DEFAULT_DB,
+            compressor_ratio: defaults::COMPRESSOR_RATIO_DEFAULT,
+            compressor_attack_ms: defaults::COMPRESSOR_ATTACK_DEFAULT_MS,
+            compressor_release_ms: defaults::COMPRESSOR_RELEASE_DEFAULT_MS,
+            compressor_makeup_gain_db: defaults::COMPRESSOR_MAKEUP_DEFAULT_DB,
+            compressor_adaptive_release: defaults::COMPRESSOR_ADAPTIVE_RELEASE_DEFAULT,
+            compressor_base_release_ms: defaults::COMPRESSOR_BASE_RELEASE_DEFAULT_MS,
+            compressor_auto_makeup_enabled: defaults::COMPRESSOR_AUTO_MAKEUP_DEFAULT,
+            compressor_target_lufs: defaults::COMPRESSOR_TARGET_LUFS_DEFAULT,
+            compressor_noise_reference_reliability:
+                defaults::COMPRESSOR_NOISE_REFERENCE_RELIABILITY_DEFAULT,
+            compressor_sidechain_highpass_enabled: defaults::COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT,
+            warmth_enabled: defaults::WARMTH_ENABLED_DEFAULT,
+            warmth_drive_db: defaults::WARMTH_DRIVE_DEFAULT_DB,
+            warmth_character: defaults::WARMTH_CHARACTER_DEFAULT,
+            warmth_mix: defaults::WARMTH_MIX_DEFAULT,
+            limiter_enabled: defaults::LIMITER_ENABLED_DEFAULT,
+            limiter_lookahead_ms: 0.5,
+            limiter_ceiling_db: defaults::LIMITER_CEILING_DEFAULT_DB,
+            limiter_release_ms: defaults::LIMITER_RELEASE_DEFAULT_MS,
+            limiter_careful_output_enabled: defaults::LIMITER_CAREFUL_OUTPUT_DEFAULT,
+            return_output_audio: false,
+            return_auto_makeup_activity: false,
+        }
+    }
+}
+
+/// Pure-Rust metrics returned by [`run_simulate_auto_eq_chain`].
+#[derive(Debug, Clone)]
+pub(crate) struct OfflineChainMetrics {
+    pub(crate) input_sample_peak_db: f32,
+    pub(crate) input_rms_db: f32,
+    pub(crate) output_sample_peak_db: f32,
+    pub(crate) pre_limiter_true_peak_db: f32,
+    pub(crate) true_peak_limiter_input_db: Option<f32>,
+    pub(crate) output_true_peak_db: f32,
+    pub(crate) output_rms_db: f32,
+    pub(crate) limiter_effective_ceiling_db: f32,
+    pub(crate) sample_headroom_db: f32,
+    pub(crate) pre_limiter_true_peak_headroom_db: f32,
+    pub(crate) true_peak_headroom_db: f32,
+    pub(crate) limiter_gain_reduction_db: f32,
+    pub(crate) true_peak_limiter_gain_reduction_db: f32,
+    pub(crate) true_peak_limited_events: u64,
+    pub(crate) compressor_gain_reduction_db: f32,
+    pub(crate) deesser_gain_reduction_db: f32,
+    pub(crate) compressor_gain_reduction_median_db: f32,
+    pub(crate) compressor_gain_reduction_p95_db: f32,
+    pub(crate) compressor_gain_reduction_active_ratio: f32,
+    pub(crate) active_output_gain_db: f32,
+    pub(crate) silence_analysis_block_count: usize,
+    pub(crate) silence_level_delta_db: Option<f32>,
+    pub(crate) compressor_pumping_score_db: f32,
+    pub(crate) non_finite_output: bool,
+    pub(crate) candidate_runtime_ms: f64,
+    pub(crate) deesser_gain_reduction_median_db: f32,
+    pub(crate) deesser_gain_reduction_p95_db: f32,
+    pub(crate) analysis_block_ms: f64,
+    pub(crate) chain_latency_samples: usize,
+    pub(crate) suppressor_latency_samples: usize,
+    pub(crate) full_chain: bool,
+    pub(crate) processing_mode: String,
+    pub(crate) tail_flush_samples: usize,
+    pub(crate) active_analysis_threshold_db: f32,
+    pub(crate) active_analysis_block_count: usize,
+    pub(crate) processed_samples: usize,
+    pub(crate) auto_makeup_activity: Option<Vec<AutoMakeupActivityInput>>,
+    pub(crate) output_audio: Option<Vec<f32>>,
+}
+
+/// Pure-Rust offline downstream DSP chain simulator (zero Python/GIL interaction).
+///
+/// When `params.full_chain && params.processing_mode == "normal"`, callers must
+/// pass frontend-rendered audio along with `frontend_latency_samples` and
+/// `frontend_activity_evidence`. When `params.full_chain &&
+/// params.processing_mode == "bypass"`, bypass clamping and the optional input
+/// pre-filter are applied here.
+pub(crate) fn run_simulate_auto_eq_chain(
+    audio: &[f32],
+    sample_rate: f64,
+    params: &OfflineChainParams,
+) -> Result<OfflineChainMetrics, String> {
+    let simulation_started = Instant::now();
+    if !sample_rate.is_finite() || !(8_000.0..=768_000.0).contains(&sample_rate) {
+        return Err("sample_rate must be finite and between 8000 and 768000 Hz".to_string());
+    }
+    if audio.iter().any(|sample| !sample.is_finite()) {
+        return Err("audio must contain only finite samples".to_string());
+    }
+    if !matches!(params.processing_mode.as_str(), "normal" | "bypass" | "raw") {
+        return Err(format!(
+            "unknown processing mode {:?}; use normal, bypass, or raw",
+            params.processing_mode
+        ));
+    }
+    let has_typed_bands = params.correction_bands.is_some() || params.tone_bands.is_some();
+    if !has_typed_bands {
+        for (index, (frequency, gain_db, q)) in params.bands.iter().copied().enumerate() {
+            validate_eq_frequency_hz(frequency, sample_rate)
+                .map_err(|error| format!("Band {index}: {error}"))?;
+            validate_eq_gain_db(gain_db).map_err(|error| format!("Band {index}: {error}"))?;
+            validate_eq_q(q).map_err(|error| format!("Band {index}: {error}"))?;
+        }
+    }
+
+    let mut owned_audio;
+    let audio_slice: &[f32] = if params.full_chain && params.processing_mode == "bypass" {
+        owned_audio = audio.to_vec();
+        for sample in &mut owned_audio {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+        if !params.input_pre_filtered {
+            let mut pre_filter_state = InputPreFilterState::default();
+            let mut pre_filter = new_input_pre_filter(sample_rate);
+            apply_input_pre_filter(
+                &mut owned_audio,
+                &mut pre_filter_state,
+                &mut pre_filter,
+                true,
+            );
+        }
+        &owned_audio
+    } else {
+        audio
+    };
+
+    let mut processor = OfflineDspBlockProcessor::new(sample_rate);
+    let full_processing = !params.full_chain || params.processing_mode == "normal";
+    processor.set_eq_enabled(full_processing && params.eq_enabled);
+
+    if let (Some(correction), Some(tone)) = (params.correction_bands, params.tone_bands) {
+        processor.set_eq_layers(&correction, &tone);
+    } else if let Some(tone) = params.tone_bands {
+        let correction = std::array::from_fn(EqBandConfig::default_for_index);
+        processor.set_eq_layers(&correction, &tone);
+    } else if let Some(correction) = params.correction_bands {
+        let tone = std::array::from_fn(EqBandConfig::default_for_index);
+        processor.set_eq_layers(&correction, &tone);
+    } else {
+        for (index, (frequency, gain_db, q)) in params.bands.iter().copied().enumerate() {
+            processor.eq_mut().set_band_frequency(index, frequency);
+            processor.eq_mut().set_band_gain(index, gain_db);
+            processor.eq_mut().set_band_q(index, q);
+        }
+    }
+
+    processor.set_deesser_enabled(params.deesser_enabled && full_processing);
+    if params.deesser_enabled && full_processing {
+        let deesser = processor.deesser_mut();
+        deesser.set_auto_enabled(params.deesser_auto_enabled);
+        deesser.set_auto_amount(params.deesser_auto_amount);
+        deesser.set_low_cut_hz(params.deesser_low_cut_hz);
+        deesser.set_high_cut_hz(params.deesser_high_cut_hz);
+        deesser.set_threshold_db(params.deesser_threshold_db);
+        deesser.set_ratio(params.deesser_ratio);
+        deesser.set_attack_ms(params.deesser_attack_ms);
+        deesser.set_release_ms(params.deesser_release_ms);
+        deesser.set_max_reduction_db(params.deesser_max_reduction_db);
+    }
+
+    processor.set_compressor_enabled(params.compressor_enabled && full_processing);
+    if params.compressor_enabled && full_processing {
+        let compressor = processor.compressor_mut();
+        // Render an established configuration, not a live makeup-slider transition.
+        // Starting the ramp at zero would understate short-capture headroom use.
+        *compressor = Compressor::new(
+            params
+                .compressor_threshold_db
+                .clamp(COMPRESSOR_THRESHOLD_MIN_DB, COMPRESSOR_THRESHOLD_MAX_DB),
+            params
+                .compressor_ratio
+                .clamp(COMPRESSOR_RATIO_MIN, COMPRESSOR_RATIO_MAX),
+            params
+                .compressor_attack_ms
+                .clamp(COMPRESSOR_ATTACK_MIN_MS, COMPRESSOR_ATTACK_MAX_MS),
+            params
+                .compressor_release_ms
+                .clamp(COMPRESSOR_RELEASE_MIN_MS, COMPRESSOR_RELEASE_MAX_MS),
+            params
+                .compressor_makeup_gain_db
+                .clamp(COMPRESSOR_MAKEUP_MIN_DB, COMPRESSOR_MAKEUP_MAX_DB),
+            6.0,
+            sample_rate,
+        );
+        compressor.set_adaptive_release(params.compressor_adaptive_release);
+        if params.compressor_adaptive_release {
+            compressor.set_base_release_time(params.compressor_base_release_ms.clamp(
+                COMPRESSOR_BASE_RELEASE_MIN_MS,
+                COMPRESSOR_BASE_RELEASE_MAX_MS,
+            ));
+        }
+        compressor.set_auto_makeup_enabled(params.compressor_auto_makeup_enabled);
+        compressor.set_noise_reference_reliability(
+            params
+                .compressor_noise_reference_reliability
+                .clamp(0.0, 1.0),
+        );
+        compressor.set_target_lufs(
+            params
+                .compressor_target_lufs
+                .clamp(COMPRESSOR_TARGET_LUFS_MIN, COMPRESSOR_TARGET_LUFS_MAX),
+        );
+        compressor.set_sidechain_highpass_enabled(params.compressor_sidechain_highpass_enabled);
+    }
+
+    processor.warmth_mut().set_parameters_immediate(
+        params.warmth_enabled && full_processing,
+        params
+            .warmth_drive_db
+            .clamp(defaults::WARMTH_DRIVE_MIN_DB, defaults::WARMTH_DRIVE_MAX_DB),
+        params.warmth_character.clamp(
+            defaults::WARMTH_CHARACTER_MIN,
+            defaults::WARMTH_CHARACTER_MAX,
+        ),
+        params
+            .warmth_mix
+            .clamp(defaults::WARMTH_MIX_MIN, defaults::WARMTH_MIX_MAX),
+    );
+
+    processor.set_limiter_enabled(params.limiter_enabled);
+    if params.full_chain && params.processing_mode != "normal" {
+        // Live Raw and bypass skip the normal lookahead limiter; output_writer still
+        // applies the configured final true-peak safety stage.
+        processor.set_normal_limiter_enabled(false);
+    }
+    let limiter_ceiling_db = params
+        .limiter_ceiling_db
+        .clamp(LIMITER_CEILING_MIN_DB, LIMITER_CEILING_MAX_DB);
+    let effective_ceiling_db = if params.limiter_enabled {
+        effective_limiter_ceiling_db(limiter_ceiling_db, params.limiter_careful_output_enabled)
+            as f32
+    } else {
+        0.0
+    };
+    if params.limiter_enabled {
+        processor
+            .limiter_mut()
+            .set_lookahead_ms(params.limiter_lookahead_ms);
+        processor
+            .limiter_mut()
+            .set_ceiling(effective_ceiling_db as f64);
+        let release_ms = params
+            .limiter_release_ms
+            .clamp(LIMITER_RELEASE_MIN_MS, LIMITER_RELEASE_MAX_MS);
+        processor.limiter_mut().set_release_time(release_ms);
+        processor
+            .true_peak_limiter_mut()
+            .set_release_ms(release_ms as f32);
+    }
+
+    let frontend_latency_samples = params.frontend_latency_samples;
+    let frontend_activity_evidence = params.frontend_activity_evidence.as_deref();
+    let processed_samples = audio_slice.len();
+
+    let mut output = FixedAudioBuffer::<f32, RT_PROCESS_BUFFER_CAPACITY>::new();
+    let mut input_square_sum = 0.0_f64;
+    let mut output_square_sum = 0.0_f64;
+    let mut input_samples = 0_usize;
+    let mut input_sample_peak = 0.0_f32;
+    let mut output_sample_peak = 0.0_f32;
+    let mut pre_limiter_true_peak = 0.0_f32;
+    let mut true_peak_limiter_input_peak = 0.0_f32;
+    let mut output_true_peak = 0.0_f32;
+    let mut limiter_peak_gain_reduction_db = 0.0_f32;
+    let mut true_peak_limiter_gain_reduction_db = 0.0_f32;
+    let mut compressor_gain_reduction_db = 0.0_f32;
+    let mut deesser_gain_reduction_db = 0.0_f32;
+    let mut true_peak_limited_events = 0_u64;
+    let mut analysis_rows: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut non_finite_output = false;
+    let downstream_latency_samples = processor.latency_samples();
+    let chain_latency_samples = frontend_latency_samples.saturating_add(downstream_latency_samples);
+    let tail_flush_samples = (sample_rate * 0.250).round() as usize;
+    let flush_samples = chain_latency_samples.saturating_add(tail_flush_samples);
+    let mut rendered_with_latency = Vec::with_capacity(audio_slice.len() + flush_samples);
+
+    let analysis_block_samples = (if frontend_activity_evidence.is_some() {
+        ten_ms_control_block_size(sample_rate)
+    } else {
+        (sample_rate * 0.020).round() as usize
+    })
+    .clamp(1, RT_PROCESS_BUFFER_CAPACITY);
+    for (block_index, chunk) in audio_slice.chunks(analysis_block_samples).enumerate() {
+        let mut block = chunk.to_vec();
+        let mut block_input_square_sum = 0.0_f64;
+        for sample in block.iter_mut() {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+            input_square_sum += (*sample as f64) * (*sample as f64);
+            block_input_square_sum += (*sample as f64) * (*sample as f64);
+            input_samples += 1;
+        }
+
+        let activity =
+            frontend_activity_evidence.and_then(|evidence| evidence.get(block_index).copied());
+        let stats = processor.process_block_with_stats_and_activity_control(
+            &mut block,
+            &mut output,
+            activity,
+        );
+        let block_input_rms = if chunk.is_empty() {
+            0.0
+        } else {
+            (block_input_square_sum / chunk.len() as f64).sqrt() as f32
+        };
+        let block_output_square_sum = output
+            .as_slice()
+            .iter()
+            .map(|sample| {
+                if !sample.is_finite() {
+                    non_finite_output = true;
+                    0.0
+                } else {
+                    (*sample as f64) * (*sample as f64)
+                }
+            })
+            .sum::<f64>();
+        let block_output_rms = if output.as_slice().is_empty() {
+            0.0
+        } else {
+            (block_output_square_sum / output.as_slice().len() as f64).sqrt() as f32
+        };
+        analysis_rows.push((
+            linear_to_db(block_input_rms),
+            linear_to_db(block_output_rms),
+            stats.compressor_gain_reduction_db,
+            stats.deesser_gain_reduction_db,
+        ));
+        input_sample_peak = input_sample_peak.max(stats.input_sample_peak);
+        output_sample_peak = output_sample_peak.max(stats.output_sample_peak);
+        pre_limiter_true_peak = pre_limiter_true_peak.max(stats.pre_limiter_true_peak);
+        true_peak_limiter_input_peak =
+            true_peak_limiter_input_peak.max(stats.true_peak_limiter_input_peak);
+        output_true_peak = output_true_peak.max(stats.output_true_peak);
+        limiter_peak_gain_reduction_db =
+            limiter_peak_gain_reduction_db.max(stats.limiter_peak_gain_reduction_db);
+        true_peak_limiter_gain_reduction_db =
+            true_peak_limiter_gain_reduction_db.max(stats.true_peak_limiter_gain_reduction_db);
+        compressor_gain_reduction_db =
+            compressor_gain_reduction_db.max(stats.compressor_gain_reduction_db);
+        deesser_gain_reduction_db = deesser_gain_reduction_db.max(stats.deesser_gain_reduction_db);
+        true_peak_limited_events =
+            true_peak_limited_events.saturating_add(stats.true_peak_limited_events);
+
+        for &sample in output.as_slice() {
+            rendered_with_latency.push(if sample.is_finite() { sample } else { 0.0 });
+        }
+    }
+
+    for chunk_len in (0..flush_samples)
+        .step_by(analysis_block_samples)
+        .map(|start| (flush_samples - start).min(analysis_block_samples))
+    {
+        let mut block = vec![0.0_f32; chunk_len];
+        let stats = processor.process_block_with_stats(&mut block, &mut output);
+        for &sample in output.as_slice() {
+            if !sample.is_finite() {
+                non_finite_output = true;
+            }
+            rendered_with_latency.push(if sample.is_finite() { sample } else { 0.0 });
+        }
+        output_sample_peak = output_sample_peak.max(stats.output_sample_peak);
+        pre_limiter_true_peak = pre_limiter_true_peak.max(stats.pre_limiter_true_peak);
+        true_peak_limiter_input_peak =
+            true_peak_limiter_input_peak.max(stats.true_peak_limiter_input_peak);
+        output_true_peak = output_true_peak.max(stats.output_true_peak);
+        limiter_peak_gain_reduction_db =
+            limiter_peak_gain_reduction_db.max(stats.limiter_peak_gain_reduction_db);
+        true_peak_limiter_gain_reduction_db =
+            true_peak_limiter_gain_reduction_db.max(stats.true_peak_limiter_gain_reduction_db);
+        compressor_gain_reduction_db =
+            compressor_gain_reduction_db.max(stats.compressor_gain_reduction_db);
+        deesser_gain_reduction_db = deesser_gain_reduction_db.max(stats.deesser_gain_reduction_db);
+        true_peak_limited_events =
+            true_peak_limited_events.saturating_add(stats.true_peak_limited_events);
+    }
+
+    let aligned_start = downstream_latency_samples.min(rendered_with_latency.len());
+    let aligned_end = aligned_start
+        .saturating_add(audio_slice.len())
+        .min(rendered_with_latency.len());
+    let mut rendered_audio = rendered_with_latency[aligned_start..aligned_end].to_vec();
+    rendered_audio.resize(audio_slice.len(), 0.0);
+    for &sample in &rendered_audio {
+        output_square_sum += (sample as f64) * (sample as f64);
+    }
+    let output_samples = rendered_audio.len();
+    for (index, row) in analysis_rows.iter_mut().enumerate() {
+        let start = index * analysis_block_samples;
+        let end = (start + analysis_block_samples).min(rendered_audio.len());
+        let block = &rendered_audio[start..end];
+        let square_sum = block
+            .iter()
+            .map(|sample| (*sample as f64) * (*sample as f64))
+            .sum::<f64>();
+        let rms = if block.is_empty() {
+            0.0
+        } else {
+            (square_sum / block.len() as f64).sqrt() as f32
+        };
+        row.1 = linear_to_db(rms);
+    }
+
+    let input_rms = if input_samples > 0 {
+        (input_square_sum / input_samples as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    let output_rms = if output_samples > 0 {
+        (output_square_sum / output_samples as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    let output_sample_peak_db = linear_to_db(output_sample_peak);
+    let pre_limiter_true_peak_db = linear_to_db(pre_limiter_true_peak);
+    let output_true_peak_db = linear_to_db(output_true_peak);
+    let input_rms_rows: Vec<f32> = analysis_rows.iter().map(|row| row.0).collect();
+    let input_floor_db = percentile_f32(&mut input_rms_rows.clone(), 0.20);
+    let input_p90_db = percentile_f32(&mut input_rms_rows.clone(), 0.90);
+    let active_threshold_db = (input_floor_db + 6.0).max(input_p90_db - 24.0).max(-60.0);
+    let mut active_compressor_reduction: Vec<f32> = analysis_rows
+        .iter()
+        .filter(|row| row.0 >= active_threshold_db)
+        .map(|row| row.2.max(0.0))
+        .collect();
+    let mut active_deesser_reduction: Vec<f32> = analysis_rows
+        .iter()
+        .filter(|row| row.0 >= active_threshold_db)
+        .map(|row| row.3.max(0.0))
+        .collect();
+    if active_compressor_reduction.len() < 3 {
+        active_compressor_reduction = analysis_rows.iter().map(|row| row.2.max(0.0)).collect();
+        active_deesser_reduction = analysis_rows.iter().map(|row| row.3.max(0.0)).collect();
+    }
+    let active_block_count = active_compressor_reduction.len();
+    let compressor_active_ratio = if active_block_count > 0 {
+        active_compressor_reduction
+            .iter()
+            .filter(|reduction| **reduction >= 0.10)
+            .count() as f32
+            / active_block_count as f32
+    } else {
+        0.0
+    };
+    let compressor_reduction_median_db =
+        percentile_f32(&mut active_compressor_reduction.clone(), 0.50);
+    let compressor_reduction_p95_db = percentile_f32(&mut active_compressor_reduction, 0.95);
+    let deesser_reduction_median_db = percentile_f32(&mut active_deesser_reduction.clone(), 0.50);
+    let deesser_reduction_p95_db = percentile_f32(&mut active_deesser_reduction, 0.95);
+    let mut active_output_gain_db: Vec<f32> = analysis_rows
+        .iter()
+        .filter(|row| row.0 >= active_threshold_db && row.0 > -100.0)
+        .map(|row| row.1 - row.0)
+        .collect();
+    // Require a distinguishable quiet interval and measurable input energy.
+    // With no such evidence, report unavailable rather than zero noise boost.
+    let has_quiet_interval = input_p90_db - input_floor_db >= 6.0;
+    let mut silence_level_deltas: Vec<f32> = analysis_rows
+        .iter()
+        .filter(|row| has_quiet_interval && row.0 < active_threshold_db && row.0 > -100.0)
+        .map(|row| row.1 - row.0)
+        .collect();
+    let silence_analysis_block_count = silence_level_deltas.len();
+    let silence_level_delta_db =
+        (!silence_level_deltas.is_empty()).then(|| percentile_f32(&mut silence_level_deltas, 0.50));
+    let active_output_gain_db = percentile_f32(&mut active_output_gain_db, 0.50);
+    // A partial final block has a different duration. Exclude it from the
+    // uniformly sampled GR trace (it still contributes to audio/level metrics).
+    let compressor_gr_trace = analysis_rows
+        .iter()
+        .take(audio_slice.len() / analysis_block_samples)
+        .map(|row| row.2.max(0.0))
+        .collect::<Vec<_>>();
+    let compressor_pumping_score_db = compressor_pumping_score(
+        &compressor_gr_trace,
+        (sample_rate / analysis_block_samples as f64) as f32,
+    );
+
+    Ok(OfflineChainMetrics {
+        input_sample_peak_db: linear_to_db(input_sample_peak),
+        input_rms_db: linear_to_db(input_rms),
+        output_sample_peak_db,
+        pre_limiter_true_peak_db,
+        true_peak_limiter_input_db: params
+            .limiter_enabled
+            .then(|| linear_to_db(true_peak_limiter_input_peak)),
+        output_true_peak_db,
+        output_rms_db: linear_to_db(output_rms),
+        limiter_effective_ceiling_db: effective_ceiling_db,
+        sample_headroom_db: effective_ceiling_db - output_sample_peak_db,
+        pre_limiter_true_peak_headroom_db: effective_ceiling_db - pre_limiter_true_peak_db,
+        true_peak_headroom_db: effective_ceiling_db - output_true_peak_db,
+        limiter_gain_reduction_db: limiter_peak_gain_reduction_db,
+        true_peak_limiter_gain_reduction_db,
+        true_peak_limited_events,
+        compressor_gain_reduction_db,
+        deesser_gain_reduction_db,
+        compressor_gain_reduction_median_db: compressor_reduction_median_db,
+        compressor_gain_reduction_p95_db: compressor_reduction_p95_db,
+        compressor_gain_reduction_active_ratio: compressor_active_ratio,
+        active_output_gain_db,
+        silence_analysis_block_count,
+        silence_level_delta_db,
+        compressor_pumping_score_db,
+        non_finite_output,
+        candidate_runtime_ms: simulation_started.elapsed().as_secs_f64() * 1000.0,
+        deesser_gain_reduction_median_db: deesser_reduction_median_db,
+        deesser_gain_reduction_p95_db: deesser_reduction_p95_db,
+        analysis_block_ms: 1000.0 * analysis_block_samples as f64 / sample_rate,
+        chain_latency_samples,
+        suppressor_latency_samples: frontend_latency_samples,
+        full_chain: params.full_chain,
+        processing_mode: params.processing_mode.clone(),
+        tail_flush_samples,
+        active_analysis_threshold_db: active_threshold_db,
+        active_analysis_block_count: active_block_count,
+        processed_samples,
+        auto_makeup_activity: params
+            .return_auto_makeup_activity
+            .then(|| params.frontend_activity_evidence.clone())
+            .flatten(),
+        output_audio: params.return_output_audio.then_some(rendered_audio),
+    })
 }
 
 /// Static part of the input conditioning's magnitude response, in dB.
@@ -1284,7 +2037,7 @@ pub fn input_prefilter_response_db(
 #[pyo3(signature = (audio, sample_rate, bands, settings=None))]
 pub fn simulate_auto_eq_chain(
     py: Python<'_>,
-    audio: numpy::PyReadonlyArray1<'_, f32>,
+    audio: &Bound<'_, PyAny>,
     sample_rate: f64,
     bands: Vec<(f64, f64, f64)>,
     settings: Option<&Bound<'_, pyo3::types::PyDict>>,
@@ -1298,7 +2051,8 @@ pub fn simulate_auto_eq_chain(
                 bands.len()
             )));
         }
-        let mut audio = audio.as_slice()?.to_vec();
+        #[cfg_attr(not(feature = "vad"), allow(unused_mut))]
+        let mut audio = crate::py_buffer::vec_f32_1d(audio, "audio")?;
         if audio.iter().any(|sample| !sample.is_finite()) {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "audio must contain only finite samples",
@@ -1388,19 +2142,6 @@ pub fn simulate_auto_eq_chain(
                 ));
             }
         }
-        if full_chain && processing_mode == "bypass" {
-            // ProcessingPath::Bypass sanitizes/clamps the input and applies the
-            // live DC blocker + fixed 80 Hz high-pass only to raw captures, while
-            // skipping gate, suppressor, EQ, de-esser, and compressor stages.
-            for sample in &mut audio {
-                *sample = sample.clamp(-1.0, 1.0);
-            }
-            if !py_dict_bool(settings, "input_pre_filtered", false)? {
-                let mut pre_filter_state = InputPreFilterState::default();
-                let mut pre_filter = new_input_pre_filter(sample_rate);
-                apply_input_pre_filter(&mut audio, &mut pre_filter_state, &mut pre_filter, true);
-            }
-        }
         let has_typed_bands = match settings {
             Some(settings) => {
                 settings.get_item("eq_bands_v2")?.is_some()
@@ -1425,20 +2166,17 @@ pub fn simulate_auto_eq_chain(
             }
         }
 
-        let mut processor = OfflineDspBlockProcessor::new(sample_rate);
-        // `processing_mode` selects a path only for the explicit full-chain API;
-        // preserve the legacy downstream simulation when full_chain is omitted.
-        let full_processing = !full_chain || processing_mode == "normal";
         let eq_enabled_default = py_dict_bool(settings, "enabled", defaults::EQ_ENABLED_DEFAULT)?;
         let eq_enabled = py_dict_bool(settings, "eq_enabled", eq_enabled_default)?;
-        processor.set_eq_enabled(full_processing && eq_enabled);
         let correction_configs =
             py_dict_eq_bands_v2_key(settings, "eq_correction_bands_v2", sample_rate)?.or(
                 py_dict_eq_bands_v2_key(settings, "correction_bands", sample_rate)?,
             );
         let tone_configs = py_dict_eq_bands_v2_key(settings, "eq_tone_bands_v2", sample_rate)?
             .or(py_dict_eq_bands_v2_key(settings, "eq_bands", sample_rate)?);
-        if correction_configs.is_some() || tone_configs.is_some() {
+        let (correction_bands, tone_bands) = if correction_configs.is_some()
+            || tone_configs.is_some()
+        {
             let default_bands = || {
                 (0..NUM_BANDS)
                     .map(EqBandConfig::default_for_index)
@@ -1456,19 +2194,24 @@ pub fn simulate_auto_eq_chain(
             {
                 crate::apply_eq_dynamic_bands(&mut tone_configs, &dyn_tone, sample_rate)?;
             }
-            let correction_bands = std::array::from_fn(|index| correction_configs[index]);
-            let tone_bands = std::array::from_fn(|index| tone_configs[index]);
-            processor.set_eq_layers(&correction_bands, &tone_bands);
+            (
+                Some(std::array::from_fn(|index| correction_configs[index])),
+                Some(std::array::from_fn(|index| tone_configs[index])),
+            )
         } else if let Some(mut configs) = py_dict_eq_bands_v2(settings, sample_rate)? {
             if let Some(dyn_tone) = py_dict_eq_dynamic_bands_key(settings, "eq_tone_dynamic_bands")?
                 .or(py_dict_eq_dynamic_bands_key(settings, "eq_dynamic_bands")?)
             {
                 crate::apply_eq_dynamic_bands(&mut configs, &dyn_tone, sample_rate)?;
             }
-            let correction_bands = std::array::from_fn(EqBandConfig::default_for_index);
-            let tone_bands = std::array::from_fn(|index| configs[index]);
-            processor.set_eq_layers(&correction_bands, &tone_bands);
-        } else {
+            (
+                Some(std::array::from_fn(EqBandConfig::default_for_index)),
+                Some(std::array::from_fn(|index| configs[index])),
+            )
+        } else if let Some(dyn_tone) =
+            py_dict_eq_dynamic_bands_key(settings, "eq_tone_dynamic_bands")?
+                .or(py_dict_eq_dynamic_bands_key(settings, "eq_dynamic_bands")?)
+        {
             let mut tone_configs: Vec<EqBandConfig> = (0..NUM_BANDS)
                 .map(EqBandConfig::default_for_index)
                 .collect();
@@ -1477,632 +2220,314 @@ pub fn simulate_auto_eq_chain(
                 tone_configs[index].gain_db = gain_db;
                 tone_configs[index].q = q;
             }
-            if let Some(dyn_tone) = py_dict_eq_dynamic_bands_key(settings, "eq_tone_dynamic_bands")?
-                .or(py_dict_eq_dynamic_bands_key(settings, "eq_dynamic_bands")?)
-            {
-                crate::apply_eq_dynamic_bands(&mut tone_configs, &dyn_tone, sample_rate)?;
-                let correction_bands = std::array::from_fn(EqBandConfig::default_for_index);
-                let tone_bands = std::array::from_fn(|index| tone_configs[index]);
-                processor.set_eq_layers(&correction_bands, &tone_bands);
-            } else {
-                for (index, (frequency, gain_db, q)) in bands.iter().copied().enumerate() {
-                    processor.eq_mut().set_band_frequency(index, frequency);
-                    processor.eq_mut().set_band_gain(index, gain_db);
-                    processor.eq_mut().set_band_q(index, q);
-                }
-            }
-        }
+            crate::apply_eq_dynamic_bands(&mut tone_configs, &dyn_tone, sample_rate)?;
+            (
+                Some(std::array::from_fn(EqBandConfig::default_for_index)),
+                Some(std::array::from_fn(|index| tone_configs[index])),
+            )
+        } else {
+            (None, None)
+        };
 
-        let deesser_enabled = py_dict_bool(
-            settings,
-            "deesser_enabled",
-            defaults::DEESSER_ENABLED_DEFAULT,
-        )?;
         let return_output_audio = py_dict_bool(
             settings,
             "return_output_audio",
             full_chain && processing_mode == "raw",
         )?;
-        processor.set_deesser_enabled(deesser_enabled && full_processing);
-        if deesser_enabled && full_processing {
-            let deesser = processor.deesser_mut();
-            deesser.set_auto_enabled(py_dict_bool(
+        let bands_arr: [(f64, f64, f64); NUM_BANDS] = std::array::from_fn(|index| bands[index]);
+        let params = OfflineChainParams {
+            full_chain,
+            processing_mode,
+            input_pre_filtered: py_dict_bool(settings, "input_pre_filtered", false)?,
+            frontend_latency_samples,
+            frontend_activity_evidence,
+            eq_enabled,
+            bands: bands_arr,
+            correction_bands,
+            tone_bands,
+            deesser_enabled: py_dict_bool(
+                settings,
+                "deesser_enabled",
+                defaults::DEESSER_ENABLED_DEFAULT,
+            )?,
+            deesser_auto_enabled: py_dict_bool(
                 settings,
                 "deesser_auto_enabled",
                 defaults::DEESSER_AUTO_ENABLED_DEFAULT,
-            )?);
-            deesser.set_auto_amount(py_dict_f64(
+            )?,
+            deesser_auto_amount: py_dict_f64(
                 settings,
                 "deesser_auto_amount",
                 defaults::DEESSER_AUTO_AMOUNT_DEFAULT,
-            )?);
-            deesser.set_low_cut_hz(py_dict_f64(
+            )?,
+            deesser_low_cut_hz: py_dict_f64(
                 settings,
                 "deesser_low_cut_hz",
                 defaults::DEESSER_LOW_CUT_DEFAULT_HZ,
-            )?);
-            deesser.set_high_cut_hz(py_dict_f64(
+            )?,
+            deesser_high_cut_hz: py_dict_f64(
                 settings,
                 "deesser_high_cut_hz",
                 defaults::DEESSER_HIGH_CUT_DEFAULT_HZ,
-            )?);
-            deesser.set_threshold_db(py_dict_f64(
+            )?,
+            deesser_threshold_db: py_dict_f64(
                 settings,
                 "deesser_threshold_db",
                 defaults::DEESSER_THRESHOLD_DEFAULT_DB,
-            )?);
-            deesser.set_ratio(py_dict_f64(
-                settings,
-                "deesser_ratio",
-                defaults::DEESSER_RATIO_DEFAULT,
-            )?);
-            deesser.set_attack_ms(py_dict_f64(
+            )?,
+            deesser_ratio: py_dict_f64(settings, "deesser_ratio", defaults::DEESSER_RATIO_DEFAULT)?,
+            deesser_attack_ms: py_dict_f64(
                 settings,
                 "deesser_attack_ms",
                 defaults::DEESSER_ATTACK_DEFAULT_MS,
-            )?);
-            deesser.set_release_ms(py_dict_f64(
+            )?,
+            deesser_release_ms: py_dict_f64(
                 settings,
                 "deesser_release_ms",
                 defaults::DEESSER_RELEASE_DEFAULT_MS,
-            )?);
-            deesser.set_max_reduction_db(py_dict_f64(
+            )?,
+            deesser_max_reduction_db: py_dict_f64(
                 settings,
                 "deesser_max_reduction_db",
                 defaults::DEESSER_MAX_REDUCTION_DEFAULT_DB,
-            )?);
-        }
-
-        let compressor_enabled = py_dict_bool(
-            settings,
-            "compressor_enabled",
-            defaults::COMPRESSOR_ENABLED_DEFAULT,
-        )?;
-        processor.set_compressor_enabled(compressor_enabled && full_processing);
-        if compressor_enabled && full_processing {
-            let compressor = processor.compressor_mut();
-            // Render an established configuration, not a live makeup-slider transition.
-            // Starting the ramp at zero would understate short-capture headroom use.
-            *compressor = Compressor::new(
-                py_dict_f64_in(
-                    settings,
-                    "compressor_threshold_db",
-                    defaults::COMPRESSOR_THRESHOLD_DEFAULT_DB,
-                    COMPRESSOR_THRESHOLD_MIN_DB,
-                    COMPRESSOR_THRESHOLD_MAX_DB,
-                )?,
-                py_dict_f64_in(
-                    settings,
-                    "compressor_ratio",
-                    defaults::COMPRESSOR_RATIO_DEFAULT,
-                    COMPRESSOR_RATIO_MIN,
-                    COMPRESSOR_RATIO_MAX,
-                )?,
-                py_dict_f64_in(
-                    settings,
-                    "compressor_attack_ms",
-                    defaults::COMPRESSOR_ATTACK_DEFAULT_MS,
-                    COMPRESSOR_ATTACK_MIN_MS,
-                    COMPRESSOR_ATTACK_MAX_MS,
-                )?,
-                py_dict_f64_in(
-                    settings,
-                    "compressor_release_ms",
-                    defaults::COMPRESSOR_RELEASE_DEFAULT_MS,
-                    COMPRESSOR_RELEASE_MIN_MS,
-                    COMPRESSOR_RELEASE_MAX_MS,
-                )?,
-                py_dict_f64_in(
-                    settings,
-                    "compressor_makeup_gain_db",
-                    defaults::COMPRESSOR_MAKEUP_DEFAULT_DB,
-                    COMPRESSOR_MAKEUP_MIN_DB,
-                    COMPRESSOR_MAKEUP_MAX_DB,
-                )?,
-                6.0,
-                sample_rate,
-            );
-            let adaptive_release = py_dict_bool(
+            )?,
+            compressor_enabled: py_dict_bool(
+                settings,
+                "compressor_enabled",
+                defaults::COMPRESSOR_ENABLED_DEFAULT,
+            )?,
+            compressor_threshold_db: py_dict_f64_in(
+                settings,
+                "compressor_threshold_db",
+                defaults::COMPRESSOR_THRESHOLD_DEFAULT_DB,
+                COMPRESSOR_THRESHOLD_MIN_DB,
+                COMPRESSOR_THRESHOLD_MAX_DB,
+            )?,
+            compressor_ratio: py_dict_f64_in(
+                settings,
+                "compressor_ratio",
+                defaults::COMPRESSOR_RATIO_DEFAULT,
+                COMPRESSOR_RATIO_MIN,
+                COMPRESSOR_RATIO_MAX,
+            )?,
+            compressor_attack_ms: py_dict_f64_in(
+                settings,
+                "compressor_attack_ms",
+                defaults::COMPRESSOR_ATTACK_DEFAULT_MS,
+                COMPRESSOR_ATTACK_MIN_MS,
+                COMPRESSOR_ATTACK_MAX_MS,
+            )?,
+            compressor_release_ms: py_dict_f64_in(
+                settings,
+                "compressor_release_ms",
+                defaults::COMPRESSOR_RELEASE_DEFAULT_MS,
+                COMPRESSOR_RELEASE_MIN_MS,
+                COMPRESSOR_RELEASE_MAX_MS,
+            )?,
+            compressor_makeup_gain_db: py_dict_f64_in(
+                settings,
+                "compressor_makeup_gain_db",
+                defaults::COMPRESSOR_MAKEUP_DEFAULT_DB,
+                COMPRESSOR_MAKEUP_MIN_DB,
+                COMPRESSOR_MAKEUP_MAX_DB,
+            )?,
+            compressor_adaptive_release: py_dict_bool(
                 settings,
                 "compressor_adaptive_release",
                 defaults::COMPRESSOR_ADAPTIVE_RELEASE_DEFAULT,
-            )?;
-            compressor.set_adaptive_release(adaptive_release);
-            if adaptive_release {
-                compressor.set_base_release_time(py_dict_f64_in(
-                    settings,
-                    "compressor_base_release_ms",
-                    defaults::COMPRESSOR_BASE_RELEASE_DEFAULT_MS,
-                    COMPRESSOR_BASE_RELEASE_MIN_MS,
-                    COMPRESSOR_BASE_RELEASE_MAX_MS,
-                )?);
-            }
-            compressor.set_auto_makeup_enabled(py_dict_bool(
+            )?,
+            compressor_base_release_ms: py_dict_f64_in(
+                settings,
+                "compressor_base_release_ms",
+                defaults::COMPRESSOR_BASE_RELEASE_DEFAULT_MS,
+                COMPRESSOR_BASE_RELEASE_MIN_MS,
+                COMPRESSOR_BASE_RELEASE_MAX_MS,
+            )?,
+            compressor_auto_makeup_enabled: py_dict_bool(
                 settings,
                 "compressor_auto_makeup_enabled",
                 defaults::COMPRESSOR_AUTO_MAKEUP_DEFAULT,
-            )?);
-            compressor.set_noise_reference_reliability(py_dict_f64_in(
-                settings,
-                "compressor_noise_reference_reliability",
-                defaults::COMPRESSOR_NOISE_REFERENCE_RELIABILITY_DEFAULT,
-                0.0,
-                1.0,
-            )?);
-            compressor.set_target_lufs(py_dict_f64_in(
+            )?,
+            compressor_target_lufs: py_dict_f64_in(
                 settings,
                 "compressor_target_lufs",
                 defaults::COMPRESSOR_TARGET_LUFS_DEFAULT,
                 COMPRESSOR_TARGET_LUFS_MIN,
                 COMPRESSOR_TARGET_LUFS_MAX,
-            )?);
-            compressor.set_sidechain_highpass_enabled(py_dict_bool(
+            )?,
+            compressor_noise_reference_reliability: py_dict_f64_in(
+                settings,
+                "compressor_noise_reference_reliability",
+                defaults::COMPRESSOR_NOISE_REFERENCE_RELIABILITY_DEFAULT,
+                0.0,
+                1.0,
+            )?,
+            compressor_sidechain_highpass_enabled: py_dict_bool(
                 settings,
                 "compressor_sidechain_highpass_enabled",
                 defaults::COMPRESSOR_SIDECHAIN_HIGHPASS_DEFAULT,
-            )?);
-        }
-
-        let warmth_enabled =
-            py_dict_bool(settings, "warmth_enabled", defaults::WARMTH_ENABLED_DEFAULT)?;
-        let warmth_drive_db = py_dict_f64_in(
-            settings,
-            "warmth_drive_db",
-            defaults::WARMTH_DRIVE_DEFAULT_DB,
-            defaults::WARMTH_DRIVE_MIN_DB,
-            defaults::WARMTH_DRIVE_MAX_DB,
-        )?;
-        let warmth_character = py_dict_f64_in(
-            settings,
-            "warmth_character",
-            defaults::WARMTH_CHARACTER_DEFAULT,
-            defaults::WARMTH_CHARACTER_MIN,
-            defaults::WARMTH_CHARACTER_MAX,
-        )?;
-        let warmth_mix = py_dict_f64_in(
-            settings,
-            "warmth_mix",
-            defaults::WARMTH_MIX_DEFAULT,
-            defaults::WARMTH_MIX_MIN,
-            defaults::WARMTH_MIX_MAX,
-        )?;
-        processor.warmth_mut().set_parameters_immediate(
-            warmth_enabled && full_processing,
-            warmth_drive_db,
-            warmth_character,
-            warmth_mix,
-        );
-
-        let limiter_enabled = py_dict_bool(
-            settings,
-            "limiter_enabled",
-            defaults::LIMITER_ENABLED_DEFAULT,
-        )?;
-        processor.set_limiter_enabled(limiter_enabled);
-        if full_chain && processing_mode != "normal" {
-            // Live Raw and bypass skip the normal lookahead limiter; output_writer still
-            // applies the configured final true-peak safety stage.
-            processor.set_normal_limiter_enabled(false);
-        }
-        let limiter_ceiling_db = py_dict_f64_in(
-            settings,
-            "limiter_ceiling_db",
-            defaults::LIMITER_CEILING_DEFAULT_DB,
-            LIMITER_CEILING_MIN_DB,
-            LIMITER_CEILING_MAX_DB,
-        )?;
-        let careful_output_enabled = py_dict_bool(
-            settings,
-            "limiter_careful_output_enabled",
-            defaults::LIMITER_CAREFUL_OUTPUT_DEFAULT,
-        )?;
-        let effective_ceiling_db = if limiter_enabled {
-            effective_limiter_ceiling_db(limiter_ceiling_db, careful_output_enabled) as f32
-        } else {
-            0.0
-        };
-        if limiter_enabled {
-            processor.limiter_mut().set_lookahead_ms(py_dict_f64(
+            )?,
+            warmth_enabled: py_dict_bool(
                 settings,
-                "limiter_lookahead_ms",
-                0.5,
-            )?);
-            processor
-                .limiter_mut()
-                .set_ceiling(effective_ceiling_db as f64);
-            let release_ms = py_dict_f64_in(
+                "warmth_enabled",
+                defaults::WARMTH_ENABLED_DEFAULT,
+            )?,
+            warmth_drive_db: py_dict_f64_in(
+                settings,
+                "warmth_drive_db",
+                defaults::WARMTH_DRIVE_DEFAULT_DB,
+                defaults::WARMTH_DRIVE_MIN_DB,
+                defaults::WARMTH_DRIVE_MAX_DB,
+            )?,
+            warmth_character: py_dict_f64_in(
+                settings,
+                "warmth_character",
+                defaults::WARMTH_CHARACTER_DEFAULT,
+                defaults::WARMTH_CHARACTER_MIN,
+                defaults::WARMTH_CHARACTER_MAX,
+            )?,
+            warmth_mix: py_dict_f64_in(
+                settings,
+                "warmth_mix",
+                defaults::WARMTH_MIX_DEFAULT,
+                defaults::WARMTH_MIX_MIN,
+                defaults::WARMTH_MIX_MAX,
+            )?,
+            limiter_enabled: py_dict_bool(
+                settings,
+                "limiter_enabled",
+                defaults::LIMITER_ENABLED_DEFAULT,
+            )?,
+            limiter_lookahead_ms: py_dict_f64(settings, "limiter_lookahead_ms", 0.5)?,
+            limiter_ceiling_db: py_dict_f64_in(
+                settings,
+                "limiter_ceiling_db",
+                defaults::LIMITER_CEILING_DEFAULT_DB,
+                LIMITER_CEILING_MIN_DB,
+                LIMITER_CEILING_MAX_DB,
+            )?,
+            limiter_release_ms: py_dict_f64_in(
                 settings,
                 "limiter_release_ms",
                 defaults::LIMITER_RELEASE_DEFAULT_MS,
                 LIMITER_RELEASE_MIN_MS,
                 LIMITER_RELEASE_MAX_MS,
-            )?;
-            processor.limiter_mut().set_release_time(release_ms);
-            processor
-                .true_peak_limiter_mut()
-                .set_release_ms(release_ms as f32);
-        }
-
-        let processed_samples = audio.len();
-        let auto_makeup_activity_output = if return_auto_makeup_activity {
-            frontend_activity_evidence
-                .as_ref()
-                .map(|evidence| serialize_auto_makeup_activity(evidence))
-        } else {
-            None
+            )?,
+            limiter_careful_output_enabled: py_dict_bool(
+                settings,
+                "limiter_careful_output_enabled",
+                defaults::LIMITER_CAREFUL_OUTPUT_DEFAULT,
+            )?,
+            return_output_audio,
+            return_auto_makeup_activity,
         };
-        let simulation = py.detach(move || {
-            let mut output = FixedAudioBuffer::<f32, RT_PROCESS_BUFFER_CAPACITY>::new();
-            let mut input_square_sum = 0.0_f64;
-            let mut output_square_sum = 0.0_f64;
-            let mut input_samples = 0_usize;
-            let mut input_sample_peak = 0.0_f32;
-            let mut output_sample_peak = 0.0_f32;
-            let mut pre_limiter_true_peak = 0.0_f32;
-            let mut true_peak_limiter_input_peak = 0.0_f32;
-            let mut output_true_peak = 0.0_f32;
-            let mut limiter_peak_gain_reduction_db = 0.0_f32;
-            let mut true_peak_limiter_gain_reduction_db = 0.0_f32;
-            let mut compressor_gain_reduction_db = 0.0_f32;
-            let mut deesser_gain_reduction_db = 0.0_f32;
-            let mut true_peak_limited_events = 0_u64;
-            let mut analysis_rows: Vec<(f32, f32, f32, f32)> = Vec::new();
-            let mut non_finite_output = false;
-            let audio = audio.as_slice();
-            let downstream_latency_samples = processor.latency_samples();
-            let chain_latency_samples =
-                frontend_latency_samples.saturating_add(downstream_latency_samples);
-            let tail_flush_samples = (sample_rate * 0.250).round() as usize;
-            let flush_samples = chain_latency_samples.saturating_add(tail_flush_samples);
-            let mut rendered_with_latency = Vec::with_capacity(audio.len() + flush_samples);
 
-            let analysis_block_samples = (if frontend_activity_evidence.is_some() {
-                ten_ms_control_block_size(sample_rate)
-            } else {
-                (sample_rate * 0.020).round() as usize
-            })
-            .clamp(1, RT_PROCESS_BUFFER_CAPACITY);
-            for (block_index, chunk) in audio.chunks(analysis_block_samples).enumerate() {
-                let mut block = chunk.to_vec();
-                let mut block_input_square_sum = 0.0_f64;
-                for sample in block.iter_mut() {
-                    if !sample.is_finite() {
-                        *sample = 0.0;
-                    }
-                    input_square_sum += (*sample as f64) * (*sample as f64);
-                    block_input_square_sum += (*sample as f64) * (*sample as f64);
-                    input_samples += 1;
-                }
+        let metrics = py
+            .detach(move || run_simulate_auto_eq_chain(&audio, sample_rate, &params))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let candidate_runtime_ms = simulation_started.elapsed().as_secs_f64() * 1000.0;
 
-                let activity = frontend_activity_evidence
-                    .as_ref()
-                    .and_then(|evidence| evidence.get(block_index).copied());
-                let stats = processor.process_block_with_stats_and_activity_control(
-                    &mut block,
-                    &mut output,
-                    activity,
-                );
-                let block_input_rms = if chunk.is_empty() {
-                    0.0
-                } else {
-                    (block_input_square_sum / chunk.len() as f64).sqrt() as f32
-                };
-                let block_output_square_sum = output
-                    .as_slice()
-                    .iter()
-                    .map(|sample| {
-                        if !sample.is_finite() {
-                            non_finite_output = true;
-                            0.0
-                        } else {
-                            (*sample as f64) * (*sample as f64)
-                        }
-                    })
-                    .sum::<f64>();
-                let block_output_rms = if output.as_slice().is_empty() {
-                    0.0
-                } else {
-                    (block_output_square_sum / output.as_slice().len() as f64).sqrt() as f32
-                };
-                analysis_rows.push((
-                    linear_to_db(block_input_rms),
-                    linear_to_db(block_output_rms),
-                    stats.compressor_gain_reduction_db,
-                    stats.deesser_gain_reduction_db,
-                ));
-                input_sample_peak = input_sample_peak.max(stats.input_sample_peak);
-                output_sample_peak = output_sample_peak.max(stats.output_sample_peak);
-                pre_limiter_true_peak = pre_limiter_true_peak.max(stats.pre_limiter_true_peak);
-                true_peak_limiter_input_peak =
-                    true_peak_limiter_input_peak.max(stats.true_peak_limiter_input_peak);
-                output_true_peak = output_true_peak.max(stats.output_true_peak);
-                limiter_peak_gain_reduction_db =
-                    limiter_peak_gain_reduction_db.max(stats.limiter_peak_gain_reduction_db);
-                true_peak_limiter_gain_reduction_db = true_peak_limiter_gain_reduction_db
-                    .max(stats.true_peak_limiter_gain_reduction_db);
-                compressor_gain_reduction_db =
-                    compressor_gain_reduction_db.max(stats.compressor_gain_reduction_db);
-                deesser_gain_reduction_db =
-                    deesser_gain_reduction_db.max(stats.deesser_gain_reduction_db);
-                true_peak_limited_events =
-                    true_peak_limited_events.saturating_add(stats.true_peak_limited_events);
-
-                for &sample in output.as_slice() {
-                    rendered_with_latency.push(if sample.is_finite() { sample } else { 0.0 });
-                }
-            }
-
-            for chunk_len in (0..flush_samples)
-                .step_by(analysis_block_samples)
-                .map(|start| (flush_samples - start).min(analysis_block_samples))
-            {
-                let mut block = vec![0.0_f32; chunk_len];
-                let stats = processor.process_block_with_stats(&mut block, &mut output);
-                for &sample in output.as_slice() {
-                    if !sample.is_finite() {
-                        non_finite_output = true;
-                    }
-                    rendered_with_latency.push(if sample.is_finite() { sample } else { 0.0 });
-                }
-                output_sample_peak = output_sample_peak.max(stats.output_sample_peak);
-                pre_limiter_true_peak = pre_limiter_true_peak.max(stats.pre_limiter_true_peak);
-                true_peak_limiter_input_peak =
-                    true_peak_limiter_input_peak.max(stats.true_peak_limiter_input_peak);
-                output_true_peak = output_true_peak.max(stats.output_true_peak);
-                limiter_peak_gain_reduction_db =
-                    limiter_peak_gain_reduction_db.max(stats.limiter_peak_gain_reduction_db);
-                true_peak_limiter_gain_reduction_db = true_peak_limiter_gain_reduction_db
-                    .max(stats.true_peak_limiter_gain_reduction_db);
-                compressor_gain_reduction_db =
-                    compressor_gain_reduction_db.max(stats.compressor_gain_reduction_db);
-                deesser_gain_reduction_db =
-                    deesser_gain_reduction_db.max(stats.deesser_gain_reduction_db);
-                true_peak_limited_events =
-                    true_peak_limited_events.saturating_add(stats.true_peak_limited_events);
-            }
-
-            let aligned_start = downstream_latency_samples.min(rendered_with_latency.len());
-            let aligned_end = aligned_start
-                .saturating_add(audio.len())
-                .min(rendered_with_latency.len());
-            let mut rendered_audio = rendered_with_latency[aligned_start..aligned_end].to_vec();
-            rendered_audio.resize(audio.len(), 0.0);
-            for &sample in &rendered_audio {
-                output_square_sum += (sample as f64) * (sample as f64);
-            }
-            let output_samples = rendered_audio.len();
-            for (index, row) in analysis_rows.iter_mut().enumerate() {
-                let start = index * analysis_block_samples;
-                let end = (start + analysis_block_samples).min(rendered_audio.len());
-                let block = &rendered_audio[start..end];
-                let square_sum = block
-                    .iter()
-                    .map(|sample| (*sample as f64) * (*sample as f64))
-                    .sum::<f64>();
-                let rms = if block.is_empty() {
-                    0.0
-                } else {
-                    (square_sum / block.len() as f64).sqrt() as f32
-                };
-                row.1 = linear_to_db(rms);
-            }
-
-            let input_rms = if input_samples > 0 {
-                (input_square_sum / input_samples as f64).sqrt() as f32
-            } else {
-                0.0
-            };
-            let output_rms = if output_samples > 0 {
-                (output_square_sum / output_samples as f64).sqrt() as f32
-            } else {
-                0.0
-            };
-            let output_sample_peak_db = linear_to_db(output_sample_peak);
-            let pre_limiter_true_peak_db = linear_to_db(pre_limiter_true_peak);
-            let output_true_peak_db = linear_to_db(output_true_peak);
-            let mut input_rms_rows: Vec<f32> = analysis_rows.iter().map(|row| row.0).collect();
-            let input_floor_db = percentile_f32(&mut input_rms_rows.clone(), 0.20);
-            let input_p90_db = percentile_f32(&mut input_rms_rows, 0.90);
-            let active_threshold_db = (input_floor_db + 6.0).max(input_p90_db - 24.0).max(-60.0);
-            let mut active_compressor_reduction: Vec<f32> = analysis_rows
-                .iter()
-                .filter(|row| row.0 >= active_threshold_db)
-                .map(|row| row.2.max(0.0))
-                .collect();
-            let mut active_deesser_reduction: Vec<f32> = analysis_rows
-                .iter()
-                .filter(|row| row.0 >= active_threshold_db)
-                .map(|row| row.3.max(0.0))
-                .collect();
-            if active_compressor_reduction.len() < 3 {
-                active_compressor_reduction =
-                    analysis_rows.iter().map(|row| row.2.max(0.0)).collect();
-                active_deesser_reduction = analysis_rows.iter().map(|row| row.3.max(0.0)).collect();
-            }
-            let active_block_count = active_compressor_reduction.len();
-            let compressor_active_ratio = if active_block_count > 0 {
-                active_compressor_reduction
-                    .iter()
-                    .filter(|reduction| **reduction >= 0.10)
-                    .count() as f32
-                    / active_block_count as f32
-            } else {
-                0.0
-            };
-            let compressor_reduction_median_db =
-                percentile_f32(&mut active_compressor_reduction.clone(), 0.50);
-            let compressor_reduction_p95_db =
-                percentile_f32(&mut active_compressor_reduction, 0.95);
-            let deesser_reduction_median_db =
-                percentile_f32(&mut active_deesser_reduction.clone(), 0.50);
-            let deesser_reduction_p95_db = percentile_f32(&mut active_deesser_reduction, 0.95);
-            let mut active_output_gain_db: Vec<f32> = analysis_rows
-                .iter()
-                .filter(|row| row.0 >= active_threshold_db && row.0 > -100.0)
-                .map(|row| row.1 - row.0)
-                .collect();
-            // Require a distinguishable quiet interval and measurable input energy.
-            // With no such evidence, report unavailable rather than zero noise boost.
-            let has_quiet_interval = input_p90_db - input_floor_db >= 6.0;
-            let mut silence_level_deltas: Vec<f32> = analysis_rows
-                .iter()
-                .filter(|row| has_quiet_interval && row.0 < active_threshold_db && row.0 > -100.0)
-                .map(|row| row.1 - row.0)
-                .collect();
-            let silence_analysis_block_count = silence_level_deltas.len();
-            let silence_level_delta_db = (!silence_level_deltas.is_empty())
-                .then(|| percentile_f32(&mut silence_level_deltas, 0.50));
-            let active_output_gain_db = percentile_f32(&mut active_output_gain_db, 0.50);
-            // A partial final block has a different duration. Exclude it from the
-            // uniformly sampled GR trace (it still contributes to audio/level metrics).
-            let compressor_gr_trace = analysis_rows
-                .iter()
-                .take(audio.len() / analysis_block_samples)
-                .map(|row| row.2.max(0.0))
-                .collect::<Vec<_>>();
-            let compressor_pumping_score_db = compressor_pumping_score(
-                &compressor_gr_trace,
-                (sample_rate / analysis_block_samples as f64) as f32,
-            );
-            AutoEqSimulationResult {
-                input_sample_peak_db: linear_to_db(input_sample_peak),
-                input_rms_db: linear_to_db(input_rms),
-                output_sample_peak_db,
-                pre_limiter_true_peak_db,
-                true_peak_limiter_input_db: limiter_enabled
-                    .then(|| linear_to_db(true_peak_limiter_input_peak)),
-                output_true_peak_db,
-                output_rms_db: linear_to_db(output_rms),
-                limiter_peak_gain_reduction_db,
-                true_peak_limiter_gain_reduction_db,
-                true_peak_limited_events,
-                compressor_gain_reduction_db,
-                deesser_gain_reduction_db,
-                compressor_reduction_median_db,
-                compressor_reduction_p95_db,
-                compressor_active_ratio,
-                active_output_gain_db,
-                silence_analysis_block_count,
-                analysis_block_samples,
-                silence_level_delta_db,
-                compressor_pumping_score_db,
-                non_finite_output,
-                candidate_runtime_ms: simulation_started.elapsed().as_secs_f64() * 1000.0,
-                deesser_reduction_median_db,
-                deesser_reduction_p95_db,
-                chain_latency_samples,
-                tail_flush_samples,
-                active_threshold_db,
-                active_block_count,
-                rendered_audio,
-            }
-        });
-
-        let AutoEqSimulationResult {
-            input_sample_peak_db,
-            input_rms_db,
-            output_sample_peak_db,
-            pre_limiter_true_peak_db,
-            true_peak_limiter_input_db,
-            output_true_peak_db,
-            output_rms_db,
-            limiter_peak_gain_reduction_db,
-            true_peak_limiter_gain_reduction_db,
-            true_peak_limited_events,
-            compressor_gain_reduction_db,
-            deesser_gain_reduction_db,
-            compressor_reduction_median_db,
-            compressor_reduction_p95_db,
-            compressor_active_ratio,
-            active_output_gain_db,
-            silence_analysis_block_count,
-            analysis_block_samples,
-            silence_level_delta_db,
-            compressor_pumping_score_db,
-            non_finite_output,
-            candidate_runtime_ms,
-            deesser_reduction_median_db,
-            deesser_reduction_p95_db,
-            chain_latency_samples,
-            tail_flush_samples,
-            active_threshold_db,
-            active_block_count,
-            rendered_audio,
-        } = simulation;
         let diagnostics = pyo3::types::PyDict::new(py);
-        diagnostics.set_item("input_sample_peak_db", input_sample_peak_db)?;
-        diagnostics.set_item("input_rms_db", input_rms_db)?;
-        diagnostics.set_item("output_sample_peak_db", output_sample_peak_db)?;
-        diagnostics.set_item("pre_limiter_true_peak_db", pre_limiter_true_peak_db)?;
-        diagnostics.set_item("true_peak_limiter_input_db", true_peak_limiter_input_db)?;
-        diagnostics.set_item("output_true_peak_db", output_true_peak_db)?;
-        diagnostics.set_item("output_rms_db", output_rms_db)?;
-        diagnostics.set_item("limiter_effective_ceiling_db", effective_ceiling_db)?;
+        diagnostics.set_item("input_sample_peak_db", metrics.input_sample_peak_db)?;
+        diagnostics.set_item("input_rms_db", metrics.input_rms_db)?;
+        diagnostics.set_item("output_sample_peak_db", metrics.output_sample_peak_db)?;
+        diagnostics.set_item("pre_limiter_true_peak_db", metrics.pre_limiter_true_peak_db)?;
         diagnostics.set_item(
-            "sample_headroom_db",
-            effective_ceiling_db - output_sample_peak_db,
+            "true_peak_limiter_input_db",
+            metrics.true_peak_limiter_input_db,
         )?;
+        diagnostics.set_item("output_true_peak_db", metrics.output_true_peak_db)?;
+        diagnostics.set_item("output_rms_db", metrics.output_rms_db)?;
+        diagnostics.set_item(
+            "limiter_effective_ceiling_db",
+            metrics.limiter_effective_ceiling_db,
+        )?;
+        diagnostics.set_item("sample_headroom_db", metrics.sample_headroom_db)?;
         diagnostics.set_item(
             "pre_limiter_true_peak_headroom_db",
-            effective_ceiling_db - pre_limiter_true_peak_db,
+            metrics.pre_limiter_true_peak_headroom_db,
         )?;
+        diagnostics.set_item("true_peak_headroom_db", metrics.true_peak_headroom_db)?;
         diagnostics.set_item(
-            "true_peak_headroom_db",
-            effective_ceiling_db - output_true_peak_db,
+            "limiter_gain_reduction_db",
+            metrics.limiter_gain_reduction_db,
         )?;
-        diagnostics.set_item("limiter_gain_reduction_db", limiter_peak_gain_reduction_db)?;
         diagnostics.set_item(
             "true_peak_limiter_gain_reduction_db",
-            true_peak_limiter_gain_reduction_db,
+            metrics.true_peak_limiter_gain_reduction_db,
         )?;
-        diagnostics.set_item("true_peak_limited_events", true_peak_limited_events)?;
-        diagnostics.set_item("compressor_gain_reduction_db", compressor_gain_reduction_db)?;
-        diagnostics.set_item("deesser_gain_reduction_db", deesser_gain_reduction_db)?;
+        diagnostics.set_item("true_peak_limited_events", metrics.true_peak_limited_events)?;
+        diagnostics.set_item(
+            "compressor_gain_reduction_db",
+            metrics.compressor_gain_reduction_db,
+        )?;
+        diagnostics.set_item(
+            "deesser_gain_reduction_db",
+            metrics.deesser_gain_reduction_db,
+        )?;
         diagnostics.set_item(
             "compressor_gain_reduction_median_db",
-            compressor_reduction_median_db,
+            metrics.compressor_gain_reduction_median_db,
         )?;
         diagnostics.set_item(
             "compressor_gain_reduction_p95_db",
-            compressor_reduction_p95_db,
+            metrics.compressor_gain_reduction_p95_db,
         )?;
         diagnostics.set_item(
             "compressor_gain_reduction_active_ratio",
-            compressor_active_ratio,
+            metrics.compressor_gain_reduction_active_ratio,
         )?;
-        diagnostics.set_item("active_output_gain_db", active_output_gain_db)?;
-        diagnostics.set_item("silence_analysis_block_count", silence_analysis_block_count)?;
-        diagnostics.set_item("silence_level_delta_db", silence_level_delta_db)?;
-        diagnostics.set_item("compressor_pumping_score_db", compressor_pumping_score_db)?;
-        diagnostics.set_item("non_finite_output", non_finite_output)?;
+        diagnostics.set_item("active_output_gain_db", metrics.active_output_gain_db)?;
+        diagnostics.set_item(
+            "silence_analysis_block_count",
+            metrics.silence_analysis_block_count,
+        )?;
+        diagnostics.set_item("silence_level_delta_db", metrics.silence_level_delta_db)?;
+        diagnostics.set_item(
+            "compressor_pumping_score_db",
+            metrics.compressor_pumping_score_db,
+        )?;
+        diagnostics.set_item("non_finite_output", metrics.non_finite_output)?;
         diagnostics.set_item("candidate_runtime_ms", candidate_runtime_ms)?;
         diagnostics.set_item(
             "deesser_gain_reduction_median_db",
-            deesser_reduction_median_db,
+            metrics.deesser_gain_reduction_median_db,
         )?;
-        diagnostics.set_item("deesser_gain_reduction_p95_db", deesser_reduction_p95_db)?;
         diagnostics.set_item(
-            "analysis_block_ms",
-            1000.0 * analysis_block_samples as f64 / sample_rate,
+            "deesser_gain_reduction_p95_db",
+            metrics.deesser_gain_reduction_p95_db,
         )?;
-        diagnostics.set_item("chain_latency_samples", chain_latency_samples)?;
-        diagnostics.set_item("suppressor_latency_samples", frontend_latency_samples)?;
-        diagnostics.set_item("full_chain", full_chain)?;
-        diagnostics.set_item("processing_mode", processing_mode)?;
-        diagnostics.set_item("tail_flush_samples", tail_flush_samples)?;
-        diagnostics.set_item("active_analysis_threshold_db", active_threshold_db)?;
-        diagnostics.set_item("active_analysis_block_count", active_block_count)?;
-        diagnostics.set_item("processed_samples", processed_samples)?;
+        diagnostics.set_item("analysis_block_ms", metrics.analysis_block_ms)?;
+        diagnostics.set_item("chain_latency_samples", metrics.chain_latency_samples)?;
+        diagnostics.set_item(
+            "suppressor_latency_samples",
+            metrics.suppressor_latency_samples,
+        )?;
+        diagnostics.set_item("full_chain", metrics.full_chain)?;
+        diagnostics.set_item("processing_mode", metrics.processing_mode)?;
+        diagnostics.set_item("tail_flush_samples", metrics.tail_flush_samples)?;
+        diagnostics.set_item(
+            "active_analysis_threshold_db",
+            metrics.active_analysis_threshold_db,
+        )?;
+        diagnostics.set_item(
+            "active_analysis_block_count",
+            metrics.active_analysis_block_count,
+        )?;
+        diagnostics.set_item("processed_samples", metrics.processed_samples)?;
         if return_auto_makeup_activity {
-            match auto_makeup_activity_output {
-                Some(activity) => diagnostics.set_item("auto_makeup_activity", activity)?,
+            match metrics.auto_makeup_activity {
+                Some(activity) => diagnostics.set_item(
+                    "auto_makeup_activity",
+                    serialize_auto_makeup_activity(&activity),
+                )?,
                 None => diagnostics.set_item("auto_makeup_activity", py.None())?,
             }
         }
-        if return_output_audio {
+        if let Some(output_audio) = metrics.output_audio {
             diagnostics.set_item(
                 "output_audio",
-                numpy::PyArray1::from_vec(py, rendered_audio),
+                crate::py_buffer::to_py_f32_array(py, &output_audio)?,
             )?;
         }
         Ok(diagnostics.into_any().unbind())
@@ -2118,7 +2543,7 @@ pub fn simulate_auto_eq_chain(
 #[pyo3(signature = (audio, sample_rate, threshold=0.48))]
 pub fn analyze_vad_probabilities(
     py: Python<'_>,
-    audio: numpy::PyReadonlyArray1<'_, f32>,
+    audio: &Bound<'_, PyAny>,
     sample_rate: u32,
     threshold: f32,
 ) -> PyResult<Vec<f32>> {
@@ -2128,14 +2553,7 @@ pub fn analyze_vad_probabilities(
                 "sample_rate must be positive",
             ));
         }
-        let samples = audio
-            .as_slice()
-            .map_err(|error| {
-                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "audio must be a contiguous float32 array: {error}"
-                ))
-            })?
-            .to_vec();
+        let samples = crate::py_buffer::vec_f32_1d(audio, "audio")?;
 
         let probabilities =
             py.detach(move || silero_offline_probabilities(&samples, sample_rate, threshold));
@@ -2886,9 +3304,9 @@ impl PyAudioProcessor {
     #[staticmethod]
     fn input_spectrum_bin_frequencies(out: &Bound<'_, PyAny>) -> PyResult<()> {
         crate::catch_panic(|| {
-            let mut out = writable_band_array(out)?;
-            band_slice(&mut out)?.copy_from_slice(&input_spectrum_bin_frequencies());
-            Ok(())
+            let buf = writable_band_buffer(out)?;
+            buf.copy_from_slice(out.py(), &input_spectrum_bin_frequencies())
+                .map_err(|_| pyo3::exceptions::PyValueError::new_err(band_array_error()))
         })
     }
 
@@ -2896,8 +3314,12 @@ impl PyAudioProcessor {
     /// returns the frame's sequence number, or 0 when there is no frame.
     fn read_input_spectrum(&self, out: &Bound<'_, PyAny>) -> PyResult<u64> {
         crate::catch_panic(|| {
-            let mut out = writable_band_array(out)?;
-            Ok(self.processor.read_input_spectrum(band_slice(&mut out)?))
+            let buf = writable_band_buffer(out)?;
+            let mut bands = [0.0_f32; INPUT_SPECTRUM_BIN_COUNT];
+            let sequence = self.processor.read_input_spectrum(&mut bands);
+            buf.copy_from_slice(out.py(), &bands)
+                .map_err(|_| pyo3::exceptions::PyValueError::new_err(band_array_error()))?;
+            Ok(sequence)
         })
     }
 
@@ -2919,6 +3341,15 @@ impl PyAudioProcessor {
 
     fn get_output_full_scale_count(&self) -> u64 {
         self.processor.get_output_full_scale_count()
+    }
+
+    /// Capture all live 60 Hz meter/reduction/VAD/peak/full-scale/dynamic-EQ values in one call.
+    ///
+    /// When `consume_peaks` is `True`, atomically swaps and clears the three peak-since-read
+    /// holds; only the single authorized meter tick should pass `True`.
+    #[pyo3(signature = (consume_peaks=false))]
+    fn get_live_telemetry(&self, consume_peaks: bool) -> PyResult<super::LiveTelemetrySnapshot> {
+        crate::catch_panic(|| Ok(self.processor.get_live_telemetry(consume_peaks)))
     }
 
     fn get_compressor_gain_reduction_db(&self) -> f32 {
@@ -3480,6 +3911,16 @@ impl PyAudioProcessor {
                     .load(Ordering::Relaxed),
             )?;
             diagnostics.set_item(
+                "output_raw_mode_status",
+                cfg!(windows).then(|| self.processor.shared.output.raw_mode.status().as_str()),
+            )?;
+            diagnostics.set_item(
+                "output_raw_mode_hresult",
+                cfg!(windows)
+                    .then(|| self.processor.shared.output.raw_mode.hresult())
+                    .flatten(),
+            )?;
+            diagnostics.set_item(
                 "output_largest_callback_frames",
                 self.processor
                     .shared
@@ -3546,6 +3987,16 @@ impl PyAudioProcessor {
                     .input
                     .exclusive_mode_failure_code
                     .load(Ordering::Relaxed),
+            )?;
+            diagnostics.set_item(
+                "input_raw_mode_status",
+                cfg!(windows).then(|| self.processor.shared.input.raw_mode.status().as_str()),
+            )?;
+            diagnostics.set_item(
+                "input_raw_mode_hresult",
+                cfg!(windows)
+                    .then(|| self.processor.shared.input.raw_mode.hresult())
+                    .flatten(),
             )?;
             diagnostics.set_item("engine_latency_ms", self.processor.get_engine_latency_ms())?;
             let device_buffer = self.processor.read_output_device_buffer();
@@ -3639,14 +4090,13 @@ impl PyAudioProcessor {
         })
     }
 
-    /// Stop recording and return audio data as NumPy array
+    /// Stop recording and return audio data as a float32 `array.array('f')`
     fn stop_raw_recording(&self, py: Python) -> PyResult<Py<PyAny>> {
         crate::catch_panic(|| {
             if let Some(audio) = self.processor.stop_raw_recording() {
-                // Zero-copy transfer to NumPy
-                use numpy::PyArray1;
-                let array = PyArray1::from_vec(py, audio);
-                Ok(array.into_any().unbind())
+                Ok(crate::py_buffer::to_py_f32_array(py, &audio)?
+                    .into_any()
+                    .unbind())
             } else {
                 Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                     "No recording in progress",
@@ -3676,15 +4126,11 @@ impl PyAudioProcessor {
     }
 
     /// Queue a mono calibration probe on the selected CPAL output route.
-    fn queue_output_probe(&self, samples: numpy::PyReadonlyArray1<'_, f32>) -> PyResult<()> {
+    fn queue_output_probe(&self, samples: &Bound<'_, PyAny>) -> PyResult<()> {
         crate::catch_panic(|| {
-            let samples = samples.as_slice().map_err(|error| {
-                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "output probe must be a contiguous float32 array: {error}"
-                ))
-            })?;
+            let samples = crate::py_buffer::vec_f32_1d(samples, "output probe")?;
             self.processor
-                .queue_output_probe(samples)
+                .queue_output_probe(&samples)
                 .map_err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>)
         })
     }
@@ -3761,28 +4207,30 @@ fn band_array_error() -> String {
     )
 }
 
-/// `out` borrowed for writing; any other type, dtype or dimension count is a
-/// `TypeError`, a read-only or already borrowed array a `ValueError`.
-fn writable_band_array<'py>(
-    out: &Bound<'py, PyAny>,
-) -> PyResult<numpy::PyReadwriteArray1<'py, f32>> {
-    use numpy::PyArrayMethods;
-    out.cast::<numpy::PyArray1<f32>>()
-        .map_err(|_| pyo3::exceptions::PyTypeError::new_err(band_array_error()))?
-        .try_readwrite()
+/// `out` borrowed for writing via PEP 3118; any other type, dtype or dimension
+/// count is a `TypeError`, a read-only, strided or wrong-length buffer a `ValueError`.
+fn writable_band_buffer(out: &Bound<'_, PyAny>) -> PyResult<pyo3::buffer::PyBuffer<f32>> {
+    use pyo3::buffer::{ElementType, PyUntypedBuffer};
+    let untyped = PyUntypedBuffer::get(out)
+        .map_err(|_| pyo3::exceptions::PyTypeError::new_err(band_array_error()))?;
+    let fmt_bytes = untyped.format().to_bytes();
+    let elem_type = ElementType::from_format(untyped.format());
+    if !crate::py_buffer::is_native_endian_format(fmt_bytes)
+        || elem_type != (ElementType::Float { bytes: 4 })
+        || untyped.item_size() != 4
+        || untyped.dimensions() != 1
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(band_array_error()));
+    }
+    if untyped.readonly()
+        || !untyped.is_c_contiguous()
+        || untyped.item_count() != INPUT_SPECTRUM_BIN_COUNT
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(band_array_error()));
+    }
+    untyped
+        .into_typed::<f32>()
         .map_err(|_| pyo3::exceptions::PyValueError::new_err(band_array_error()))
-}
-
-/// The array's values, one per band; a strided array or another length is
-/// a `ValueError`.
-fn band_slice<'a>(
-    array: &'a mut numpy::PyReadwriteArray1<'_, f32>,
-) -> PyResult<&'a mut [f32; INPUT_SPECTRUM_BIN_COUNT]> {
-    array
-        .as_slice_mut()
-        .ok()
-        .and_then(|values| values.try_into().ok())
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(band_array_error()))
 }
 
 /// Whether a DeepFilter worker runs without the realtime priority it asked for.

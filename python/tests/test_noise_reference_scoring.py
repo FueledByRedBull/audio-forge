@@ -58,8 +58,9 @@ def test_the_octave_bands_have_a_4_khz_centre_that_spans_2_8_to_5_7_khz():
     for frequency in (2900.0, 4000.0, 5500.0):
         frames = noise_reference._frame_analysis(_tone(frequency), SAMPLE_RATE)
         assert frames is not None
-        assert frames.band_levels_db.shape[1] == len(OCTAVE_CENTERS_HZ)
-        assert int(np.argmax(np.median(frames.band_levels_db, axis=0))) == four_khz
+        band_levels = np.asarray(frames.band_levels_db)
+        assert band_levels.shape[1] == len(OCTAVE_CENTERS_HZ)
+        assert int(np.argmax(np.median(band_levels, axis=0))) == four_khz
 
 
 def _varying_bands(seconds: float = 6.0) -> np.ndarray:
@@ -79,7 +80,7 @@ def _varying_bands(seconds: float = 6.0) -> np.ndarray:
 def test_octave_stability_and_spectral_flux_summarise_the_band_levels():
     frames = noise_reference._frame_analysis(_varying_bands(), SAMPLE_RATE)
     assert frames is not None
-    levels = frames.band_levels_db
+    levels = np.asarray(frames.band_levels_db)
     count, bands = levels.shape
 
     # Typical band swing: the median over bands of each band's 10th-90th percentile spread.
@@ -111,7 +112,7 @@ def test_a_single_analysis_window_has_no_spectral_flux():
         _white(0.01, seconds=0.2), SAMPLE_RATE, frame_size=int(SAMPLE_RATE * 0.2)
     )
     assert frames is not None
-    assert frames.band_levels_db.shape[0] == 1
+    assert len(frames.band_levels_db) == 1
     assert frames.spectral_flux_db == 0.0
     assert frames.octave_stability_db == 0.0
 
@@ -140,7 +141,8 @@ def test_vad_interpolation_aligns_silero_windows_to_frame_centers():
     assert out is not None
     assert out[0] == 0.0
     assert out[-1] == 1.0
-    assert np.all((out >= 0.0) & (out <= 1.0))
+    out_arr = np.asarray(out)
+    assert np.all((out_arr >= 0.0) & (out_arr <= 1.0))
 
 
 def test_vad_interpolation_matches_44100_hz_and_48000_hz_cadence():
@@ -160,7 +162,7 @@ def test_vad_interpolation_matches_44100_hz_and_48000_hz_cadence():
     expected_48000 = (centres / (48_000 * 512 / 16_000) - 0.5) / (count - 1)
     np.testing.assert_allclose(out_44100, expected_44100, atol=1e-9)
     np.testing.assert_allclose(out_48000, expected_48000, atol=1e-9)
-    assert np.all(np.abs(out_44100 - out_48000) > 0.005)
+    assert np.all(np.abs(np.asarray(out_44100) - np.asarray(out_48000)) > 0.005)
     assert abs(out_44100[-1] - out_48000[-1]) > 0.04
 
 
@@ -425,8 +427,8 @@ def test_a_capture_too_short_to_analyse_has_a_minus_120_db_placeholder_spectrum(
 def test_a_capture_with_one_analysis_window_has_a_measured_spectrum():
     result = analyze_noise_reference(_white(0.01, seconds=0.1), None, SAMPLE_RATE)
 
-    assert result.frequencies.size == 2049
-    assert np.all(result.explicit_spectrum_db > -120.0)
+    assert len(result.frequencies) == 2049
+    assert all(value > -120.0 for value in result.explicit_spectrum_db)
 
 
 def _speech_with_quiet_gaps() -> np.ndarray:

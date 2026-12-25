@@ -53,14 +53,14 @@ Screenshots use example devices and settings.
 
 ## Download & Quick Setup (Windows)
 
-Open the [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest) and download **`AudioForge-v<version>-win64.msi`** (recommended installer) or `AudioForge-v<version>-win64-ultra.7z` (portable folder). Both bundle all AI models and runtimes — no Python or Rust needed. AudioForge also checks GitHub for newer releases automatically (or manually under **Settings > Help > Check for updates**).
+Open the [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest) and download **`AudioForge-v<version>-win64.msi`** (recommended installer) or `AudioForge-v<version>-win64-ultra.7z` (portable folder). Both bundle all AI models and runtimes, so you do not need Python or Rust. AudioForge also checks GitHub for newer releases automatically (or manually under **Settings > Help > Check for updates**).
 
 1. **Install VB-CABLE (once).** Download and install the free [VB-CABLE](https://vb-audio.com/Cable/) virtual audio cable (restart if asked). Skip this only if you're listening on headphones.
 2. **Pick devices in AudioForge.** Set **Input** to your real microphone and **Output** to **CABLE Input (VB-Audio Virtual Cable)**. (First-run setup warns you if VB-CABLE is missing and has a Refresh button once installed.)
 3. **Point Discord / OBS / Zoom at the cable.** In your call/streaming app, set the microphone (Input Device) to **CABLE Output (VB-Audio Virtual Cable)**.
-   > **Quick check:** AudioForge Output = **CABLE Input** → Discord Input = **CABLE Output**. Those two names are easy to swap!
+   > **Quick check:** AudioForge Output is **CABLE Input**, and Discord Input is **CABLE Output**. Those two names are easy to swap!
 4. **Press Start and speak.** Check that both AudioForge's meters and Discord's mic test bar move.
-5. **Tune your voice.** Run **Auto Voice Setup** (one short room-noise + speech recording, then click **Keep & Finish** — `Ctrl+Z` always undoes), or pick **DeepFilterNet** under **Noise suppression** for stronger background noise removal. Use **Compact window** on Overview (or `Ctrl+Shift+A`) for a small always-on-top call widget.
+5. **Tune your voice.** Run **Auto Voice Setup** (one short room-noise and speech recording, then click **Keep & Finish**; `Ctrl+Z` always undoes), or pick **DeepFilterNet** under **Noise suppression** for stronger background noise removal. Use **Compact window** on Overview (or `Ctrl+Shift+A`) for a small always-on-top call widget.
 
 <details>
 <summary>Startup, quit, and tray options</summary>
@@ -167,8 +167,9 @@ there.
   80 Hz high-pass and, while the limiter is on, the final true-peak limiter and
   ceiling. **Raw** also skips the input filter, for troubleshooting.
 - **Compare Recording:** after calibration, hear the same passage as original,
-  current, and proposed processing before you apply anything. The Review page
-  also draws the proposed EQ over the current one.
+  current, and proposed processing with click-free crossfade switching before
+  you apply anything. The Review page also draws the proposed EQ over the
+  current one.
 - **EQ graph:** hover to read the frequency and gain of the total curve.
   Double-click a band handle, or press **Delete** on the selected band, to reset
   that band as one undo step. In Bypass and Raw the graph says "EQ not running".
@@ -330,9 +331,10 @@ Reliability and diagnostics:
 - Device refresh keeps your selection when the device is still available.
   Streams prefer 48 kHz when the device supports it.
 - **Settings > Help > Export diagnostics** writes a size-limited support file. It
-  includes configuration, health fields and the last setup result, replaces
-  device names with report-specific codes, and excludes audio, environment
-  variables, secrets, and arbitrary paths.
+  includes configuration, health fields (including Windows WASAPI RAW-mode
+  status and HRESULT codes), and the last setup result, replaces device names
+  with report-specific codes, and excludes audio, environment variables,
+  secrets, and arbitrary paths.
 
 </details>
 
@@ -387,9 +389,10 @@ that device.
 ## Quick Start From Source
 
 These steps are for building AudioForge, not for running the download. The
-engine is written in Rust and the interface in PySide6. You need Windows 10
-(1809+) or 11 x64, PowerShell 7+, Git, CPython 3.13 x64 (exact version in
-`.python-version`), uv, rustup with the toolchain selected by
+audio engine, analysis, configuration, and platform code run in Rust, and the
+interface is a thin PySide6 QML shell with no runtime NumPy dependency. You
+need Windows 10 (1809+) or 11 x64, PowerShell 7+, Git, CPython 3.13 x64 (exact
+version in `.python-version`), uv, rustup with the toolchain selected by
 `rust-toolchain.toml`, MSVC C++ Build Tools, GitHub CLI (`gh`), and 7-Zip.
 Install these prerequisites separately; `dev.ps1` does not install system tools
 or download Python.

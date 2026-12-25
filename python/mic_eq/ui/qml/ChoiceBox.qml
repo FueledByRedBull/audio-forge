@@ -24,8 +24,8 @@ ComboBox {
     property bool raised: false
     readonly property alias shown: shownText
     readonly property real windowHeight: Window.height
-    readonly property bool hcDisabled: !enabled && Look.t.highContrast
-    opacity: enabled || Look.t.highContrast ? 1 : 0.45
+    readonly property bool hcDisabled: Look.hcDisabled(enabled)
+    opacity: Look.controlOpacity(enabled)
     implicitHeight: 32
     implicitWidth: 170
     leftPadding: 10 + (lead.width > 0 ? lead.width + 6 : 0)

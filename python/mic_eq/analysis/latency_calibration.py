@@ -10,8 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-
-import numpy as np
+from typing import Any
 
 from ..mic_eq_core import analyze_latency as _native_analyze_latency
 from ..mic_eq_core import generate_probe_signal
@@ -39,8 +38,8 @@ class LatencyCalibrationResult:
 
 
 def analyze_latency(
-    reference_probe: np.ndarray | None,
-    recorded_signal: np.ndarray | None,
+    reference_probe: Any | None,
+    recorded_signal: Any | None,
     sample_rate: int = 48_000,
     min_search_ms: float = 5.0,
     max_search_ms: float = 500.0,

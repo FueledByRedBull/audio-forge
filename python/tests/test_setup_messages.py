@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import ast
 import functools
+import re
 from pathlib import Path
 
 import pytest
 
 from mic_eq.ui.setup_messages import is_mapped, plain_error, plain_reason, plain_reasons
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 ANALYSIS = Path(__file__).resolve().parents[1] / "mic_eq" / "analysis"
+RUST_ANALYSIS = REPO_ROOT / "rust-core" / "src" / "analysis"
 MODULES = (
     "voice_setup.py",
     "noise_reference.py",
@@ -20,6 +23,38 @@ MODULES = (
     "auto_eq_parts/optimizer.py",
     "auto_eq_parts/headroom.py",
 )
+RUST_MODULES = (
+    "noise_reference.rs",
+    "failure_detection.rs",
+    "joint_tuning.rs",
+    "compressor_cal.rs",
+    "optimizer.rs",
+    "headroom.rs",
+    "voice_setup_features.rs",
+    "voice_setup_verify.rs",
+    "voice_setup.rs",
+)
+_RUST_PUSH_REASON_RE = re.compile(
+    r"\b(?P<recv>[A-Za-z0-9_]*reasons[A-Za-z0-9_]*)\s*\.push\(\s*(?:format!\(\s*)?\"(?P<lit>(?:[^\"\\]|\\.)*)\"",
+    re.DOTALL,
+)
+_RUST_UNAVAILABLE_RE = re.compile(
+    r"\bunavailable_result\([^;]*?\"(?P<lit>(?:[^\"\\]|\\.)*)\"",
+    re.DOTALL,
+)
+_RUST_HELPER_REASON_RE = re.compile(
+    r"(?<!fn )\b(?:verification_outcome|add_abstention)\([^;]*?\"(?P<lit>(?:[^\"\\]|\\.)*)\"",
+    re.DOTALL,
+)
+_RUST_COMP_P95_FN_RE = re.compile(
+    r"pub fn compressor_p95_target_status\b.*?\n\}",
+    re.DOTALL,
+)
+_RUST_SOME_STR_RE = re.compile(
+    r"Some\(\s*(?:format!\(\s*)?\"(?P<lit>(?:[^\"\\]|\\.)*)\"",
+    re.DOTALL,
+)
+_RUST_FMT_PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}")
 # Words the analysis uses among itself that a person setting up a microphone should not meet.
 JARGON = (
     "p95", "VAD", "dBTP", "candidate", "holdout", "held-out", "incumbent", "stationary",
@@ -107,6 +142,28 @@ def _reason_literals() -> dict[str, set[str]]:
                 for inner in ast.walk(node):
                     if isinstance(inner, ast.Return) and isinstance(inner.value, ast.Tuple):
                         add(module, _literals(inner.value.elts[1]))
+    for rust_module in RUST_MODULES:
+        rust_path = RUST_ANALYSIS / rust_module
+        if not rust_path.exists():
+            continue
+        source = rust_path.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+        def add_rust_literal(raw_lit: str) -> None:
+            cleaned = re.sub(r"\\\r?\n\s*", "", raw_lit)
+            add(rust_module, [_RUST_FMT_PLACEHOLDER_RE.sub("1.5", cleaned)])
+
+        for match in _RUST_PUSH_REASON_RE.finditer(source):
+            if match.group("recv") in ("hard_fail_reasons", "soft_failures"):
+                continue
+            add_rust_literal(match.group("lit"))
+        for match in _RUST_UNAVAILABLE_RE.finditer(source):
+            add_rust_literal(match.group("lit"))
+        for match in _RUST_HELPER_REASON_RE.finditer(source):
+            add_rust_literal(match.group("lit"))
+        if rust_module == "compressor_cal.rs":
+            fn_match = _RUST_COMP_P95_FN_RE.search(source)
+            if fn_match is not None:
+                for lit_match in _RUST_SOME_STR_RE.finditer(fn_match.group(0)):
+                    add_rust_literal(lit_match.group("lit"))
     # The silent-reference reason is a module constant appended by name.
     from mic_eq.analysis.noise_reference import SILENT_REFERENCE_REASON
 

@@ -23,7 +23,7 @@
 use super::biquad::{coefficient_crossfade_samples, BiquadType};
 use std::f64::consts::PI;
 
-const MIN_SVF_Q: f64 = 1e-6;
+pub(crate) const MIN_SVF_Q: f64 = 1e-6;
 const MAX_SVF_Q: f64 = 1e3;
 const MIN_SVF_FREQUENCY_HZ: f64 = 1e-3;
 /// Keep `tan(pi * fc / fs)` strictly well-conditioned in `f64` while still
@@ -33,7 +33,7 @@ const MAX_SVF_GAIN_DB: f64 = 120.0;
 const PARAM_EPS: f64 = 1e-12;
 const VICANEK_PHI2_MIN: f64 = 1.0e-10;
 const VICANEK_DISC_TOL: f64 = 1.0e-12;
-const UNITY_GAIN_EPS_DB: f64 = 1.0e-12;
+pub(crate) const UNITY_GAIN_EPS_DB: f64 = 1.0e-12;
 const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
 /// Flush integrator states well above `f64::MIN_POSITIVE` (~2.2e-308) so
 /// offline callers without hardware FTZ/DAZ never hit x86 subnormal penalties
@@ -73,7 +73,7 @@ fn sanitized_parameters(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SvfParams {
+pub(crate) struct SvfParams {
     g: f64,
     k: f64,
     m0: f64,
@@ -209,7 +209,7 @@ fn poles_to_unity_svf(a1: f64, a2: f64) -> Option<SvfParams> {
 /// `(b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2)` to passive Cytomic
 /// ZDF SVF parameters `(g, k, m0, m1, m2)`.
 #[inline]
-fn biquad_to_svf(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Option<SvfParams> {
+pub(crate) fn biquad_to_svf(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Option<SvfParams> {
     if !(b0.is_finite() && b1.is_finite() && b2.is_finite() && a1.is_finite() && a2.is_finite()) {
         return None;
     }
@@ -241,6 +241,182 @@ fn biquad_to_svf(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Option<SvfParam
     } else {
         None
     }
+}
+
+/// Compute normalized Vicanek (2016) Nyquist-matched biquad coefficients
+/// `(b0, b1, b2, a1, a2)` with `a0 = 1.0`.
+///
+/// Returns `None` when the design falls outside the valid Vicanek/SVF domain
+/// (`phi2 < 1e-10`, negative discriminant, or non-finite/unstable SVF mapping).
+pub(crate) fn vicanek_biquad_coeffs(
+    filter_type: BiquadType,
+    frequency: f64,
+    gain_db: f64,
+    q: f64,
+    sample_rate: f64,
+) -> Option<(f64, f64, f64, f64, f64)> {
+    let q = q.max(MIN_SVF_Q);
+    let w0 = 2.0 * PI * frequency / sample_rate;
+    let f0 = 2.0 * frequency / sample_rate;
+    let f0_sq = f0 * f0;
+    let sh = (0.5 * w0).sin();
+    let phi1 = sh * sh;
+    let phi0 = 1.0 - phi1;
+    let phi2 = 4.0 * phi0 * phi1;
+    if !phi2.is_finite() || phi2 < VICANEK_PHI2_MIN {
+        return None;
+    }
+
+    let (b0, b1, b2, a1, a2) = match filter_type {
+        BiquadType::Peaking => {
+            if gain_db.abs() < UNITY_GAIN_EPS_DB {
+                return Some((1.0, 0.0, 0.0, 0.0, 0.0));
+            }
+            let g_lin = 10.0_f64.powf(gain_db.abs() / 20.0);
+            let a = g_lin.sqrt();
+            let (a1, a2, s_plus) = vicanek_poles(w0, a * q);
+            let big_a0 = s_plus * s_plus;
+            let big_a1 = (1.0 - a1 + a2).powi(2);
+            let one_minus_f0_sq = 1.0 - f0_sq;
+            let term_sq = one_minus_f0_sq * one_minus_f0_sq;
+            let num_term = a * f0 / q;
+            let den_term = f0 / (a * q);
+            let h_nyq_sq = (term_sq + num_term * num_term) / (term_sq + den_term * den_term);
+            let g_sq = g_lin * g_lin;
+            let big_b0 = big_a0;
+            let big_b1 = big_a1 * h_nyq_sq;
+            let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
+            let big_b2 = (g_sq * denom_at_w0 - big_b0 * phi0 - big_b1 * phi1) / phi2;
+            let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
+            if gain_db < 0.0 {
+                invert_biquad(b0, b1, b2, a1, a2)?
+            } else {
+                (b0, b1, b2, a1, a2)
+            }
+        }
+        BiquadType::LowShelf => {
+            if gain_db.abs() < UNITY_GAIN_EPS_DB {
+                return Some((1.0, 0.0, 0.0, 0.0, 0.0));
+            }
+            let a = 10.0_f64.powf(gain_db.abs() / 40.0);
+            let sa = a.sqrt();
+            let (a1, a2, s_plus) = vicanek_poles(w0 / sa, q);
+            let big_a0 = s_plus * s_plus;
+            let big_a1 = (1.0 - a1 + a2).powi(2);
+            let a_sq = a * a;
+            let cross = sa * f0 / q;
+            let cross_sq = cross * cross;
+            let num_real = a * f0_sq - 1.0;
+            let den_real = f0_sq - a;
+            let h_nyq_sq =
+                a_sq * (num_real * num_real + cross_sq) / (den_real * den_real + cross_sq);
+            let big_b0 = a_sq * a_sq * big_a0;
+            let big_b1 = h_nyq_sq * big_a1;
+            // Anchor the 3rd constraint at wm = min(w0, pi/2) so non-zero slope at
+            // w0 -> pi cannot blow up B2 / phi2 into a resonant midband peak.
+            let wm = w0.min(0.5 * PI);
+            let u_sq = (wm / w0).powi(2);
+            let num_m = (a - u_sq).powi(2) + (a / (q * q)) * u_sq;
+            let den_m = (1.0 - a * u_sq).powi(2) + (a / (q * q)) * u_sq;
+            let h_m_sq = a_sq * (num_m / den_m);
+            let shm = (0.5 * wm).sin();
+            let phi1_m = shm * shm;
+            let phi0_m = 1.0 - phi1_m;
+            let phi2_m = 4.0 * phi0_m * phi1_m;
+            let denom_at_wm = vicanek_denom_sq_at(a2, s_plus, wm);
+            let big_b2 = (h_m_sq * denom_at_wm - big_b0 * phi0_m - big_b1 * phi1_m) / phi2_m;
+            let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
+            if gain_db < 0.0 {
+                invert_biquad(b0, b1, b2, a1, a2)?
+            } else {
+                (b0, b1, b2, a1, a2)
+            }
+        }
+        BiquadType::HighShelf => {
+            if gain_db.abs() < UNITY_GAIN_EPS_DB {
+                return Some((1.0, 0.0, 0.0, 0.0, 0.0));
+            }
+            // Cut-first duality keeps pole frequency w0 / sqrt(a) strictly below Nyquist.
+            let a = 10.0_f64.powf(gain_db.abs() / 40.0);
+            let sa = a.sqrt();
+            let (a1, a2, s_plus) = vicanek_poles(w0 / sa, q);
+            let big_a0 = s_plus * s_plus;
+            let big_a1 = (1.0 - a1 + a2).powi(2);
+            let inv_a_sq = 1.0 / (a * a);
+            let cross = sa * f0 / q;
+            let cross_sq = cross * cross;
+            let num_real = a * f0_sq - 1.0;
+            let den_real = f0_sq - a;
+            let h_nyq_sq =
+                inv_a_sq * (num_real * num_real + cross_sq) / (den_real * den_real + cross_sq);
+            let big_b0 = big_a0;
+            let big_b1 = h_nyq_sq * big_a1;
+            // Anchor the 3rd constraint at wm = min(w0, pi/2) to match LowShelf duality
+            // and prevent midband blowup as w0 -> pi.
+            let wm = w0.min(0.5 * PI);
+            let u_sq = (wm / w0).powi(2);
+            let num_m = (a - u_sq).powi(2) + (a / (q * q)) * u_sq;
+            let den_m = (1.0 - a * u_sq).powi(2) + (a / (q * q)) * u_sq;
+            let h_m_sq = inv_a_sq * (num_m / den_m);
+            let shm = (0.5 * wm).sin();
+            let phi1_m = shm * shm;
+            let phi0_m = 1.0 - phi1_m;
+            let phi2_m = 4.0 * phi0_m * phi1_m;
+            let denom_at_wm = vicanek_denom_sq_at(a2, s_plus, wm);
+            let big_b2 = (h_m_sq * denom_at_wm - big_b0 * phi0_m - big_b1 * phi1_m) / phi2_m;
+            let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
+            if gain_db > 0.0 {
+                invert_biquad(b0, b1, b2, a1, a2)?
+            } else {
+                (b0, b1, b2, a1, a2)
+            }
+        }
+        BiquadType::LowPass => {
+            // Vicanek (2016) Section 4.1: 1st-order numerator (b2 = 0) matching
+            // exact unity at DC and exact |H(w0)| = Q without near-Nyquist passband boost.
+            let (a1, a2, s_plus) = vicanek_poles(w0, q);
+            let big_a0 = s_plus * s_plus;
+            let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
+            let r1_sq = (q * q * denom_at_w0 - big_a0 * phi0) / phi1;
+            if !r1_sq.is_finite() || r1_sq < -VICANEK_DISC_TOL * big_a0.max(1.0e-30) {
+                return None;
+            }
+            let r0 = s_plus;
+            let r1 = r1_sq.max(0.0).sqrt();
+            let b0 = 0.5 * (r0 + r1);
+            let b1 = 0.5 * (r0 - r1);
+            (b0, b1, 0.0, a1, a2)
+        }
+        BiquadType::HighPass => {
+            let (a1, a2, s_plus) = vicanek_poles(w0, q);
+            let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
+            let b0 = denom_at_w0.sqrt() * q / (4.0 * phi1);
+            (b0, -2.0 * b0, b0, a1, a2)
+        }
+        BiquadType::BandPass => {
+            let (a1, a2, s_plus) = vicanek_poles(w0, q);
+            let big_a1 = (1.0 - a1 + a2).powi(2);
+            let one_minus_f0_sq = 1.0 - f0_sq;
+            let f0_over_q = f0 / q;
+            let f0_over_q_sq = f0_over_q * f0_over_q;
+            let h_nyq_sq = f0_over_q_sq / (one_minus_f0_sq * one_minus_f0_sq + f0_over_q_sq);
+            let big_b0 = 0.0;
+            let big_b1 = big_a1 * h_nyq_sq;
+            let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
+            let big_b2 = (denom_at_w0 - big_b1 * phi1) / phi2;
+            let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
+            (b0, b1, b2, a1, a2)
+        }
+        BiquadType::Notch => {
+            let (a1, a2, s_plus) = vicanek_poles(w0, q);
+            let g_scale = s_plus / (4.0 * phi1);
+            (g_scale, -2.0 * w0.cos() * g_scale, g_scale, a1, a2)
+        }
+        BiquadType::Bypass => (1.0, 0.0, 0.0, 0.0, 0.0),
+    };
+
+    biquad_to_svf(b0, b1, b2, a1, a2)?;
+    Some((b0, b1, b2, a1, a2))
 }
 
 impl SvfParams {
@@ -349,8 +525,6 @@ impl SvfParams {
     ) -> Option<Self> {
         let q = q.max(MIN_SVF_Q);
         let w0 = 2.0 * PI * frequency / sample_rate;
-        let f0 = 2.0 * frequency / sample_rate;
-        let f0_sq = f0 * f0;
         let sh = (0.5 * w0).sin();
         let phi1 = sh * sh;
         let phi0 = 1.0 - phi1;
@@ -358,163 +532,23 @@ impl SvfParams {
         if !phi2.is_finite() || phi2 < VICANEK_PHI2_MIN {
             return None;
         }
-
-        match filter_type {
-            BiquadType::Peaking => {
-                if gain_db.abs() < UNITY_GAIN_EPS_DB {
-                    let (a1, a2, _) = vicanek_poles(w0, q);
-                    return poles_to_unity_svf(a1, a2);
-                }
-                let g_lin = 10.0_f64.powf(gain_db.abs() / 20.0);
-                let a = g_lin.sqrt();
-                let (a1, a2, s_plus) = vicanek_poles(w0, a * q);
-                let big_a0 = s_plus * s_plus;
-                let big_a1 = (1.0 - a1 + a2).powi(2);
-                let one_minus_f0_sq = 1.0 - f0_sq;
-                let term_sq = one_minus_f0_sq * one_minus_f0_sq;
-                let num_term = a * f0 / q;
-                let den_term = f0 / (a * q);
-                let h_nyq_sq = (term_sq + num_term * num_term) / (term_sq + den_term * den_term);
-                let g_sq = g_lin * g_lin;
-                let big_b0 = big_a0;
-                let big_b1 = big_a1 * h_nyq_sq;
-                let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
-                let big_b2 = (g_sq * denom_at_w0 - big_b0 * phi0 - big_b1 * phi1) / phi2;
-                let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
-                let (b0, b1, b2, a1, a2) = if gain_db < 0.0 {
-                    invert_biquad(b0, b1, b2, a1, a2)?
-                } else {
-                    (b0, b1, b2, a1, a2)
-                };
-                biquad_to_svf(b0, b1, b2, a1, a2)
-            }
-            BiquadType::LowShelf => {
-                if gain_db.abs() < UNITY_GAIN_EPS_DB {
-                    let (a1, a2, _) = vicanek_poles(w0, q);
-                    return poles_to_unity_svf(a1, a2);
-                }
-                let a = 10.0_f64.powf(gain_db.abs() / 40.0);
-                let sa = a.sqrt();
-                let (a1, a2, s_plus) = vicanek_poles(w0 / sa, q);
-                let big_a0 = s_plus * s_plus;
-                let big_a1 = (1.0 - a1 + a2).powi(2);
-                let a_sq = a * a;
-                let cross = sa * f0 / q;
-                let cross_sq = cross * cross;
-                let num_real = a * f0_sq - 1.0;
-                let den_real = f0_sq - a;
-                let h_nyq_sq =
-                    a_sq * (num_real * num_real + cross_sq) / (den_real * den_real + cross_sq);
-                let big_b0 = a_sq * a_sq * big_a0;
-                let big_b1 = h_nyq_sq * big_a1;
-                // Anchor the 3rd constraint at wm = min(w0, pi/2) so non-zero slope at
-                // w0 -> pi cannot blow up B2 / phi2 into a resonant midband peak.
-                let wm = w0.min(0.5 * PI);
-                let u_sq = (wm / w0).powi(2);
-                let num_m = (a - u_sq).powi(2) + (a / (q * q)) * u_sq;
-                let den_m = (1.0 - a * u_sq).powi(2) + (a / (q * q)) * u_sq;
-                let h_m_sq = a_sq * (num_m / den_m);
-                let shm = (0.5 * wm).sin();
-                let phi1_m = shm * shm;
-                let phi0_m = 1.0 - phi1_m;
-                let phi2_m = 4.0 * phi0_m * phi1_m;
-                let denom_at_wm = vicanek_denom_sq_at(a2, s_plus, wm);
-                let big_b2 = (h_m_sq * denom_at_wm - big_b0 * phi0_m - big_b1 * phi1_m) / phi2_m;
-                let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
-                let (b0, b1, b2, a1, a2) = if gain_db < 0.0 {
-                    invert_biquad(b0, b1, b2, a1, a2)?
-                } else {
-                    (b0, b1, b2, a1, a2)
-                };
-                biquad_to_svf(b0, b1, b2, a1, a2)
-            }
-            BiquadType::HighShelf => {
-                if gain_db.abs() < UNITY_GAIN_EPS_DB {
-                    let (a1, a2, _) = vicanek_poles(w0, q);
-                    return poles_to_unity_svf(a1, a2);
-                }
-                // Cut-first duality keeps pole frequency w0 / sqrt(a) strictly below Nyquist.
-                let a = 10.0_f64.powf(gain_db.abs() / 40.0);
-                let sa = a.sqrt();
-                let (a1, a2, s_plus) = vicanek_poles(w0 / sa, q);
-                let big_a0 = s_plus * s_plus;
-                let big_a1 = (1.0 - a1 + a2).powi(2);
-                let inv_a_sq = 1.0 / (a * a);
-                let cross = sa * f0 / q;
-                let cross_sq = cross * cross;
-                let num_real = a * f0_sq - 1.0;
-                let den_real = f0_sq - a;
-                let h_nyq_sq =
-                    inv_a_sq * (num_real * num_real + cross_sq) / (den_real * den_real + cross_sq);
-                let big_b0 = big_a0;
-                let big_b1 = h_nyq_sq * big_a1;
-                // Anchor the 3rd constraint at wm = min(w0, pi/2) to match LowShelf duality
-                // and prevent midband blowup as w0 -> pi.
-                let wm = w0.min(0.5 * PI);
-                let u_sq = (wm / w0).powi(2);
-                let num_m = (a - u_sq).powi(2) + (a / (q * q)) * u_sq;
-                let den_m = (1.0 - a * u_sq).powi(2) + (a / (q * q)) * u_sq;
-                let h_m_sq = inv_a_sq * (num_m / den_m);
-                let shm = (0.5 * wm).sin();
-                let phi1_m = shm * shm;
-                let phi0_m = 1.0 - phi1_m;
-                let phi2_m = 4.0 * phi0_m * phi1_m;
-                let denom_at_wm = vicanek_denom_sq_at(a2, s_plus, wm);
-                let big_b2 = (h_m_sq * denom_at_wm - big_b0 * phi0_m - big_b1 * phi1_m) / phi2_m;
-                let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
-                let (b0, b1, b2, a1, a2) = if gain_db > 0.0 {
-                    invert_biquad(b0, b1, b2, a1, a2)?
-                } else {
-                    (b0, b1, b2, a1, a2)
-                };
-                biquad_to_svf(b0, b1, b2, a1, a2)
-            }
-            BiquadType::LowPass => {
-                // Vicanek (2016) Section 4.1: 1st-order numerator (b2 = 0) matching
-                // exact unity at DC and exact |H(w0)| = Q without near-Nyquist passband boost.
-                let (a1, a2, s_plus) = vicanek_poles(w0, q);
-                let big_a0 = s_plus * s_plus;
-                let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
-                let r1_sq = (q * q * denom_at_w0 - big_a0 * phi0) / phi1;
-                if !r1_sq.is_finite() || r1_sq < -VICANEK_DISC_TOL * big_a0.max(1.0e-30) {
-                    return None;
-                }
-                let r0 = s_plus;
-                let r1 = r1_sq.max(0.0).sqrt();
-                let b0 = 0.5 * (r0 + r1);
-                let b1 = 0.5 * (r0 - r1);
-                biquad_to_svf(b0, b1, 0.0, a1, a2)
-            }
-            BiquadType::HighPass => {
-                let (a1, a2, s_plus) = vicanek_poles(w0, q);
-                let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
-                let b0 = denom_at_w0.sqrt() * q / (4.0 * phi1);
-                biquad_to_svf(b0, -2.0 * b0, b0, a1, a2)
-            }
-            BiquadType::BandPass => {
-                let (a1, a2, s_plus) = vicanek_poles(w0, q);
-                let big_a1 = (1.0 - a1 + a2).powi(2);
-                let one_minus_f0_sq = 1.0 - f0_sq;
-                let f0_over_q = f0 / q;
-                let f0_over_q_sq = f0_over_q * f0_over_q;
-                let h_nyq_sq = f0_over_q_sq / (one_minus_f0_sq * one_minus_f0_sq + f0_over_q_sq);
-                let big_b0 = 0.0;
-                let big_b1 = big_a1 * h_nyq_sq;
-                let denom_at_w0 = vicanek_denom_sq_at(a2, s_plus, w0);
-                let big_b2 = (denom_at_w0 - big_b1 * phi1) / phi2;
-                let (b0, b1, b2) = solve_b_from_phi_basis(big_b0, big_b1, big_b2)?;
-                biquad_to_svf(b0, b1, b2, a1, a2)
-            }
-            BiquadType::Notch => {
-                let (a1, a2, s_plus) = vicanek_poles(w0, q);
-                let g_scale = s_plus / (4.0 * phi1);
-                biquad_to_svf(g_scale, -2.0 * w0.cos() * g_scale, g_scale, a1, a2)
-            }
-            BiquadType::Bypass => Some(Self::BYPASS),
+        if matches!(
+            filter_type,
+            BiquadType::Peaking | BiquadType::LowShelf | BiquadType::HighShelf
+        ) && gain_db.abs() < UNITY_GAIN_EPS_DB
+        {
+            let (a1, a2, _) = vicanek_poles(w0, q);
+            return poles_to_unity_svf(a1, a2);
         }
+        if filter_type == BiquadType::Bypass {
+            return Some(Self::BYPASS);
+        }
+        let (b0, b1, b2, a1, a2) =
+            vicanek_biquad_coeffs(filter_type, frequency, gain_db, q, sample_rate)?;
+        biquad_to_svf(b0, b1, b2, a1, a2)
     }
 
-    fn compute(
+    pub(crate) fn compute(
         filter_type: BiquadType,
         frequency: f64,
         gain_db: f64,
@@ -529,7 +563,7 @@ impl SvfParams {
     }
 
     /// Exact closed-form magnitude response (dB) at `frequency_hz`.
-    fn magnitude_response_db(
+    pub(crate) fn magnitude_response_db(
         self,
         filter_type: BiquadType,
         frequency_hz: f64,

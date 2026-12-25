@@ -167,13 +167,15 @@ mod dsp_loop;
 mod dynamics_controls;
 mod eq_controls;
 mod gate_controls;
-mod input_spectrum;
+pub(crate) mod input_spectrum;
 mod lifecycle;
 #[cfg(test)]
 mod loop_tests;
+#[cfg(test)]
+mod migrated_native_tests;
 mod noise_controls;
 mod output_writer;
-mod python_api;
+pub(crate) mod python_api;
 mod raw_recording;
 mod recovery;
 mod resampling;
@@ -185,6 +187,7 @@ mod shared;
 mod status;
 mod stress_harness;
 mod supervisor;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod vad_worker;
@@ -203,6 +206,9 @@ pub use resampling::{
 };
 pub use routing::InputCleanupMode;
 pub use stress_harness::{run_seeded_control_dsp_stress, ControlDspStressReport};
+pub use telemetry::{
+    compute_eq_graph_curves, EqGraphCurves, LevelMeterTracker, LiveTelemetrySnapshot,
+};
 
 /// Main audio processor combining all DSP stages.
 ///

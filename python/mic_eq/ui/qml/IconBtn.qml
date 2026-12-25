@@ -8,19 +8,19 @@ KeyButton {
     property string glyph: ""
     // Shown in place of the glyph when the system has no icon font.
     property string label: ""
-    property string hint: proxy ? proxy.toolTip : ""
+    property string hint: Look.proxyTip(proxy)
     // On a filled square, for a button that stands apart from the text around it.
     property bool filled: false
     // Worn while the page the button opens is the one shown, as a chosen tab wears it.
     property bool current: false
-    readonly property bool hcDisabled: !enabled && Look.t.highContrast
-    enabled: proxy ? proxy.enabled : true
+    readonly property bool hcDisabled: Look.hcDisabled(enabled)
+    enabled: Look.proxyEnabled(proxy, true)
     opacity: Look.controlOpacity(enabled)
     implicitWidth: Math.max(filled ? 32 : 30, face.implicitWidth + 16)
     implicitHeight: filled ? 32 : 30
     onClicked: if (proxy) Scene.press(this, proxy)
     Accessible.role: Accessible.Button
-    Accessible.name: proxy && proxy.name !== "" ? proxy.name : proxy && proxy.text !== "" ? proxy.text : hint
+    Accessible.name: Look.proxyName(proxy, Look.proxyText(proxy) || hint)
     Accessible.description: proxy ? hint : ""
     Hint { text: iconBtn.hint }
     background: Rectangle {

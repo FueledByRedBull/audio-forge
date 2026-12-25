@@ -1,8 +1,13 @@
-"""Native contracts for the retained gated-input suppressor ordering."""
+"""PyO3 boundary contracts for `simulate_gate_suppressor_order`.
+
+The full gated neural-input ordering/compensation matrix across RNNoise,
+DeepFilterNetLL, and DeepFilterNet (plus strength=0 equality and partial-EOF
+gate-off identity) lives in Rust
+(`rust-core/src/dsp/migrated_dsp_tests.rs::gate_sidechain_tests`).
+"""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import numpy as np
@@ -16,100 +21,177 @@ from mic_eq.mic_eq_core import (
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 
 
-@pytest.fixture(autouse=True)
-def _bundled_deepfilter_models():
-    """Register the repo's bundled DeepFilter models when present and clear on teardown."""
+def _short_capture(length: int) -> np.ndarray:
+    time = np.arange(length, dtype=np.float64) / 48_000.0
+    level = np.where((time >= 0.01) & (time < 0.03), 0.08, 0.001)
+    return (0.00001 + level * np.sin(2.0 * np.pi * 257.0 * time)).astype(np.float32)
+
+
+def _probabilities_for(audio: np.ndarray) -> list[float]:
+    return [
+        0.9 if 1 <= frame < 3 else 0.1
+        for frame in range((audio.size + 479) // 480)
+    ]
+
+
+def test_simulate_gate_suppressor_order_boundary_contract() -> None:
+    audio = _short_capture(480 * 4 + 137)
+    probs = _probabilities_for(audio)
+
+    # Dry-mix identity (strength=0.0) and returned dict schema.
+    result = simulate_gate_suppressor_order(
+        audio,
+        probs,
+        False,
+        0.0,
+        {
+            "noise_model": "rnnoise",
+            "gate_enabled": True,
+            "gate_mode": 1,
+            "gate_threshold_db": -40.0,
+            "gate_attack_ms": 10.0,
+            "gate_release_ms": 100.0,
+            "vad_available": True,
+            "return_dry_audio": True,
+        },
+    )
+    assert {
+        "output_audio",
+        "dry_audio",
+        "gate_gain",
+        "gate_chatter_event_count",
+        "gate_noise_floor_db",
+        "gate_noise_floor_reliability",
+        "noise_model",
+        "gate_mode",
+        "suppressor_latency_samples",
+        "runtime_ms",
+    }.issubset(result)
+    assert result["noise_model"] == "rnnoise"
+    assert result["gate_mode"] == 1
+    assert result["suppressor_latency_samples"] == 480
+    out = np.asarray(result["output_audio"])
+    dry = np.asarray(result["dry_audio"])
+    assert out.dtype == np.float32
+    assert dry.dtype == np.float32
+    assert out.shape == audio.shape
+    np.testing.assert_array_equal(out, dry)
+
+    # Gate-off order identity across the PyO3 boundary on a partial EOF clip.
+    ref = simulate_gate_suppressor_order(
+        audio,
+        probs,
+        True,
+        0.5,
+        {"noise_model": "rnnoise", "gate_enabled": False, "return_dry_audio": False},
+    )
+    cand = simulate_gate_suppressor_order(
+        audio,
+        probs,
+        False,
+        0.5,
+        {"noise_model": "rnnoise", "gate_enabled": False, "return_dry_audio": False},
+    )
+    assert "dry_audio" not in ref
+    assert ref["suppressor_latency_samples"] == cand["suppressor_latency_samples"] == 480
+    np.testing.assert_array_equal(cand["output_audio"], ref["output_audio"])
+
+
+@pytest.mark.parametrize(
+    ("audio", "probs", "suppressor_first", "strength", "settings", "match"),
+    [
+        (
+            np.zeros(480, dtype=np.float32),
+            [0.5],
+            False,
+            -0.1,
+            {"noise_model": "rnnoise"},
+            "suppressor_strength",
+        ),
+        (
+            np.zeros(480, dtype=np.float32),
+            [0.5],
+            False,
+            1.1,
+            {"noise_model": "rnnoise"},
+            "suppressor_strength",
+        ),
+        (
+            np.zeros(480, dtype=np.float32),
+            [0.5],
+            False,
+            float("nan"),
+            {"noise_model": "rnnoise"},
+            "suppressor_strength",
+        ),
+        (
+            np.asarray([0.0, float("nan")], dtype=np.float32),
+            [0.5],
+            False,
+            0.5,
+            {"noise_model": "rnnoise"},
+            "finite samples",
+        ),
+        (
+            np.zeros(480, dtype=np.float32),
+            [0.5, 0.5],
+            False,
+            0.5,
+            {"noise_model": "rnnoise"},
+            "expected 1 finite VAD probabilities",
+        ),
+        (
+            np.zeros(480, dtype=np.float32),
+            [0.5],
+            False,
+            0.5,
+            {"noise_model": "rnnoise", "gate_mode": 9},
+            "unknown gate mode",
+        ),
+        (
+            np.zeros(480, dtype=np.float32),
+            [0.5],
+            False,
+            0.5,
+            {"noise_model": "unknown-model"},
+            "unknown noise model",
+        ),
+        (
+            np.zeros(480, dtype=np.float32),
+            [0.5],
+            True,
+            0.5,
+            {"noise_model": "rnnoise", "return_dry_audio": True},
+            "return_dry_audio requires suppressor_before_gate=false",
+        ),
+    ],
+)
+def test_simulate_gate_suppressor_order_validation_errors(
+    audio: np.ndarray,
+    probs: list[float],
+    suppressor_first: bool,
+    strength: float,
+    settings: dict,
+    match: str,
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        simulate_gate_suppressor_order(
+            audio,
+            probs,
+            suppressor_first,
+            strength,
+            settings,
+        )
+
+
+def test_deepfilter_runtime_path_configuration_contract() -> None:
     has_models = (
         (MODELS_DIR / "DeepFilterNet3_ll_ort.afdf").is_file()
         and (MODELS_DIR / "DeepFilterNet3_ort.afdf").is_file()
     )
     if not has_models:
-        yield
-        return
-    configure_deepfilter_runtime_paths(None, str(MODELS_DIR))
+        pytest.skip("bundled DeepFilter models are not present")
     try:
-        yield
+        assert configure_deepfilter_runtime_paths(None, str(MODELS_DIR)) is None
     finally:
-        configure_deepfilter_runtime_paths(None, None)
-
-MODELS = [
-    "rnnoise",
-    *[pytest.param(model, marks=pytest.mark.skipif(
-        os.environ.get("AUDIOFORGE_ENABLE_DEEPFILTER", "").strip().lower() not in {"1", "true", "yes", "on"},
-        reason="DeepFilter runtime must be explicitly enabled",
-    )) for model in ("deepfilter-ll", "deepfilter")],
-]
-
-
-def _capture() -> np.ndarray:
-    time = np.arange(28_800) / 48_000.0
-    level = np.where((time >= 0.12) & (time < 0.37), 0.08, 0.001)
-    return (0.00001 + level * np.sin(2.0 * np.pi * 257.0 * time)).astype(np.float32)
-
-
-def _render(audio: np.ndarray, *, enabled: bool, strength: float,
-            mode: int = 0, available: bool = False, suppressor_first: bool = False,
-            model: str = "rnnoise") -> dict:
-    return simulate_gate_suppressor_order(
-        audio, [0.9 if 12 <= frame < 37 else 0.1 for frame in range((audio.size + 479) // 480)],
-        suppressor_first, strength,
-        {"noise_model": model, "gate_enabled": enabled, "gate_mode": mode,
-         "gate_threshold_db": -40.0, "gate_attack_ms": 10.0, "gate_release_ms": 100.0,
-         "vad_available": available, "return_dry_audio": not suppressor_first},
-    )
-
-
-# Threshold-only mode (0) never reads the VAD availability flag, so `True` repeats `False` there.
-AVAILABLE_AND_MODE = [(False, 0), (False, 1), (False, 2), (True, 1), (True, 2)]
-
-
-@pytest.mark.parametrize(("available", "mode"), AVAILABLE_AND_MODE)
-@pytest.mark.parametrize("strength", [0.0, 0.37, 1.0])
-@pytest.mark.parametrize("model", MODELS)
-def test_gated_neural_input_preserves_incumbent_order(mode, available, strength, model):
-    result = _render(_capture(), enabled=True, strength=strength, mode=mode,
-                     available=available, model=model)
-    gated_input = np.asarray(result["dry_audio"], dtype=np.float32)
-    original_order = _render(gated_input, enabled=False, strength=strength, model=model)
-    expected_latency = 1440 if model == "deepfilter" else 480
-    assert result["suppressor_latency_samples"] == original_order["suppressor_latency_samples"] == expected_latency
-    if model == "deepfilter" or strength == 0.0:
-        np.testing.assert_array_equal(result["output_audio"], original_order["output_audio"])
-    else:
-        # The Rust simulator regression independently renders the original
-        # public gate/suppressor path and checks the exact compensation in all
-        # modes, including partial EOF. This boundary also retains the exact
-        # gated dry input and checks the wet-only amplification bound.
-        dry = _render(_capture(), enabled=True, strength=0.0, mode=mode,
-                      available=available, model=model)
-        np.testing.assert_array_equal(gated_input, dry["output_audio"])
-        wet = _render(gated_input, enabled=False, strength=1.0, model=model)
-        original_wet = np.asarray(wet["output_audio"], dtype=np.float32)
-        maximum_wet = original_wet / np.float32(10.0 ** (-36.0 / 20.0))
-        dry_mix = np.float32(1.0 - strength) * gated_input
-        low = np.float32(strength) * np.minimum(original_wet, maximum_wet) + dry_mix
-        high = np.float32(strength) * np.maximum(original_wet, maximum_wet) + dry_mix
-        actual = np.asarray(result["output_audio"], dtype=np.float32)
-        tolerance = 8.0 * np.finfo(np.float32).eps * np.maximum(np.abs(low), np.abs(high))
-        assert np.all(actual >= low - tolerance)
-        assert np.all(actual <= high + tolerance)
-
-
-# Plain deepfilter only: for the other models the incumbent-order test makes the same
-# dry-audio equality check at strengths 0.37 and 1.0.
-@pytest.mark.parametrize(("available", "mode"), AVAILABLE_AND_MODE)
-@pytest.mark.parametrize("model", MODELS[-1:])
-def test_strength_zero_retains_exact_original_gate_output(mode, available, model):
-    result = _render(_capture(), enabled=True, strength=0.0, mode=mode, available=available, model=model)
-    np.testing.assert_array_equal(result["output_audio"], result["dry_audio"])
-
-
-@pytest.mark.parametrize("strength", [0.0, 0.37, 1.0])
-@pytest.mark.parametrize("model", MODELS)
-def test_gate_off_keeps_plain_suppressor_identity(strength, model):
-    audio = _capture()[:-137]
-    reference = _render(audio, enabled=False, strength=strength, suppressor_first=True, model=model)
-    result = _render(audio, enabled=False, strength=strength, model=model)
-    np.testing.assert_array_equal(result["output_audio"], reference["output_audio"])
-    expected_latency = 1440 if model == "deepfilter" else 480
-    assert result["suppressor_latency_samples"] == reference["suppressor_latency_samples"] == expected_latency
+        assert configure_deepfilter_runtime_paths(None, None) is None

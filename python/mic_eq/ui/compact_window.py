@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import Property, QObject, QSize, Qt, Signal, Slot
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QGuiApplication
 from PySide6.QtQml import QQmlProperty
 from PySide6.QtQuick import QQuickView
 
@@ -38,6 +38,7 @@ class CompactWindow(QQuickView):
     closed = Signal()
     # Shown, hidden, minimized or restored: the meters run only while it is on screen.
     shownChanged = Signal()
+    focusedChanged = Signal()
 
     def __init__(self, bridge) -> None:
         super().__init__()
@@ -66,6 +67,9 @@ class CompactWindow(QQuickView):
         self.resize(self.minimumSize())
         self.visibleChanged.connect(self.shownChanged)
         self.windowStateChanged.connect(self.shownChanged)
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            app.focusWindowChanged.connect(self.focusedChanged)
 
     @Slot()
     def _follow_scene_minimum(self) -> None:
@@ -82,6 +86,10 @@ class CompactWindow(QQuickView):
     )
 
     closeControl = Property(QObject, lambda self: self.close_control, constant=True)
+    # The window itself has the keyboard, not a transient child window over it.
+    focused = Property(
+        bool, lambda self: QGuiApplication.focusWindow() is self, notify=focusedChanged,
+    )
 
     @Slot(bool)
     def setKeepOnTop(self, on: bool) -> None:

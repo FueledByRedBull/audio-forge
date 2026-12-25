@@ -5,19 +5,13 @@ from __future__ import annotations
 import sys
 import threading
 
+from .. import mic_eq_core
 from ..config import DeviceIdentity, coerce_device_identity
 
 
-VIRTUAL_OUTPUT_MARKERS = ("cable", "vb-audio", "virtual")
-# The sink of AudioForge's own PipeWire virtual microphone (audio/virtual_mic.rs).
-AUDIOFORGE_MIC_ENDPOINT = "pipewire:audioforge_mic_input"
-# The input the PipeWire host lists as "Follow system default" (audio/device.rs).
-FOLLOW_DEFAULT_INPUT_ENDPOINT = "pipewire:input_default"
-OWN_MICROPHONE_MESSAGE = (
-    "No microphone is available: the system's default input is AudioForge Mic, which carries "
-    "AudioForge's own output, so recording from it would feed AudioForge back into itself. "
-    "Connect a microphone or choose one in the Input list, then press Start."
-)
+VIRTUAL_OUTPUT_MARKERS = tuple(mic_eq_core.VIRTUAL_OUTPUT_MARKERS)
+FOLLOW_DEFAULT_INPUT_ENDPOINT = str(mic_eq_core.FOLLOW_DEFAULT_INPUT_ENDPOINT)
+OWN_MICROPHONE_MESSAGE = str(mic_eq_core.OWN_MICROPHONE_MESSAGE)
 
 
 class OwnMicrophoneError(RuntimeError):
@@ -25,47 +19,52 @@ class OwnMicrophoneError(RuntimeError):
 
 
 def records_own_microphone(input_device: object) -> bool:
-    """Linux: whether this input would record AudioForge Mic.
-
-    That is "Follow system default" while the session manager has made AudioForge
-    Mic the default microphone, as it does when no other microphone exists. The
-    answer is a cached flag from the native core, so it never waits.
-    """
-    if not sys.platform.startswith("linux"):
-        return False
+    """Linux: whether this input would record AudioForge Mic."""
     identity = coerce_device_identity(input_device)
-    if identity is not None and identity.endpoint_id != FOLLOW_DEFAULT_INPUT_ENDPOINT:
+    endpoint_id = identity.endpoint_id if identity is not None else None
+    if not mic_eq_core.should_check_own_microphone(sys.platform.startswith("linux"), endpoint_id):
         return False
-    from .. import mic_eq_core
-
     return bool(mic_eq_core.default_source_is_virtual_microphone())
 
 
-# Starts refused and running inputs stopped this session: a start can be refused on the
-# engine's worker thread while the window stops one, so the count is locked.
+# Starts refused and running inputs stopped this session: keep `_refusals` synced
+# with Rust's atomic counter so test fixtures resetting `device_selection._refusals = 0` work.
 _refusals_lock = threading.Lock()
 _refusals = 0
+_refusals_synced = 0
+
+
+def _sync_refusals() -> int:
+    global _refusals_synced
+    if _refusals != _refusals_synced:
+        mic_eq_core.set_own_microphone_refusal_count(int(_refusals))
+        _refusals_synced = _refusals
+    return int(mic_eq_core.own_microphone_refusal_count())
 
 
 def note_own_microphone_refusal() -> None:
-    global _refusals
+    global _refusals, _refusals_synced
     with _refusals_lock:
-        _refusals += 1
+        _sync_refusals()
+        count = int(mic_eq_core.note_own_microphone_refusal())
+        _refusals = count
+        _refusals_synced = count
 
 
 def own_microphone_diagnostics() -> dict[str, object]:
     """Linux: what the support export says about the guard; nothing on other platforms."""
     if not sys.platform.startswith("linux"):
         return {}
-    from .. import mic_eq_core
-
     with _refusals_lock:
-        refusals = _refusals
+        refusals = _sync_refusals()
     return {
         "own_microphone_refusal_count": refusals,
-        # Without the metadata watch the guard sees no default microphone and stays off.
         "default_source_watch_failed": bool(mic_eq_core.default_source_watch_failed()),
     }
+
+
+def _clean_identities(identities: list[DeviceIdentity | None]) -> list[DeviceIdentity | None]:
+    return [item if isinstance(item, DeviceIdentity) else None for item in identities]
 
 
 def find_identity_index(
@@ -75,41 +74,12 @@ def find_identity_index(
     allow_name_fallback: bool = False,
 ) -> int:
     """Resolve a persisted identity without guessing among duplicate names."""
-    if identity is None:
-        return -1
-
-    if identity.endpoint_id:
-        endpoint_matches = [
-            index
-            for index, item in enumerate(identities)
-            if isinstance(item, DeviceIdentity)
-            and item.endpoint_id == identity.endpoint_id
-            and (
-                not identity.direction
-                or not item.direction
-                or item.direction == identity.direction
-            )
-        ]
-        if len(endpoint_matches) == 1:
-            return endpoint_matches[0]
-        if not allow_name_fallback or not identity.name.strip():
-            # An endpoint-backed identity is authoritative for route-bound state.
-            return -1
-
-    normalized_name = " ".join(identity.name.casefold().split())
-    name_matches = [
-        (index, item)
-        for index, item in enumerate(identities)
-        if isinstance(item, DeviceIdentity)
-        and " ".join(item.name.casefold().split()) == normalized_name
-    ]
-    if len(name_matches) == 1:
-        return name_matches[0][0]
-
-    # Enumeration ordinals can select a duplicate in the current snapshot, but
-    # they are not stable identity across reconnect/restart. Fail closed when
-    # no endpoint ID disambiguates duplicate names.
-    return -1
+    target = identity if isinstance(identity, DeviceIdentity) else None
+    return int(
+        mic_eq_core.find_identity_index(
+            _clean_identities(identities), target, allow_name_fallback=bool(allow_name_fallback)
+        )
+    )
 
 
 def identity_is_persistable(
@@ -117,33 +87,14 @@ def identity_is_persistable(
     identity: DeviceIdentity | None,
 ) -> bool:
     """Return whether an identity can safely own persisted route state."""
-    if identity is None:
-        return False
-    if identity.endpoint_id:
-        return (
-            sum(
-                isinstance(item, DeviceIdentity)
-                and item.endpoint_id == identity.endpoint_id
-                for item in identities
-            )
-            == 1
-        )
-    normalized_name = " ".join(identity.name.casefold().split())
-    return (
-        sum(
-            isinstance(item, DeviceIdentity)
-            and " ".join(item.name.casefold().split()) == normalized_name
-            for item in identities
-        )
-        == 1
-    )
+    target = identity if isinstance(identity, DeviceIdentity) else None
+    return bool(mic_eq_core.identity_is_persistable(_clean_identities(identities), target))
 
 
 def device_name_ordinal(identity: DeviceIdentity | None) -> int:
     """Return the native duplicate-name selector for an identity."""
-    if identity is None or identity.name_ordinal is None:
-        return 0
-    return identity.name_ordinal
+    target = identity if isinstance(identity, DeviceIdentity) else None
+    return int(mic_eq_core.device_name_ordinal(target))
 
 
 def start_processor_for_route(
@@ -166,44 +117,28 @@ def start_processor_for_route(
         device_name_ordinal(input_identity),
         device_name_ordinal(output_identity),
         input_device_endpoint_id=(
-            input_identity.endpoint_id or None
-            if input_identity is not None
-            else None
+            input_identity.endpoint_id or None if input_identity is not None else None
         ),
         output_device_endpoint_id=(
-            output_identity.endpoint_id or None
-            if output_identity is not None
-            else None
+            output_identity.endpoint_id or None if output_identity is not None else None
         ),
     )
 
 
 def default_device_index(identities: list[DeviceIdentity | None]) -> int:
     """Return the default device index, or the first item when no default exists."""
-    for index, item in enumerate(identities):
-        if isinstance(item, DeviceIdentity) and item.is_default:
-            return index
-    return 0 if identities else -1
+    return int(mic_eq_core.default_device_index(_clean_identities(identities)))
 
 
 def is_virtual_cable_name(name: str) -> bool:
     """Return True when an output device name looks like a virtual audio cable."""
-    name_lower = name.lower()
-    return any(marker in name_lower for marker in VIRTUAL_OUTPUT_MARKERS)
+    return bool(mic_eq_core.is_virtual_cable_name(name))
 
 
 def preferred_output_index(identities: list[DeviceIdentity | None]) -> int:
     """Prefer AudioForge's own virtual mic, then virtual routing outputs, then
     the default, then the first item."""
-    for index, item in enumerate(identities):
-        if isinstance(item, DeviceIdentity) and item.endpoint_id == AUDIOFORGE_MIC_ENDPOINT:
-            return index
-    for index, item in enumerate(identities):
-        if not isinstance(item, DeviceIdentity):
-            continue
-        if is_virtual_cable_name(item.name):
-            return index
-    return default_device_index(identities)
+    return int(mic_eq_core.preferred_output_index(_clean_identities(identities)))
 
 
 __all__ = [

@@ -884,3 +884,61 @@ def test_input_latency_and_exclusive_mode_fields_show_in_snapshot_and_export() -
         system_info=FIXED_SYSTEM,
     )
     assert full["configuration"]["input_exclusive_mode"] is True
+
+
+def test_raw_mode_diagnostics_export_covers_statuses_hresults_and_non_windows_omission() -> None:
+    # Active output + rejected fallback input with signed negative HRESULT.
+    raw = {
+        **_runtime(),
+        "input_raw_mode_status": "raw_rejected_fallback",
+        "input_raw_mode_hresult": -2_004_287_474,  # 0x8889000E
+        "output_raw_mode_status": "raw_accepted",
+        "output_raw_mode_hresult": 0,  # S_OK
+    }
+    snap = RuntimeSnapshot.parse(raw)
+    assert snap.input_raw_mode_status == "raw_rejected_fallback"
+    assert snap.input_raw_mode_hresult == -2_004_287_474
+    assert snap.output_raw_mode_status == "raw_accepted"
+    assert snap.output_raw_mode_hresult == 0
+
+    exported = _exported_runtime(raw)
+    assert exported["input_raw_mode_status"] == "raw_rejected_fallback"
+    assert exported["input_raw_mode_hresult"] == -2_004_287_474
+    assert exported["output_raw_mode_status"] == "raw_accepted"
+    assert exported["output_raw_mode_hresult"] == 0
+
+    # Interface unavailable (E_NOINTERFACE).
+    unavail = _exported_runtime({
+        **_runtime(),
+        "input_raw_mode_status": "raw_interface_unavailable",
+        "input_raw_mode_hresult": -2_147_467_262,  # 0x80004002
+        "output_raw_mode_status": "raw_interface_unavailable",
+        "output_raw_mode_hresult": -2_147_467_262,
+    })
+    assert unavail["input_raw_mode_status"] == "raw_interface_unavailable"
+    assert unavail["input_raw_mode_hresult"] == -2_147_467_262
+    assert unavail["output_raw_mode_status"] == "raw_interface_unavailable"
+    assert unavail["output_raw_mode_hresult"] == -2_147_467_262
+
+    # Non-Windows sends None, and export leaves all four fields out.
+    non_win = _exported_runtime({
+        **_runtime(),
+        "input_raw_mode_status": None,
+        "input_raw_mode_hresult": None,
+        "output_raw_mode_status": None,
+        "output_raw_mode_hresult": None,
+    })
+    for key in (
+        "input_raw_mode_status",
+        "input_raw_mode_hresult",
+        "output_raw_mode_status",
+        "output_raw_mode_hresult",
+    ):
+        assert key not in non_win
+
+    # Unknown status string is sanitized to "other" so arbitrary text cannot leak.
+    bad = _exported_runtime({
+        **_runtime(),
+        "output_raw_mode_status": "C:\\Users\\private\\driver-error",
+    })
+    assert bad["output_raw_mode_status"] == "other"

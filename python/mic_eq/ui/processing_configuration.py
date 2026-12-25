@@ -9,7 +9,6 @@ boxes, status texts and the warning banner stay with them.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import time
@@ -21,6 +20,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
+from .. import mic_eq_core
 from ..config import (
     CompressorSettings,
     DeEsserSettings,
@@ -37,7 +37,6 @@ from .config_history import (
     ConfigurationSnapshot,
     explicit_provenance_after_edit,
 )
-from .shell_specs import PROCESSING_MODE_OPTIONS
 from .startup_presets import (
     STARTUP_BUILTIN_PREFIX,
     STARTUP_CUSTOM_FILE_PREFIX,
@@ -51,7 +50,6 @@ logger = logging.getLogger(__name__)
 
 # The reason this module holds the output mute under while it writes.
 CONFIGURATION_MUTE = "configuration"
-PROCESSING_MODES = tuple(mode for _label, mode in PROCESSING_MODE_OPTIONS)
 # Calibration metadata a dialog may write with a configuration.
 COMPRESSOR_METADATA_KEYS = ("dynamics_intensity", "dynamics_profile", "dynamics_customized")
 # How config.last_preset names a built-in preset.
@@ -88,7 +86,7 @@ class PresetOrigin:
 
     @property
     def builtin_id(self) -> str | None:
-        return f"{LAST_USED_BUILTIN_PREFIX}{self.key}" if self.key else None
+        return mic_eq_core.preset_origin_builtin_id(self.key)
 
 
 @dataclass(frozen=True)
@@ -210,15 +208,7 @@ def preset_payload(preset: Preset) -> str:
 
 
 def _sound_json(payload: dict[str, Any]) -> str:
-    for key in ("name", "description", "version", "value_provenance"):
-        payload.pop(key, None)
-    return json.dumps(
-        payload,
-        ensure_ascii=True,
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    return str(mic_eq_core.canonical_sound_json(payload))
 
 
 def _finite_or_none(value: object) -> float | None:
@@ -330,10 +320,10 @@ class ProcessingConfiguration:
         restored, and ConfigurationRestoreFailed when restoring failed too: then
         the output stays muted and audio stops.
         """
-        if processing_mode is not None and processing_mode not in PROCESSING_MODES:
-            raise ValueError(f"Unknown processing mode: {processing_mode!r}")
-        if compressor_metadata is not None and compressor_metadata.keys() - set(COMPRESSOR_METADATA_KEYS):
-            raise ValueError("Unknown compressor calibration metadata")
+        mic_eq_core.validate_processing_apply_args(
+            processing_mode,
+            list(compressor_metadata.keys()) if compressor_metadata is not None else None,
+        )
         candidate = ConfigurationSnapshot.from_preset(
             preset, label="Apply", source="configuration",
             noise_reference_reliability=noise_reference_reliability or 0.0,
@@ -528,9 +518,10 @@ class ProcessingConfiguration:
                     if self._library.exists(path)
                     else LoadOutcome(LoadStatus.MISSING, PresetOrigin(path=path))
                 )
-            if last_used.status in (LoadStatus.MISSING, LoadStatus.INVALID):
+            clear_last, mark_changed = mic_eq_core.restore_last_preset_action(last_used.status.value)
+            if clear_last:
                 config.last_preset = ""
-                config_changed = config_changed or last_used.status is LoadStatus.MISSING
+                config_changed = config_changed or mark_changed
         return SavedPresetRestore(startup, startup_name, last_used, last_used_id, config_changed)
 
     def mark_saved(self, preset: Preset, path: Path) -> bool:
@@ -670,7 +661,7 @@ class ProcessingConfiguration:
             )
 
         steps = history.steps_to(is_saved)
-        count = max(history.cursor, 1) if steps is None else steps
+        count = int(mic_eq_core.changes_since_saved_count(steps, history.cursor))
         self._since_saved = (key, count)
         return count
 
@@ -733,11 +724,13 @@ class ProcessingConfiguration:
             # and so may one saved by an older AudioForge once it is re-saved.
             # Any other exception is a bug, not a bad file: never a failed startup, and the
             # reference is kept, since INVALID would forget the user's last-used preset.
-            unreadable = isinstance(error, (OSError, PresetTooOldError)) or isinstance(
-                error.__cause__, OSError
+            status_value = mic_eq_core.classify_preset_load_error(
+                isinstance(error, OSError),
+                isinstance(error, PresetTooOldError),
+                isinstance(error.__cause__, OSError),
+                isinstance(error, (ValueError, PresetValidationError)),
             )
-            malformed = isinstance(error, (ValueError, PresetValidationError))
-            status = LoadStatus.INVALID if malformed and not unreadable else LoadStatus.NOT_APPLIED
+            status = LoadStatus(status_value)
             return LoadOutcome(status, origin, error=error, read_failed=True)
         return self.load(preset, origin, remember=remember)
 
@@ -835,9 +828,13 @@ class ProcessingConfiguration:
             modified = False
         else:
             try:
-                modified = (
-                    preset_payload(self.current) != self._saved_payload
-                    or self._host.processing_mode() != self._saved_mode
+                modified = bool(
+                    mic_eq_core.is_configuration_modified(
+                        preset_payload(self.current),
+                        self._saved_payload,
+                        self._host.processing_mode(),
+                        self._saved_mode,
+                    )
                 )
             except (PresetValidationError, TypeError, ValueError):
                 modified = True

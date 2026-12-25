@@ -238,10 +238,10 @@ def _extract_corpus() -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
         rows = np.asarray(evidence["frame_feature_rows"], dtype=float)
         indices = np.asarray(evidence["frame_indices"], dtype=int)
         labels = labels_for_analysis_frames(generated, indices)
-        if rows.shape[0] != labels.size:
+        if rows.shape[0] != len(labels):
             raise RuntimeError(f"frame/label mismatch for {case.name}")
         frame_rows.append(rows)
-        frame_labels.append(labels)
+        frame_labels.append(np.asarray(labels, dtype=np.int64))
         clips.append(
             {
                 "name": case.name,

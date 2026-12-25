@@ -1,7 +1,12 @@
-"""Native render ownership and evaluator measurements at the Python boundary."""
+"""Native render ownership and Python evaluator contracts at the PyO3 boundary.
+
+Pure-Rust simulator silence-delta, release-mode, and pumping-metric tests live
+in `rust-core/src/audio/processor/migrated_native_tests.rs`.
+"""
 
 from __future__ import annotations
 
+from array import array
 import gc
 
 import numpy as np
@@ -45,12 +50,13 @@ def test_native_audio_arrays_survive_result_release(renderer):
     arrays = [result[key] for key in ("output_audio", "dry_audio") if key in result]
     assert arrays
     for samples in arrays:
-        assert isinstance(samples, np.ndarray)
-        assert samples.dtype == np.float32
-        assert samples.shape == audio.shape
-        assert samples.flags.c_contiguous
+        assert isinstance(samples, array)
+        assert samples.typecode == "f"
+        assert (len(samples),) == audio.shape
+        with memoryview(samples) as view:
+            assert view.c_contiguous
         assert np.isfinite(samples).all()
-    expected = [samples.copy() for samples in arrays]
+    expected = [array("f", samples) for samples in arrays]
     del result
     gc.collect()
     for samples, reference in zip(arrays, expected):
@@ -59,46 +65,23 @@ def test_native_audio_arrays_survive_result_release(renderer):
         np.testing.assert_allclose(arrays[0], audio, atol=1e-6)
 
 
-@pytest.mark.parametrize("quiet_amplitude", [0.0, None, 1e-3])
-def test_native_silence_delta_reports_actual_boost_or_unavailable(quiet_amplitude):
-    t = np.arange(24_000) / 48_000
-    voice = 0.1 * np.sin(2 * np.pi * 1000 * t)
-    quiet = (voice if quiet_amplitude is None else quiet_amplitude * np.sin(2 * np.pi * 1000 * t))
-    audio = np.concatenate((quiet, voice)).astype(np.float32)
+def test_auto_eq_chain_optional_metric_marshaling() -> None:
     legacy, _ = _bands()
-    results = [simulate_auto_eq_chain(audio, 48_000.0, legacy, {
-        "compressor_enabled": True, "compressor_ratio": 1.0,
-        "compressor_makeup_gain_db": gain, "compressor_auto_makeup_enabled": False,
-        "limiter_enabled": False, "deesser_enabled": False,
-    }) for gain in (0.0, 6.0)]
-    if quiet_amplitude in (0.0, None):
-        assert all(result["silence_level_delta_db"] is None for result in results)
-        assert all(result["silence_analysis_block_count"] == 0 for result in results)
-    else:
-        assert all(result["silence_analysis_block_count"] > 0 for result in results)
-        assert results[0]["silence_level_delta_db"] == pytest.approx(0.0, abs=0.1)
-        assert results[1]["silence_level_delta_db"] == pytest.approx(6.0, abs=0.3)
-
-
-@pytest.mark.parametrize("adaptive", [False, True])
-def test_offline_compressor_release_uses_the_selected_mode(adaptive):
-    t = np.arange(24_000) / 48_000
-    amplitude = np.where(t < 0.15, 0.5, 0.01)
-    audio = (amplitude * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
-    legacy, _ = _bands()
-    outputs = [simulate_auto_eq_chain(audio, 48_000.0, legacy, {
-        "compressor_enabled": True, "compressor_threshold_db": -30.0,
-        "compressor_ratio": 4.0, "compressor_attack_ms": 1.0,
-        "compressor_release_ms": 200.0, "compressor_base_release_ms": base,
-        "compressor_adaptive_release": adaptive,
-        "compressor_auto_makeup_enabled": False,
-        "limiter_enabled": False, "deesser_enabled": False,
-        "return_output_audio": True,
-    })["output_audio"] for base in (40.0, 300.0)]
-    if adaptive:
-        assert np.max(np.abs(outputs[0] - outputs[1])) > 0.001
-    else:
-        np.testing.assert_array_equal(outputs[0], outputs[1])
+    result = simulate_auto_eq_chain(
+        np.zeros(960, dtype=np.float32),
+        48_000.0,
+        legacy,
+        {
+            "compressor_enabled": True,
+            "compressor_auto_makeup_enabled": False,
+            "limiter_enabled": False,
+            "deesser_enabled": False,
+        },
+    )
+    assert result["silence_level_delta_db"] is None
+    assert isinstance(result["silence_analysis_block_count"], int)
+    assert isinstance(result["analysis_block_ms"], float)
+    assert isinstance(result["compressor_pumping_score_db"], float)
 
 
 def test_compressor_search_penalizes_measured_room_noise_boost(monkeypatch):
@@ -140,17 +123,3 @@ def test_compressor_search_penalizes_measured_room_noise_boost(monkeypatch):
     assert absent["silence_level_delta_db"] is None
     assert abs(quiet_winner["threshold_db"] + 36.0) < 1.0
     assert measured["total_objective"] < measured["incumbent_objective"]
-
-
-def test_pumping_metric_excludes_partial_trace_block():
-    audio = np.concatenate((np.zeros(480), np.full(480, 0.1), [0.9])).astype(np.float32)
-    legacy, _ = _bands()
-    result = simulate_auto_eq_chain(audio, 48_000.0, legacy, {
-        "compressor_enabled": True, "compressor_auto_makeup_enabled": False,
-        "auto_makeup_activity": [(0.8, 1.0, -60.0, 1.0)] * 3,
-        "limiter_enabled": False, "deesser_enabled": False,
-    })
-    assert result["analysis_block_ms"] == 10.0
-    # The estimator needs three uniformly spaced trace samples, but only two
-    # complete blocks exist. The one-sample tail must not manufacture a third.
-    assert result["compressor_pumping_score_db"] == 0.0

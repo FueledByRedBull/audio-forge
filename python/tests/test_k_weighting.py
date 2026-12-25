@@ -1,7 +1,13 @@
-"""Independent SciPy contracts for the fixed native analysis K-weight filter."""
+"""PyO3 boundary and Python analysis contracts for the native analysis K-weight filter.
+
+Full 11-case signal parity (including 60 s noise), statelessness, non-finite
+propagation, and ITU-R BS.1770-4 frequency-response verification live in Rust
+(`rust-core/src/dsp/migrated_dsp_tests.rs::k_weighting_tests`).
+"""
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Mapping
 from typing import Any
 import warnings
@@ -36,45 +42,30 @@ def _scipy_reference(audio: np.ndarray, sample_rate: int = 48_000) -> np.ndarray
 def _signal_case(name: str) -> np.ndarray:
     if name == "empty":
         return np.asarray([], dtype=np.float64)
-    if name == "singleton":
-        return np.asarray([0.5])
     if name == "short":
         return np.asarray([0.25, -0.7, 0.01, 0.0, 0.8, -0.001, 0.0])
-    if name == "impulse":
-        result = np.zeros(48_000)
-        result[0] = 1.0
-        return result
-    if name == "dc":
-        return np.full(96_000, 0.3)
-    if name == "quiet":
-        return np.random.default_rng(4983).normal(0.0, 1e-9, 96_000)
-    if name == "long_noise":
-        return np.random.default_rng(735).normal(0.0, 0.15, 60 * 48_000)
     if name == "noise":
-        return np.random.default_rng(3837).normal(0.0, 0.15, 96_000)
-    frequencies = {"low_sine": 4.0, "voice_sine": 197.0, "high_sine": 20_000.0}
-    time = np.arange(96_000, dtype=np.float64) / 48_000.0
-    return 0.4 * np.sin(2.0 * np.pi * frequencies[name] * time)
+        return np.random.default_rng(3837).normal(0.0, 0.15, 4_800)
+    raise ValueError(f"unexpected signal case: {name}")
 
 
-def _assert_sample_parity(actual: np.ndarray, reference: np.ndarray) -> float:
-    assert actual.dtype == np.float64
-    assert actual.shape == reference.shape
+def _assert_sample_parity(actual: Any, reference: np.ndarray) -> float:
+    if isinstance(actual, array):
+        assert actual.typecode == "d"
+    else:
+        assert actual.dtype == np.float64
+    actual_arr = np.asarray(actual)
+    assert actual_arr.shape == reference.shape
     peak = float(np.max(np.abs(reference), initial=0.0))
     np.testing.assert_allclose(
-        actual, reference, rtol=0.0, atol=1e-11 * max(1.0, peak)
+        actual_arr, reference, rtol=0.0, atol=1e-11 * max(1.0, peak)
     )
-    return float(np.max(np.abs(actual - reference), initial=0.0))
+    return float(np.max(np.abs(actual_arr - reference), initial=0.0))
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "empty", "singleton", "short", "impulse", "dc", "low_sine",
-        "voice_sine", "high_sine", "noise", "quiet", "long_noise",
-    ],
-)
-def test_native_k_weighting_matches_scipy(case: str, record_property):
+@pytest.mark.parametrize("case", ["empty", "short", "noise"])
+def test_native_k_weighting_boundary_contract(case: str, record_property):
+    """PyO3 marshaling smoke check; full 11-case DSP parity is tested in Rust."""
     source = _signal_case(case)
     original = source.copy()
 
@@ -83,7 +74,7 @@ def test_native_k_weighting_matches_scipy(case: str, record_property):
     error = _assert_sample_parity(actual, _scipy_reference(source))
     record_property("sample_max_abs_error", error)
     np.testing.assert_array_equal(source, original)
-    assert not np.shares_memory(actual, source)
+    assert actual.buffer_info()[0] != source.ctypes.data
 
 
 @pytest.mark.parametrize("stride", [1, 2, -1, -3])
@@ -96,17 +87,6 @@ def test_native_k_weighting_preserves_strided_readonly_input(stride: int):
 
     _assert_sample_parity(actual, _scipy_reference(source))
     np.testing.assert_array_equal(source, original)
-
-
-def test_native_k_weighting_starts_from_zero_on_every_call():
-    source = _signal_case("short")
-    first = mic_eq_core._k_weighted_48k(source)
-    mic_eq_core._k_weighted_48k(_signal_case("dc"))
-
-    repeated = mic_eq_core._k_weighted_48k(source)
-
-    np.testing.assert_array_equal(repeated, first)
-    _assert_sample_parity(repeated, _scipy_reference(source))
 
 
 # Empty input returns before the rate matters (one rate covers it), 48 kHz skips the resampler (the
@@ -145,7 +125,7 @@ def test_python_k_weighting_preserves_nonfinite_propagation(sample_rate: int, va
     np.testing.assert_array_equal(np.isposinf(actual), np.isposinf(reference))
     np.testing.assert_array_equal(np.isneginf(actual), np.isneginf(reference))
     finite = np.isfinite(reference)
-    _assert_sample_parity(actual[finite], reference[finite])
+    _assert_sample_parity(np.asarray(actual)[finite], reference[finite])
 
 
 def _voice_capture(sample_rate: int, duration: float, kind: str) -> np.ndarray:
@@ -203,7 +183,7 @@ def test_k_weighting_preserves_windows_features_and_recommendation_decisions(
 
     weighted = voice_setup._k_weighted_48k(source, sample_rate)
     expected_weighted = _scipy_reference(source, sample_rate)
-    active = np.arange(weighted.size) % 48_000 >= 11_000
+    active = np.arange(len(weighted)) % 48_000 >= 11_000
     for window, hop in ((19_200, 4_800), (144_000, 48_000)):
         actual_windows = voice_setup._active_loudness_windows(
             weighted, active, window_samples=window, hop_samples=hop,

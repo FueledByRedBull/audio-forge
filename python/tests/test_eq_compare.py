@@ -93,7 +93,7 @@ def test_it_paints_the_proposed_line_solid_and_the_line_now_dashed(qapp, monkeyp
     # Two level lines: +3 dB for the proposal and -3 dB for the EQ now.
     monkeypatch.setattr(
         "mic_eq.ui.eq_compare.eq_response_db",
-        lambda eq, frequencies, _rate: np.full(frequencies.size, 3.0 if eq is proposed else -3.0),
+        lambda eq, frequencies, _rate: np.full(len(frequencies), 3.0 if eq is proposed else -3.0),
     )
     widget = _widget(flat, proposed)
     image = QImage(520, 180, QImage.Format.Format_ARGB32_Premultiplied)

@@ -912,3 +912,63 @@ def test_measurements_begin_unavailable_and_failed_noise_floor_does_not_invent_d
         assert gate.presentation()["noise_floor"] == "Noise Floor: --"
     finally:
         native.stop()
+
+
+def test_health_surfaces_engine_raw_mode_status_and_hex_hresult(qapp):
+    window, _processor, args = _diagnostic_window({})
+    latency_chip = window.shell_texts["latency_label"]
+    dropped_chip = window.shell_texts["dropped_label"]
+
+    # Active + rejected fallback with signed negative HRESULT.
+    _judge(
+        window,
+        **{
+            **args,
+            "diagnostics": {
+                "input_raw_mode_status": "raw_rejected_fallback",
+                "input_raw_mode_hresult": -2_004_287_474,  # 0x8889000E
+                "output_raw_mode_status": "raw_accepted",
+                "output_raw_mode_hresult": 0,  # 0x00000000
+            },
+        },
+    )
+    assert latency_chip.state == "info"
+    assert "Input RAW mode: rejected, using default shared mode (HRESULT 0x8889000E)." in latency_chip.toolTip
+    assert "Output RAW mode: active (HRESULT 0x00000000)." in latency_chip.toolTip
+    assert "IRM:raw_rejected_fallback" in dropped_chip.toolTip
+    assert "IRMH:0x8889000E" in dropped_chip.toolTip
+    assert "ORM:raw_accepted" in dropped_chip.toolTip
+    assert "ORMH:0x00000000" in dropped_chip.toolTip
+
+    # Interface unavailable (E_NOINTERFACE).
+    _judge(
+        window,
+        **{
+            **args,
+            "diagnostics": {
+                "input_raw_mode_status": "raw_interface_unavailable",
+                "input_raw_mode_hresult": -2_147_467_262,  # 0x80004002
+            },
+        },
+    )
+    assert latency_chip.state == "info"
+    assert "Input RAW mode: interface unavailable (HRESULT 0x80004002)." in latency_chip.toolTip
+    assert "IRMH:0x80004002" in dropped_chip.toolTip
+
+    # Non-Windows (None) and not_requested omit RAW-mode lines without changing severity.
+    _judge(
+        window,
+        **{
+            **args,
+            "diagnostics": {
+                "input_raw_mode_status": None,
+                "input_raw_mode_hresult": None,
+                "output_raw_mode_status": "not_requested",
+                "output_raw_mode_hresult": None,
+            },
+        },
+    )
+    assert latency_chip.state == "info"
+    assert "RAW mode:" not in latency_chip.toolTip
+    assert "IRM:" not in dropped_chip.toolTip
+    assert "IRMH:" not in dropped_chip.toolTip

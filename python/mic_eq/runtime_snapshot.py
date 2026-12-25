@@ -1,23 +1,10 @@
-"""The engine's runtime diagnostics, read once into typed fields.
-
-``AudioProcessor.get_runtime_diagnostics()`` returns a dict of about ninety
-keys. Health, the setup dialogs and the support export all read it, so it is
-parsed here once. Each field is named after its key. A key that is missing,
-or whose value has the wrong type, gets the field's default: the value the
-readers used for a missing key. ``present`` and ``valid`` keep what the
-defaults hide, which the export and the stream-event window need: a key the
-engine did not send is left out of the export, and one it sent with a bad
-value is exported as ``null``.
-
-Numbers keep the type the engine gave (an ``int`` counter stays an ``int``)
-and are not checked for being finite; the readers decide what a NaN means.
-"""
+"""The engine's runtime diagnostics, read once into typed fields via Rust."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
-from typing import Any, get_args, get_type_hints
+from dataclasses import dataclass
+from typing import Any, get_args
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,9 +105,15 @@ class RuntimeSnapshot:
     input_exclusive_mode_requested: bool = False
     input_exclusive_mode_active: bool = False
     input_exclusive_mode_failure_code: float | None = None
+    # Windows only: the engine sends None elsewhere, which the export leaves out.
+    input_raw_mode_status: str | None = None
+    input_raw_mode_hresult: float | None = None
     output_fixed_buffer_frames: float = 0
     output_low_period_frames: float | None = None
     output_low_period_failure_code: float | None = None
+    # Windows only: the engine sends None elsewhere, which the export leaves out.
+    output_raw_mode_status: str | None = None
+    output_raw_mode_hresult: float | None = None
     output_largest_callback_frames: float | None = None
     output_sustained_callback_frames: float | None = None
     output_resampler_delay_samples: float | None = None
@@ -145,29 +138,18 @@ class RuntimeSnapshot:
 
     @classmethod
     def parse(cls, diagnostics: Mapping[str, object]) -> RuntimeSnapshot:
-        """Read ``diagnostics`` once; keys this class does not name are ignored."""
-        values: dict[str, Any] = {}
-        present = frozenset(name for name in _FIELD_KINDS if name in diagnostics)
-        for name in present:
-            value = diagnostics[name]
-            if _ACCEPTS[_FIELD_KINDS[name]](value):
-                values[name] = value
-        return cls(**values, present=present, valid=frozenset(values))
+        """Read ``diagnostics`` once via the native core; unknown keys are ignored."""
+        from . import mic_eq_core
+
+        values: dict[str, Any]
+        present: frozenset[str]
+        valid: frozenset[str]
+        values, present, valid = mic_eq_core.parse_runtime_snapshot(diagnostics)
+        return cls(**values, present=present, valid=valid)
 
     def reported(self, name: str) -> object:
         """The value the engine sent for ``name``, or ``None`` when it sent none of the right type."""
         return getattr(self, name) if name in self.valid else None
-
-
-def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-_ACCEPTS = {
-    "number": _is_number,
-    "bool": lambda value: isinstance(value, bool),
-    "text": lambda value: isinstance(value, str),
-}
 
 
 def _kind(hint: object) -> str:
@@ -175,11 +157,3 @@ def _kind(hint: object) -> str:
     if bool in args:
         return "bool"
     return "text" if str in args else "number"
-
-
-_HINTS = get_type_hints(RuntimeSnapshot)
-_FIELD_KINDS = {
-    field.name: _kind(_HINTS[field.name])
-    for field in fields(RuntimeSnapshot)
-    if field.name not in {"present", "valid"}
-}

@@ -1,8 +1,7 @@
-"""Login registration tests never access the host's Startup folder or COM."""
+"""Login registration tests never access the host's Startup folder."""
 
 from __future__ import annotations
 
-import json
 import importlib.util
 from pathlib import Path
 import sys
@@ -15,48 +14,12 @@ from mic_eq.ui import login_startup
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows shell-link backend")
 
 
-class _ShellLink:
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def QueryInterface(self, _iid):
-        return self
-
-    def Load(self, path):
-        self.values = json.loads(Path(path).read_text(encoding="utf-8"))
-
-    def Save(self, path, _remember):
-        Path(path).write_text(json.dumps(self.values), encoding="utf-8")
-
-    def SetPath(self, value):
-        self.values["target"] = value
-
-    def GetPath(self, _flags):
-        return self.values["target"], None
-
-    def SetArguments(self, value):
-        self.values["arguments"] = value
-
-    def GetArguments(self):
-        return self.values["arguments"]
-
-    def SetDescription(self, value):
-        self.values["description"] = value
-
-    def GetDescription(self):
-        return self.values["description"]
-
-    def SetWorkingDirectory(self, value):
-        self.values["working_directory"] = value
-
-
 @pytest.fixture
 def registration(tmp_path, monkeypatch):
     folder = tmp_path / "Startup folder"
     folder.mkdir()
     path = folder / "AudioForge Login.lnk"
     monkeypatch.setattr(login_startup, "startup_shortcut_path", lambda: path)
-    monkeypatch.setattr(login_startup, "_shell_link", _ShellLink)
     executable = tmp_path / "Portable app" / "AudioForge.exe"
     executable.parent.mkdir()
     executable.touch()
@@ -74,10 +37,10 @@ def test_explicit_registration_is_idempotent_and_separates_path_from_arguments(r
     assert login_startup.set_login_startup(executable, True)
     contents = path.read_bytes()
     stamp = path.stat().st_mtime_ns
-    values = json.loads(contents)
-    assert values["target"] == str(executable)
-    assert values["arguments"] == "--login-startup"
-    assert values["working_directory"] == str(executable.parent)
+    target, arguments, description = login_startup._read_shell_link(path)
+    assert target == str(executable)
+    assert arguments == "--login-startup"
+    assert description == "AudioForge login startup"
     assert login_startup.registration_state(executable) == "configured"
     assert not login_startup.set_login_startup(executable, True)
     assert path.read_bytes() == contents
@@ -91,10 +54,21 @@ def test_opt_out_and_uninstall_preserve_reassigned_or_unrecognized_links(
     registration, changed_field
 ):
     executable, path = registration
-    login_startup.set_login_startup(executable, True)
-    values = json.loads(path.read_text(encoding="utf-8"))
-    values[changed_field] += " different"
-    path.write_text(json.dumps(values), encoding="utf-8")
+    other_exe = executable.parent / "Other.exe"
+    other_exe.touch()
+    fields = {
+        "target": str(executable),
+        "arguments": "--login-startup",
+        "description": "AudioForge login startup",
+    }
+    fields[changed_field] = str(other_exe) if changed_field == "target" else fields[changed_field] + " different"
+    login_startup._write_shell_link(
+        path,
+        fields["target"],
+        fields["arguments"],
+        fields["description"],
+        str(executable.parent),
+    )
     contents = path.read_bytes()
     assert login_startup.registration_state(executable) == "other"
     assert not login_startup.set_login_startup(executable, False)

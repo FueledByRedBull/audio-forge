@@ -26,6 +26,7 @@ from jeepney import (
 from jeepney.bus_messages import message_bus
 from jeepney.io.blocking import DBusConnection
 
+from .. import mic_eq_core
 from .session_bus import open_session_bus
 
 
@@ -42,19 +43,6 @@ PORTAL_RETRY_SECONDS = 30.0
 # The desktop may ask the user to confirm or pick the key before it answers.
 RESPONSE_TIMEOUT = 300.0
 
-# Win32-style names from parse_global_hotkey, as XDG shortcut modifiers and xkb key names.
-_MODIFIERS = {
-    "ALT": "ALT", "CTRL": "CTRL", "CONTROL": "CTRL", "SHIFT": "SHIFT",
-    "WIN": "LOGO", "WINDOWS": "LOGO", "META": "LOGO",
-}
-_KEYS = {
-    "BACKSPACE": "BackSpace", "TAB": "Tab", "ENTER": "Return", "RETURN": "Return",
-    "ESC": "Escape", "ESCAPE": "Escape", "SPACE": "space", "DELETE": "Delete",
-    "INSERT": "Insert", "HOME": "Home", "END": "End", "PAGEUP": "Page_Up",
-    "PAGEDOWN": "Page_Down", "UP": "Up", "DOWN": "Down", "LEFT": "Left", "RIGHT": "Right",
-}
-
-
 class PortalError(RuntimeError):
     """The portal refused or cancelled a request."""
 
@@ -66,24 +54,7 @@ class PortalUnavailable(RuntimeError):
 def portal_trigger(shortcut: str) -> str:
     """Translate a ``Ctrl+Alt+M`` shortcut into the portal's ``CTRL+ALT+m`` form."""
 
-    parts = [part.strip().upper() for part in str(shortcut).split("+")]
-    if len(parts) < 2 or any(not part for part in parts):
-        raise ValueError("shortcut must contain a modifier and a key")
-    modifiers = []
-    for part in parts[:-1]:
-        if part not in _MODIFIERS:
-            raise ValueError(f"unsupported hotkey modifier: {part}")
-        modifiers.append(_MODIFIERS[part])
-    key = parts[-1]
-    if len(key) == 1 and key.isascii() and key.isalnum():
-        name = key.lower()
-    elif key in _KEYS:
-        name = _KEYS[key]
-    elif key.startswith("F") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
-        name = key
-    else:
-        raise ValueError(f"unsupported hotkey key: {key}")
-    return "+".join([*modifiers, name])
+    return mic_eq_core.portal_trigger(str(shortcut))
 
 
 def _checked(reply: Message) -> Message:

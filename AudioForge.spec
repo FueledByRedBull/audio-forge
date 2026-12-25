@@ -101,24 +101,22 @@ a = Analysis(
         "mic_eq.mic_eq_core",
         "mic_eq",
         "mic_eq.ui",
-        # Windows only; elsewhere PyInstaller notes them as not found and moves on.
-        "pythoncom",
-        "pywintypes",
-        # ShellLink.GetPath creates timestamps through this dynamic import.
-        "win32timezone",
-        "win32com.propsys.propsys",
-        "win32com.propsys.pscon",
     ],
     hookspath=[str(hook_source.resolve())],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # The COM shell/property APIs do not use Pythonwin's MFC UI bindings.
+        # pywin32/COM and Pythonwin's MFC UI bindings are dev/MSI-smoke only.
+        "win32com",
+        "pythoncom",
+        "pywintypes",
+        "win32timezone",
         "win32ui",
         "PyQt6",
         "PySide6.QtPdf",
         "PySide6.QtPdfWidgets",
         "PySide6.QtQuickWidgets",
+        "PySide6.QtMultimedia",
         "PySide6.QtMultimediaWidgets",
         "PySide6.QtVirtualKeyboard",
         # Linux builds would ship GPL libreadline for an interactive prompt the app never shows.
@@ -126,7 +124,9 @@ a = Analysis(
         "pytest",
         "setuptools",
         "wheel",
-        # Development-only (requirements/dev.txt installs it in the build environment).
+        # Development-only (requirements/dev.txt installs them in the build environment).
+        "numpy",
+        "numpy.libs",
         "scipy",
         # Optional scientific-library helpers installed by development tools.
         "cffi",

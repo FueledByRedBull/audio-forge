@@ -137,10 +137,10 @@ fn display_name(description: &cpal::DeviceDescription) -> String {
     #[cfg(target_os = "windows")]
     if let Some(name) = description
         .extended()
-        .first()
+        .next()
         .filter(|name| !name.trim().is_empty())
     {
-        return name.clone();
+        return name.to_string();
     }
 
     description.name().to_string()

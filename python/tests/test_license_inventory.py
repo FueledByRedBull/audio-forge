@@ -58,6 +58,7 @@ def test_qt_notices_cover_normalized_wheel_distribution_names(tmp_path, monkeypa
     monkeypatch.setattr(license_inventory, "corresponding_source_record", lambda: {"sources": []})
     output = tmp_path / "build/dependency-licenses"
     inventory = license_inventory.build_inventory(output)
+    assert "pywin32" not in {component["name"].casefold() for component in inventory["python_components"]}
     for component in inventory["python_components"]:
         if component["name"] in names.values():
             assert len(component["notices"]) == 1, component["name"]
@@ -100,10 +101,11 @@ def test_corresponding_source_record_pins_digests_and_verifies_urls(monkeypatch)
     assert record["pyside_version"] == license_inventory.PYSIDE_SOURCE["version"]
     by_id = {entry["id"]: entry for entry in record["sources"]}
     assert f"python-pyside6-{record['pyside_version']}" in by_id
-    for module in ("qtbase", "qtdeclarative", "qtimageformats", "qtmultimedia", "qtsvg", "qtwayland"):
+    for module in ("qtbase", "qtdeclarative", "qtimageformats", "qtsvg", "qtwayland"):
         entry = by_id[f"qt-{module}-{record['pyside_version']}"]
         assert entry["upstream_url"].startswith("https://download.qt.io/")
         assert isinstance(entry["sha256"], str) and len(entry["sha256"]) == 64
+    assert f"qt-qtmultimedia-{record['pyside_version']}" not in by_id
 
     # Every entry — including DeepFilterNet — must carry a non-null 64-hex SHA-256 digest.
     df_entries = [entry for entry in record["sources"] if str(entry["id"]).startswith("deepfilternet-")]
@@ -146,7 +148,7 @@ def test_corresponding_source_record_canonicalizes_rc_tag_and_requires_deepfilte
     fake_root = tmp_path
     (fake_root / "requirements").mkdir()
     (fake_root / "requirements/runtime.txt").write_text(
-        "numpy==2.5.1\nPySide6-Essentials==6.11.1\n", encoding="utf-8"
+        "PySide6-Essentials==6.11.1\n", encoding="utf-8"
     )
     (fake_root / "pyproject.toml").write_text('[project]\nversion = "1.26.0rc1"\n', encoding="utf-8")
     monkeypatch.setattr(license_inventory, "ROOT", fake_root)
@@ -178,15 +180,9 @@ def test_corresponding_source_record_canonicalizes_rc_tag_and_requires_deepfilte
     record = license_inventory.corresponding_source_record()
     assert record["release_tag"] == "v1.26.0-rc.1"
 
-    (fake_root / "requirements/runtime.txt").write_text(
-        "numpy==9.9.9\nPySide6-Essentials==6.11.1\n", encoding="utf-8"
-    )
-    with pytest.raises(ValueError, match="No GCC runtime source is recorded for NumPy 9.9.9"):
-        license_inventory.corresponding_source_record()
-
 
 def _copyleft(entry: dict) -> bool:
-    return str(entry["id"]).startswith(("python-pyside6-", "qt-", "gcc-runtime-"))
+    return str(entry["id"]).startswith(("python-pyside6-", "qt-"))
 
 
 def test_copyleft_sources_are_hosted_on_this_projects_source_release():
@@ -196,9 +192,9 @@ def test_copyleft_sources_are_hosted_on_this_projects_source_release():
         f"{license_inventory.SOURCE_RELEASE_TAG}/"
     )
     copyleft = [entry for entry in record["sources"] if _copyleft(entry)]
-    # PySide6, six Qt submodules and the GCC runtimes NumPy's Linux wheel ships.
-    assert len(copyleft) == 8
-    assert any(entry["id"].startswith("gcc-runtime-") for entry in copyleft)
+    # PySide6 and five Qt submodules.
+    assert len(copyleft) == 6
+    assert not any(entry["id"].startswith("gcc-runtime-") for entry in record["sources"])
     for entry in copyleft:
         assert entry["url"] == prefix + entry["upstream_url"].rsplit("/", 1)[1], entry["id"]
         assert entry["upstream_url"].startswith("https://") and prefix not in entry["upstream_url"]

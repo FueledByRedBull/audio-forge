@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from array import array
 import math
 
-import numpy as np
 from PySide6.QtCore import Property, QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 
 from mic_eq import eq_magnitude_response_v2
+from mic_eq.array_utils import FloatInput, geomspace, zeros_f64
 from mic_eq.config import EQSettings
 
 from .eq_graph import format_frequency_hz
@@ -24,20 +25,25 @@ _SAME_DB = 0.1
 _UNUSED_MODE_NAMES = {"bypass": "Bypass", "raw": "Raw monitor"}
 
 
-def eq_response_db(eq: EQSettings, frequencies: np.ndarray, sample_rate: float) -> np.ndarray:
+def eq_response_db(
+    eq: EQSettings,
+    frequencies: FloatInput,
+    sample_rate: float,
+) -> array:
     """What the EQ stage does at each frequency: flat when its switch is off."""
+    freq_list = [float(freq) for freq in frequencies]
+    count = len(freq_list)
     if not eq.enabled:
-        return np.zeros(frequencies.size)
-    total = np.zeros(frequencies.size)
+        return zeros_f64(count)
+    total = [0.0] * count
     # The native response takes a whole stage of ten bands; an absent layer adds nothing.
     for bands in filter(None, (eq.bands, eq.correction_bands)):
-        total += np.asarray(
-            eq_magnitude_response_v2(
-                frequencies.tolist(), [band.to_native() for band in bands], sample_rate
-            ),
-            dtype=float,
+        response = eq_magnitude_response_v2(
+            freq_list, [band.to_native() for band in bands], sample_rate
         )
-    return total
+        for index, value in enumerate(response):
+            total[index] += float(value)
+    return array("d", total)
 
 
 class EQComparison(QObject):
@@ -47,9 +53,9 @@ class EQComparison(QObject):
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
-        self._frequencies = np.geomspace(_F_MIN, _F_MAX, 120)
-        self._now = np.zeros(self._frequencies.size)
-        self._proposed = np.zeros(self._frequencies.size)
+        self._frequencies = geomspace(_F_MIN, _F_MAX, 120)
+        self._now: FloatInput = zeros_f64(len(self._frequencies))
+        self._proposed: FloatInput = zeros_f64(len(self._frequencies))
         self._unused_mode_name = ""
 
     descriptionText = Property(str, lambda self: self.description(), notify=changed)
@@ -67,16 +73,26 @@ class EQComparison(QObject):
             for band in bands
             if band.enabled and _F_MIN <= band.frequency_hz <= _F_MAX
         ]
-        self._frequencies = np.unique(np.concatenate([np.geomspace(_F_MIN, _F_MAX, 120), marks]))
+        self._frequencies = array(
+            "d", sorted({*geomspace(_F_MIN, _F_MAX, 120), *(float(mark) for mark in marks)})
+        )
         self._now = eq_response_db(now, self._frequencies, sample_rate)
         self._proposed = eq_response_db(proposed, self._frequencies, sample_rate)
         self.changed.emit()
 
     def largest_change(self) -> tuple[float, float]:
         """The biggest difference the proposal makes, in dB (signed), and the Hz it is at."""
-        difference = self._proposed - self._now
-        index = int(np.argmax(np.abs(difference)))
-        return float(difference[index]), float(self._frequencies[index])
+        best_index = 0
+        best_diff = 0.0
+        best_abs = -1.0
+        for index, (proposed, now) in enumerate(zip(self._proposed, self._now)):
+            diff = float(proposed) - float(now)
+            magnitude = abs(diff)
+            if magnitude > best_abs:
+                best_abs = magnitude
+                best_diff = diff
+                best_index = index
+        return best_diff, float(self._frequencies[best_index])
 
     def description(self) -> str:
         change, frequency = self.largest_change()
@@ -92,13 +108,17 @@ class EQComparison(QObject):
             f"Solid line: the proposed EQ. Dashed line: {now}."
         )
 
-    def lines(self) -> list[tuple[str, np.ndarray, bool]]:
+    def lines(self) -> list[tuple[str, FloatInput, bool]]:
         """(label, response in dB, dashed) for each curve; the shape tells them apart, not the colour."""
         now = f"Now (not used in {self._unused_mode_name})" if self._unused_mode_name else "Now"
         return [(now, self._now, True), ("Proposed", self._proposed, False)]
 
     def _range_db(self) -> float:
-        peak = max(float(np.max(np.abs(self._now))), float(np.max(np.abs(self._proposed))), 1.0)
+        peak = max(
+            max((abs(float(value)) for value in self._now), default=0.0),
+            max((abs(float(value)) for value in self._proposed), default=0.0),
+            1.0,
+        )
         return max(6.0, 3.0 * math.ceil((peak + 1.0) / 3.0))
 
     def paint(self, painter: QPainter, width: float, height: float) -> None:
@@ -163,7 +183,7 @@ class EQComparison(QObject):
         self,
         painter: QPainter,
         plot: QRectF,
-        lines: list[tuple[str, np.ndarray, bool]],
+        lines: list[tuple[str, FloatInput, bool]],
         now: QColor,
         proposed: QColor,
     ) -> None:

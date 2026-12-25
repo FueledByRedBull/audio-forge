@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QPointF, Qt, QTimer, qInstallMessageHandler
 from PySide6.QtGui import QAccessible, QColor, QFont, QGuiApplication
-from PySide6.QtMultimedia import QAudioDevice, QMediaDevices
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 
@@ -60,14 +59,29 @@ def _result() -> ComparisonRenderResult:
     )
 
 
+def _fake_output_device(index: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        name=f"Output {index + 1}" if index else "Output",
+        endpoint_id=f"fake-endpoint-{index}",
+        name_ordinal=0,
+        is_default=index == 0,
+        host_api="WASAPI",
+        direction="output",
+        sample_rate=48_000,
+        channels=2,
+    )
+
+
 @pytest.fixture
 def open_dialog(qapp, monkeypatch):
-    """Open a dialog with no render thread; `devices` null outputs stand in for real ones."""
+    """Open a dialog with no render thread; fake outputs stand in for real ones."""
     monkeypatch.setattr(ListeningComparisonDialog, "_start_render", lambda self: None)
     made: list[ListeningComparisonDialog] = []
 
     def make(*, test_my_sound: bool = False, devices: int = 1, ready: bool = False) -> Any:
-        monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [QAudioDevice() for _ in range(devices)])
+        monkeypatch.setattr(
+            module, "list_output_devices", lambda: [_fake_output_device(i) for i in range(devices)]
+        )
         capture = {"audio_data": np.zeros(480, dtype=np.float32), "sample_rate": 48_000}
         dialog = (
             RawProcessedDialog(settings=_settings(), **capture)
@@ -119,7 +133,7 @@ def test_the_scene_loads_and_every_control_has_its_accessible_name(open_dialog, 
     title = "Test my sound" if test_my_sound else "Listening comparison"
     names = {
         "contentScroll": f"{title} page",
-        "outputPicker": "Output device",
+        "outputPicker": "Output device: Output",
         "refreshButton": "Refresh playback devices",
         "stopButton": "Stop playback",
         "levelMatchSwitch": "Match speech level (actual level difference remains visible)",
@@ -253,7 +267,7 @@ def test_the_output_picker_chooses_a_device_from_the_keyboard_and_follows_a_refr
     assert not dialog.view_model.shown["playEnabled"], "the prompt is not a device"
     choose(dialog, "outputPicker", 2)
     assert dialog.view_model.output_index == 2 and dialog.view_model.shown["playEnabled"]
-    monkeypatch.setattr(QMediaDevices, "audioOutputs", lambda: [QAudioDevice()])
+    monkeypatch.setattr(module, "list_output_devices", lambda: [_fake_output_device(1)])
     dialog._on_audio_outputs_changed()
     qapp.processEvents()
     assert dialog.view_model.output_index == 1

@@ -15,6 +15,7 @@ import sys
 from PySide6.QtCore import QPointF, QRectF, QSize
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QPainter, QPalette, QPen
 
+from .. import mic_eq_core
 from .system_preferences import linux_high_contrast, linux_reduced_motion
 
 
@@ -237,44 +238,17 @@ class SemanticPalette:
 RESERVED_FOR_LATER: tuple[str, ...] = ()
 
 
+def _read_windows_contrast_colors() -> dict[str, str] | None:
+    return mic_eq_core.windows_contrast_colors()
+
+
 def windows_contrast_colors() -> dict[str, str] | None:
     """Return the user's colors while a Windows contrast theme is on, else None."""
 
     if sys.platform != "win32":
         return None
     try:
-        import ctypes
-
-        class HighContrast(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", ctypes.c_uint),
-                ("dwFlags", ctypes.c_uint),
-                ("lpszDefaultScheme", ctypes.c_wchar_p),
-            ]
-
-        info = HighContrast(ctypes.sizeof(HighContrast))
-        spi_get_high_contrast = 0x0042
-        hcf_high_contrast_on = 0x1
-        user32 = ctypes.windll.user32
-        if not user32.SystemParametersInfoW(
-            spi_get_high_contrast, info.cbSize, ctypes.byref(info), 0
-        ) or not info.dwFlags & hcf_high_contrast_on:
-            return None
-
-        def system_color(index: int) -> str:
-            # GetSysColor returns 0x00BBGGRR.
-            value = user32.GetSysColor(index)
-            return f"#{value & 0xFF:02x}{value >> 8 & 0xFF:02x}{value >> 16 & 0xFF:02x}"
-
-        color_window, color_window_text, color_gray_text = 5, 8, 17
-        color_highlight, color_highlight_text = 13, 14
-        return {
-            "window": system_color(color_window),
-            "window_text": system_color(color_window_text),
-            "gray_text": system_color(color_gray_text),
-            "highlight": system_color(color_highlight),
-            "highlight_text": system_color(color_highlight_text),
-        }
+        return _read_windows_contrast_colors()
     except (AttributeError, OSError):
         return None
 
@@ -888,19 +862,13 @@ def prefers_reduced_motion() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        import ctypes
-
-        enabled = ctypes.c_int(1)
-        spi_get_client_area_animation = 0x1042
-        succeeded = ctypes.windll.user32.SystemParametersInfoW(
-            spi_get_client_area_animation,
-            0,
-            ctypes.byref(enabled),
-            0,
-        )
-        return bool(succeeded) and not bool(enabled.value)
+        return bool(mic_eq_core.windows_reduced_motion())
     except (AttributeError, OSError):
         return False
+
+
+def _windows_transparency_enabled() -> bool | None:
+    return mic_eq_core.windows_transparency_enabled()
 
 
 def prefers_reduced_transparency() -> bool:
@@ -918,14 +886,8 @@ def prefers_reduced_transparency() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        import winreg
-
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-        ) as key:
-            value, _kind = winreg.QueryValueEx(key, "EnableTransparency")
-        return value == 0
-    except (ImportError, OSError):
+        return _windows_transparency_enabled() is False
+    except (AttributeError, OSError):
         return False
 
 

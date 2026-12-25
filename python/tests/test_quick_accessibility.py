@@ -2808,3 +2808,66 @@ def test_a_selected_stage_that_is_off_keeps_its_dim_name_in_the_dark_look(system
     assert _colour(name, "color") == (palette.hover_text if system else palette.text_dim).lower()
     if system:
         assert contrast_ratio(_colour(name, "color"), flatten(palette.accent_row_start, palette.sidebar_top)) >= 4.5
+
+
+@pytest.mark.parametrize(("high_contrast", "expected_opacity"), [(False, 0.45), (True, 1.0)])
+def test_disabled_controls_share_look_opacity_and_status_mark_modes(
+    qapp, high_contrast: bool, expected_opacity: float
+) -> None:
+    from PySide6.QtCore import QByteArray, QUrl
+    from PySide6.QtQml import QQmlComponent
+    from PySide6.QtQuick import QQuickItem, QQuickView
+
+    from mic_eq.ui.quick_scene import QML_DIR, quick_theme
+
+    theme = {**quick_theme(), "highContrast": high_contrast}
+    view = QQuickView()
+    view.rootContext().setContextProperty("theme", theme)
+    component = QQmlComponent(view.engine())
+    source = (
+        "import QtQuick\n"
+        "Item {\n"
+        "    width: 300; height: 200\n"
+        "    Tip { id: tip }\n"
+        "    Component.onCompleted: Scene.tip = tip\n"
+        "    PushButton { objectName: 'push'; enabled: false; text: 'Go' }\n"
+        "    ChoiceBox { objectName: 'choice'; enabled: false; label: 'Pick'; model: ['A'] }\n"
+        "    NumberBox { objectName: 'number'; enabled: false; label: 'Num' }\n"
+        "    IconBtn { objectName: 'icon'; enabled: false; glyph: 'x'; label: 'x' }\n"
+        "    LinkBtn { objectName: 'link'; proxy: null }\n"
+        "    MuteButton { objectName: 'mute'; proxy: null }\n"
+        "    Btn { objectName: 'btn'; proxy: null }\n"
+        "    Toggle { objectName: 'toggle'; proxy: null }\n"
+        "    StatusMark { objectName: 'inlineMark'; state_: 'ok' }\n"
+        "    StatusMark { objectName: 'badgeMark'; state_: 'ok'; badge: true }\n"
+        "}\n"
+    )
+    component.setData(QByteArray(source.encode()), QUrl.fromLocalFile(str(QML_DIR / "Probe.qml")))
+    created = component.create(view.rootContext())
+    assert isinstance(created, QQuickItem), [error.toString() for error in component.errors()]
+    created.setParentItem(view.contentItem())
+    vars(view)["keep"] = (component, created)
+    view.resize(300, 200)
+    view.show()
+    qapp.processEvents()
+    QTest.qWaitForWindowExposed(view)
+    try:
+        by_name = {item.objectName(): item for item in _items(created) if item.objectName()}
+        for name in ("push", "choice", "number", "icon", "link", "mute", "btn"):
+            assert by_name[name].property("enabled") is False, name
+            assert by_name[name].property("opacity") == pytest.approx(expected_opacity), name
+        assert by_name["toggle"].property("enabled") is False
+        assert by_name["toggle"].property("on") is False
+
+        inline_mark = by_name["inlineMark"]
+        badge_mark = by_name["badgeMark"]
+        inline_check = next(i for i in _items(inline_mark) if i.objectName() == "checkShape")
+        inline_canvas = next(i for i in _items(inline_mark) if i.objectName() == "badgeCanvas")
+        badge_check = next(i for i in _items(badge_mark) if i.objectName() == "checkShape")
+        badge_canvas = next(i for i in _items(badge_mark) if i.objectName() == "badgeCanvas")
+        assert inline_check.isVisible() and not inline_canvas.isVisible()
+        assert badge_canvas.isVisible() and not badge_check.isVisible()
+        assert badge_mark.property("implicitWidth") == 14
+        assert badge_mark.property("implicitHeight") == 14
+    finally:
+        view.close()

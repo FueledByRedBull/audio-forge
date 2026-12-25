@@ -339,7 +339,6 @@ fn test_suppressor_recovery_fade_follows_audio_through_downstream_delay_and_resa
 #[test]
 fn test_offline_simulators_reject_runtime_backend_failure() {
     use crate::dsp::deepfilter_ffi::TEST_FAIL_PROCESS_AFTER;
-    use numpy::PyArrayMethods;
 
     if !crate::dsp::noise_suppressor::deepfilter_experimental_enabled() {
         eprintln!("skipping runtime backend failure: DeepFilter is not enabled");
@@ -368,10 +367,10 @@ fn test_offline_simulators_reject_runtime_backend_failure() {
             settings.set_item("vad_available", false).unwrap();
             let audio = vec![0.02; RNNOISE_FRAME_SIZE * 4];
             TEST_FAIL_PROCESS_AFTER.with(|remaining| remaining.set(Some(1)));
-            let input = numpy::PyArray1::from_vec(py, audio.clone());
+            let input = crate::py_buffer::to_py_f32_array(py, &audio).unwrap();
             let error = simulate_gate_suppressor_order(
                 py,
-                input.readonly(),
+                &input,
                 vec![0.0; 4],
                 false,
                 1.0,
@@ -1058,7 +1057,6 @@ fn test_full_chain_vad_pre_gain_changes_gate_decision_on_cleaned_input() {
 #[cfg(feature = "vad")]
 #[test]
 fn controlled_simulators_match_original_neural_input_and_independent_wet_compensation() {
-    use numpy::PyArrayMethods;
     let audio: Vec<_> = (0..13_157)
         .map(|index| {
             (index as f32 * 0.033).sin()
@@ -1209,10 +1207,11 @@ fn controlled_simulators_match_original_neural_input_and_independent_wet_compens
                             assert_eq!(result.suppressor_latency, latency);
                             result.rendered
                         } else {
-                            let numpy_audio = numpy::PyArray1::from_vec(py, audio.clone());
+                            let input_audio =
+                                crate::py_buffer::to_py_f32_array(py, &audio).unwrap();
                             let result = simulate_gate_suppressor_order(
                                 py,
-                                numpy_audio.readonly(),
+                                &input_audio,
                                 probabilities.clone(),
                                 false,
                                 1.0,
@@ -7737,10 +7736,10 @@ fn test_offline_simulator_clamps_settings_to_the_live_ranges() {
         let gain_reduction = |ratio: f64| {
             let settings = pyo3::types::PyDict::new(py);
             settings.set_item("ratio", ratio).unwrap();
-            let audio = numpy::PyArray1::from_vec(py, audio.clone());
+            let audio = crate::py_buffer::to_py_f32_array(py, &audio).unwrap();
             let result = simulate_auto_makeup_control(
                 py,
-                numpy::PyArrayMethods::readonly(&audio),
+                &audio,
                 48_000.0,
                 vec![0.9; 10],
                 -60.0,
@@ -8678,8 +8677,6 @@ fn test_offline_processor_warmth_passthrough_and_harmonics_into_limiter() {
 
 #[test]
 fn test_simulate_auto_eq_chain_respects_warmth_settings() {
-    use numpy::PyArrayMethods;
-
     Python::initialize();
     Python::attach(|py| {
         let sample_rate = TARGET_SAMPLE_RATE as f64;
@@ -8696,7 +8693,7 @@ fn test_simulate_auto_eq_chain_respects_warmth_settings() {
             .collect();
 
         let run = |warmth: Option<(bool, f64, f64, f64)>| -> Vec<f32> {
-            let arr = numpy::PyArray1::from_vec(py, audio.clone());
+            let arr = crate::py_buffer::to_py_f32_array(py, &audio).unwrap();
             let settings = pyo3::types::PyDict::new(py);
             settings.set_item("eq_enabled", false).unwrap();
             settings.set_item("deesser_enabled", false).unwrap();
@@ -8709,23 +8706,12 @@ fn test_simulate_auto_eq_chain_respects_warmth_settings() {
                 settings.set_item("warmth_character", character).unwrap();
                 settings.set_item("warmth_mix", mix).unwrap();
             }
-            let result = simulate_auto_eq_chain(
-                py,
-                arr.readonly(),
-                sample_rate,
-                bands.clone(),
-                Some(&settings),
-            )
-            .unwrap();
+            let result =
+                simulate_auto_eq_chain(py, &arr, sample_rate, bands.clone(), Some(&settings))
+                    .unwrap();
             let dict = result.bind(py).cast::<pyo3::types::PyDict>().unwrap();
-            dict.get_item("output_audio")
-                .unwrap()
-                .unwrap()
-                .extract::<numpy::PyReadonlyArray1<'_, f32>>()
-                .unwrap()
-                .as_slice()
-                .unwrap()
-                .to_vec()
+            let output_audio = dict.get_item("output_audio").unwrap().unwrap();
+            crate::py_buffer::vec_f32_1d(&output_audio, "output_audio").unwrap()
         };
 
         let omitted = run(None);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import threading
 import time
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from mic_eq.analysis.wasapi_qpc_latency import (
     DEVICE_IN_USE_MESSAGE,
     INSUFFICIENT_EVENTS_MESSAGE,
     QpcStream,
-    _ComError,
+    _format_com_error,
     analyze_qpc_streams,
     find_paired_virtual_cable_capture_endpoint,
     qpc_analysis_to_result,
@@ -395,17 +396,16 @@ def test_health_latency_tooltip_reports_input_latency_and_exclusive_mode() -> No
 
 @pytest.mark.parametrize("hr", [0x8889000A, -2004287478])
 def test_com_error_translates_device_in_use_hresult(hr: int) -> None:
-    err = _ComError("IAudioClient::Initialize", hr)
-    assert str(err) == DEVICE_IN_USE_MESSAGE
-    assert "0x" not in str(err)
-    assert "exclusive mode" in str(err).lower()
-    assert err.hr == hr
+    msg = _format_com_error("IAudioClient::Initialize", hr)
+    assert msg == DEVICE_IN_USE_MESSAGE
+    assert "0x" not in msg
+    assert "exclusive mode" in msg.lower()
 
 
 def test_com_error_preserves_other_hresults() -> None:
-    err = _ComError("IAudioClient::Initialize", -2004287474)
-    assert "0x8889000E" in str(err)
-    assert "IAudioClient::Initialize" in str(err)
+    msg = _format_com_error("IAudioClient::Initialize", -2004287474)
+    assert "0x8889000E" in msg
+    assert "IAudioClient::Initialize" in msg
 
 
 def _make_exclusive_owner(*, running: bool = True, exclusive: bool = True):
@@ -864,9 +864,14 @@ def test_composite_confidence_penalizes_jitter_fewer_events_and_sidelobes() -> N
     for t_sec in (0.6, 1.4, 2.2, 3.0):
         src = int(round((t_sec + 0.050) * echo_rate))
         dst = src + echo_offset
-        clean_burst = echo_b.samples[src : src + echo_len]
+        clean_burst = np.asarray(echo_b.samples[src : src + echo_len], dtype=np.float32)
         distortion = (0.12 * rng.standard_normal(echo_len)).astype(np.float32)
-        echo_b.samples[dst : dst + echo_len] += 0.55 * clean_burst + distortion
+        updated = (
+            np.asarray(echo_b.samples[dst : dst + echo_len], dtype=np.float32)
+            + 0.55 * clean_burst
+            + distortion
+        ).astype(np.float32)
+        echo_b.samples[dst : dst + echo_len] = array("f", updated)
     echo = analyze_qpc_streams(echo_a, echo_b)
     assert echo["success"] is True
     assert echo["ambiguity_score"] > 0.5
@@ -875,215 +880,6 @@ def test_composite_confidence_penalizes_jitter_fewer_events_and_sidelobes() -> N
     assert few["confidence"] < clean["confidence"]
     assert jitter["confidence"] < clean["confidence"]
     assert echo["confidence"] < clean["confidence"]
-
-
-def test_audio_client_properties_matches_windows_abi() -> None:
-    import ctypes
-
-    from mic_eq.analysis import wasapi_qpc_latency as qpc
-
-    props = qpc._AudioClientProperties(
-        cbSize=ctypes.sizeof(qpc._AudioClientProperties),
-        bIsOffload=0,
-        eCategory=qpc._AUDIO_CATEGORY_OTHER,
-        Options=qpc._AUDCLNT_STREAMOPTIONS_RAW,
-    )
-    assert ctypes.sizeof(qpc._AudioClientProperties) == 16
-    assert props.cbSize == 16
-    assert props.bIsOffload == 0
-    assert props.eCategory == 0
-    assert props.Options == 1
-
-
-def test_try_enable_raw_mode_reports_accepted_rejected_and_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import ctypes
-
-    from mic_eq.analysis import wasapi_qpc_latency as qpc
-
-    released: list[int] = []
-    seen_props: list[tuple[int, int, int, int]] = []
-
-    class _FakeClient2:
-        def __init__(self, address: int, hr_props: int) -> None:
-            self.address = address
-            self._hr_props = hr_props
-
-        def raw(self, index: int, argtypes: list[Any], *args: Any) -> int:
-            assert index == 16
-            assert argtypes == [ctypes.c_void_p]
-            props = ctypes.cast(args[0], ctypes.POINTER(qpc._AudioClientProperties)).contents
-            seen_props.append((props.cbSize, props.bIsOffload, props.eCategory, props.Options))
-            return self._hr_props
-
-        def release(self) -> None:
-            released.append(self.address)
-            self.address = 0
-
-    class _FakeClient:
-        def __init__(self, hr_qi: int, out_ptr: int) -> None:
-            self._hr_qi = hr_qi
-            self._out_ptr = out_ptr
-
-        def raw(self, index: int, argtypes: list[Any], *args: Any) -> int:
-            assert index == 0
-            assert len(argtypes) == 2
-            out = ctypes.cast(args[1], ctypes.POINTER(ctypes.c_void_p))
-            out.contents.value = self._out_ptr
-            return self._hr_qi
-
-    # 1) Accepted
-    monkeypatch.setattr(qpc, "_Com", lambda addr: _FakeClient2(addr, 0))
-    status, hr = qpc._try_enable_raw_mode(cast(Any, _FakeClient(0, 0x1001)))
-    assert status == qpc.RAW_MODE_ACCEPTED
-    assert hr == 0
-    assert seen_props == [(16, 0, 0, 1)]
-    assert released == [0x1001]
-
-    # 2) Rejected by driver -> fallback, still releases IAudioClient2
-    released.clear()
-    reject_hr = -2004287456  # AUDCLNT_E_RAW_MODE_UNSUPPORTED (0x88890020)
-    monkeypatch.setattr(qpc, "_Com", lambda addr: _FakeClient2(addr, reject_hr))
-    status, hr = qpc._try_enable_raw_mode(cast(Any, _FakeClient(0, 0x1002)))
-    assert status == qpc.RAW_MODE_REJECTED_FALLBACK
-    assert hr == reject_hr
-    assert released == [0x1002]
-
-    # 3) QueryInterface unavailable (E_NOINTERFACE)
-    released.clear()
-    e_nointerface = -2147467262
-    status, hr = qpc._try_enable_raw_mode(cast(Any, _FakeClient(e_nointerface, 0)))
-    assert status == qpc.RAW_MODE_INTERFACE_UNAVAILABLE
-    assert hr == e_nointerface
-    assert released == []
-
-
-def test_capture_worker_requests_raw_before_get_mix_format_and_skips_loopback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mic_eq.analysis import wasapi_qpc_latency as qpc
-
-    events: list[str] = []
-
-    class _FakeMixFormat:
-        def __init__(self, _address: int, _ole32: Any) -> None:
-            self.address = 0x2000
-            self.rate = 48_000
-            self.channels = 1
-            self.bits = 32
-            self.block_align = 4
-            self.is_float = True
-
-        def free(self) -> None:
-            events.append("fmt.free")
-
-    class _FakeCapture:
-        def release(self) -> None:
-            events.append("capture.release")
-
-    class _FakeClient:
-        def call(self, index: int, what: str, argtypes: list[Any], *args: Any) -> int:
-            del argtypes, args
-            events.append(f"client.{index}:{what}")
-            return 0
-
-        def out(self, index: int, what: str, argtypes: list[Any], *args: Any) -> Any:
-            del argtypes, args
-            events.append(f"client.{index}:{what}")
-            return _FakeCapture()
-
-        def raw(self, index: int, argtypes: list[Any], *args: Any) -> int:
-            del argtypes, args
-            events.append(f"client.raw.{index}")
-            return 0
-
-        def release(self) -> None:
-            events.append("client.release")
-
-    class _FakeDevice:
-        def out(self, index: int, what: str, argtypes: list[Any], *args: Any) -> Any:
-            del index, what, argtypes, args
-            events.append("dev.activate")
-            return _FakeClient()
-
-        def release(self) -> None:
-            events.append("dev.release")
-
-    class _FakeEnum:
-        def out(self, index: int, what: str, argtypes: list[Any], *args: Any) -> Any:
-            del index, what, argtypes, args
-            return _FakeDevice()
-
-        def release(self) -> None:
-            events.append("enum.release")
-
-    kernel32 = SimpleNamespace(
-        CreateEventW=lambda *_args: 0x3000,
-        WaitForSingleObject=lambda *_args: 0,
-        CloseHandle=lambda *_args: 1,
-    )
-    ole32 = SimpleNamespace(
-        CoInitializeEx=lambda *_args: 0,
-        CoUninitialize=lambda: None,
-    )
-
-    monkeypatch.setattr(qpc, "_win32_libs", lambda: (kernel32, ole32))
-    monkeypatch.setattr(qpc, "_create_enumerator", lambda _ole32: _FakeEnum())
-    monkeypatch.setattr(qpc, "_MixFormat", _FakeMixFormat)
-    monkeypatch.setattr(qpc._CaptureWorker, "_drain", lambda self, *_args: self.stop_event.set())
-
-    def fake_try_raw(_client: Any) -> tuple[str, int]:
-        events.append("try_enable_raw_mode")
-        return qpc.RAW_MODE_ACCEPTED, 0
-
-    monkeypatch.setattr(qpc, "_try_enable_raw_mode", fake_try_raw)
-
-    # Capture stream requests RAW before GetMixFormat and Initialize
-    worker = qpc._CaptureWorker("a", "mic-1", loopback=False, request_raw=True)
-    worker.run()
-    assert worker.error is None
-    assert worker.raw_mode_status == qpc.RAW_MODE_ACCEPTED
-    assert worker.raw_mode_hresult == 0
-    assert worker.capture_format == {
-        "sample_rate_hz": 48_000,
-        "channels": 1,
-        "bits_per_sample": 32,
-        "is_float": True,
-    }
-    assert events.index("try_enable_raw_mode") < events.index("client.8:IAudioClient::GetMixFormat")
-    assert events.index("try_enable_raw_mode") < events.index("client.3:IAudioClient::Initialize")
-
-    # Loopback stream never requests RAW capture properties
-    events.clear()
-    loop_worker = qpc._CaptureWorker("b", "spk-1", loopback=True, request_raw=True)
-    loop_worker.run()
-    assert loop_worker.error is None
-    assert loop_worker.raw_mode_status == qpc.RAW_MODE_NOT_REQUESTED
-    assert "try_enable_raw_mode" not in events
-
-    # Initialization failure records RAW_MODE_FAILED
-    class _FailingClient(_FakeClient):
-        def call(self, index: int, what: str, argtypes: list[Any], *args: Any) -> int:
-            if index == 3:
-                raise qpc._ComError(what, -2004287478)
-            return super().call(index, what, argtypes, *args)
-
-    class _FailingDevice(_FakeDevice):
-        def out(self, index: int, what: str, argtypes: list[Any], *args: Any) -> Any:
-            del index, what, argtypes, args
-            return _FailingClient()
-
-    class _FailingEnum(_FakeEnum):
-        def out(self, index: int, what: str, argtypes: list[Any], *args: Any) -> Any:
-            del index, what, argtypes, args
-            return _FailingDevice()
-
-    monkeypatch.setattr(qpc, "_create_enumerator", lambda _ole32: _FailingEnum())
-    fail_worker = qpc._CaptureWorker("a", "mic-1", loopback=False, request_raw=True)
-    fail_worker.run()
-    assert fail_worker.error is not None
-    assert fail_worker.raw_mode_status == qpc.RAW_MODE_FAILED
 
 
 def test_live_route_worker_and_dialog_surface_raw_mode_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

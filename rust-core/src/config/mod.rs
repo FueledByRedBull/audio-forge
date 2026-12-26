@@ -753,10 +753,10 @@ fn py_to_json_lenient_depth(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Js
         return Ok(JsonValue::Array(items));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut out = JsonObject::new();
+        let mut out = JsonObject::with_capacity(dict.len());
         for (k, v) in dict.iter() {
-            let key = if k.is_instance_of::<PyString>() {
-                k.extract::<String>()?
+            let key = if let Ok(s) = k.cast::<PyString>() {
+                s.extract::<String>()?
             } else {
                 k.str()?.to_string()
             };
@@ -764,15 +764,14 @@ fn py_to_json_lenient_depth(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Js
         }
         return Ok(JsonValue::Object(out));
     }
-    let mapping_abc = obj.py().import("collections.abc")?.getattr("Mapping")?;
-    if obj.is_instance(&mapping_abc)? {
+    if json::is_py_mapping(obj)? {
         let mut out = JsonObject::new();
         for item in obj.call_method0("items")?.try_iter()? {
             let pair = item?;
             let k = pair.get_item(0)?;
             let v = pair.get_item(1)?;
-            let key = if k.is_instance_of::<PyString>() {
-                k.extract::<String>()?
+            let key = if let Ok(s) = k.cast::<PyString>() {
+                s.extract::<String>()?
             } else {
                 k.str()?.to_string()
             };

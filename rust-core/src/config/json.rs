@@ -8,9 +8,50 @@
 //!   hash fingerprints remain byte-for-byte identical.
 
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 pub(crate) const MAX_JSON_DEPTH: usize = 128;
+
+static MAPPING_ABC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+pub(crate) fn is_py_mapping(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = obj.py();
+    let abc = MAPPING_ABC.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+        let cls = py.import("collections.abc")?.getattr("Mapping")?;
+        Ok(cls.unbind())
+    })?;
+    obj.is_instance(abc.bind(py))
+}
+
+fn py_dict_key(k: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = k.cast::<PyString>() {
+        return s.extract::<String>();
+    }
+    if k.is_none() {
+        return Ok("null".to_string());
+    }
+    if k.is_instance_of::<PyBool>() {
+        return Ok(if k.extract::<bool>()? {
+            "true"
+        } else {
+            "false"
+        }
+        .to_string());
+    }
+    if k.is_instance_of::<PyInt>() {
+        return Ok(k.str()?.to_string());
+    }
+    if k.is_instance_of::<PyFloat>() {
+        let f = k.extract::<f64>()?;
+        return format_python_float(f)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()));
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "keys must be str, int, float, bool or None, not {}",
+        k.get_type().name()?
+    )))
+}
 
 /// Insertion-ordered JSON object preserving unknown keys.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -22,6 +63,12 @@ impl JsonObject {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
         }
     }
 
@@ -48,6 +95,11 @@ impl JsonObject {
         } else {
             self.entries.push((key, value));
         }
+    }
+
+    /// Append a key/value pair when the caller guarantees `key` is not already present.
+    pub(crate) fn insert_unchecked(&mut self, key: impl Into<String>, value: JsonValue) {
+        self.entries.push((key.into(), value));
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &JsonValue)> {
@@ -602,7 +654,7 @@ fn write_escaped_string(s: &str, ensure_ascii: bool, out: &mut String) {
             c if (c as u32) < 0x20 => {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
-            c if ensure_ascii && !c.is_ascii() => {
+            c if ensure_ascii && (!c.is_ascii() || c == '\u{007f}') => {
                 let mut buf = [0_u16; 2];
                 let units = c.encode_utf16(&mut buf);
                 for unit in units {
@@ -751,29 +803,20 @@ fn py_to_json_depth(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<JsonValue>
         return Ok(JsonValue::Array(items));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut out = JsonObject::new();
+        let mut out = JsonObject::with_capacity(dict.len());
         for (k, v) in dict.iter() {
-            let key = if k.is_instance_of::<PyString>() {
-                k.extract::<String>()?
-            } else {
-                k.str()?.to_string()
-            };
+            let key = py_dict_key(&k)?;
             out.insert(key, py_to_json_depth(&v, depth + 1)?);
         }
         return Ok(JsonValue::Object(out));
     }
-    let mapping_abc = obj.py().import("collections.abc")?.getattr("Mapping")?;
-    if obj.is_instance(&mapping_abc)? {
+    if is_py_mapping(obj)? {
         let mut out = JsonObject::new();
         for item in obj.call_method0("items")?.try_iter()? {
             let pair = item?;
             let k = pair.get_item(0)?;
             let v = pair.get_item(1)?;
-            let key = if k.is_instance_of::<PyString>() {
-                k.extract::<String>()?
-            } else {
-                k.str()?.to_string()
-            };
+            let key = py_dict_key(&k)?;
             out.insert(key, py_to_json_depth(&v, depth + 1)?);
         }
         return Ok(JsonValue::Object(out));

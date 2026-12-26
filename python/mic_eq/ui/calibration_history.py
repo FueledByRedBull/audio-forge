@@ -84,20 +84,58 @@ def calibration_summary(owner: Any) -> str:
     results = owner.config.calibration_results
     if not results:
         return "No saved calibration"
+    config = getattr(owner, "configuration", None)
+    history = getattr(config, "history", None)
+    context = owner._calibration_context_key()
+    last_result = results[-1]
+    cache_key: tuple[Any, ...] | None = None
+    owner_dict = getattr(owner, "__dict__", None)
+    if history is not None and hasattr(history, "revision") and isinstance(owner_dict, dict):
+        route_fn = getattr(owner, "_current_device_route_key", None)
+        route_key = route_fn() if callable(route_fn) else None
+        mode_fn = getattr(owner, "_processing_mode", None)
+        mode = mode_fn() if callable(mode_fn) else None
+        cache_key = (
+            history.revision,
+            route_key,
+            context,
+            mode,
+            len(results),
+            id(last_result),
+        )
+        cached = owner_dict.get("_calibration_summary_cache")
+        if cached is not None and cached[0] == cache_key and cached[1] == last_result:
+            return cached[2]
+
+    settings = calibration_settings(owner)
+    correction, verification = calibration_settings_parts(settings)
+    summary = "Saved calibration is stale: devices or settings differ; recalibrate"
     for scope, label in (("full_voice_setup", "Voice setup"), ("eq_only", "Auto-EQ")):
-        if (result := current_calibration(owner, scope)) is not None:
-            if scope == "full_voice_setup" and not result.verified_stages:
-                return f"{label}: applied without verification recording ({result.created_at[:10]})"
-            if (
+        matched: CalibrationResult | None = None
+        for result in reversed(results):
+            if result.scope != scope:
+                continue
+            if result.matches_capture_and_correction(context, correction):
+                matched = result
+                break
+        if matched is not None:
+            if scope == "full_voice_setup" and not matched.verified_stages:
+                summary = f"{label}: applied without verification recording ({matched.created_at[:10]})"
+            elif (
                 scope == "full_voice_setup"
-                and not calibration_verification_matches(owner, result)
+                and not matched.matches_verification(verification)
             ):
-                return (
+                summary = (
                     f"{label}: microphone/correction match; output verification "
-                    f"outdated ({result.created_at[:10]})"
+                    f"outdated ({matched.created_at[:10]})"
                 )
-            return f"{label}: matching devices/settings ({result.created_at[:10]})"
-    return "Saved calibration is stale: devices or settings differ; recalibrate"
+            else:
+                summary = f"{label}: matching devices/settings ({matched.created_at[:10]})"
+            break
+
+    if cache_key is not None and isinstance(owner_dict, dict):
+        owner_dict["_calibration_summary_cache"] = (cache_key, last_result, summary)
+    return summary
 
 
 def persist_calibration(

@@ -10,18 +10,26 @@ from typing import Any, Protocol
 from .shared import _native_core
 
 
+_eq_constants_cache: tuple[object, Mapping[str, Any]] | None = None
+
+
 def _native_eq_constants() -> Mapping[str, Any]:
     """Read optional canonical EQ constants from ``mic_eq_core.processing_constants()``."""
+    global _eq_constants_cache
     try:
         from .. import mic_eq_core
 
         getter = getattr(mic_eq_core, "processing_constants", None)
         if callable(getter):
+            cached = _eq_constants_cache
+            if cached is not None and cached[0] is getter:
+                return cached[1]
             all_constants = getter()
             eq_constants = (
                 all_constants.get("eq") if isinstance(all_constants, Mapping) else None
             )
             if isinstance(eq_constants, Mapping):
+                _eq_constants_cache = (getter, eq_constants)
                 return eq_constants
     except (ImportError, OSError, AttributeError, RuntimeError):
         pass
@@ -288,9 +296,51 @@ class EQBandSettings:
         )
 
     @classmethod
+    def _from_validated(cls, data: Mapping[str, Any]) -> EQBandSettings:
+        """Construct an already Rust-validated band without re-entering PyO3."""
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "filter_type", data["filter_type"])
+        object.__setattr__(instance, "frequency_hz", data["frequency_hz"])
+        object.__setattr__(instance, "gain_db", data["gain_db"])
+        object.__setattr__(instance, "q", data["q"])
+        object.__setattr__(instance, "bandwidth_mode", data.get("bandwidth_mode", "q"))
+        object.__setattr__(instance, "bandwidth_octaves", data.get("bandwidth_octaves"))
+        object.__setattr__(
+            instance, "slope_db_per_octave", data.get("slope_db_per_octave", 12)
+        )
+        object.__setattr__(instance, "stage", data.get("stage", "combined"))
+        object.__setattr__(instance, "enabled", data.get("enabled", True))
+        object.__setattr__(
+            instance,
+            "dynamic_enabled",
+            data.get("dynamic_enabled", bool(EQ_DYNAMIC_DEFAULTS["enabled"])),
+        )
+        object.__setattr__(
+            instance,
+            "dynamic_threshold_db",
+            data.get("dynamic_threshold_db", float(EQ_DYNAMIC_DEFAULTS["threshold_db"])),
+        )
+        object.__setattr__(
+            instance,
+            "dynamic_range_db",
+            data.get("dynamic_range_db", float(EQ_DYNAMIC_DEFAULTS["range_db"])),
+        )
+        object.__setattr__(
+            instance,
+            "dynamic_attack_ms",
+            data.get("dynamic_attack_ms", float(EQ_DYNAMIC_DEFAULTS["attack_ms"])),
+        )
+        object.__setattr__(
+            instance,
+            "dynamic_release_ms",
+            data.get("dynamic_release_ms", float(EQ_DYNAMIC_DEFAULTS["release_ms"])),
+        )
+        return instance
+
+    @classmethod
     def from_dict(cls, data: object, *, index: int) -> EQBandSettings:
         validated = _native_core().config_validate_eq_band(data, index)
-        return cls(**validated)
+        return cls._from_validated(validated)
 
 
 def _default_filter_type(index: int) -> str:
@@ -395,15 +445,15 @@ class EQSettings:
     @classmethod
     def from_dict(cls, data: object) -> EQSettings:
         validated = _native_core().config_validate_eq_settings(data)
-        bands = [EQBandSettings(**b) for b in validated["bands"]]
+        bands = [EQBandSettings._from_validated(b) for b in validated["bands"]]
         layers = validated.get("layers")
         correction_bands = (
-            [EQBandSettings(**b) for b in layers["correction"]]
+            [EQBandSettings._from_validated(b) for b in layers["correction"]]
             if isinstance(layers, dict) and "correction" in layers
             else None
         )
         tone_bands = (
-            [EQBandSettings(**b) for b in layers["tone"]]
+            [EQBandSettings._from_validated(b) for b in layers["tone"]]
             if isinstance(layers, dict) and "tone" in layers
             else None
         )

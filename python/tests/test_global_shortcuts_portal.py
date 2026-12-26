@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import queue
+import socket
 import sys
 import threading
 import time
@@ -68,6 +69,7 @@ class FakePortal:
         self.session_path = f"{portal.PORTAL_PATH}/session/client/1"
         self.bound = []
         self.session_closed = threading.Event()
+        self._closed = threading.Event()
         self.connection = open_dbus_connection("SESSION")
         # The name last: a client that sees it calls at once, and a call arriving during a
         # blocking setup call here would be dropped.
@@ -92,6 +94,10 @@ class FakePortal:
                 message = self.connection.receive()
             except (OSError, ConnectionError):
                 return
+            except ValueError:
+                if self._closed.is_set():
+                    return
+                raise
             header = message.header
             if header.message_type == MessageType.signal:
                 # The portal ends a session when its client leaves the bus.
@@ -140,6 +146,13 @@ class FakePortal:
         ))
 
     def close(self):
+        self._closed.set()
+        try:
+            self.connection.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        if self.thread is not threading.current_thread():
+            self.thread.join(timeout=2)
         self.connection.close()
 
 

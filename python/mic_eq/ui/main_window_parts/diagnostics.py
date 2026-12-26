@@ -4,6 +4,7 @@
 
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -203,7 +204,25 @@ class DiagnosticsMixin:
                 _finite_float(snapshot.compressor_current_lufs) if auto_makeup_enabled else None,
                 _finite_float(snapshot.compressor_current_makeup_gain) if auto_makeup_enabled else None,
             )
-            self.gate_state.update_vad_confidence(_finite_float(snapshot.vad_probability))
+            vad_prob = _finite_float(snapshot.vad_probability)
+            vad_backend = getattr(snapshot, "vad_backend_available", None)
+            vad_fresh = getattr(snapshot, "vad_result_fresh", None)
+            if (
+                vad_backend is not None
+                and vad_fresh is not None
+                and hasattr(snapshot, "noise_floor_db")
+            ):
+                self.gate_state.update_vad_confidence(
+                    vad_prob,
+                    vad_backend_available=bool(vad_backend),
+                    vad_result_fresh=bool(vad_fresh),
+                    noise_floor_db=_finite_float(snapshot.noise_floor_db),
+                    gate_effective_threshold_db=_finite_float(
+                        getattr(snapshot, "gate_effective_threshold_db", None)
+                    ),
+                )
+            else:
+                self.gate_state.update_vad_confidence(vad_prob)
         else:
             try:
                 running = self.processor.is_running()
@@ -421,18 +440,22 @@ class DiagnosticsMixin:
 
     def _show_health(self: "MainWindow", view: HealthView) -> None:
         """Render one tick's Health view; ``health.HealthMonitor`` decides it."""
-        if view.reset:
-            self._reset_health_labels(running=True)
-        for key, chip in view.chips.items():
-            self._set_health_chip(key, chip.text, chip.state)
-            if chip.tip is not None:
-                self.shell_texts[key].update(tip=chip.tip)
-        for message, timeout in view.messages:
-            self.status_message.showMessage(message, timeout)
-        if view.advice is not None:
-            self.shell_texts["health_advice_label"].update(text=view.advice)
-        if not view.reset:
-            self._update_health_summary()
+        bridge = self.__dict__.get("quick_bridge")
+        overview = bridge.model.get("overview") if bridge is not None else None
+        batch = getattr(overview, "batch", None)
+        with batch() if callable(batch) else nullcontext():
+            if view.reset:
+                self._reset_health_labels(running=True)
+            for key, chip in view.chips.items():
+                self._set_health_chip(key, chip.text, chip.state)
+                if chip.tip is not None:
+                    self.shell_texts[key].update(tip=chip.tip)
+            for message, timeout in view.messages:
+                self.status_message.showMessage(message, timeout)
+            if view.advice is not None:
+                self.shell_texts["health_advice_label"].update(text=view.advice)
+            if not view.reset:
+                self._update_health_summary()
 
     def _update_health_summary(self: "MainWindow") -> None:
         """Summarize the worst health chip and say what to do about it."""

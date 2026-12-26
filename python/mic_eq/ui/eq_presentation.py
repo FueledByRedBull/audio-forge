@@ -1,6 +1,7 @@
 """Shared EQ graph data and menus, rendered by the Qt Quick view."""
 
-from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QTimer, Signal, Slot
+from PySide6.QtGui import QWindow
 
 from .action_menu import ActionMenu
 from .eq_graph import EQGraphModel
@@ -89,8 +90,75 @@ class EQPresentation(QObject):
         self._conditioning_timer = QTimer(self)
         self._conditioning_timer.setInterval(300)
         self._conditioning_timer.timeout.connect(self.sync_input_conditioning)
-        self._conditioning_timer.start()
+        self._host_window: QWindow | None = parent if isinstance(parent, QWindow) else None
+        self._connected_host_attrs: set[str] = set()
+        if self._host_window is not None:
+            self._host_window.installEventFilter(self)
+            self._connect_host_signals()
+            self._sync_conditioning_timer()
+        else:
+            self._conditioning_timer.start()
         self._render_curve()
+
+    def _connect_host_signals(self) -> None:
+        window = self._host_window
+        if window is None or len(self._connected_host_attrs) >= 3:
+            return
+        if "engine_session" not in self._connected_host_attrs:
+            session = getattr(window, "engine_session", None)
+            if session is not None and hasattr(session, "changed"):
+                session.changed.connect(self._on_engine_session_changed)
+                self._connected_host_attrs.add("engine_session")
+        for attr in ("processing_mode_choice", "input_cleanup_mode_choice"):
+            if attr in self._connected_host_attrs:
+                continue
+            choice = getattr(window, attr, None)
+            if choice is not None and hasattr(choice, "changed"):
+                choice.changed.connect(self._on_mode_or_cleanup_changed)
+                self._connected_host_attrs.add(attr)
+
+    @staticmethod
+    def _is_window_visible_unminimized(window: QWindow) -> bool:
+        return window.isVisible() and window.visibility() != QWindow.Visibility.Minimized
+
+    def _window_and_engine_active(self) -> bool:
+        window = self._host_window
+        if window is None:
+            return True
+        if not self._is_window_visible_unminimized(window):
+            return False
+        processor = self.eq_state.processor
+        is_running = getattr(processor, "is_running", None)
+        return bool(is_running()) if callable(is_running) else False
+
+    def _sync_conditioning_timer(self) -> None:
+        self._connect_host_signals()
+        if self._window_and_engine_active():
+            if not self._conditioning_timer.isActive():
+                self._conditioning_timer.start()
+        else:
+            self._conditioning_timer.stop()
+
+    @Slot(object)
+    def _on_engine_session_changed(self, _view: object) -> None:
+        self._sync_conditioning_timer()
+        self.sync_input_conditioning()
+
+    @Slot()
+    def _on_mode_or_cleanup_changed(self) -> None:
+        self.sync_input_conditioning()
+
+    def eventFilter(self, watched, event) -> bool:
+        window = self._host_window
+        if window is not None and watched is window:
+            kind = event.type()
+            if kind == QEvent.Type.Hide:
+                self._conditioning_timer.stop()
+            elif kind in (QEvent.Type.Show, QEvent.Type.WindowStateChange):
+                self._sync_conditioning_timer()
+                if self._is_window_visible_unminimized(window):
+                    self.sync_input_conditioning()
+        return False
 
     @Slot()
     def _render_curve(self) -> None:

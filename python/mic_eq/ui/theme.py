@@ -7,6 +7,7 @@ from drifting apart across different Windows appearance settings.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from dataclasses import asdict, dataclass, replace
 import math
 import os
@@ -384,6 +385,27 @@ TYPE_TRACKING_EM = {
 TYPE_LEADING = {"body": 1.42, "heading": 1.12}
 
 
+@lru_cache(maxsize=64)
+def _cached_painter_font(
+    family: str,
+    point_size: float,
+    pixel_size: int,
+    base_weight: int,
+    px: int,
+    weight: QFont.Weight | None,
+    tracking: float,
+    floor: int,
+) -> QFont:
+    font = QFont(QGuiApplication.font())
+    zoom = point_size / 9 if point_size > 0 else 1.0
+    font.setPixelSize(max(floor, round(px * zoom)))
+    if weight is not None:
+        font.setWeight(weight)
+    if tracking:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, tracking)
+    return font
+
+
 def painter_font(
     px: int, *, weight: QFont.Weight | None = None, tracking: float = 0.0, floor: int = TYPE_FLOOR_PX
 ) -> QFont:
@@ -393,15 +415,18 @@ def painter_font(
     ``floor``; axis ticks pass ``floor=TYPE_TICK_PX``.
     """
 
-    font = QFont(QGuiApplication.font())
-    point_size = font.pointSizeF()
-    zoom = point_size / 9 if point_size > 0 else 1.0
-    font.setPixelSize(max(floor, round(px * zoom)))
-    if weight is not None:
-        font.setWeight(weight)
-    if tracking:
-        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, tracking)
-    return font
+    base = QGuiApplication.font()
+    cached = _cached_painter_font(
+        base.family(),
+        base.pointSizeF(),
+        base.pixelSize(),
+        int(base.weight()),
+        px,
+        weight,
+        tracking,
+        floor,
+    )
+    return QFont(cached)
 
 
 @dataclass(frozen=True)
@@ -542,13 +567,19 @@ def application_palette() -> QPalette:
     return palette
 
 
+@lru_cache(maxsize=128)
+def _cached_qcolor(value: str, alpha: int | None) -> QColor:
+    color = QColor(value)
+    if alpha is not None:
+        color.setAlpha(alpha)
+    return color
+
+
 def qcolor(value: str, *, alpha: int | None = None) -> QColor:
     """Create a QColor from a semantic token, optionally overriding alpha."""
 
-    color = QColor(value)
-    if alpha is not None:
-        color.setAlpha(max(0, min(255, int(alpha))))
-    return color
+    clamped = None if alpha is None else max(0, min(255, int(alpha)))
+    return QColor(_cached_qcolor(value, clamped))
 
 
 def _linear_channel(channel: int) -> float:

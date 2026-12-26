@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 from collections import deque
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
 
@@ -266,6 +267,8 @@ class OverviewState(QObject):
         # "Remind me later" lasts until processing stops or starts again; nothing is saved.
         self._notice_dismissed = False
         self._settings_failed = False
+        self._batch_depth = 0
+        self._batch_dirty = False
         window.engine_session.changed.connect(self._on_session)
         self._view: OverviewView = describe_overview(overview_inputs(window))
         self._announced = self._view.state
@@ -330,8 +333,23 @@ class OverviewState(QObject):
             self._settings_failed = False
             self.changed.emit()
 
+    @contextmanager
+    def batch(self):
+        """Coalesce repeated refresh requests within one health update into a single refresh."""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._batch_dirty:
+                self._batch_dirty = False
+                self.refresh()
+
     @Slot()
     def refresh(self) -> None:
+        if self._batch_depth > 0:
+            self._batch_dirty = True
+            return
         view = describe_overview(overview_inputs(self._window))
         if view != self._view:
             self._view = view
@@ -388,24 +406,59 @@ class ChainLines(QObject):
     def __init__(self, parent: QObject, window, sources) -> None:
         super().__init__(parent)
         self._window = window
-        self._lines: dict[str, ChainLine] = describe_chain(chain_inputs(window))
+        inputs = chain_inputs(window)
+        self._inputs_key = self._display_key(inputs)
+        self._lines: dict[str, ChainLine] = describe_chain(inputs)
+        self._formatted_lines = self._format_lines(self._lines)
         for signal in sources:
             signal.connect(self.refresh)
 
-    lines = Property(
-        dict,
-        lambda self: {
+    @staticmethod
+    def _display_key(inputs: ChainInputs) -> tuple:
+        def round_opt(value: float | None, digits: int = 1) -> float | None:
+            return None if value is None else round(value, digits)
+
+        return (
+            inputs.running,
+            inputs.cleanup_mode,
+            inputs.gate_enabled,
+            round(inputs.gate_threshold_db, 1),
+            inputs.suppression_enabled,
+            inputs.backend,
+            round(inputs.strength, 2),
+            inputs.deesser_enabled,
+            round_opt(inputs.deesser_reduction_db, 1),
+            inputs.eq_enabled,
+            inputs.eq_bands,
+            inputs.compressor_enabled,
+            round_opt(inputs.compressor_reduction_db, 1),
+            inputs.warmth_enabled,
+            round(inputs.warmth_drive_db, 1),
+            round(inputs.warmth_mix, 2),
+            inputs.limiter_enabled,
+            round_opt(inputs.limiter_reduction_db, 1),
+        )
+
+    @staticmethod
+    def _format_lines(lines: dict[str, ChainLine]) -> dict[str, dict]:
+        return {
             key: {"line": line.line, "activity": line.activity, "metered": line.metered}
-            for key, line in self._lines.items()
-        },
-        notify=changed,
-    )
+            for key, line in lines.items()
+        }
+
+    lines = Property(dict, lambda self: self._formatted_lines, notify=changed)
 
     @Slot()
     def refresh(self) -> None:
-        lines = describe_chain(chain_inputs(self._window))
+        inputs = chain_inputs(self._window)
+        key = self._display_key(inputs)
+        if key == self._inputs_key:
+            return
+        self._inputs_key = key
+        lines = describe_chain(inputs)
         if lines != self._lines:
             self._lines = lines
+            self._formatted_lines = self._format_lines(lines)
             self.changed.emit()
 
 
@@ -461,6 +514,12 @@ class QuickBridge(QObject):
         # A readout, not an animation: reduced motion keeps it. Like the meters, it
         # runs only while the window shows.
         window.installEventFilter(self)
+        page = getattr(window, "shell_page", None)
+        if page is not None and hasattr(page, "selected"):
+            page.selected.connect(self._sync_trace_timer)
+        inspector = self._model.get("inspector")
+        if inspector is not None and hasattr(inspector, "changed"):
+            inspector.changed.connect(self._sync_trace_timer)
         self._sync_trace_timer()
         app = QGuiApplication.instance()
         if isinstance(app, QGuiApplication):
@@ -491,15 +550,37 @@ class QuickBridge(QObject):
     levelsChanged = Signal()
     levels = Property(list, lambda self: list(self._levels), notify=levelsChanged)
 
+    def _needs_trace_timer(self) -> bool:
+        window = self._window
+        if not (window.isVisible() and not window.isMinimized()):
+            return False
+        page = getattr(window, "shell_page", None)
+        overview_index = getattr(window, "OVERVIEW_PAGE_INDEX", 0)
+        eq_index = getattr(window, "EQUALIZER_PAGE_INDEX", 1)
+        if page is None:
+            current_index = overview_index
+        else:
+            current_index = getattr(page, "currentIndex", overview_index)
+            if callable(current_index):
+                current_index = current_index()
+        if current_index in (overview_index, eq_index):
+            return True
+        inspector = self._model.get("inspector") if hasattr(self, "_model") else None
+        return bool(inspector is not None and inspector.shown and inspector.stageKey == "gate")
+
+    @Slot()
     def _sync_trace_timer(self) -> None:
         window = self._window
-        if window.isVisible() and not window.isMinimized():
+        shown = window.isVisible() and not window.isMinimized()
+        if self._needs_trace_timer():
             if not self._trace_timer.isActive():
                 self._trace_timer.start()
+        else:
+            self._trace_timer.stop()
+        if shown:
             if not self._age_timer.isActive():
                 self._age_timer.start()
         else:
-            self._trace_timer.stop()
             self._age_timer.stop()
 
     def eventFilter(self, watched, event) -> bool:

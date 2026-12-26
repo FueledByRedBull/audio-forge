@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable, Iterator, Type, cast
@@ -213,6 +214,18 @@ def _set_window_icon(hwnd: int, icon_type: int, hicon: int) -> int:
     return mic_eq_core.set_win32_window_icon(hwnd, icon_type, hicon)
 
 
+def _destroy_icon_handles(handles: tuple[int, int]) -> None:
+    destroy = getattr(mic_eq_core, "destroy_win32_icon", None)
+    if not callable(destroy):
+        return
+    for hicon in handles:
+        if hicon:
+            try:
+                destroy(hicon)
+            except Exception:
+                pass
+
+
 def apply_windows_window_icon(window: QWindow) -> None:
     """Set native small/large window icons from the frozen executable resource."""
     if os.name != "nt" or not getattr(sys, "frozen", False):
@@ -234,7 +247,26 @@ def apply_windows_window_icon(window: QWindow) -> None:
     if hicon_large:
         _set_window_icon(hwnd, icon_big, hicon_large)
 
-    setattr(window, "_audioforge_native_icons", (hicon_large, hicon_small))
+    handles = (hicon_large, hicon_small)
+    setattr(window, "_audioforge_native_icons", handles)
+    destroyed = getattr(window, "destroyed", None)
+    if destroyed is not None and callable(getattr(destroyed, "connect", None)):
+        win_ref = weakref.ref(window)
+        released = [False]
+
+        def _cleanup(*_args: object) -> None:
+            if released[0]:
+                return
+            released[0] = True
+            _destroy_icon_handles(handles)
+            obj = win_ref()
+            if obj is not None:
+                try:
+                    delattr(obj, "_audioforge_native_icons")
+                except (AttributeError, RuntimeError):
+                    pass
+
+        destroyed.connect(_cleanup)
 
 
 def _set_window_taskbar_properties(

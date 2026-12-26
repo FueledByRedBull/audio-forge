@@ -430,7 +430,7 @@ decisions.
 
 ### On Linux
 
-You need Python 3.13 or 3.14, Git, rustup (it picks the toolchain in
+You need Python 3.13, Git, rustup (it picks the toolchain in
 `rust-toolchain.toml`), the GitHub CLI (`gh`), and the development files for
 PipeWire, D-Bus, ALSA, PulseAudio and libclang. On Ubuntu 24.04:
 

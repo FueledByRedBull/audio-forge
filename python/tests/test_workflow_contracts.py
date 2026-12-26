@@ -241,3 +241,117 @@ def test_release_workflow_has_no_generated_notes_and_no_expression_in_scripts() 
                 assert "GH_TOKEN" in env, (
                     f"{job_name}/{step.get('name')} runs fetch_release_assets.py without GH_TOKEN"
                 )
+
+
+def _assert_all_actions_pinned(workflow: dict, label: str) -> None:
+    for job_name, job in workflow["jobs"].items():
+        for step in job["steps"]:
+            uses = str(step.get("uses", ""))
+            if uses:
+                ref = uses.split("@", 1)[1]
+                assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), (
+                    f"{label}/{job_name} must pin {uses} to a full commit SHA"
+                )
+
+
+def test_ci_workflow_pins_actions_uses_rust_cache_and_isolates_asset_caches() -> None:
+    ci = _load_yaml(CI_WORKFLOW)
+    _assert_all_actions_pinned(ci, "ci.yml")
+
+    shared_keys: dict[str, str] = {}
+    for job_name in ("lint", "rust-tests", "python-tests"):
+        job = ci["jobs"][job_name]
+        rust_cache_steps = [
+            step
+            for step in job["steps"]
+            if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+        ]
+        assert len(rust_cache_steps) == 1, f"{job_name} must use Swatinem/rust-cache once"
+        shared_key = rust_cache_steps[0].get("with", {}).get("shared-key")
+        assert isinstance(shared_key, str) and shared_key, (
+            f"{job_name} Swatinem/rust-cache must set shared-key"
+        )
+        shared_keys[job_name] = shared_key
+
+    assert len(set(shared_keys.values())) == 3, (
+        f"CI jobs must use distinct rust-cache shared-key values: {shared_keys}"
+    )
+
+    assert "CARGO_PROFILE_RELEASE_LTO" not in (ci["jobs"]["lint"].get("env") or {})
+    assert ci["jobs"]["rust-tests"]["env"]["CARGO_PROFILE_RELEASE_LTO"] == "thin"
+    assert ci["jobs"]["python-tests"]["env"]["CARGO_PROFILE_RELEASE_LTO"] == "thin"
+
+    asset_keys: dict[str, str] = {}
+    for job_name in ("lint", "rust-tests", "python-tests"):
+        asset_steps = [
+            step
+            for step in ci["jobs"][job_name]["steps"]
+            if str(step.get("uses", "")).startswith("actions/cache@")
+            and "target/onnxruntime-cpu" in str(step.get("with", {}).get("path", ""))
+        ]
+        assert len(asset_steps) == 1, f"{job_name} must cache target/onnxruntime-cpu once"
+        asset_keys[job_name] = asset_steps[0]["with"]["key"]
+
+    assert asset_keys["rust-tests"] != asset_keys["python-tests"], (
+        "rust-tests and python-tests must not share an asset cache key "
+        "(--keep-deepfilter-sources collision)"
+    )
+    assert len(set(asset_keys.values())) == 3, f"CI asset cache keys must be distinct: {asset_keys}"
+
+    rust_asset_step = next(
+        step
+        for step in ci["jobs"]["rust-tests"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/cache@")
+        and "models" in str(step.get("with", {}).get("path", ""))
+    )
+    assert rust_asset_step.get("id") == "assets-cache"
+    for os_name in ("Windows", "Linux"):
+        hydrate_step = next(
+            step
+            for step in ci["jobs"]["rust-tests"]["steps"]
+            if f"runner.os == '{os_name}'" in str(step.get("if", ""))
+            and "fetch_release_assets.py" in step.get("run", "")
+        )
+        assert (
+            hydrate_step.get("env", {}).get("ASSETS_CACHE_HIT")
+            == "${{ steps.assets-cache.outputs.cache-hit }}"
+        )
+        assert "verify_release_assets.py" in hydrate_step["run"]
+        assert "ASSETS_CACHE_HIT" in hydrate_step["run"]
+
+
+def test_release_workflow_caches_dependencies_without_weakening_release_lto() -> None:
+    text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    assert "CARGO_PROFILE_RELEASE_LTO" not in text, "release builds must keep full LTO"
+    assert "CARGO_PROFILE_RELEASE_CODEGEN_UNITS" not in text, (
+        "release builds must keep workspace codegen-units"
+    )
+
+    rel = _load_yaml(RELEASE_WORKFLOW)
+    _assert_all_actions_pinned(rel, "release.yml")
+
+    for job_name in ("build-windows", "build-linux"):
+        steps = rel["jobs"][job_name]["steps"]
+        setup_python = next(
+            step for step in steps if str(step.get("uses", "")).startswith("actions/setup-python@")
+        )
+        assert setup_python.get("with", {}).get("cache") == "pip"
+        assert setup_python.get("with", {}).get("cache-dependency-path") == "requirements/*.txt"
+
+        rust_cache_steps = [
+            step for step in steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+        ]
+        assert len(rust_cache_steps) == 1, f"{job_name} must use Swatinem/rust-cache once"
+        assert rust_cache_steps[0].get("with", {}).get("shared-key")
+
+        asset_cache_steps = [
+            step
+            for step in steps
+            if str(step.get("uses", "")).startswith("actions/cache@")
+            and "models" in str(step.get("with", {}).get("path", ""))
+            and "target/onnxruntime-cpu" in str(step.get("with", {}).get("path", ""))
+        ]
+        assert len(asset_cache_steps) == 1, f"{job_name} must cache hydrated runtime assets once"
+        assert asset_cache_steps[0]["with"]["key"] == (
+            "${{ runner.os }}-assets-rust-${{ hashFiles('release-assets.json') }}"
+        )

@@ -119,6 +119,8 @@ mod inner {
     const IDLE: u32 = 0;
     const SIGNALED: u32 = 1;
     const WAITING: u32 = 2;
+    const FUTEX_WAIT_PRIVATE: libc::c_int = libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG;
+    const FUTEX_WAKE_PRIVATE: libc::c_int = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
 
     pub(super) struct Inner {
         state: AtomicU32,
@@ -141,7 +143,7 @@ mod inner {
                     libc::syscall(
                         libc::SYS_futex,
                         &self.state as *const AtomicU32,
-                        libc::FUTEX_WAKE_PRIVATE,
+                        FUTEX_WAKE_PRIVATE,
                         1_i32,
                         std::ptr::null::<libc::timespec>(),
                         std::ptr::null::<u32>(),
@@ -179,7 +181,7 @@ mod inner {
                 libc::syscall(
                     libc::SYS_futex,
                     &self.state as *const AtomicU32,
-                    libc::FUTEX_WAIT_PRIVATE,
+                    FUTEX_WAIT_PRIVATE,
                     WAITING,
                     &ts as *const libc::timespec,
                     std::ptr::null::<u32>(),

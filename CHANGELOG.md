@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.29.0
+
+### Lower audio latency and faster real-time processing
+
+- Replaced busy polling between the capture, DSP, and DeepFilterNet threads with OS event wakeups (auto-reset events on Windows and futexes on Linux). Idle audio threads use less CPU and wake with lower jitter.
+- Shortened internal buffering on both platforms: reduced the resampler chunk size from 256 to 128 frames, lowered Windows startup priming from 14 ms to 11 ms, preferred 2.0 ms (96-frame) shared capture periods at 48 kHz when the driver offers them, and moved Linux PipeWire's default quantum from 480 samples (10 ms) to 128 samples (2.67 ms) with a 6 ms low-quantum queue target (7.5 ms with DeepFilterNet).
+- Enabled Windows low-period shared WASAPI output on **Listen to myself** headphone monitoring (4 ms target backlog) and moved the monitor tap ahead of output-rate resampling so sidetone stays at 48 kHz with less delay.
+- Accelerated the real-time DSP chain with AVX2/FMA true-peak oversampling (skipping idle silence), a constant-time zero-allocation K-weighted loudness meter, single-pass EQ and de-esser updates, and pooled ONNX Runtime sessions with spin-waiting off for DeepFilterNet3 and Silero VAD.
+- Fixed DeepFilterNet3 silence-skip resume artifacts and full-attenuation-limit overlap alignment, tightened WASAPI event-handle lifetime and zero-frame stall handling, and wired the 5 ms pause/stop fade-out and atomic gain updates in **Compare Recording** playback.
+
+### Faster analysis, lighter UI, and bug fixes
+
+- Sped up Auto-EQ fitting, Auto Voice Setup, and **Measure live route** WASAPI latency analysis, and moved analysis cancellation onto a lock-free token so the interface stays responsive while calibration runs.
+- Cached EQ graph curves and skipped unchanged 60 Hz meter, gate, and 4 Hz calibration-summary updates. Idle UI CPU use and startup disk reads both drop.
+- Fixed a Windows icon handle (`HICON`) leak when updating window and tray icons, and fixed a shutdown cleanup race in the Linux GlobalShortcuts portal thread.
+
+### Dependencies and compatibility
+
+- Updated Rust bindings (`pyo3` 0.30.1, `libc` 0.2.192, `rustix` 1.1.7) and development tooling.
+- Settings (`config.json` schema 4) and presets (`1.12.0`–`1.27.0`) carry over unchanged with no migration required.
+
 ## v1.28.0
 
 ### Native Rust core and smaller footprint

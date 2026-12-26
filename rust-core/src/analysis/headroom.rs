@@ -4,14 +4,19 @@
 //! These replaced Python helpers and read the same Python objects the same
 //! way: whatever the helpers accepted, refused or defaulted, these do.
 
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
+
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use crate::analysis::dynamic_bands::{build_dense_log_grid, spectral_tilt_fit, voice_weights};
+use crate::analysis::cancel::CancelToken;
+use crate::analysis::dynamic_bands::{build_dense_log_grid, voice_weights};
 use crate::analysis::eq_quality::{evaluate_eq_quality, weighted_target_error, EqQualityMetrics};
 pub use crate::analysis::failure_detection::{headroom_excess_split_db, headroom_shortfall_db};
 use crate::analysis::numpy_sum;
+use crate::analysis::optimizer::smooth_log_frequency_values;
 use crate::analysis::spectral_ops::{np_clip_nan, np_interp};
 use crate::audio::processor::python_api::{
     run_simulate_auto_eq_chain, simulate_auto_eq_chain as py_simulate_auto_eq_chain,
@@ -743,29 +748,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-fn smooth_log_frequency_values(freqs: &[f64], values: &[f64], width_octaves: f64) -> Vec<f64> {
-    let log_freqs: Vec<f64> = freqs.iter().map(|&f| f.max(20.0).log2()).collect();
-    let width = width_octaves.max(1e-3);
-    let mut smoothed = Vec::with_capacity(values.len());
-    for (index, &center) in log_freqs.iter().enumerate() {
-        let mut weights = Vec::with_capacity(log_freqs.len());
-        let mut weighted = Vec::with_capacity(log_freqs.len());
-        for (&lf, &v) in log_freqs.iter().zip(values.iter()) {
-            let d = (lf - center) / width;
-            let w = (-0.5 * d * d).exp();
-            weights.push(w);
-            weighted.push(w * v);
-        }
-        let weight_sum = numpy_sum(&weights);
-        if weight_sum <= 0.0 {
-            smoothed.push(values[index]);
-        } else {
-            smoothed.push(numpy_sum(&weighted) / weight_sum);
-        }
-    }
-    smoothed
-}
-
 fn regularize_correction_residual(
     dense_freqs: &[f64],
     residual_db: &[f64],
@@ -858,7 +840,6 @@ pub fn build_fit_context_native(
     if !matches!(policy.as_str(), "preserve" | "voice_safe") {
         return Err(format!("Unknown spectral tilt policy: {policy}"));
     }
-    let _ = spectral_tilt_fit(freqs, &measured_normalized);
     let dense_freqs = build_dense_log_grid(freqs);
     let measured_dense_db = np_interp(
         &dense_freqs,
@@ -2424,6 +2405,7 @@ pub(crate) fn auto_eq_refresh_scaled_eq_metadata(
     fit_context=None,
     candidate_base_eq_settings=None,
     cancel_check=None,
+    cancel_token=None,
     simulate_override=None,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -2439,9 +2421,24 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
     fit_context: Option<&Bound<'py, PyAny>>,
     candidate_base_eq_settings: Option<&Bound<'py, PyAny>>,
     cancel_check: Option<&Bound<'py, PyAny>>,
+    cancel_token: Option<&CancelToken>,
     simulate_override: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     catch_panic(|| {
+        let cancel_handle = cancel_token.map(CancelToken::handle);
+        let check_cancel_with_token =
+            |py: Python<'_>, cb: Option<&Bound<'_, PyAny>>| -> PyResult<()> {
+                if cancel_handle
+                    .as_ref()
+                    .is_some_and(|h| h.load(Ordering::Acquire))
+                {
+                    let cls = py
+                        .import("mic_eq.analysis.cancellation")?
+                        .getattr("AnalysisCancelled")?;
+                    return Err(PyErr::from_value(cls.call1(("analysis cancelled",))?));
+                }
+                check_cancelled_py(py, cb)
+            };
         let deepcopy = py.import("copy")?.getattr("deepcopy")?;
         let result = deepcopy.call1((eq_settings,))?.cast_into::<PyDict>()?;
         let gains_vec = match result.get_item("band_gains")? {
@@ -2653,7 +2650,7 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
                         }
                     }
                 },
-                || match check_cancelled_py(py, cancel_check) {
+                || match check_cancel_with_token(py, cancel_check) {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         *py_cancel_err.borrow_mut() = Some(e);
@@ -2665,7 +2662,7 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
             // Pure-Rust production path: flatten chain settings once, run frontend
             // once (if full_chain && processing_mode == "normal"), then run every
             // bisection probe directly against `run_simulate_auto_eq_chain` with
-            // zero Python dict overhead.
+            // zero Python dict overhead and zero `frontend_activity_evidence` clones.
             let audio_vec = read_1d_f32_array(audio_data)?;
             let flat = flatten_chain_settings(py, chain_settings)?;
             let mut base_params =
@@ -2705,7 +2702,7 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
             let mut sim_audio = audio_vec;
             let mut frontend_err: Option<PyErr> = None;
             if base_params.full_chain && base_params.processing_mode == "normal" {
-                check_cancelled_py(py, cancel_check)?;
+                check_cancel_with_token(py, cancel_check)?;
                 match run_frontend_once_py(py, &sim_audio, sample_rate, &flat) {
                     Ok((rendered, latency, activity)) => {
                         sim_audio = rendered;
@@ -2723,14 +2720,108 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
                     kind: "runtime_error".to_string(),
                     message: label,
                 })
+            } else if cancel_check.is_none_or(|c| c.is_none()) {
+                // Fully detached bisection loop: zero GIL re-acquisitions and
+                // zero clones of `frontend_activity_evidence` across probes.
+                let audio_slice = sim_audio.as_slice();
+                let handle_ref = cancel_handle.as_ref();
+                let res = py.detach(|| {
+                    let params_cell = RefCell::new(base_params);
+                    apply_headroom_validation_native(
+                        &eq_input,
+                        fit_ctx.as_ref(),
+                        sample_rate,
+                        has_typed_base_eq,
+                        |_scale, gains| {
+                            let mut params = params_cell.borrow_mut();
+                            params.eq_enabled = if has_typed_base_eq {
+                                candidate_enabled
+                            } else {
+                                eq_input.enabled
+                            };
+                            if let Some(m_tone) = merged_tone_configs {
+                                let corr = build_correction_eq_bands(
+                                    &eq_input.band_freqs,
+                                    gains,
+                                    &eq_input.band_qs,
+                                );
+                                for (i, cfg) in corr.iter().enumerate() {
+                                    if let Err(msg) = cfg.validate(i, sample_rate) {
+                                        return Err(HeadroomValidationError::SimulationFailed {
+                                            kind: "value_error".to_string(),
+                                            message: msg,
+                                        });
+                                    }
+                                }
+                                params.bands = std::array::from_fn(|i| {
+                                    (m_tone[i].frequency_hz, m_tone[i].gain_db, m_tone[i].q)
+                                });
+                                params.tone_bands = Some(m_tone);
+                                params.correction_bands = Some(corr);
+                            } else {
+                                params.bands = std::array::from_fn(|i| {
+                                    (eq_input.band_freqs[i], gains[i], eq_input.band_qs[i])
+                                });
+                                params.tone_bands = None;
+                                params.correction_bands = None;
+                            }
+                            simulate_auto_eq_chain_native(audio_slice, sample_rate, &params)
+                                .map_err(|msg| HeadroomValidationError::SimulationFailed {
+                                    kind: "value_error".to_string(),
+                                    message: msg,
+                                })
+                        },
+                        || {
+                            let mut params = params_cell.borrow_mut();
+                            params.eq_enabled = incumbent_enabled;
+                            if let Some(inc_bands) = incumbent_bands_arr {
+                                params.bands = inc_bands;
+                            }
+                            params.tone_bands = incumbent_tone_configs;
+                            params.correction_bands = incumbent_corr_configs;
+                            simulate_auto_eq_chain_native(audio_slice, sample_rate, &params)
+                                .map_err(|msg| HeadroomValidationError::SimulationFailed {
+                                    kind: "value_error".to_string(),
+                                    message: msg,
+                                })
+                        },
+                        || {
+                            if handle_ref.is_some_and(|h| h.load(Ordering::Acquire)) {
+                                Err(HeadroomValidationError::Cancelled)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                });
+                if let Err(HeadroomValidationError::SimulationFailed {
+                    ref kind,
+                    ref message,
+                }) = res
+                {
+                    if kind == "value_error" {
+                        let py_err = PyValueError::new_err(message.clone());
+                        let label = parse_py_err_label(py, &py_err);
+                        *py_sim_err.borrow_mut() = Some(py_err);
+                        Err(HeadroomValidationError::SimulationFailed {
+                            kind: "runtime_error".to_string(),
+                            message: label,
+                        })
+                    } else {
+                        res
+                    }
+                } else {
+                    res
+                }
             } else {
+                let params_cell = RefCell::new(base_params);
                 apply_headroom_validation_native(
                     &eq_input,
                     fit_ctx.as_ref(),
                     sample_rate,
                     has_typed_base_eq,
                     |_scale, gains| {
-                        let mut params = base_params.clone();
+                        let mut params = params_cell.borrow_mut();
                         params.eq_enabled = if has_typed_base_eq {
                             candidate_enabled
                         } else {
@@ -2766,8 +2857,9 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
                             params.correction_bands = None;
                         }
                         let audio_slice = &sim_audio;
+                        let params_ref: &OfflineChainParams = &params;
                         let sim_res = py.detach(|| {
-                            simulate_auto_eq_chain_native(audio_slice, sample_rate, &params)
+                            simulate_auto_eq_chain_native(audio_slice, sample_rate, params_ref)
                         });
                         match sim_res {
                             Ok(r) => Ok(r),
@@ -2783,14 +2875,17 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
                         }
                     },
                     || {
-                        let mut params = base_params.clone();
+                        let mut params = params_cell.borrow_mut();
                         params.eq_enabled = incumbent_enabled;
-                        params.bands = incumbent_bands_arr.unwrap_or(params.bands);
+                        if let Some(inc_bands) = incumbent_bands_arr {
+                            params.bands = inc_bands;
+                        }
                         params.tone_bands = incumbent_tone_configs;
                         params.correction_bands = incumbent_corr_configs;
                         let audio_slice = &sim_audio;
+                        let params_ref: &OfflineChainParams = &params;
                         let sim_res = py.detach(|| {
-                            simulate_auto_eq_chain_native(audio_slice, sample_rate, &params)
+                            simulate_auto_eq_chain_native(audio_slice, sample_rate, params_ref)
                         });
                         match sim_res {
                             Ok(r) => Ok(r),
@@ -2805,7 +2900,7 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
                             }
                         }
                     },
-                    || match check_cancelled_py(py, cancel_check) {
+                    || match check_cancel_with_token(py, cancel_check) {
                         Ok(()) => Ok(()),
                         Err(e) => {
                             *py_cancel_err.borrow_mut() = Some(e);
@@ -2819,9 +2914,13 @@ pub(crate) fn auto_eq_apply_headroom_validation<'py>(
         let outcome = match outcome_res {
             Ok(o) => o,
             Err(HeadroomValidationError::Cancelled) => {
-                return Err(py_cancel_err
-                    .into_inner()
-                    .unwrap_or_else(|| PyRuntimeError::new_err("analysis cancelled")));
+                if let Some(err) = py_cancel_err.into_inner() {
+                    return Err(err);
+                }
+                let cls = py
+                    .import("mic_eq.analysis.cancellation")?
+                    .getattr("AnalysisCancelled")?;
+                return Err(PyErr::from_value(cls.call1(("analysis cancelled",))?));
             }
             Err(HeadroomValidationError::SimulationFailed { message, .. }) => {
                 if !has_typed_base_eq {

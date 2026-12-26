@@ -36,18 +36,18 @@ const LOOPBACK_ARGS: &str = r#"{
     node.description = "AudioForge Mic"
     audio.rate = 48000
     audio.position = [ MONO ]
-    node.latency = "480/48000"
+    node.latency = "128/48000"
     capture.props = {
         node.name = "audioforge_mic_input"
         node.description = "AudioForge Mic Input"
         media.class = "Audio/Sink"
-        node.latency = "480/48000"
+        node.latency = "128/48000"
     }
     playback.props = {
         node.name = "audioforge_mic"
         node.description = "AudioForge Mic"
         media.class = "Audio/Source"
-        node.latency = "480/48000"
+        node.latency = "128/48000"
     }
 }"#;
 
@@ -145,9 +145,12 @@ fn end_failed_thread(thread: JoinHandle<()>, timeout: Duration) {
 fn run(quit_rx: pw::channel::Receiver<()>, ready_tx: mpsc::Sender<Result<(), String>>) {
     // A reference of our own for the life of the process: libpipewire counts
     // pw_init calls, and cpal drops its references whenever its work ends.
-    // SAFETY: pw_init accepts null argc/argv.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { pw::sys::pw_init(std::ptr::null_mut(), std::ptr::null_mut()) };
+    static PW_INIT_ONCE: std::sync::Once = std::sync::Once::new();
+    PW_INIT_ONCE.call_once(|| {
+        // SAFETY: pw_init accepts null argc/argv and is safe to call once per process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { pw::sys::pw_init(std::ptr::null_mut(), std::ptr::null_mut()) };
+    });
     if let Err(error) = serve(quit_rx, &ready_tx) {
         let _ = ready_tx.send(Err(error));
     }

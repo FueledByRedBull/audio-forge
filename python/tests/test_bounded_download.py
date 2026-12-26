@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import http.client
 import io
+import ssl
+import time
+import urllib.error
 import urllib.request
 
 import pytest
@@ -144,3 +147,177 @@ def test_the_redirect_handler_follows_only_allowed_hosts():
         request, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), "https://allowed.example/other.bin"
     )
     assert followed is not None and followed.full_url == "https://allowed.example/other.bin"
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(URL, code, f"HTTP {code}", http.client.HTTPMessage(), None)
+
+
+class _FlakyResponse:
+    def __init__(self, first_chunk: bytes, exc: BaseException) -> None:
+        self._chunks = [first_chunk]
+        self._exc = exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def geturl(self) -> str:
+        return URL
+
+    def read(self, _size: int = -1) -> bytes:
+        if self._chunks:
+            return self._chunks.pop(0)
+        raise self._exc
+
+
+def _serve_sequence(monkeypatch, outcomes: list[object]) -> tuple[list[int], list[float]]:
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    class Opener:
+        def open(self, request, timeout):
+            index = len(attempts)
+            attempts.append(index + 1)
+            outcome = outcomes[index]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if isinstance(outcome, bytes):
+                return _Response(outcome)
+            return outcome
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    return attempts, sleeps
+
+
+@pytest.mark.parametrize("code", [502, 503, 504])
+def test_download_retries_transient_http_errors_with_exponential_backoff(tmp_path, monkeypatch, code):
+    attempts, sleeps = _serve_sequence(monkeypatch, [_http_error(code), _http_error(code), b"ok"])
+    destination = tmp_path / "file.bin"
+
+    result = _download(destination, exclusive=True, retry_backoff_seconds=0.5)
+
+    assert result == (2, hashlib.sha256(b"ok").hexdigest())
+    assert destination.read_bytes() == b"ok"
+    assert attempts == [1, 2, 3]
+    assert sleeps == [0.5, 1.0]
+
+
+def test_download_exhausts_retry_attempts_and_leaves_nothing_behind(tmp_path, monkeypatch):
+    attempts, sleeps = _serve_sequence(
+        monkeypatch, [_http_error(503), _http_error(503), _http_error(503)]
+    )
+    destination = tmp_path / "file.bin"
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _download(destination, exclusive=True, max_attempts=3, retry_backoff_seconds=1.0)
+
+    assert exc_info.value.code == 503
+    assert attempts == [1, 2, 3]
+    assert sleeps == [1.0, 2.0]
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError("reset"),
+        http.client.IncompleteRead(b"part", 10),
+        TimeoutError("timed out"),
+        urllib.error.URLError(ConnectionResetError("reset")),
+        urllib.error.URLError(TimeoutError("timed out")),
+        urllib.error.URLError(OSError("network unreachable")),
+    ],
+)
+def test_download_retries_transient_transport_errors(tmp_path, monkeypatch, error):
+    attempts, sleeps = _serve_sequence(monkeypatch, [error, b"recovered"])
+    destination = tmp_path / "file.bin"
+
+    assert _download(destination, exclusive=True, retry_backoff_seconds=0.25) == (
+        9, hashlib.sha256(b"recovered").hexdigest()
+    )
+    assert attempts == [1, 2]
+    assert sleeps == [0.25]
+
+
+def test_download_unlinks_partial_file_before_retrying_exclusive(tmp_path, monkeypatch):
+    flaky = _FlakyResponse(b"partial", http.client.IncompleteRead(b"partial", 20))
+    attempts, sleeps = _serve_sequence(monkeypatch, [flaky, b"complete"])
+    destination = tmp_path / "file.bin"
+
+    assert _download(destination, exclusive=True, retry_backoff_seconds=0.1) == (
+        8, hashlib.sha256(b"complete").hexdigest()
+    )
+    assert destination.read_bytes() == b"complete"
+    assert attempts == [1, 2]
+    assert sleeps == [0.1]
+
+
+def test_download_unlinks_partial_file_after_final_retry_failure(tmp_path, monkeypatch):
+    flaky1 = _FlakyResponse(b"partial1", ConnectionResetError("reset"))
+    flaky2 = _FlakyResponse(b"partial2", ConnectionResetError("reset"))
+    attempts, sleeps = _serve_sequence(monkeypatch, [flaky1, flaky2])
+    destination = tmp_path / "file.bin"
+
+    with pytest.raises(ConnectionResetError):
+        _download(destination, exclusive=True, max_attempts=2, retry_backoff_seconds=0.1)
+
+    assert attempts == [1, 2]
+    assert sleeps == [0.1]
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _http_error(400),
+        _http_error(401),
+        _http_error(403),
+        _http_error(404),
+        _http_error(500),
+        ssl.SSLError("certificate verify failed"),
+        urllib.error.URLError(ssl.SSLError("certificate verify failed")),
+        ValueError("host refused"),
+        RuntimeError("payload too large"),
+        FileExistsError("exists"),
+    ],
+)
+def test_download_does_not_retry_non_retryable_errors(tmp_path, monkeypatch, error):
+    attempts, sleeps = _serve_sequence(monkeypatch, [error, b"should not run"])
+    destination = tmp_path / "file.bin"
+
+    with pytest.raises(type(error)):
+        _download(destination, exclusive=True)
+
+    assert attempts == [1]
+    assert sleeps == []
+    assert not destination.exists()
+
+
+def test_download_exclusive_refusal_keeps_existing_file(tmp_path, monkeypatch):
+    attempts, sleeps = _serve_sequence(monkeypatch, [b"payload"])
+    destination = tmp_path / "file.bin"
+    destination.write_bytes(b"planted")
+
+    with pytest.raises(FileExistsError):
+        _download(destination, exclusive=True)
+
+    assert destination.read_bytes() == b"planted"
+    assert attempts == [1]
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"max_attempts": 0}, "max_attempts"),
+        ({"retry_backoff_seconds": -0.1}, "retry_backoff_seconds"),
+    ],
+)
+def test_download_validates_retry_arguments(tmp_path, monkeypatch, kwargs, message):
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_: (_ for _ in ()).throw(AssertionError("must not connect")))
+    with pytest.raises(ValueError, match=message):
+        _download(tmp_path / "file.bin", **kwargs)

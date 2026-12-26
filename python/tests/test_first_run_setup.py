@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import pytest
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from typing import Any
 from unittest.mock import Mock
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QCloseEvent, QWindow
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 
 from mic_eq.config import AppConfig, DeviceIdentity
 from mic_eq.config_parts.app_config import FIRST_RUN_SETUP_STEPS
@@ -248,14 +249,27 @@ def settle(scroll: Any) -> None:
     raise AssertionError("the page never stopped gliding")
 
 
+def _wait_for_frame(dialog: Any, timeout_ms: int = 1000) -> None:
+    """Wait until the scene has completed a polish/render pass, or until timeout."""
+    if not hasattr(dialog, "afterRendering") or not dialog.isVisible():
+        QTest.qWait(20)
+        return
+    rendered = QSignalSpy(dialog.afterRendering)
+    dialog.requestUpdate()
+    deadline = time.monotonic() + timeout_ms / 1000
+    while rendered.count() == 0 and time.monotonic() < deadline:
+        QTest.qWait(10)
+
+
 def press(dialog: Any, name: str) -> None:
     """Click the middle of a scene item, as a mouse does.
 
-    A window lays its scene out with its next frame, so the item is clicked where it has come
-    to rest, as a person clicks what they see.
+    A window lays its scene out with its next frame, so wait for actual rendered
+    frames and click once the item has stopped moving.
     """
     item = scene_item(dialog, name)
     scroll = next((i for i in scene_items(dialog.rootObject()) if i.objectName() == "contentScroll"), None)
+    _wait_for_frame(dialog)
     if scroll is not None:
         settle(scroll)
 
@@ -264,10 +278,11 @@ def press(dialog: Any, name: str) -> None:
 
     centre = middle()
     for _ in range(50):
-        QTest.qWait(20)
-        if middle() == centre:
+        _wait_for_frame(dialog)
+        updated = middle()
+        if updated == centre:
             break
-        centre = middle()
+        centre = updated
     QTest.mouseClick(dialog, Qt.MouseButton.LeftButton, pos=centre)
 
 

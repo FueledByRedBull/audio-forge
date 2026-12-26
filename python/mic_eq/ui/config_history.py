@@ -46,15 +46,17 @@ class ConfigurationSnapshot:
         preset_record: dict[str, Any] | None = None,
         taken_at: float = 0.0,
     ) -> "ConfigurationSnapshot":
-        preset = Preset.from_dict(preset.to_dict())
+        if not 0.0 <= noise_reference_reliability <= 1.0:
+            raise ValueError("noise-reference reliability must be finite and between 0 and 1")
+        canonical = Preset.from_dict(preset.to_dict()).to_dict()
         payload_json = json.dumps(
-            preset.to_dict(),
+            canonical,
             allow_nan=False,
             ensure_ascii=True,
             separators=(",", ":"),
             sort_keys=True,
         )
-        snapshot = cls(
+        return cls(
             payload_json,
             str(label),
             str(source),
@@ -64,8 +66,6 @@ class ConfigurationSnapshot:
             preset_record,
             taken_at,
         )
-        snapshot.to_preset()
-        return snapshot
 
     def payload(self) -> dict[str, Any]:
         parsed = json.loads(self.payload_json)

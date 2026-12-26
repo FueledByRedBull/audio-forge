@@ -20,7 +20,7 @@ const MAX_RAISE_DB: i32 = 30;
 const MAX_PEAK_ABOVE_SPEECH_DB: f64 = 40.0;
 
 /// Monotonic timestamped deque of level readings pruned to `hold_seconds`.
-#[pyclass(name = "TimedLevelWindow", skip_from_py_object)]
+#[pyclass(name = "TimedLevelWindow")]
 #[derive(Debug, Clone)]
 pub struct TimedLevelWindow {
     hold_seconds: f64,

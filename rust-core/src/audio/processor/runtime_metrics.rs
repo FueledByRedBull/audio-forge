@@ -126,14 +126,16 @@ impl AudioProcessor {
     }
 
     /// Get the latency to show in milliseconds: the engine, plus the measured
-    /// route when one is set, or the output device's buffering when not. The
-    /// compensation is read once, so the rule holds between engine publishes.
+    /// route when one is set, or the output device's buffering plus estimated
+    /// input capture latency when not. The compensation is read once, so the
+    /// rule holds between engine publishes.
     pub fn get_latency_ms(&self) -> f32 {
         self.latency_ms_with(&self.read_output_device_buffer())
     }
 
     /// Device-side output latency in microseconds, including driver-reported
-    /// stream latency and PipeWire's two graph cycles when running on PipeWire.
+    /// stream latency and PipeWire's two graph cycles when running on PipeWire
+    /// (covering both capture and playback graph cycles together).
     fn output_device_latency_us_with(&self, device: &OutputDeviceBufferReading) -> u64 {
         let is_pipewire = self.shared.output.pipewire_backend.load(Ordering::Relaxed);
         let pipewire_stream_us = samples_to_micros(
@@ -155,6 +157,13 @@ impl AudioProcessor {
     /// Uncalibrated input capture latency estimate in microseconds: half the
     /// capture engine period plus the smoothed input ring fill, plus any
     /// driver-reported stream latency.
+    ///
+    /// On Linux PipeWire, `input.device_period_frames` is not probed and stays
+    /// 0; do not add PipeWire graph cycles here because
+    /// `output_device_latency_us_with` already accounts for
+    /// `PIPEWIRE_STREAM_DELAY_CYCLES = 2` (both capture and playback cycles).
+    /// Excluded when route compensation is set because the measured route
+    /// already includes input capture latency.
     fn input_capture_latency_us(&self) -> u64 {
         let input_period_frames = self
             .shared

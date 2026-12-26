@@ -8,6 +8,7 @@ use crate::dsp::util;
 use crate::dsp::vad::{GateMode, VadAutoGate};
 
 const MIN_LEVEL_LINEAR: f64 = util::AUDIO_FLOOR_LINEAR as f64;
+const MIN_LEVEL_POWER: f64 = MIN_LEVEL_LINEAR * MIN_LEVEL_LINEAR;
 // A 1.75:1 downward expander applies `slope = ratio - 1.0 = 0.75` dB of gain
 // reduction per dB below threshold (NOT a 4:1 compressor). Keeping 0.75
 // preserves the gentle vocal downward-expander contract.
@@ -62,6 +63,26 @@ const VAD_CONTINUOUS_CLOSE_MARGIN: f32 = 0.20;
 const VAD_ASSISTED_CONTINUOUS_SCALE: f64 = 0.30;
 #[cfg(feature = "vad")]
 const VAD_ONLY_CONTINUOUS_SCALE: f64 = 0.45;
+
+#[cfg(feature = "vad")]
+#[derive(Clone, Copy)]
+struct VadRangeThresholds {
+    recent_open: f64,
+    speech_candidate: f64,
+    level_uncertain: f64,
+}
+
+#[cfg(feature = "vad")]
+impl VadRangeThresholds {
+    #[inline]
+    fn from_range_db(range_db: f64) -> Self {
+        Self {
+            recent_open: util::db_to_linear(-RECENT_OPEN_GAIN_ATTEN_FRACTION * range_db),
+            speech_candidate: util::db_to_linear(-SPEECH_CANDIDATE_GAIN_ATTEN_FRACTION * range_db),
+            level_uncertain: util::db_to_linear(-LEVEL_UNCERTAIN_GAIN_ATTEN_FRACTION * range_db),
+        }
+    }
+}
 
 /// Noise gate processor implemented as a downward expander.
 pub struct NoiseGate {
@@ -141,6 +162,11 @@ pub struct NoiseGate {
     /// Remaining samples of temporary chatter relax behavior.
     #[cfg(feature = "vad")]
     auto_relax_remaining_samples: usize,
+    /// Precomputed range-relative gain thresholds for normal and auto-relax ranges.
+    #[cfg(feature = "vad")]
+    vad_thresholds: VadRangeThresholds,
+    #[cfg(feature = "vad")]
+    vad_thresholds_relax: VadRangeThresholds,
 }
 
 impl NoiseGate {
@@ -197,6 +223,12 @@ impl NoiseGate {
             ),
             #[cfg(feature = "vad")]
             auto_relax_remaining_samples: 0,
+            #[cfg(feature = "vad")]
+            vad_thresholds: VadRangeThresholds::from_range_db(EXPANDER_RANGE_DB),
+            #[cfg(feature = "vad")]
+            vad_thresholds_relax: VadRangeThresholds::from_range_db(
+                AUTO_RELAX_RANGE_DB.min(EXPANDER_RANGE_DB),
+            ),
         }
     }
 
@@ -254,6 +286,12 @@ impl NoiseGate {
             crate::config_ranges::GATE_RANGE_MIN_DB,
             crate::config_ranges::GATE_RANGE_MAX_DB,
         );
+        #[cfg(feature = "vad")]
+        {
+            self.vad_thresholds = VadRangeThresholds::from_range_db(self.range_db);
+            self.vad_thresholds_relax =
+                VadRangeThresholds::from_range_db(AUTO_RELAX_RANGE_DB.min(self.range_db));
+        }
     }
 
     /// Get configured maximum attenuation range in dB.
@@ -288,9 +326,10 @@ impl NoiseGate {
 
     #[inline]
     fn update_detector(&mut self, input: f64, threshold_db: f64) {
+        let input = if input.is_finite() { input } else { 0.0 };
         self.rms_envelope_sq =
             self.rms_coeff * self.rms_envelope_sq + (1.0 - self.rms_coeff) * input * input;
-        self.detector_level_db = util::linear_to_db(self.rms_envelope_sq.sqrt(), MIN_LEVEL_LINEAR);
+        self.detector_level_db = 10.0 * self.rms_envelope_sq.max(MIN_LEVEL_POWER).log10();
 
         if self.detector_level_db >= threshold_db {
             self.is_open = true;
@@ -333,6 +372,16 @@ impl NoiseGate {
 
     #[cfg(feature = "vad")]
     #[inline]
+    fn active_vad_thresholds(&self) -> VadRangeThresholds {
+        if self.auto_relax_active() {
+            self.vad_thresholds_relax
+        } else {
+            self.vad_thresholds
+        }
+    }
+
+    #[cfg(all(test, feature = "vad"))]
+    #[inline]
     fn range_gain_threshold(&self, attenuation_fraction: f64) -> f64 {
         util::db_to_linear(-attenuation_fraction * self.expander_range_db())
     }
@@ -349,7 +398,7 @@ impl NoiseGate {
         let level_score =
             self.level_open_score(self.effective_level_threshold_db(mode, vad_available));
         let vad_score = vad_probability.clamp(0.0, 1.0);
-        let recent_open_gain = self.range_gain_threshold(RECENT_OPEN_GAIN_ATTEN_FRACTION);
+        let recent_open_gain = self.active_vad_thresholds().recent_open;
         let recent_score = if self.fused_gate_open || self.current_gain > recent_open_gain {
             1.0
         } else {
@@ -428,8 +477,9 @@ impl NoiseGate {
         let vad_uncertain = vad_available && vad_probability >= close_threshold;
         let level_open = self.is_open || level_score >= FUSED_GATE_OPEN_SCORE;
         let level_failsafe = self.level_failsafe_active;
-        let speech_candidate_gain = self.range_gain_threshold(SPEECH_CANDIDATE_GAIN_ATTEN_FRACTION);
-        let level_uncertain_gain = self.range_gain_threshold(LEVEL_UNCERTAIN_GAIN_ATTEN_FRACTION);
+        let thresholds = self.active_vad_thresholds();
+        let speech_candidate_gain = thresholds.speech_candidate;
+        let level_uncertain_gain = thresholds.level_uncertain;
         let level_uncertain =
             level_score >= UNCERTAIN_LEVEL_SCORE || self.current_gain > level_uncertain_gain;
         let level_speech_candidate = level_open
@@ -624,7 +674,11 @@ impl NoiseGate {
 
     #[inline]
     fn apply_gain(&mut self, input: f64, target_gr_db: f64) -> f32 {
-        let target_gain = util::db_to_linear(-target_gr_db);
+        let target_gain = if target_gr_db == 0.0 {
+            1.0
+        } else {
+            util::db_to_linear(-target_gr_db)
+        };
         let coeff = if target_gain > self.current_gain {
             self.attack_coeff
         } else {
@@ -641,7 +695,7 @@ impl NoiseGate {
             return input;
         }
 
-        let input_f64 = input as f64;
+        let input_f64 = if input.is_finite() { input as f64 } else { 0.0 };
         self.update_detector(input_f64, self.threshold_db);
         let target_gr_db = self.compute_target_gr_db(false);
         self.track_gate_transition(self.is_open);
@@ -720,7 +774,11 @@ impl NoiseGate {
                         let probability_delta = probability - self.previous_vad_probability;
 
                         for (index, sample) in buffer.iter_mut().enumerate() {
-                            let input_f64 = *sample as f64;
+                            let input_f64 = if sample.is_finite() {
+                                *sample as f64
+                            } else {
+                                0.0
+                            };
                             self.vad_smoothed_probability = (self.vad_probability_smoothing_coeff
                                 * self.vad_smoothed_probability as f64
                                 + (1.0 - self.vad_probability_smoothing_coeff) * probability as f64)

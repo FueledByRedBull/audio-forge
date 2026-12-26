@@ -10,6 +10,7 @@ Color gradient: blue-grey → yellow → red
 import math
 import time
 from collections.abc import Callable
+from functools import lru_cache
 
 from PySide6.QtCore import Property, QObject, Qt, QTimer, QRectF, Signal, Slot
 from PySide6.QtGui import QPainter, QLinearGradient, QPen, QFont
@@ -55,6 +56,29 @@ def paint_trough(painter: QPainter, rect: QRectF, fill: str, radius: float = 0.0
         painter.drawRect(ring)
 
 
+@lru_cache(maxsize=32)
+def _cached_level_ramp(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    db_min: float,
+    db_max: float,
+    safe: str,
+    caution: str,
+    danger: str,
+) -> QLinearGradient:
+    span = db_max - db_min if db_max > db_min else 60.0
+    caution_stop = max(0.0, min(1.0, (-20.0 - db_min) / span))
+    danger_stop = max(0.0, min(1.0, (-6.0 - db_min) / span))
+    gradient = QLinearGradient(x1, y1, x2, y2)
+    gradient.setColorAt(0.0, qcolor(safe))
+    gradient.setColorAt(caution_stop, qcolor(caution))  # -20 dB
+    gradient.setColorAt(danger_stop, qcolor(danger))  # -6 dB
+    gradient.setColorAt(1.0, qcolor(danger))  # 0 dB
+    return gradient
+
+
 def level_ramp(
     x1: float,
     y1: float,
@@ -65,15 +89,27 @@ def level_ramp(
     db_max: float = 0.0,
 ) -> QLinearGradient:
     """The level colors from quiet at (x1, y1) to full scale at (x2, y2): blue-grey, yellow, then red."""
-    span = db_max - db_min if db_max > db_min else 60.0
-    caution_stop = max(0.0, min(1.0, (-20.0 - db_min) / span))
-    danger_stop = max(0.0, min(1.0, (-6.0 - db_min) / span))
-    gradient = QLinearGradient(x1, y1, x2, y2)
-    gradient.setColorAt(0.0, qcolor(PALETTE.meter_safe))
-    gradient.setColorAt(caution_stop, qcolor(PALETTE.meter_caution))  # -20 dB
-    gradient.setColorAt(danger_stop, qcolor(PALETTE.meter_danger))  # -6 dB
-    gradient.setColorAt(1.0, qcolor(PALETTE.meter_danger))  # 0 dB
-    return gradient
+    return _cached_level_ramp(
+        float(x1),
+        float(y1),
+        float(x2),
+        float(y2),
+        float(db_min),
+        float(db_max),
+        PALETTE.meter_safe,
+        PALETTE.meter_caution,
+        PALETTE.meter_danger,
+    )
+
+
+@lru_cache(maxsize=32)
+def _cached_segment_rects(width: float, height: float) -> tuple[QRectF, ...]:
+    step_height = height - 2 * SEGMENT_INSET_Y
+    step_width = SEGMENT_PITCH - SEGMENT_GAP
+    return tuple(
+        QRectF(left, SEGMENT_INSET_Y, step_width, step_height)
+        for left in _step_lefts(width)
+    )
 
 
 def _step_lefts(width: float) -> list[float]:
@@ -112,10 +148,19 @@ class MeterModel(QObject):
         self._name, self._tip, self._enabled = name, tip, True
         self._announced_value: str | None = None
         self._announced_text: str | None = None
+        self._last_sync_key: tuple | None = None
         self.changed.connect(self._sync_value_text)
+
+    def _sync_key(self) -> tuple | None:
+        """Lightweight display-precision key used to skip text formatting when unchanged."""
+        return None
 
     @Slot()  # a plain bound method would give each meter a metaobject of its own
     def _sync_value_text(self) -> None:
+        sync_key = self._sync_key()
+        if sync_key is not None and sync_key == self._last_sync_key:
+            return
+        self._last_sync_key = sync_key
         value = self._read_value()
         if value != self._announced_value:
             self._announced_value = value
@@ -341,6 +386,20 @@ class LevelMeter(MeterModel):
         if changed:
             self.changed.emit()
 
+    def _sync_key(self) -> tuple:
+        rounded = round(self.rms_db) if self.measurement_available else 0
+        neg_zero = self.measurement_available and rounded == 0 and self.rms_db < 0.0
+        clip = self.clip_marker
+        return (
+            self.measurement_available,
+            rounded,
+            neg_zero,
+            self.muted,
+            clip,
+            self.clip_samples if clip else 0,
+            self.clip_peak_db if clip else 0.0,
+        )
+
     def _read_value(self) -> str:
         return f"{self.rms_db:.0f} dB" if self.measurement_available else "no signal"
 
@@ -496,10 +555,7 @@ class LevelMeter(MeterModel):
 
         # Steps sit inside the track's rounded ends; a step lights once the level reaches into it.
         lit_to = width * rms_norm if self.rms_db > self.DB_MIN else 0.0
-        steps = [
-            QRectF(left, SEGMENT_INSET_Y, SEGMENT_PITCH - SEGMENT_GAP, height - 2 * SEGMENT_INSET_Y)
-            for left in _step_lefts(width)
-        ]
+        steps = _cached_segment_rects(float(width), float(height))
         # The ramp spans the whole bar, so a lit step keeps the color of its place on the scale.
         painter.setBrush(level_ramp(0, 0, width, 0, db_min=self.DB_MIN, db_max=self.DB_MAX))
         for step in steps:
@@ -530,6 +586,10 @@ class GainReductionMeter(MeterModel):
         super().__init__(name, parent=parent)
         self.measurement_available = False
         self.gain_reduction_db = 0.0
+
+    def _sync_key(self) -> tuple:
+        rounded = round(self.gain_reduction_db) if self.measurement_available else 0
+        return (self.measurement_available, rounded)
 
     def _read_value(self) -> str:
         return f"{self.gain_reduction_db:.0f} dB" if self.measurement_available else "no reading"
@@ -618,6 +678,17 @@ class GateLevelMeter(MeterModel):
         """Where ``db`` falls along a bar ``width`` wide."""
         return width * (max(self.DB_MIN, min(self.DB_MAX, db)) - self.DB_MIN) / (self.DB_MAX - self.DB_MIN)
 
+    def _sync_key(self) -> tuple:
+        return (
+            self._enabled,
+            self.measurement_available,
+            self.voice_decides,
+            self.is_open,
+            round(self.attenuation_db) if self.measurement_available else 0,
+            round(self.level_db) if self.measurement_available else 0,
+            round(self.threshold_db),
+        )
+
     def _read_value(self) -> str:
         if not self._enabled:
             return "Off"
@@ -666,6 +737,10 @@ class ConfidenceMeter(MeterModel):
         self.confidence = 0.0
         self.threshold = 0.5
 
+    def _sync_key(self) -> tuple:
+        rounded = round(self.confidence * 100.0) if self.measurement_available else 0
+        return (self.measurement_available, rounded)
+
     def _read_value(self) -> str:
         return f"{self.confidence * 100:.0f} percent" if self.measurement_available else "no reading"
 
@@ -679,7 +754,10 @@ class ConfidenceMeter(MeterModel):
             self.changed.emit()
 
     def set_threshold(self, value: float):
-        self.threshold = max(0.0, min(1.0, value))
+        new_threshold = max(0.0, min(1.0, value))
+        if abs(new_threshold - self.threshold) < 1e-6:
+            return
+        self.threshold = new_threshold
         self.changed.emit()
 
     def paint_meter(self, painter: QPainter, width: float, height: float) -> None:

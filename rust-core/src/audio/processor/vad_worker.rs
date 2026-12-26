@@ -500,9 +500,15 @@ impl AudioProcessor {
                     }
                     PreReadAction::Ready => {}
                 }
-                if vad.is_none() {
-                    match SileroVAD::new(sample_rate, threshold) {
-                        Ok(candidate) => {
+                if vad.is_none()
+                    && (shared.vad.inference_needed.load(Ordering::Acquire)
+                        || !worker_consumer.is_empty())
+                {
+                    let init = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        SileroVAD::new(sample_rate, threshold)
+                    }));
+                    match init {
+                        Ok(Ok(candidate)) => {
                             #[cfg(test)]
                             VAD_WORKER_MODEL_INITS.fetch_add(1, Ordering::Release);
                             tracker.vad_source_base = tracker.source_samples_read;
@@ -510,10 +516,19 @@ impl AudioProcessor {
                             publish_vad_worker_error(&shared.vad.worker_error, None);
                             result.invalidate(true);
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
                             publish_vad_worker_error(
                                 &shared.vad.worker_error,
                                 Some(error.to_string()),
+                            );
+                            result.invalidate(false);
+                            sleep_while_running(&shared.vad.worker_running, retry.next_delay());
+                            continue;
+                        }
+                        Err(_) => {
+                            publish_vad_worker_error(
+                                &shared.vad.worker_error,
+                                Some("VAD initialization panicked".to_string()),
                             );
                             result.invalidate(false);
                             sleep_while_running(&shared.vad.worker_running, retry.next_delay());
@@ -524,14 +539,16 @@ impl AudioProcessor {
 
                 local.clear();
                 let read_start = tracker.source_samples_read;
-                let available_samples = worker_consumer.len();
-                if available_samples > 0 {
-                    let to_read = available_samples.min(VAD_WORKER_MAX_BUFFER_SAMPLES);
-                    local.resize(to_read, 0.0);
-                    let read = worker_consumer.read(&mut local);
-                    local.truncate(read);
-                    tracker.source_samples_read =
-                        tracker.source_samples_read.saturating_add(read as u64);
+                if vad.is_some() {
+                    let available_samples = worker_consumer.len();
+                    if available_samples > 0 {
+                        let to_read = available_samples.min(VAD_WORKER_MAX_BUFFER_SAMPLES);
+                        local.resize(to_read, 0.0);
+                        let read = worker_consumer.read(&mut local);
+                        local.truncate(read);
+                        tracker.source_samples_read =
+                            tracker.source_samples_read.saturating_add(read as u64);
+                    }
                 }
 
                 // A marker may have been published while the consumer read the

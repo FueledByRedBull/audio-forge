@@ -35,6 +35,7 @@ EQ_FILTER_OPTIONS = (
 PASS_FILTER_TYPES = frozenset({"high_pass", "low_pass"})
 GAIN_FILTER_TYPES = frozenset({"bell", "low_shelf", "high_shelf"})
 Q_FILTER_TYPES = frozenset({"bell", "notch", "low_shelf", "high_shelf"})
+_DEFAULT_EQ_BANDS: tuple[EQBandSettings, ...] = EQSettings().bands
 
 
 def _format_frequency_label(freq_hz: float) -> str:
@@ -291,7 +292,7 @@ class EQState(RateLimitedStageState[EQSettings]):
         # Any write is an edit, even one to the values already there: it ends a held
         # listen to the original, and the engine runs what was written.
         self._end_hold(settings.enabled)
-        correction = settings.correction_bands or EQSettings().bands
+        correction = settings.correction_bands or _DEFAULT_EQ_BANDS
         self.processor.apply_eq_layers(
             [band.to_native() for band in correction],
             [band.to_native() for band in settings.bands],
@@ -393,7 +394,7 @@ class EQState(RateLimitedStageState[EQSettings]):
         try:
             self.set_band(
                 index,
-                replace(EQSettings().bands[index], enabled=current.enabled),
+                replace(_DEFAULT_EQ_BANDS[index], enabled=current.enabled),
                 edited=False,
             )
             self.flush()

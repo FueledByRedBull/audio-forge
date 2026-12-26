@@ -354,9 +354,11 @@ class StartupMixin:
                 )
 
         # Restore input exclusive capture preference (Windows WASAPI opt-in)
-        self._apply_input_exclusive_mode(
-            bool(getattr(self.config, "input_exclusive_mode", False))
-        )
+        exclusive_enabled = bool(getattr(self.config, "input_exclusive_mode", False))
+        if "_input_exclusive_mode_action" in self.__dict__:
+            _set_checked_quietly(self._input_exclusive_mode_action, exclusive_enabled)
+        if sys.platform == "win32":
+            self._apply_input_exclusive_mode(exclusive_enabled)
 
         # Restore preset (startup preset takes priority over last used)
         restore = self.configuration.restore_saved_preset()

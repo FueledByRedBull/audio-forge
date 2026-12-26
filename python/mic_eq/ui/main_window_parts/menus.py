@@ -181,7 +181,7 @@ class MenusMixin:
         # Separator
         startup_menu.addSeparator()
         startup_menu.aboutToShow.connect(self._refresh_startup_preset_menu)
-        self._refresh_startup_preset_menu()
+        self._update_startup_preset_menu()
 
         options_menu.addSeparator()
 
@@ -223,7 +223,7 @@ class MenusMixin:
             self._device_preset_actions[preset_id] = action
 
         device_preset_menu.aboutToShow.connect(self._refresh_device_preset_menu)
-        self._refresh_device_preset_menu()
+        self._update_device_preset_menu()
 
         options_menu.addSeparator()
 
@@ -257,7 +257,8 @@ class MenusMixin:
         )
         self._input_exclusive_mode_action.setToolTip(
             "Bypass the Windows audio mixer for lower capture latency. "
-            "Requires 'Allow applications to take exclusive control' on your microphone; "
+            "Other apps cannot open the microphone directly while AudioForge is running; "
+            "requires 'Allow applications to take exclusive control' on your microphone and "
             "falls back to shared mode if busy or disallowed."
         )
         self._input_exclusive_mode_action.setVisible(sys.platform == "win32")
@@ -343,4 +344,3 @@ class MenusMixin:
         desktop_menu.addAction(self._login_startup_status_action)
         self._login_startup_status_action.setEnabled(False)
         desktop_menu.aboutToShow.connect(self._refresh_login_startup_action)
-        self._refresh_login_startup_action()

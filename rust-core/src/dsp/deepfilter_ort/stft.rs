@@ -138,8 +138,9 @@ pub fn band_unit_norm_t(
     {
         *s = (x.norm() * one_minus_alpha + *s * alpha).max(f32::MIN_POSITIVE);
         let denom = s.sqrt();
-        *o_re = x.re / denom;
-        *o_im = x.im / denom;
+        let inv = 1.0 / denom;
+        *o_re = x.re * inv;
+        *o_im = x.im * inv;
     }
 }
 
@@ -175,14 +176,42 @@ pub fn apply_deep_filter(
     debug_assert!(spec_enh.len() >= nb_df);
     debug_assert_eq!(coefs.len(), nb_df * df_order * 2);
 
-    spec_enh[..nb_df].fill(Complex32::new(0.0, 0.0));
-    for n in 0..df_order {
-        let s_frame = &rolling_x[(ring_head + n) % cap_x];
-        for (f, out) in spec_enh[..nb_df].iter_mut().enumerate() {
-            let base = (f * df_order + n) * 2;
-            let c = Complex32::new(coefs[base], coefs[base + 1]);
-            *out += s_frame[f] * c;
+    let base_head = ring_head % cap_x;
+    let mut tap_slots = [0usize; 16];
+    let use_stack = df_order <= tap_slots.len();
+    if use_stack {
+        let mut idx = base_head;
+        for slot in tap_slots[..df_order].iter_mut() {
+            *slot = idx;
+            idx += 1;
+            if idx == cap_x {
+                idx = 0;
+            }
         }
+    }
+
+    for (f, out) in spec_enh[..nb_df].iter_mut().enumerate() {
+        let mut acc = Complex32::new(0.0, 0.0);
+        let f_coefs = &coefs[f * df_order * 2..(f + 1) * df_order * 2];
+        if use_stack {
+            for (n, &slot) in tap_slots[..df_order].iter().enumerate() {
+                let base = n * 2;
+                let c = Complex32::new(f_coefs[base], f_coefs[base + 1]);
+                acc += rolling_x[slot][f] * c;
+            }
+        } else {
+            let mut idx = base_head;
+            for n in 0..df_order {
+                let base = n * 2;
+                let c = Complex32::new(f_coefs[base], f_coefs[base + 1]);
+                acc += rolling_x[idx][f] * c;
+                idx += 1;
+                if idx == cap_x {
+                    idx = 0;
+                }
+            }
+        }
+        *out = acc;
     }
 }
 
@@ -195,9 +224,8 @@ pub fn post_filter(noisy: &[Complex32], enh: &mut [Complex32], beta: f32) {
     for (n, e) in noisy.chunks_exact(4).zip(enh.chunks_exact_mut(4)) {
         for i in 0..4 {
             let g = (e[i].norm() / (n[i].norm() + eps)).clamp(eps, 1.0);
-            let g_sin = g * (g * half_pi).sin();
-            let ratio = g / g_sin;
-            let pf = (beta_p1 * g / (1.0 + beta * ratio * ratio)) / g;
+            let inv_sin = 1.0 / (g * half_pi).sin();
+            let pf = beta_p1 / (1.0 + beta * inv_sin * inv_sin);
             e[i] *= pf;
         }
     }
@@ -290,6 +318,11 @@ impl DfStft {
             mean_norm_state,
             unit_norm_state,
         }
+    }
+
+    pub(crate) fn clear_overlap_mem(&mut self) {
+        self.analysis_mem.fill(0.0);
+        self.synthesis_mem.fill(0.0);
     }
 
     pub fn reset(&mut self) {

@@ -117,21 +117,36 @@ class AudioSessionMixin:
         tray = self.__dict__.get("_tray_icon")
         if tray is not None:
             tray_muted = mute.mute_requested
-            tooltip = build_tray_tooltip(
-                processing=running,
-                muted=tray_muted,
-                health=self.shell_texts["health_summary_label"].text.removeprefix("Health: "),
-                route=(input_name, output_name),
-            )
-            # This runs every diagnostics tick; each assignment is a shell notification.
-            if tooltip != self.__dict__.get("_tray_tooltip"):
-                self._tray_tooltip = tooltip
-                tray.setToolTip(tooltip)
+            health_text = self.shell_texts["health_summary_label"].text.removeprefix("Health: ")
+            tray_inputs = (running, tray_muted, health_text, input_name, output_name)
+            # This runs every diagnostics tick; skip string building and shell updates when unchanged.
+            if tray_inputs != self.__dict__.get("_tray_tooltip_inputs"):
+                self._tray_tooltip_inputs = tray_inputs
+                tooltip = build_tray_tooltip(
+                    processing=running,
+                    muted=tray_muted,
+                    health=health_text,
+                    route=(input_name, output_name),
+                )
+                if tooltip != self.__dict__.get("_tray_tooltip"):
+                    self._tray_tooltip = tooltip
+                    tray.setToolTip(tooltip)
             if tray_muted != self.__dict__.get("_tray_icon_muted", False):
                 self._tray_icon_muted = tray_muted
                 tray.setIcon(self._tray_icons[tray_muted])
         if self.configuration.history_started and not self.__dict__.get("_calibration_dialog_open"):
-            self._refresh_calibration_status()
+            results = self.config.calibration_results
+            last_result = results[-1] if results else None
+            cal_inputs = (
+                self.configuration.history.revision,
+                self._calibration_context_key(),
+                mode,
+                len(results),
+            )
+            cached = self.__dict__.get("_calibration_refresh_inputs")
+            if cached is None or cached[0] != cal_inputs or cached[1] != last_result:
+                self._calibration_refresh_inputs = (cal_inputs, last_result)
+                self._refresh_calibration_status()
 
     def _on_start_clicked(self: "MainWindow") -> None:
         """The shared Start/Stop button; the engine starts on the worker, so the window stays alive."""

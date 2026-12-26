@@ -8,9 +8,9 @@
 
 use super::routing::{static_input_pre_filter_response_db, InputCleanupMode};
 use super::AudioProcessor;
-use crate::config_ranges as ranges;
-use crate::dsp::eq::{EqBandConfig, EqFilterType, NUM_BANDS};
-use crate::dsp::ParametricEQ;
+use crate::dsp::eq::{
+    config_magnitude_response_db_at, EqBandResponseEvaluator, EqFilterType, NUM_BANDS,
+};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -33,7 +33,7 @@ const DEFAULT_RECENT_PEAK_SECONDS: f64 = 10.0;
 /// When `consume_peaks` is `false` (the default), the three `*_peak_since_read`
 /// fields are `None` and the engine's held peaks are left intact. Only the single
 /// authorized meter-tick caller should pass `consume_peaks = true`.
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 #[derive(Clone, Debug)]
 pub struct LiveTelemetrySnapshot {
     #[pyo3(get)]
@@ -78,6 +78,12 @@ pub struct LiveTelemetrySnapshot {
     pub limiter_gain_reduction_db: f32,
     #[pyo3(get)]
     pub vad_probability: f32,
+    #[pyo3(get)]
+    pub vad_backend_available: bool,
+    #[pyo3(get)]
+    pub vad_result_fresh: bool,
+    #[pyo3(get)]
+    pub noise_floor_db: f32,
     #[pyo3(get)]
     pub gate_gain_db: f32,
     #[pyo3(get)]
@@ -148,6 +154,22 @@ impl AudioProcessor {
         let vad_probability =
             f32::from_bits(self.shared.vad.meter_probability.load(Ordering::Relaxed));
 
+        #[cfg(feature = "vad")]
+        let vad_backend_available = self.is_vad_backend_available();
+        #[cfg(not(feature = "vad"))]
+        let vad_backend_available = self.shared.vad.backend_available.load(Ordering::Acquire);
+
+        #[cfg(feature = "vad")]
+        let vad_result_fresh = self.is_vad_available();
+        #[cfg(not(feature = "vad"))]
+        let vad_result_fresh = self.shared.vad.available.load(Ordering::Relaxed);
+
+        #[cfg(feature = "vad")]
+        let noise_floor_db = self.get_noise_floor();
+        #[cfg(not(feature = "vad"))]
+        let noise_floor_db =
+            f32::from_bits(self.shared.gate.noise_floor_db.load(Ordering::Relaxed));
+
         let gate_gain_db = self.get_gate_gain_db();
         let gate_detector_db = self.get_gate_detector_db();
         let gate_effective_threshold_db = self.get_gate_effective_threshold_db();
@@ -175,6 +197,9 @@ impl AudioProcessor {
             deesser_gain_reduction_db,
             limiter_gain_reduction_db,
             vad_probability,
+            vad_backend_available,
+            vad_result_fresh,
+            noise_floor_db,
             gate_gain_db,
             gate_detector_db,
             gate_effective_threshold_db,
@@ -193,7 +218,7 @@ fn linear_to_db(value: Option<f64>) -> Option<f64> {
 
 /// Native state machine for `LevelMeter` peak-hold decay, recent-peak sliding
 /// window, full-scale clip-count deltas, hold/strip timers, and dB/geometry math.
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 pub struct LevelMeterTracker {
     #[pyo3(get)]
     pub db_min: f64,
@@ -559,7 +584,7 @@ impl LevelMeterTracker {
                 let decay_start = self.decayed_at.max(self.peak_hold_until);
                 self.peak_hold_db = self
                     .db_min
-                    .max(self.peak_hold_db - self.peak_decay_rate * (now - decay_start));
+                    .max(self.peak_hold_db - self.peak_decay_rate * (now - decay_start).max(0.0));
             }
             self.decayed_at = now;
             if self.is_clipping && now >= self.clip_strip_until {
@@ -599,7 +624,7 @@ impl LevelMeterTracker {
 }
 
 /// All curves computed in a single call for `EQGraphModel._update_response`.
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 #[derive(Clone, Debug)]
 pub struct EqGraphCurves {
     #[pyo3(get)]
@@ -624,22 +649,6 @@ pub struct EqGraphCurves {
     pub total_response_db: Vec<f64>,
     #[pyo3(get)]
     pub handle_db: Vec<f64>,
-}
-
-fn off_band_config() -> EqBandConfig {
-    EqBandConfig {
-        filter_type: EqFilterType::Bell,
-        frequency_hz: 1000.0,
-        gain_db: 0.0,
-        q: 1.0,
-        slope_db_per_octave: 12,
-        enabled: false,
-        dynamic_enabled: ranges::EQ_DYNAMIC_ENABLED_DEFAULT,
-        dynamic_threshold_db: ranges::EQ_DYNAMIC_THRESHOLD_DEFAULT_DB,
-        dynamic_range_db: ranges::EQ_DYNAMIC_RANGE_DEFAULT_DB,
-        dynamic_attack_ms: ranges::EQ_DYNAMIC_ATTACK_DEFAULT_MS,
-        dynamic_release_ms: ranges::EQ_DYNAMIC_RELEASE_DEFAULT_MS,
-    }
 }
 
 fn is_gain_filter(filter_type: EqFilterType) -> bool {
@@ -732,21 +741,81 @@ pub fn compute_eq_graph_curves(
         freq_points.sort_by(f64::total_cmp);
         freq_points.dedup_by(|a, b| *a == *b);
 
-        let mut tone_eq = ParametricEQ::new(sample_rate);
-        for (index, &config) in tone_configs.iter().enumerate() {
-            tone_eq.set_band_config(index, config);
+        let n_freqs = freq_points.len();
+        let mut freq_kind = Vec::with_capacity(n_freqs);
+        let mut w_tan = Vec::with_capacity(n_freqs);
+        let mut w2 = Vec::with_capacity(n_freqs);
+        for &f in &freq_points {
+            if f <= 0.0 {
+                freq_kind.push(1_u8);
+                w_tan.push(0.0);
+                w2.push(0.0);
+            } else if f >= nyquist {
+                freq_kind.push(2_u8);
+                w_tan.push(0.0);
+                w2.push(0.0);
+            } else {
+                let wt = (std::f64::consts::PI * f / sample_rate).tan();
+                freq_kind.push(0_u8);
+                w_tan.push(wt);
+                w2.push(wt * wt);
+            }
         }
-        let static_tone_response_db = tone_eq.magnitude_response_db(&freq_points);
 
         let correction_response_db = if let Some(ref corr_configs) = correction_configs {
-            let mut corr_eq = ParametricEQ::new(sample_rate);
-            for (index, &config) in corr_configs.iter().enumerate() {
-                corr_eq.set_band_config(index, config);
+            let mut out = vec![0.0_f64; n_freqs];
+            let mut pow_acc: Option<Vec<f64>> = None;
+            for config in corr_configs {
+                let eval = EqBandResponseEvaluator::from_config(config, sample_rate);
+                if eval.is_unity() {
+                    continue;
+                }
+                let acc = pow_acc.get_or_insert_with(|| vec![1.0_f64; n_freqs]);
+                eval.mul_response_pow_precomputed(&freq_kind, &w_tan, &w2, acc, &mut out);
             }
-            corr_eq.magnitude_response_db(&freq_points)
+            if let Some(acc) = pow_acc {
+                for (out_db, &p) in out.iter_mut().zip(acc.iter()) {
+                    if p != 1.0 {
+                        *out_db += 10.0 * p.log10();
+                    }
+                }
+            }
+            out
         } else {
             Vec::new()
         };
+
+        let mut static_tone_response_db = vec![0.0_f64; n_freqs];
+        let mut static_band_curves_db = Vec::with_capacity(NUM_BANDS);
+        let mut handle_db = Vec::with_capacity(NUM_BANDS);
+        for &config in &tone_configs {
+            if config.enabled {
+                let eval = EqBandResponseEvaluator::from_config(&config, sample_rate);
+                if eval.is_unity() {
+                    handle_db.push(0.0_f64.clamp(handle_min_db, handle_max_db));
+                    static_band_curves_db.push(vec![0.0_f64; n_freqs]);
+                } else {
+                    let handle_val = eval
+                        .response_db_at(config.frequency_hz, sample_rate)
+                        .clamp(handle_min_db, handle_max_db);
+                    handle_db.push(handle_val);
+                    let mut curve = vec![0.0_f64; n_freqs];
+                    eval.write_response_db_precomputed(&freq_kind, &w_tan, &w2, &mut curve);
+                    for (total, &band_db) in static_tone_response_db.iter_mut().zip(curve.iter()) {
+                        *total += band_db;
+                    }
+                    static_band_curves_db.push(curve);
+                }
+            } else {
+                let mut active = config;
+                active.enabled = true;
+                let handle_val =
+                    config_magnitude_response_db_at(&active, config.frequency_hz, sample_rate)
+                        .clamp(handle_min_db, handle_max_db);
+                handle_db.push(handle_val);
+                static_band_curves_db.push(Vec::new());
+            }
+        }
 
         let static_response_db: Vec<f64> = if correction_response_db.is_empty() {
             static_tone_response_db.clone()
@@ -757,29 +826,6 @@ pub fn compute_eq_graph_curves(
                 .map(|(tone, corr)| tone + corr)
                 .collect()
         };
-
-        let off = off_band_config();
-        let mut single_eq = ParametricEQ::new(sample_rate);
-        for index in 0..NUM_BANDS {
-            single_eq.set_band_config(index, off);
-        }
-
-        let mut static_band_curves_db = Vec::with_capacity(NUM_BANDS);
-        let mut handle_db = Vec::with_capacity(NUM_BANDS);
-        for (index, &config) in tone_configs.iter().enumerate() {
-            let mut active = config;
-            active.enabled = true;
-            single_eq.set_band_config(index, active);
-            let handle_val = single_eq.magnitude_response_db(&[config.frequency_hz])[0]
-                .clamp(handle_min_db, handle_max_db);
-            handle_db.push(handle_val);
-            if config.enabled {
-                static_band_curves_db.push(single_eq.magnitude_response_db(&freq_points));
-            } else {
-                static_band_curves_db.push(Vec::new());
-            }
-            single_eq.set_band_config(index, off);
-        }
 
         let input_filter_db = if engine_mode == "raw" {
             vec![0.0; freq_points.len()]
@@ -840,9 +886,14 @@ pub fn compute_eq_graph_curves(
                         -DYNAMIC_EFFECTIVE_GAIN_CLAMP_DB,
                         DYNAMIC_EFFECTIVE_GAIN_CLAMP_DB,
                     );
-                    single_eq.set_band_config(index, live_cfg);
-                    let live_curve = single_eq.magnitude_response_db(&freq_points);
-                    single_eq.set_band_config(index, off);
+                    let live_eval = EqBandResponseEvaluator::from_config(&live_cfg, sample_rate);
+                    let mut live_curve = vec![0.0_f64; n_freqs];
+                    live_eval.write_response_db_precomputed(
+                        &freq_kind,
+                        &w_tan,
+                        &w2,
+                        &mut live_curve,
+                    );
                     for (delta, (live_db, static_db)) in delta_tone
                         .iter_mut()
                         .zip(live_curve.iter().zip(static_curve.iter()))
@@ -944,6 +995,26 @@ mod tests {
             .rt_control
             .auto_makeup_enabled
             .store(true, Ordering::Relaxed);
+        processor
+            .shared
+            .vad
+            .backend_available
+            .store(true, Ordering::Release);
+        processor
+            .shared
+            .vad
+            .available
+            .store(true, Ordering::Relaxed);
+        processor
+            .shared
+            .gate
+            .noise_floor_db
+            .store((-52.5_f32).to_bits(), Ordering::Relaxed);
+        processor
+            .shared
+            .gate
+            .effective_threshold_db
+            .store((-44.0_f32).to_bits(), Ordering::Relaxed);
         processor.shared.eq.dynamic_gains_db[1].store((-3.5_f32).to_bits(), Ordering::Relaxed);
 
         let peek = processor.get_live_telemetry(false);
@@ -954,6 +1025,10 @@ mod tests {
         assert_eq!(peek.output_full_scale_count, 3);
         assert!((peek.limiter_gain_reduction_db - 2.5).abs() < 1e-6);
         assert!(peek.compressor_auto_makeup_enabled);
+        assert!(peek.vad_backend_available);
+        assert!(peek.vad_result_fresh);
+        assert!((peek.noise_floor_db + 52.5).abs() < 1e-6);
+        assert_eq!(peek.gate_effective_threshold_db, Some(-44.0));
         assert_eq!(peek.eq_dynamic_gains_db.len(), NUM_BANDS);
         assert!((peek.eq_dynamic_gains_db[1] + 3.5).abs() < 1e-6);
 
@@ -1054,6 +1129,167 @@ mod tests {
                 .abs()
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn compute_eq_graph_curves_matches_parametric_eq_across_types_slopes_and_edges() {
+        use crate::dsp::ParametricEQ;
+
+        let sample_rate = 48_000.0;
+        let nyquist = 0.5 * sample_rate;
+        let base_freqs = vec![
+            0.0, 20.0, 55.0, 120.0, 350.0, 1_000.0, 3_500.0, 8_000.0, 16_000.0, 22_500.0, nyquist,
+        ];
+        let tone_bands: Vec<crate::PyEqBandV2> = vec![
+            ("high_pass".to_string(), 80.0, 0.0, 0.707, 12, true),
+            ("high_pass".to_string(), 110.0, 0.0, 0.707, 24, true),
+            ("low_shelf".to_string(), 140.0, 4.5, 0.8, 12, true),
+            ("bell".to_string(), 500.0, -6.0, 1.8, 12, true),
+            ("bell".to_string(), 1_200.0, 0.0, 1.4, 12, true),
+            ("bell".to_string(), 2_400.0, 5.0, 2.2, 12, false),
+            ("notch".to_string(), 4_000.0, 6.0, 4.0, 12, true),
+            ("high_shelf".to_string(), 9_000.0, -3.5, 0.7, 12, true),
+            ("low_pass".to_string(), 15_000.0, 0.0, 0.707, 36, true),
+            ("low_pass".to_string(), 18_000.0, 0.0, 0.707, 48, true),
+        ];
+        let corr_bands: Vec<crate::PyEqBandV2> = vec![
+            ("high_pass".to_string(), 60.0, 0.0, 0.707, 48, true),
+            ("high_pass".to_string(), 75.0, 0.0, 0.707, 48, true),
+            ("high_pass".to_string(), 90.0, 0.0, 0.707, 48, true),
+            ("low_shelf".to_string(), 200.0, -2.0, 0.9, 12, true),
+            ("bell".to_string(), 800.0, 3.0, 1.5, 12, true),
+            ("bell".to_string(), 2_000.0, 0.0, 1.0, 12, true),
+            ("notch".to_string(), 6_000.0, 0.0, 5.0, 12, true),
+            ("high_shelf".to_string(), 10_000.0, 2.5, 0.8, 12, true),
+            ("low_pass".to_string(), 19_000.0, 0.0, 0.707, 48, true),
+            ("low_pass".to_string(), 20_000.0, 0.0, 0.707, 48, true),
+        ];
+        let mut dyn_gains = vec![0.0; NUM_BANDS];
+        dyn_gains[3] = 2.5;
+        dyn_gains[7] = -4.0;
+
+        let curves = compute_eq_graph_curves(
+            base_freqs,
+            tone_bands.clone(),
+            sample_rate,
+            Some(corr_bands.clone()),
+            "off",
+            "normal",
+            true,
+            Some(dyn_gains.clone()),
+            -24.0,
+            24.0,
+        )
+        .unwrap();
+
+        let tone_configs = crate::parse_eq_v2_bands(&tone_bands, sample_rate).unwrap();
+        let corr_configs = crate::parse_eq_v2_bands(&corr_bands, sample_rate).unwrap();
+        let mut tone_eq = ParametricEQ::new(sample_rate);
+        let mut corr_eq = ParametricEQ::new(sample_rate);
+        for (i, &cfg) in tone_configs.iter().enumerate() {
+            tone_eq.set_band_config(i, cfg);
+        }
+        for (i, &cfg) in corr_configs.iter().enumerate() {
+            corr_eq.set_band_config(i, cfg);
+        }
+
+        let expected_tone = tone_eq.magnitude_response_db(&curves.freq_points);
+        let expected_corr = corr_eq.magnitude_response_db(&curves.freq_points);
+        let tol = 1.0e-11;
+
+        for (i, (&got, &exp)) in curves
+            .static_tone_response_db
+            .iter()
+            .zip(expected_tone.iter())
+            .enumerate()
+        {
+            assert!(
+                (got - exp).abs() < tol,
+                "tone mismatch at idx={i} f={}: got={got} exp={exp}",
+                curves.freq_points[i]
+            );
+        }
+        for (i, (&got, &exp)) in curves
+            .correction_response_db
+            .iter()
+            .zip(expected_corr.iter())
+            .enumerate()
+        {
+            assert!(
+                (got - exp).abs() < tol,
+                "correction mismatch at idx={i} f={}: got={got} exp={exp}",
+                curves.freq_points[i]
+            );
+        }
+
+        for (band_idx, &cfg) in tone_configs.iter().enumerate() {
+            if cfg.enabled {
+                let expected_band =
+                    tone_eq.band_magnitude_response_db(band_idx, &curves.freq_points);
+                let expected_handle = tone_eq
+                    .band_magnitude_response_db_at(band_idx, cfg.frequency_hz)
+                    .clamp(-24.0, 24.0);
+                assert!(
+                    (curves.handle_db[band_idx] - expected_handle).abs() < tol,
+                    "handle mismatch band={band_idx}: got={} exp={expected_handle}",
+                    curves.handle_db[band_idx]
+                );
+                for (i, (&got, &exp)) in curves.static_band_curves_db[band_idx]
+                    .iter()
+                    .zip(expected_band.iter())
+                    .enumerate()
+                {
+                    assert!(
+                        (got - exp).abs() < tol,
+                        "band={band_idx} mismatch at idx={i} f={}: got={got} exp={exp}",
+                        curves.freq_points[i]
+                    );
+                }
+            } else {
+                let mut active = cfg;
+                active.enabled = true;
+                let mut single_eq = ParametricEQ::new(sample_rate);
+                for (j, &cfg_j) in tone_configs.iter().enumerate() {
+                    let mut off = cfg_j;
+                    off.enabled = false;
+                    single_eq.set_band_config(j, off);
+                }
+                single_eq.set_band_config(band_idx, active);
+                let expected_handle = single_eq
+                    .band_magnitude_response_db_at(band_idx, cfg.frequency_hz)
+                    .clamp(-24.0, 24.0);
+                assert!(curves.static_band_curves_db[band_idx].is_empty());
+                assert!(
+                    (curves.handle_db[band_idx] - expected_handle).abs() < tol,
+                    "disabled handle mismatch band={band_idx}: got={} exp={expected_handle}",
+                    curves.handle_db[band_idx]
+                );
+            }
+        }
+
+        for (band_idx, &offset) in dyn_gains.iter().enumerate() {
+            if offset != 0.0 {
+                let mut live_cfg = tone_configs[band_idx];
+                live_cfg.gain_db = (live_cfg.gain_db + offset).clamp(
+                    -DYNAMIC_EFFECTIVE_GAIN_CLAMP_DB,
+                    DYNAMIC_EFFECTIVE_GAIN_CLAMP_DB,
+                );
+                tone_eq.set_band_config(band_idx, live_cfg);
+            }
+        }
+        let expected_live_tone = tone_eq.magnitude_response_db(&curves.freq_points);
+        for (i, (&got, &exp)) in curves
+            .tone_response_db
+            .iter()
+            .zip(expected_live_tone.iter())
+            .enumerate()
+        {
+            assert!(
+                (got - exp).abs() < tol,
+                "live tone mismatch at idx={i} f={}: got={got} exp={exp}",
+                curves.freq_points[i]
+            );
+        }
     }
 
     #[test]

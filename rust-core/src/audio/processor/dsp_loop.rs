@@ -48,8 +48,6 @@ use crate::audio::realtime::{ignore_sigxcpu, realtime_busy_limit};
 use crate::audio::rt::{
     store_rt_error, store_suppressor_error, FixedAudioBuffer, FixedAudioRing, RtErrorCode,
 };
-#[cfg(windows)]
-use crate::audio::scheduling::HighResWaitTimer;
 use crate::config_ranges as ranges;
 use crate::dsp::biquad::Biquad;
 use crate::dsp::noise_suppressor::{
@@ -67,7 +65,7 @@ use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use rubato::{Resampler, SincFixedIn};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -348,7 +346,8 @@ pub(super) struct DspLoopSetup {
     /// Dropped-sample counter of the capture ring.
     pub(super) input_dropped: Arc<AtomicU64>,
     pub(super) output: AudioProducer,
-    /// Secondary headphone monitor tap (at output sample rate, post-limiter).
+    /// Secondary headphone monitor tap (at engine sample rate, pre-output-resampler
+    /// and pre-true-peak-limiter).
     pub(super) monitor: AudioProducer,
     /// Raw recording tap (calibration).
     pub(super) recording: AudioProducer,
@@ -417,7 +416,7 @@ struct InputStage {
     block: FixedAudioBuffer<f32, RT_PROCESS_BUFFER_CAPACITY>,
     resampler: Option<SincFixedIn<f64>>,
     resampler_out: Option<Vec<Vec<f64>>>,
-    resample_queue: FixedAudioRing<f64, RT_RESAMPLE_QUEUE_CAPACITY>,
+    resample_queue: Option<Box<FixedAudioRing<f64, RT_RESAMPLE_QUEUE_CAPACITY>>>,
     resampler_frame: [f64; RESAMPLER_CHUNK_SIZE],
 }
 
@@ -591,8 +590,7 @@ struct DownstreamChain {
     compressor: Compressor,
     warmth: WarmthProcessor,
     limiter: Limiter,
-    /// Converts the VAD result's source clock to microseconds.
-    #[cfg(feature = "vad")]
+    /// Processing sample rate for meter decay and VAD freshness conversion.
     sample_rate: u32,
 }
 
@@ -618,6 +616,7 @@ struct OutputStage {
     producer: AudioProducer,
     monitor: AudioProducer,
     monitor_was_suppressed: bool,
+    monitor_safety_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
     queue_control_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
     discontinuity_fade_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
     safety_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
@@ -642,7 +641,7 @@ struct OutputStage {
     short_queue: Option<ShortCallbackQueue>,
     resampler: Option<SincFixedIn<f64>>,
     resampler_out: Option<Vec<Vec<f64>>>,
-    resample_queue: FixedAudioRing<f64, RT_RESAMPLE_QUEUE_CAPACITY>,
+    resample_queue: Option<Box<FixedAudioRing<f64, RT_RESAMPLE_QUEUE_CAPACITY>>>,
     resampler_frame: [f64; RESAMPLER_CHUNK_SIZE],
     resampled_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
 }
@@ -878,14 +877,17 @@ impl DspLoop {
             resampler_out: input_resampler
                 .as_ref()
                 .map(|r| r.output_buffer_allocate(true)),
+            resample_queue: input_resampler
+                .as_ref()
+                .map(|_| Box::new(FixedAudioRing::new())),
             resampler: input_resampler,
-            resample_queue: FixedAudioRing::new(),
             resampler_frame: [0.0; RESAMPLER_CHUNK_SIZE],
         };
         let output_stage = OutputStage {
             producer: output,
             monitor,
             monitor_was_suppressed: false,
+            monitor_safety_scratch: FixedAudioBuffer::new(),
             queue_control_scratch: FixedAudioBuffer::new(),
             discontinuity_fade_scratch: FixedAudioBuffer::new(),
             safety_scratch: FixedAudioBuffer::new(),
@@ -914,8 +916,10 @@ impl DspLoop {
             resampler_out: output_resampler
                 .as_ref()
                 .map(|r| r.output_buffer_allocate(true)),
+            resample_queue: output_resampler
+                .as_ref()
+                .map(|_| Box::new(FixedAudioRing::new())),
             resampler: output_resampler,
-            resample_queue: FixedAudioRing::new(),
             resampler_frame: [0.0; RESAMPLER_CHUNK_SIZE],
             resampled_scratch: FixedAudioBuffer::new(),
         };
@@ -949,7 +953,6 @@ impl DspLoop {
                 compressor,
                 warmth,
                 limiter,
-                #[cfg(feature = "vad")]
                 sample_rate,
             },
             // Metering state (IIR smoothing for RMS + BS.1770 K-weighted LUFS)
@@ -1101,17 +1104,16 @@ impl DspLoop {
         // A realtime thread that runs the hard RLIMIT_RTTIME without blocking
         // is killed. An overloaded loop finds input on every pass and never
         // idles, so it still sleeps briefly well inside the limit.
-        #[cfg(windows)]
-        let wait_timer = HighResWaitTimer::new();
         #[cfg(target_os = "linux")]
         let mut busy_since = Instant::now();
         while self.shared.stream.running.load(Ordering::SeqCst) {
+            self.shared.dsp.wake_signal.prepare_wait();
             match self.pass() {
                 Pass::Idle { sleep_us } => {
-                    #[cfg(windows)]
-                    wait_timer.wait(Duration::from_micros(sleep_us));
-                    #[cfg(not(windows))]
-                    std::thread::sleep(Duration::from_micros(sleep_us));
+                    self.shared
+                        .dsp
+                        .wake_signal
+                        .wait_timeout(Duration::from_micros(sleep_us));
                     #[cfg(target_os = "linux")]
                     {
                         busy_since = Instant::now();
@@ -1345,9 +1347,12 @@ impl InputStage {
             }
             return written;
         };
+        let Some(resample_queue) = self.resample_queue.as_mut() else {
+            return 0;
+        };
         self.block.clear();
         for &sample in self.raw.as_mut_capacity_slice()[..n_raw].iter() {
-            if !self.resample_queue.push(sample as f64) {
+            if !resample_queue.push(sample as f64) {
                 shared
                     .dsp
                     .rt_buffer_overflow_count
@@ -1361,7 +1366,7 @@ impl InputStage {
         }
 
         let input_frames_needed = resampler.input_frames_next();
-        while self.resample_queue.len() >= input_frames_needed
+        while resample_queue.len() >= input_frames_needed
             && input_frames_needed <= self.resampler_frame.len()
         {
             let Some(outbuf) = self.resampler_out.as_mut() else {
@@ -1370,9 +1375,7 @@ impl InputStage {
             if !has_resampler_output_capacity(&self.block, outbuf) {
                 break;
             }
-            let read = self
-                .resample_queue
-                .pop_into(&mut self.resampler_frame[..input_frames_needed]);
+            let read = resample_queue.pop_into(&mut self.resampler_frame[..input_frames_needed]);
             if read != input_frames_needed {
                 break;
             }
@@ -1399,7 +1402,7 @@ impl InputStage {
                         shared.dsp.rt_error_code.as_ref(),
                         shared.stream.restart_requested.as_ref(),
                     );
-                    self.resample_queue.clear();
+                    resample_queue.clear();
                     self.block.clear();
                     break;
                 }
@@ -1410,7 +1413,9 @@ impl InputStage {
 
     /// Drop everything buffered ahead of the resampler.
     fn reset(&mut self) {
-        self.resample_queue.clear();
+        if let Some(resample_queue) = self.resample_queue.as_mut() {
+            resample_queue.clear();
+        }
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.reset();
         }
@@ -2551,10 +2556,7 @@ impl DownstreamChain {
         // Read the peak every block so a disabled limiter's release
         // tail is not published when limiting is turned back on.
         let limiter_peak_gr = self.limiter.peak_gain_reduction_and_reset() as f32;
-        #[cfg(feature = "vad")]
         let decay_sr = self.sample_rate as f32;
-        #[cfg(not(feature = "vad"))]
-        let decay_sr = 48_000.0_f32;
         let limiter_decay_db = peak_decay_db_for_block(buffer.len(), decay_sr);
         if shared.limiter.enabled.load(Ordering::Acquire) {
             shared.limiter.gain_reduction_db.store(
@@ -2619,6 +2621,24 @@ impl OutputStage {
         path: ProcessingPath,
         deepfilter_active: bool,
     ) {
+        if samples.is_empty() {
+            return;
+        }
+        // Tap headphone monitoring at the 48 kHz engine rate before
+        // output resampling, drift retiming, and the 2.0 ms TruePeakLimiter.
+        sanitize_monitor_samples(
+            samples,
+            &mut self.monitor_safety_scratch,
+            &shared.dsp.rt_buffer_overflow_count,
+            shared.dsp.rt_error_code.as_ref(),
+        );
+        write_monitor_tap(
+            &mut self.monitor,
+            &mut self.monitor_was_suppressed,
+            shared,
+            self.monitor_safety_scratch.as_slice(),
+        );
+
         let clean_path = uses_clean_write_path(path);
         let skip_true_peak_limiter = path != ProcessingPath::Full;
         let requested_release_ms = self.limiter_release_ms.get();
@@ -2667,9 +2687,11 @@ impl OutputStage {
                     deepfilter_active,
                 ),
             };
-            if let Some(output_resampler) = self.resampler.as_mut() {
+            if let (Some(output_resampler), Some(resample_queue)) =
+                (self.resampler.as_mut(), self.resample_queue.as_mut())
+            {
                 for &sample in samples {
-                    if !self.resample_queue.push(sample as f64) {
+                    if !resample_queue.push(sample as f64) {
                         shared
                             .dsp
                             .rt_buffer_overflow_count
@@ -2685,7 +2707,7 @@ impl OutputStage {
                 loop {
                     self.resampled_scratch.clear();
                     let input_frames_needed = output_resampler.input_frames_next();
-                    while self.resample_queue.len() >= input_frames_needed
+                    while resample_queue.len() >= input_frames_needed
                         && input_frames_needed <= self.resampler_frame.len()
                     {
                         let Some(outbuf) = self.resampler_out.as_mut() else {
@@ -2694,8 +2716,7 @@ impl OutputStage {
                         if !has_resampler_output_capacity(&self.resampled_scratch, outbuf) {
                             break;
                         }
-                        let read = self
-                            .resample_queue
+                        let read = resample_queue
                             .pop_into(&mut self.resampler_frame[..input_frames_needed]);
                         if read != input_frames_needed {
                             break;
@@ -2729,7 +2750,7 @@ impl OutputStage {
                                     .stream
                                     .restart_requested
                                     .store(true, Ordering::Release);
-                                self.resample_queue.clear();
+                                resample_queue.clear();
                                 break;
                             }
                         }
@@ -2742,23 +2763,12 @@ impl OutputStage {
                     ) {
                         break;
                     }
-                    write_monitor_tap(
-                        &mut self.monitor,
-                        &mut self.monitor_was_suppressed,
-                        shared,
-                        writer.output_safety_scratch.as_slice(),
-                    );
-                    if self.resample_queue.len() < input_frames_needed {
+                    if resample_queue.len() < input_frames_needed {
                         break;
                     }
                 }
-            } else if writer.write_chunk_with_limiter(samples, clean_path, skip_true_peak_limiter) {
-                write_monitor_tap(
-                    &mut self.monitor,
-                    &mut self.monitor_was_suppressed,
-                    shared,
-                    writer.output_safety_scratch.as_slice(),
-                );
+            } else {
+                writer.write_chunk_with_limiter(samples, clean_path, skip_true_peak_limiter);
             }
             writer.output_fade_remaining
         };
@@ -2766,6 +2776,28 @@ impl OutputStage {
             self.drift_retimer.integral_ratio = saved_integral;
         }
         self.output_fade_remaining = next_fade_remaining;
+    }
+}
+
+#[inline]
+fn sanitize_monitor_samples<const CAPACITY: usize>(
+    samples: &[f32],
+    scratch: &mut FixedAudioBuffer<f32, CAPACITY>,
+    overflow_count: &AtomicU64,
+    rt_error_code: &AtomicU32,
+) {
+    scratch.clear();
+    let written = scratch.extend_from_slice(samples);
+    if written < samples.len() {
+        overflow_count.fetch_add(1, Ordering::Relaxed);
+        store_rt_error(rt_error_code, RtErrorCode::FixedBufferOverflow);
+    }
+    for sample in scratch.as_mut_slice() {
+        *sample = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -3063,6 +3095,112 @@ mod realtime_tests {
         assert_eq!(shared.monitor.dropped_samples.load(Ordering::Relaxed), 0);
         write_monitor_tap(&mut producer, &mut was_suppressed, &shared, &[0.5; 6]);
         assert_eq!(shared.monitor.dropped_samples.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn sanitize_monitor_samples_replaces_non_finite_clamps_and_does_not_allocate() {
+        let mut scratch: FixedAudioBuffer<f32, 8> = FixedAudioBuffer::new();
+        let overflow_count = AtomicU64::new(0);
+        let rt_error_code = AtomicU32::new(RtErrorCode::None as u32);
+        let input = [
+            0.25,
+            -0.5,
+            2.5,
+            -3.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+
+        crate::test_alloc::assert_no_allocations("sanitize monitor samples", || {
+            sanitize_monitor_samples(&input, &mut scratch, &overflow_count, &rt_error_code);
+        });
+
+        assert_eq!(scratch.as_slice(), &[0.25, -0.5, 1.0, -1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(overflow_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt_error_code.load(Ordering::Relaxed),
+            RtErrorCode::None as u32
+        );
+
+        let oversized = [0.5; 10];
+        sanitize_monitor_samples(&oversized, &mut scratch, &overflow_count, &rt_error_code);
+        assert_eq!(scratch.len(), 8);
+        assert_eq!(overflow_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt_error_code.load(Ordering::Relaxed),
+            RtErrorCode::FixedBufferOverflow as u32
+        );
+    }
+
+    #[test]
+    fn write_for_path_taps_monitor_pre_resampler_and_pre_true_peak_limiter() {
+        let shared = Shared::new(48_000);
+        shared.monitor.enabled.store(true, Ordering::Release);
+        let (output_producer, output_consumer) =
+            crate::audio::buffer::AudioRingBuffer::new(4096).split();
+        let (monitor_producer, mut monitor_consumer) =
+            crate::audio::buffer::AudioRingBuffer::new(4096).split();
+        let resampler = crate::audio::processor::resampling::build_sinc_resampler(
+            48_000,
+            44_100,
+            RESAMPLER_CHUNK_SIZE,
+        )
+        .unwrap();
+        let resampler_out = resampler.output_buffer_allocate(true);
+        let mut stage = OutputStage {
+            producer: output_producer,
+            monitor: monitor_producer,
+            monitor_was_suppressed: false,
+            monitor_safety_scratch: FixedAudioBuffer::new(),
+            queue_control_scratch: FixedAudioBuffer::new(),
+            discontinuity_fade_scratch: FixedAudioBuffer::new(),
+            safety_scratch: FixedAudioBuffer::new(),
+            true_peak_detector: TruePeakDetector::new(),
+            true_peak_limiter: TruePeakLimiter::default_settings(44_100.0),
+            drift_error_ema: 0.0,
+            block_clock: 1,
+            drift_ema_block: 0,
+            drift_retimer: DriftRetimer::with_sample_rate(44_100.0),
+            discontinuity_fade_remaining: Cell::new(0),
+            discontinuity_fade_samples: 265,
+            output_fade_remaining: 0,
+            ceiling_linear: Cell::new(1.0),
+            limiter_release_ms: Cell::new(50.0),
+            applied_limiter_release_ms: 50.0,
+            limits: OutputWriteLimits {
+                output_target_center_samples: 144,
+                output_hard_backlog_samples: 1152,
+                output_cycle_reserve_samples: None,
+                discontinuity_fade_samples: 265,
+                max_catchup_ratio: OUTPUT_MAX_CATCHUP_RATIO,
+                max_emergency_catchup_ratio: OUTPUT_MAX_EMERGENCY_CATCHUP_RATIO,
+            },
+            short_queue: None,
+            resampler: Some(resampler),
+            resampler_out: Some(resampler_out),
+            resample_queue: Some(Box::new(FixedAudioRing::new())),
+            resampler_frame: [0.0; RESAMPLER_CHUNK_SIZE],
+            resampled_scratch: FixedAudioBuffer::new(),
+        };
+
+        // Shorter than RESAMPLER_CHUNK_SIZE (128) and TruePeakLimiter lookahead (96):
+        // primary output receives nothing yet, while monitor receives the sanitized
+        // 48 kHz impulse immediately with zero delay.
+        let mut block = [0.0_f32; 48];
+        block[0] = 2.0;
+        block[1] = f32::NAN;
+        block[2] = -0.5;
+        stage.write_for_path(&shared, &block, ProcessingPath::Full, false);
+
+        assert_eq!(output_consumer.len(), 0);
+        assert_eq!(monitor_consumer.len(), block.len());
+        let mut received = [0.0_f32; 48];
+        assert_eq!(monitor_consumer.read(&mut received), 48);
+        assert_eq!(received[0], 1.0);
+        assert_eq!(received[1], 0.0);
+        assert_eq!(received[2], -0.5);
+        assert!(received[3..].iter().all(|&sample| sample == 0.0));
     }
 
     #[test]

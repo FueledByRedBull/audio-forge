@@ -14,11 +14,342 @@
 //! Apply path:
 //! - Detector drives a dynamic peaking EQ in the sibilance region.
 
-use super::biquad::{Biquad, BiquadType};
+use super::biquad::{coefficient_crossfade_samples, Biquad, BiquadType};
 use super::eq::EQ_NYQUIST_MARGIN_HZ;
 use crate::dsp::util;
 
-use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, LN_10, PI};
+
+const LN_10_OVER_40: f64 = LN_10 / 40.0;
+const MIN_PEAKING_Q: f64 = 1e-6;
+const MAX_PEAKING_Q: f64 = 1e3;
+const MIN_PEAKING_FREQUENCY_HZ: f64 = 1e-3;
+const PEAKING_NYQUIST_FRACTION_MAX: f64 = 0.5 * (1.0 - 1e-9);
+const MAX_PEAKING_GAIN_DB: f64 = 120.0;
+
+/// Dedicated peaking/bypass DF-II-T biquad that caches `(sin_omega, cos_omega, alpha)`
+/// whenever frequency/Q/sample_rate are updated, so per-sample dynamic gain updates
+/// only compute `a = exp(gain_db * LN_10 / 40)` with zero trig calls.
+#[derive(Clone, Debug)]
+struct DynamicPeakingBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+
+    pending_b0: f64,
+    pending_b1: f64,
+    pending_b2: f64,
+    pending_a1: f64,
+    pending_a2: f64,
+    pending_z1: f64,
+    pending_z2: f64,
+    crossfade_total: usize,
+    crossfade_remaining: usize,
+    retarget_queued: bool,
+
+    is_bypass: bool,
+    frequency: f64,
+    gain_db: f64,
+    q: f64,
+    sample_rate: f64,
+    cos_omega: f64,
+    alpha: f64,
+}
+
+impl DynamicPeakingBiquad {
+    fn sanitize(
+        sample_rate: f64,
+        frequency: f64,
+        gain_db: f64,
+        q: f64,
+        previous: (f64, f64, f64),
+    ) -> (f64, f64, f64) {
+        let bounded = |value: f64, fallback: f64, low: f64, high: f64| {
+            if value.is_nan() {
+                fallback
+            } else {
+                value.max(low).min(high)
+            }
+        };
+        (
+            bounded(
+                frequency,
+                previous.0,
+                MIN_PEAKING_FREQUENCY_HZ,
+                sample_rate * PEAKING_NYQUIST_FRACTION_MAX,
+            ),
+            bounded(
+                gain_db,
+                previous.1,
+                -MAX_PEAKING_GAIN_DB,
+                MAX_PEAKING_GAIN_DB,
+            ),
+            if q.is_finite() {
+                q.clamp(MIN_PEAKING_Q, MAX_PEAKING_Q)
+            } else {
+                previous.2.clamp(MIN_PEAKING_Q, MAX_PEAKING_Q)
+            },
+        )
+    }
+
+    #[inline]
+    fn compute_geometry(frequency: f64, q: f64, sample_rate: f64) -> (f64, f64) {
+        let omega = 2.0 * PI * frequency / sample_rate;
+        let sin_omega = omega.sin();
+        let cos_omega = omega.cos();
+        let alpha = sin_omega / (2.0 * q.max(MIN_PEAKING_Q));
+        (cos_omega, alpha)
+    }
+
+    #[inline]
+    fn compute_coeffs(
+        is_bypass: bool,
+        cos_omega: f64,
+        alpha: f64,
+        gain_db: f64,
+    ) -> (f64, f64, f64, f64, f64) {
+        if is_bypass || gain_db == 0.0 {
+            return (1.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let a = (gain_db * LN_10_OVER_40).exp();
+        let inv_a0 = 1.0 / (1.0 + alpha / a);
+        let b0 = (1.0 + alpha * a) * inv_a0;
+        let b1 = (-2.0 * cos_omega) * inv_a0;
+        let b2 = (1.0 - alpha * a) * inv_a0;
+        let a1 = b1;
+        let a2 = (1.0 - alpha / a) * inv_a0;
+        (b0, b1, b2, a1, a2)
+    }
+
+    fn new(
+        filter_type: BiquadType,
+        frequency: f64,
+        gain_db: f64,
+        q: f64,
+        sample_rate: f64,
+    ) -> Self {
+        let (frequency, gain_db, q) =
+            Self::sanitize(sample_rate, frequency, gain_db, q, (1_000.0, 0.0, 1.0));
+        let is_bypass = filter_type == BiquadType::Bypass;
+        let (cos_omega, alpha) = Self::compute_geometry(frequency, q, sample_rate);
+        let (b0, b1, b2, a1, a2) = Self::compute_coeffs(is_bypass, cos_omega, alpha, gain_db);
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: 0.0,
+            z2: 0.0,
+            pending_b0: b0,
+            pending_b1: b1,
+            pending_b2: b2,
+            pending_a1: a1,
+            pending_a2: a2,
+            pending_z1: 0.0,
+            pending_z2: 0.0,
+            crossfade_total: 0,
+            crossfade_remaining: 0,
+            retarget_queued: false,
+            is_bypass,
+            frequency,
+            gain_db,
+            q,
+            sample_rate,
+            cos_omega,
+            alpha,
+        }
+    }
+
+    #[inline]
+    fn gain_db(&self) -> f64 {
+        self.gain_db
+    }
+
+    #[cfg(test)]
+    fn is_crossfading(&self) -> bool {
+        self.crossfade_remaining != 0
+    }
+
+    fn set_coefficients_immediate(&mut self, coeffs: (f64, f64, f64, f64, f64)) {
+        let (b0, b1, b2, a1, a2) = coeffs;
+        self.b0 = b0;
+        self.b1 = b1;
+        self.b2 = b2;
+        self.a1 = a1;
+        self.a2 = a2;
+        self.pending_b0 = b0;
+        self.pending_b1 = b1;
+        self.pending_b2 = b2;
+        self.pending_a1 = a1;
+        self.pending_a2 = a2;
+        self.pending_z1 = 0.0;
+        self.pending_z2 = 0.0;
+        self.crossfade_total = 0;
+        self.crossfade_remaining = 0;
+        self.retarget_queued = false;
+    }
+
+    fn schedule_crossfade(&mut self) {
+        if self.crossfade_remaining != 0 && self.crossfade_remaining != self.crossfade_total {
+            self.retarget_queued = true;
+            return;
+        }
+        let (b0, b1, b2, a1, a2) =
+            Self::compute_coeffs(self.is_bypass, self.cos_omega, self.alpha, self.gain_db);
+        self.pending_b0 = b0;
+        self.pending_b1 = b1;
+        self.pending_b2 = b2;
+        self.pending_a1 = a1;
+        self.pending_a2 = a2;
+        self.pending_z1 = self.z1;
+        self.pending_z2 = self.z2;
+        self.crossfade_total = coefficient_crossfade_samples(self.sample_rate);
+        self.crossfade_remaining = self.crossfade_total;
+    }
+
+    fn set_parameters(&mut self, filter_type: BiquadType, frequency: f64, gain_db: f64, q: f64) {
+        let (frequency, gain_db, q) = Self::sanitize(
+            self.sample_rate,
+            frequency,
+            gain_db,
+            q,
+            (self.frequency, self.gain_db, self.q),
+        );
+        self.is_bypass = filter_type == BiquadType::Bypass;
+        self.frequency = frequency;
+        self.gain_db = gain_db;
+        self.q = q;
+        let (cos_omega, alpha) = Self::compute_geometry(frequency, q, self.sample_rate);
+        self.cos_omega = cos_omega;
+        self.alpha = alpha;
+        self.schedule_crossfade();
+    }
+
+    #[inline]
+    fn set_gain_db_immediate(&mut self, gain_db: f64) {
+        let clamped = if gain_db.is_nan() {
+            self.gain_db
+        } else {
+            gain_db.clamp(-MAX_PEAKING_GAIN_DB, MAX_PEAKING_GAIN_DB)
+        };
+        self.gain_db = clamped;
+        let coeffs = Self::compute_coeffs(self.is_bypass, self.cos_omega, self.alpha, self.gain_db);
+        if self.crossfade_remaining == 0 {
+            self.set_coefficients_immediate(coeffs);
+        } else if !self.retarget_queued {
+            (
+                self.pending_b0,
+                self.pending_b1,
+                self.pending_b2,
+                self.pending_a1,
+                self.pending_a2,
+            ) = coeffs;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn process_direct(
+        input: f64,
+        b0: f64,
+        b1: f64,
+        b2: f64,
+        a1: f64,
+        a2: f64,
+        z1: &mut f64,
+        z2: &mut f64,
+    ) -> f64 {
+        let output = b0 * input + *z1;
+        *z1 = b1 * input - a1 * output + *z2;
+        *z2 = b2 * input - a2 * output;
+        output
+    }
+
+    #[inline]
+    fn process_sample(&mut self, input: f32) -> f32 {
+        if self.crossfade_remaining == 0
+            && (self.is_bypass || self.gain_db == 0.0)
+            && self.z1 == 0.0
+            && self.z2 == 0.0
+        {
+            return input;
+        }
+        let input_f64 = f64::from(input);
+        let active_output = Self::process_direct(
+            input_f64,
+            self.b0,
+            self.b1,
+            self.b2,
+            self.a1,
+            self.a2,
+            &mut self.z1,
+            &mut self.z2,
+        );
+        if self.crossfade_remaining == 0 {
+            return active_output as f32;
+        }
+        let pending_output = Self::process_direct(
+            input_f64,
+            self.pending_b0,
+            self.pending_b1,
+            self.pending_b2,
+            self.pending_a1,
+            self.pending_a2,
+            &mut self.pending_z1,
+            &mut self.pending_z2,
+        );
+        let fade_pos = self.crossfade_total - self.crossfade_remaining + 1;
+        let fade = fade_pos as f64 / self.crossfade_total as f64;
+        let output = active_output * (1.0 - fade) + pending_output * fade;
+        self.crossfade_remaining -= 1;
+        if self.crossfade_remaining == 0 {
+            self.b0 = self.pending_b0;
+            self.b1 = self.pending_b1;
+            self.b2 = self.pending_b2;
+            self.a1 = self.pending_a1;
+            self.a2 = self.pending_a2;
+            self.z1 = self.pending_z1;
+            self.z2 = self.pending_z2;
+            self.crossfade_total = 0;
+            if self.retarget_queued {
+                self.retarget_queued = false;
+                self.schedule_crossfade();
+            }
+        }
+        output as f32
+    }
+
+    fn reset(&mut self) {
+        let coeffs = Self::compute_coeffs(self.is_bypass, self.cos_omega, self.alpha, self.gain_db);
+        self.set_coefficients_immediate(coeffs);
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[cfg(test)]
+    fn target_magnitude_response_db(&self, frequency_hz: f64) -> f64 {
+        let (b0, b1, b2, a1, a2) =
+            Self::compute_coeffs(self.is_bypass, self.cos_omega, self.alpha, self.gain_db);
+        let omega = 2.0 * PI * frequency_hz / self.sample_rate;
+        let cos_omega = omega.cos();
+        let sin_omega = omega.sin();
+        let cos_two_omega = (2.0 * omega).cos();
+        let sin_two_omega = (2.0 * omega).sin();
+        let num_re = b0 + b1 * cos_omega + b2 * cos_two_omega;
+        let num_im = -b1 * sin_omega - b2 * sin_two_omega;
+        let den_re = 1.0 + a1 * cos_omega + a2 * cos_two_omega;
+        let den_im = -a1 * sin_omega - a2 * sin_two_omega;
+        let num_pow = num_re * num_re + num_im * num_im;
+        let den_pow = den_re * den_re + den_im * den_im;
+        let magnitude = (num_pow / den_pow.max(1.0e-30)).sqrt();
+        20.0 * magnitude.max(1.0e-10).log10()
+    }
+}
 
 const DETECTOR_RATIO_GATE_DB: f64 = 1.5;
 const DETECTOR_RATIO_FULL_DB: f64 = 10.0;
@@ -57,7 +388,7 @@ struct DeEsserBand {
     detector_hp: Biquad,
     detector_lp: Biquad,
     auto_detector_notch: Option<Biquad>,
-    dynamic_eq: Biquad,
+    dynamic_eq: DynamicPeakingBiquad,
 }
 
 impl DeEsserBand {
@@ -73,11 +404,11 @@ impl DeEsserBand {
                     q,
                     sample_rate,
                 )),
-                Biquad::new(BiquadType::Peaking, frequency, 0.0, q, sample_rate),
+                DynamicPeakingBiquad::new(BiquadType::Peaking, frequency, 0.0, q, sample_rate),
             ),
             None => (
                 None,
-                Biquad::new(BiquadType::Bypass, 0.0, 0.0, 1.0, sample_rate),
+                DynamicPeakingBiquad::new(BiquadType::Bypass, 0.0, 0.0, 1.0, sample_rate),
             ),
         };
         Self {
@@ -157,7 +488,8 @@ impl DeEsserBand {
                 q,
             );
         } else {
-            self.dynamic_eq = Biquad::new(BiquadType::Bypass, 0.0, 0.0, 1.0, sample_rate);
+            self.dynamic_eq =
+                DynamicPeakingBiquad::new(BiquadType::Bypass, 0.0, 0.0, 1.0, sample_rate);
             self.confidence = 0.0;
             self.reduction_db = 0.0;
         }
@@ -241,6 +573,23 @@ pub struct DeEsser {
     bands: [DeEsserBand; DEESSER_BAND_COUNT],
 }
 
+#[derive(Clone, Copy)]
+struct DeEsserBlockParams {
+    trigger_offset_db: f64,
+    slope: f64,
+    auto_cap_clamped: f64,
+    confidence_floor: f64,
+    manual_ratio_factor: f64,
+    manual_ratio_threshold_db: f64,
+    manual_cap: f64,
+    max_reduction_db: f64,
+    threshold_db: f64,
+    detector_attack: f64,
+    detector_release: f64,
+    attack_coeff: f64,
+    release_coeff: f64,
+}
+
 impl DeEsser {
     /// Create a de-esser with conservative voice defaults.
     pub fn new(sample_rate: f64) -> Self {
@@ -314,13 +663,50 @@ impl DeEsser {
     }
 
     #[inline]
-    fn update_env(&self, prev: f64, input: f64) -> f64 {
-        Self::smooth_value(
-            prev,
-            input,
-            self.detector_attack_coeff,
-            self.detector_release_coeff,
-        )
+    fn env_to_db(env: f64) -> f64 {
+        // Envelopes are always nonnegative; `20.0 * (1e-10_f64).log10()` is exact `-200.0`.
+        if env <= 1e-10 {
+            -200.0
+        } else {
+            20.0 * env.log10()
+        }
+    }
+
+    #[inline]
+    fn block_params(&self) -> DeEsserBlockParams {
+        let amount = self.auto_amount.clamp(0.0, 1.0);
+        let auto_cap = Self::lerp(0.8, 14.0, amount);
+        let manual_cap = self.max_reduction_db * 0.75;
+        DeEsserBlockParams {
+            trigger_offset_db: Self::lerp(8.0, 0.8, amount),
+            slope: Self::lerp(0.08, 1.9, amount),
+            auto_cap_clamped: auto_cap.min(manual_cap),
+            confidence_floor: Self::lerp(0.28, 0.06, amount),
+            manual_ratio_factor: 1.0 - (1.0 / self.ratio),
+            manual_ratio_threshold_db: ((self.threshold_db + 60.0) * 0.10).clamp(0.0, 6.0),
+            manual_cap,
+            max_reduction_db: self.max_reduction_db,
+            threshold_db: self.threshold_db,
+            detector_attack: self.detector_attack_coeff,
+            detector_release: self.detector_release_coeff,
+            attack_coeff: self.attack_coeff,
+            release_coeff: self.release_coeff,
+        }
+    }
+
+    #[inline]
+    fn all_detectors_steady(&self) -> bool {
+        self.voice_reference_high_pass.is_steady()
+            && self.voice_reference_low_pass_q1.is_steady()
+            && self.voice_reference_low_pass_q2.is_steady()
+            && self.bands.iter().all(|band| {
+                band.detector_hp.is_steady()
+                    && band.detector_lp.is_steady()
+                    && band
+                        .auto_detector_notch
+                        .as_ref()
+                        .is_none_or(Biquad::is_steady)
+            })
     }
 
     #[inline]
@@ -759,12 +1145,27 @@ impl DeEsser {
 
     #[inline]
     pub fn process_sample(&mut self, input: f32) -> f32 {
+        let input = if input.is_finite() { input } else { 0.0 };
         if !self.is_active() {
             self.current_reduction_db = 0.0;
             self.detector_confidence = 0.0;
             return input;
         }
-        let processed = self.process_active_sample(input);
+        let processed = if self
+            .bands
+            .iter()
+            .all(|band| !band.is_active(self.auto_enabled))
+        {
+            self.clear_inactive_meters();
+            input
+        } else {
+            let params = self.block_params();
+            if self.auto_enabled {
+                self.process_active_sample_specialized::<true, false>(input, &params)
+            } else {
+                self.process_active_sample_specialized::<false, false>(input, &params)
+            }
+        };
         match self.enable_ramp.advance(self.enabled) {
             // The f64 quotient of two integers below 2^24 rounds to the same
             // f32 as their f32 quotient.
@@ -774,35 +1175,44 @@ impl DeEsser {
     }
 
     #[inline]
-    fn process_active_sample(&mut self, input: f32) -> f32 {
-        // An empty intersection with the usable frequency range has no band
-        // to detect or attenuate. Partial intersections retain their coverage.
-        if self
-            .bands
-            .iter()
-            .all(|band| !band.is_active(self.auto_enabled))
-        {
-            self.current_reduction_db = 0.0;
-            self.detector_confidence = 0.0;
-            for band in &mut self.bands {
-                band.confidence = 0.0;
-                band.reduction_db = 0.0;
-            }
-            return input;
+    fn clear_inactive_meters(&mut self) {
+        self.current_reduction_db = 0.0;
+        self.detector_confidence = 0.0;
+        for band in &mut self.bands {
+            band.confidence = 0.0;
+            band.reduction_db = 0.0;
         }
+    }
 
-        let voice_body = self
-            .voice_reference_low_pass_q2
-            .process_sample(
-                self.voice_reference_low_pass_q1
-                    .process_sample(self.voice_reference_high_pass.process_sample(input)),
-            )
-            .abs() as f64;
-        self.voice_reference_env = self.update_env(self.voice_reference_env, voice_body);
+    #[inline]
+    fn process_active_sample_specialized<const AUTO: bool, const STEADY: bool>(
+        &mut self,
+        input: f32,
+        params: &DeEsserBlockParams,
+    ) -> f32 {
+        let input = if input.is_finite() { input } else { 0.0 };
 
-        let detector_attack = self.detector_attack_coeff;
-        let detector_release = self.detector_release_coeff;
-        let mut band_level_db = [0.0_f64; DEESSER_BAND_COUNT];
+        let voice_body = if STEADY {
+            self.voice_reference_low_pass_q2
+                .process_sample_steady(self.voice_reference_low_pass_q1.process_sample_steady(
+                    self.voice_reference_high_pass.process_sample_steady(input),
+                ))
+                .abs() as f64
+        } else {
+            self.voice_reference_low_pass_q2
+                .process_sample(
+                    self.voice_reference_low_pass_q1
+                        .process_sample(self.voice_reference_high_pass.process_sample(input)),
+                )
+                .abs() as f64
+        };
+        self.voice_reference_env = Self::smooth_value(
+            self.voice_reference_env,
+            voice_body,
+            params.detector_attack,
+            params.detector_release,
+        );
+
         let mut band_envelopes = [0.0_f64; DEESSER_BAND_COUNT];
         let mut total_sibilance_env = 0.0_f64;
         let mut total_sibilance_power = 0.0_f64;
@@ -810,49 +1220,109 @@ impl DeEsser {
 
         for (index, band) in self.bands.iter_mut().enumerate() {
             if band.manual_bounds.is_some() {
-                let sidechain_hp = band.detector_hp.process_sample(input);
-                let sidechain = band.detector_lp.process_sample(sidechain_hp);
+                let sidechain_hp = if STEADY {
+                    band.detector_hp.process_sample_steady(input)
+                } else {
+                    band.detector_hp.process_sample(input)
+                };
+                let sidechain = if STEADY {
+                    band.detector_lp.process_sample_steady(sidechain_hp)
+                } else {
+                    band.detector_lp.process_sample(sidechain_hp)
+                };
                 band.env = Self::smooth_value(
                     band.env,
                     sidechain.abs() as f64,
-                    detector_attack,
-                    detector_release,
+                    params.detector_attack,
+                    params.detector_release,
                 );
             }
             // Keep both detector banks warm when the selected mode changes.
             if let Some(detector) = &mut band.auto_detector_notch {
-                let auto_sidechain = input - detector.process_sample(input);
+                let filtered = if STEADY {
+                    detector.process_sample_steady(input)
+                } else {
+                    detector.process_sample(input)
+                };
+                let auto_sidechain = input - filtered;
                 band.auto_env = Self::smooth_value(
                     band.auto_env,
                     auto_sidechain.abs() as f64,
-                    detector_attack,
-                    detector_release,
+                    params.detector_attack,
+                    params.detector_release,
                 );
             }
-            let envelope = if self.auto_enabled {
-                band.auto_env
-            } else {
-                band.env
-            };
+            let envelope = if AUTO { band.auto_env } else { band.env };
             band_envelopes[index] = envelope;
             total_sibilance_env += envelope;
             total_sibilance_power += envelope * envelope;
             max_sibilance_env = max_sibilance_env.max(envelope);
-            band_level_db[index] = util::linear_to_db(envelope, 1e-10);
         }
 
+        // Skip all four log10(), all three sqrt(), narrowness, confidence target,
+        // and auto budget projection during silence/pauses (bit-exact).
+        if self.voice_reference_env <= 1e-10 && max_sibilance_env <= 1e-10 {
+            if AUTO {
+                self.auto_background_db *= self.auto_baseline_inactive_decay_coeff;
+            }
+            let mut aggregate_confidence = 0.0_f64;
+            let mut smoothed_sum = 0.0_f64;
+            for band in &mut self.bands {
+                if band.confidence != 0.0 {
+                    band.confidence = Self::smooth_value(
+                        band.confidence,
+                        0.0,
+                        params.detector_attack,
+                        params.detector_release,
+                    );
+                }
+                aggregate_confidence = aggregate_confidence.max(band.confidence);
+                if band.reduction_db != 0.0 {
+                    band.reduction_db = Self::smooth_value(
+                        band.reduction_db,
+                        0.0,
+                        params.attack_coeff,
+                        params.release_coeff,
+                    );
+                }
+                smoothed_sum += band.reduction_db;
+            }
+            if smoothed_sum > params.max_reduction_db && smoothed_sum > 0.0 {
+                let scale = params.max_reduction_db / smoothed_sum;
+                for band in &mut self.bands {
+                    band.reduction_db *= scale;
+                }
+            }
+            let mut processed = input;
+            let mut total_reduction = 0.0_f64;
+            for band in &mut self.bands {
+                total_reduction += band.reduction_db;
+                if band.reduction_db != 0.0 || band.dynamic_eq.gain_db() != 0.0 {
+                    let dynamic_gain_db = -band.reduction_db;
+                    if (band.dynamic_eq.gain_db() - dynamic_gain_db).abs() > 0.001 {
+                        band.dynamic_eq.set_gain_db_immediate(dynamic_gain_db);
+                    }
+                }
+                processed = band.dynamic_eq.process_sample(processed);
+            }
+            self.current_reduction_db = total_reduction.min(params.max_reduction_db);
+            self.detector_confidence = aggregate_confidence.clamp(0.0, 1.0);
+            return processed;
+        }
+
+        let band_level_db = band_envelopes.map(Self::env_to_db);
         // Measure low voice-body energy on its own low-pass path; detector bands
         // are non-orthogonal, so subtracting their envelopes from broadband level
         // can erase this reference when sibilance is strong.
-        let voice_reference_db = util::linear_to_db(self.voice_reference_env, 1e-10);
+        let voice_reference_db = Self::env_to_db(self.voice_reference_env);
         let spectral_ratios =
             band_level_db.map(|level| Self::detector_spectral_ratio_db(level, voice_reference_db));
-        if self.auto_enabled {
+        if AUTO {
             // Estimate common brightness once per sample, so an isolated band
             // excess is not also learned as that same band's background.
-            let mut ordered = spectral_ratios;
-            ordered.sort_unstable_by(f64::total_cmp);
-            let target = (0.45 * ordered[1]).clamp(0.0, 24.0);
+            let [a, b, c] = spectral_ratios;
+            let median = a.max(b.min(c)).min(b.max(c));
+            let target = (0.45 * median).clamp(0.0, 24.0);
             let active =
                 voice_reference_db > -55.0 || band_level_db.iter().any(|&level| level > -55.0);
             if active {
@@ -867,19 +1337,18 @@ impl DeEsser {
                 self.auto_background_db *= self.auto_baseline_inactive_decay_coeff;
             }
         }
-        let narrowness = if self.auto_enabled && total_sibilance_power > 1e-20 {
-            max_sibilance_env * max_sibilance_env / total_sibilance_power
-        } else if !self.auto_enabled && total_sibilance_env > 1e-10 {
+        let narrowness = if AUTO {
+            if total_sibilance_power > 1e-20 {
+                max_sibilance_env * max_sibilance_env / total_sibilance_power
+            } else {
+                0.0
+            }
+        } else if total_sibilance_env > 1e-10 {
             max_sibilance_env / total_sibilance_env
         } else {
             0.0
         };
 
-        let amount = self.auto_amount.clamp(0.0, 1.0);
-        let trigger_offset_db = Self::lerp(8.0, 0.8, amount);
-        let slope = Self::lerp(0.08, 1.9, amount);
-        let auto_cap = Self::lerp(0.8, 14.0, amount);
-        let confidence_floor = Self::lerp(0.28, 0.06, amount);
         let mut target_reductions = [0.0_f64; DEESSER_BAND_COUNT];
         let mut target_sum = 0.0_f64;
         let mut aggregate_confidence = 0.0_f64;
@@ -887,10 +1356,13 @@ impl DeEsser {
         for index in 0..DEESSER_BAND_COUNT {
             let sidechain_level_db = band_level_db[index];
             let spectral_ratio_db = spectral_ratios[index];
-            let band_dominance = if max_sibilance_env > 1e-10 {
-                (band_envelopes[index] / max_sibilance_env).sqrt()
-            } else {
+            let env = band_envelopes[index];
+            let band_dominance = if max_sibilance_env <= 1e-10 || env == 0.0 {
                 0.0
+            } else if env == max_sibilance_env {
+                1.0
+            } else {
+                (env / max_sibilance_env).sqrt()
             };
             let confidence_target = Self::detector_confidence_target(
                 sidechain_level_db,
@@ -901,26 +1373,26 @@ impl DeEsser {
             band.confidence = Self::smooth_value(
                 band.confidence,
                 confidence_target.clamp(0.0, 1.0),
-                detector_attack,
-                detector_release,
+                params.detector_attack,
+                params.detector_release,
             );
             aggregate_confidence = aggregate_confidence.max(band.confidence);
 
-            let target_reduction = if self.auto_enabled {
+            let target_reduction = if AUTO {
                 let confidence_gain =
-                    Self::confidence_reduction_gain(band.confidence, confidence_floor);
+                    Self::confidence_reduction_gain(band.confidence, params.confidence_floor);
                 let over_db =
-                    (spectral_ratio_db - self.auto_background_db - trigger_offset_db).max(0.0);
-                over_db * slope * confidence_gain
-            } else if sidechain_level_db > self.threshold_db {
-                let ratio_threshold_db = ((self.threshold_db + 60.0) * 0.10).clamp(0.0, 6.0);
-                let level_over_db = sidechain_level_db - self.threshold_db;
-                let ratio_over_db = spectral_ratio_db - ratio_threshold_db;
+                    (spectral_ratio_db - self.auto_background_db - params.trigger_offset_db)
+                        .max(0.0);
+                over_db * params.slope * confidence_gain
+            } else if sidechain_level_db > params.threshold_db {
+                let level_over_db = sidechain_level_db - params.threshold_db;
+                let ratio_over_db = spectral_ratio_db - params.manual_ratio_threshold_db;
                 if ratio_over_db > 0.0 {
                     let over_db = level_over_db.min(ratio_over_db);
                     let confidence_gain = Self::confidence_reduction_gain(band.confidence, 0.22);
-                    ((1.0 - (1.0 / self.ratio)) * over_db * confidence_gain)
-                        .clamp(0.0, self.max_reduction_db * 0.75)
+                    (params.manual_ratio_factor * over_db * confidence_gain)
+                        .clamp(0.0, params.manual_cap)
                 } else {
                     0.0
                 }
@@ -931,14 +1403,14 @@ impl DeEsser {
             target_sum += target_reduction;
         }
 
-        if self.auto_enabled {
+        if AUTO {
             target_reductions = Self::project_auto_reductions(
                 target_reductions,
-                auto_cap.min(self.max_reduction_db * 0.75),
-                self.max_reduction_db,
+                params.auto_cap_clamped,
+                params.max_reduction_db,
             );
-        } else if target_sum > self.max_reduction_db && target_sum > 0.0 {
-            let scale = self.max_reduction_db / target_sum;
+        } else if target_sum > params.max_reduction_db && target_sum > 0.0 {
+            let scale = params.max_reduction_db / target_sum;
             for target in &mut target_reductions {
                 *target *= scale;
             }
@@ -948,13 +1420,13 @@ impl DeEsser {
             band.reduction_db = Self::smooth_value(
                 band.reduction_db,
                 target_reduction,
-                self.attack_coeff,
-                self.release_coeff,
+                params.attack_coeff,
+                params.release_coeff,
             );
         }
         let smoothed_sum: f64 = self.bands.iter().map(|band| band.reduction_db).sum();
-        if smoothed_sum > self.max_reduction_db && smoothed_sum > 0.0 {
-            let scale = self.max_reduction_db / smoothed_sum;
+        if smoothed_sum > params.max_reduction_db && smoothed_sum > 0.0 {
+            let scale = params.max_reduction_db / smoothed_sum;
             for band in &mut self.bands {
                 band.reduction_db *= scale;
             }
@@ -964,13 +1436,15 @@ impl DeEsser {
         let mut total_reduction = 0.0_f64;
         for band in &mut self.bands {
             total_reduction += band.reduction_db;
-            let dynamic_gain_db = -band.reduction_db;
-            if (band.dynamic_eq.gain_db() - dynamic_gain_db).abs() > 0.001 {
-                band.dynamic_eq.set_gain_db_immediate(dynamic_gain_db);
+            if band.reduction_db != 0.0 || band.dynamic_eq.gain_db() != 0.0 {
+                let dynamic_gain_db = -band.reduction_db;
+                if (band.dynamic_eq.gain_db() - dynamic_gain_db).abs() > 0.001 {
+                    band.dynamic_eq.set_gain_db_immediate(dynamic_gain_db);
+                }
             }
             processed = band.dynamic_eq.process_sample(processed);
         }
-        self.current_reduction_db = total_reduction.min(self.max_reduction_db);
+        self.current_reduction_db = total_reduction.min(params.max_reduction_db);
         self.detector_confidence = aggregate_confidence.clamp(0.0, 1.0);
         processed
     }
@@ -982,10 +1456,53 @@ impl DeEsser {
             self.detector_confidence = 0.0;
             return;
         }
+        if buffer.is_empty() {
+            return;
+        }
         if self.enabled && self.enable_ramp.is_fully_processed() {
+            // An empty intersection with the usable frequency range has no band
+            // to detect or attenuate. Partial intersections retain their coverage.
+            if self
+                .bands
+                .iter()
+                .all(|band| !band.is_active(self.auto_enabled))
+            {
+                self.clear_inactive_meters();
+                for sample in buffer.iter_mut() {
+                    if !sample.is_finite() {
+                        *sample = 0.0;
+                    }
+                }
+                return;
+            }
+            let params = self.block_params();
+            let all_steady = self.all_detectors_steady();
             // Settled: `process_sample` would return the processed sample as is.
-            for sample in buffer.iter_mut() {
-                *sample = self.process_active_sample(*sample);
+            match (self.auto_enabled, all_steady) {
+                (true, true) => {
+                    for sample in buffer.iter_mut() {
+                        *sample =
+                            self.process_active_sample_specialized::<true, true>(*sample, &params);
+                    }
+                }
+                (true, false) => {
+                    for sample in buffer.iter_mut() {
+                        *sample =
+                            self.process_active_sample_specialized::<true, false>(*sample, &params);
+                    }
+                }
+                (false, true) => {
+                    for sample in buffer.iter_mut() {
+                        *sample =
+                            self.process_active_sample_specialized::<false, true>(*sample, &params);
+                    }
+                }
+                (false, false) => {
+                    for sample in buffer.iter_mut() {
+                        *sample = self
+                            .process_active_sample_specialized::<false, false>(*sample, &params);
+                    }
+                }
             }
             return;
         }

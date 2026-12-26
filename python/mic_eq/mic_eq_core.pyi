@@ -23,6 +23,15 @@ class DeviceInfo:
     def __repr__(self) -> str: ...
 
 
+class CancelToken:
+    """Lock-free cancellation flag polled by detached Rust analysis workers."""
+
+    def __init__(self) -> None: ...
+    def cancel(self) -> None: ...
+    def reset(self) -> None: ...
+    def is_cancelled(self) -> bool: ...
+
+
 class LiveTelemetrySnapshot:
     """Single lock-free snapshot of all live 60 Hz UI telemetry values."""
 
@@ -47,6 +56,9 @@ class LiveTelemetrySnapshot:
     deesser_gain_reduction_db: float
     limiter_gain_reduction_db: float
     vad_probability: float
+    vad_backend_available: bool
+    vad_result_fresh: bool
+    noise_floor_db: float
     gate_gain_db: float
     gate_detector_db: float
     gate_effective_threshold_db: float | None
@@ -1080,6 +1092,7 @@ def write_windows_shortcut(
 ) -> None: ...
 def set_windows_app_user_model_id(app_id: str) -> None: ...
 def extract_win32_icons(path: str, index: int) -> tuple[int, int] | None: ...
+def destroy_win32_icon(hicon: int) -> bool: ...
 def set_win32_window_icon(hwnd: int, icon_type: int, hicon: int) -> int: ...
 def set_windows_taskbar_properties(
     hwnd: int,
@@ -1876,6 +1889,7 @@ def auto_eq_apply_headroom_validation(
     fit_context: Mapping[str, Any] | None = None,
     candidate_base_eq_settings: Mapping[str, Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
     simulate_override: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]: ...
 
@@ -2006,6 +2020,7 @@ def auto_eq_calculate_eq_bands(
     tilt_policy: str | None = "preserve",
     fit_context: dict[str, object] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
     sample_rate: float | None = None,
     hooks: dict[str, Any] | None = None,
     headroom_callback: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -2030,6 +2045,7 @@ def auto_eq_analyze(
     noise_reference_reasons: Any = None,
     tilt_policy: str = "voice_safe",
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
     headroom_callback: Callable[..., dict[str, Any]] | None = None,
     calculate_eq_bands_hook: Callable[..., dict[str, Any]] | None = None,
     analyze_voice_spectrum_hook: Callable[..., Any] | None = None,
@@ -2208,6 +2224,7 @@ def voice_setup_analyze(
     noise_metadata: Any | None = None,
     speech_metadata: Any | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: CancelToken | None = None,
     progress_callback: Callable[[str, int], None] | None = None,
     hooks: dict[str, Any] | None = None,
     joint_workers: int | None = None,

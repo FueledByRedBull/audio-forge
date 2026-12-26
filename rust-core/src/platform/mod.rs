@@ -366,6 +366,18 @@ fn extract_win32_icons(_path: &str, _index: i32) -> PyResult<Option<(usize, usiz
 
 #[cfg(windows)]
 #[pyfunction]
+fn destroy_win32_icon(hicon: usize) -> PyResult<bool> {
+    catch_panic(|| Ok(win32::destroy_icon(hicon)))
+}
+
+#[cfg(not(windows))]
+#[pyfunction]
+fn destroy_win32_icon(_hicon: usize) -> PyResult<bool> {
+    catch_panic(|| Ok(false))
+}
+
+#[cfg(windows)]
+#[pyfunction]
 fn set_win32_window_icon(hwnd: usize, icon_type: usize, hicon: usize) -> PyResult<isize> {
     catch_panic(|| Ok(win32::set_window_icon(hwnd, icon_type, hicon)))
 }
@@ -460,6 +472,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write_windows_shortcut, m)?)?;
     m.add_function(wrap_pyfunction!(set_windows_app_user_model_id, m)?)?;
     m.add_function(wrap_pyfunction!(extract_win32_icons, m)?)?;
+    m.add_function(wrap_pyfunction!(destroy_win32_icon, m)?)?;
     m.add_function(wrap_pyfunction!(set_win32_window_icon, m)?)?;
     m.add_function(wrap_pyfunction!(set_windows_taskbar_properties, m)?)?;
     m.add_function(wrap_pyfunction!(windows_reduced_motion, m)?)?;

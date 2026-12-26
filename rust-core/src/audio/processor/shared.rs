@@ -532,6 +532,9 @@ pub(super) struct DspShared {
     pub(super) rt_buffer_overflow_count: AtomicU64,
     /// Non-finite values the clamping live setters ignored.
     pub(super) rejected_control_value_count: AtomicU64,
+    /// Cross-platform wakeup signal driven by capture callbacks and suppressor
+    /// worker completions so the DSP loop wakes immediately instead of polling.
+    pub(crate) wake_signal: Arc<crate::audio::wake_signal::WakeSignal>,
 }
 
 /// Stream lifecycle, restart requests and recovery state.
@@ -883,6 +886,7 @@ impl Shared {
                 rt_error_code: Arc::new(AtomicU32::new(RtErrorCode::None as u32)),
                 rt_buffer_overflow_count: AtomicU64::new(0),
                 rejected_control_value_count: AtomicU64::new(0),
+                wake_signal: Arc::new(crate::audio::wake_signal::WakeSignal::new()),
             },
             stream: StreamShared {
                 supervisor_running: AtomicBool::new(false),

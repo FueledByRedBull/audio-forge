@@ -21,6 +21,8 @@ class QuickMeterItem(QQuickPaintedItem):
         self._source: MeterModel | None = None
         self._horizontal = False
         self._segmented = False
+        self._dirty = False
+        self.visibleChanged.connect(self._on_visible_changed)
 
     def _get_source(self) -> MeterModel | None:
         return self._source
@@ -38,6 +40,7 @@ class QuickMeterItem(QQuickPaintedItem):
         self._source = source
         if source is not None:
             source.changed.connect(self._source_changed)
+        self._dirty = False
         self.sourceChanged.emit()
         self.update()
 
@@ -61,10 +64,19 @@ class QuickMeterItem(QQuickPaintedItem):
     # The horizontal bar drawn as a row of short steps; it has no effect on the upright meter.
     segmented = Property(bool, lambda self: self._segmented, _set_segmented, notify=segmentedChanged)
 
+    @Slot()
+    def _on_visible_changed(self) -> None:
+        if self.isVisible() and self._dirty:
+            self._dirty = False
+            self.update()
+
     @Slot()  # Register before QML adds delegate properties to the metaobject.
     def _source_changed(self) -> None:
         if self.isVisible():
+            self._dirty = False
             self.update()
+        else:
+            self._dirty = True
 
     def paint(self, painter: QPainter) -> None:
         if self._source is None:

@@ -94,21 +94,30 @@ const OUTPUT_SHORT_CALLBACK_MAX_MS: u32 = 12;
 const OUTPUT_SHORT_TARGET_LOW_MS: u32 = 10;
 const OUTPUT_SHORT_TARGET_HIGH_MS: u32 = 12;
 const OUTPUT_SHORT_HARD_BACKLOG_MS: u32 = 32;
-// On a short engine period (see `wasapi_render.rs`), target 4.0 ms when
-// suppressor is Off/RNNoise (and 5.5 ms when DeepFilter is active, aligned with
-// the 96-frame / 2.0 ms VB-Cable RAW period).
+// On a short Windows engine period (see `wasapi_render.rs`), target 4.0 ms
+// when suppressor is Off/RNNoise (matching one 192-frame double-period 96f RAW
+// render burst) and 5.5 ms when DeepFilter is active (adding 1.5 ms worker
+// transit cushion above a 192-frame burst).
 const OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS: u32 = 6;
 const OUTPUT_LOW_PERIOD_TARGET_LOW_MS: u32 = 4;
 const OUTPUT_LOW_PERIOD_TARGET_HIGH_MS: u32 = 4;
 const OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS: u32 = 55;
 const OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS: u32 = 24;
+// On Linux PipeWire, when the graph honors a low quantum (128 or 160 frames at
+// 48 kHz = 2.67..3.33 ms), target 6.0 ms (7.5 ms with DeepFilter). Larger
+// quantums (256/480/512/1024) stay on the proven 15 ms qualified tier below.
+const OUTPUT_LINUX_LOW_QUANTUM_CALLBACK_MAX_MS: u32 = 4;
+const OUTPUT_LINUX_LOW_QUANTUM_TARGET_LOW_MS: u32 = 6;
+const OUTPUT_LINUX_LOW_QUANTUM_TARGET_HIGH_MS: u32 = 6;
+const OUTPUT_LINUX_LOW_QUANTUM_DEEPFILTER_TARGET_TENTH_MS: u32 = 75;
+const OUTPUT_LINUX_LOW_QUANTUM_HARD_BACKLOG_MS: u32 = 24;
 // PipeWire runs the input and output callbacks in one graph cycle, so the queue
 // needs no callback-sized reserve. A 15 ms center was the smallest with no
 // underruns at quanta of both 256 and 1024; 10 ms already dropped audio at 256.
 #[cfg(target_os = "linux")]
 const OUTPUT_PRIME_MS: u32 = 14;
 #[cfg(target_os = "linux")]
-const OUTPUT_STARTUP_PRIME_MS: u32 = 14;
+const OUTPUT_STARTUP_PRIME_MS: u32 = 8;
 #[cfg(target_os = "linux")]
 const OUTPUT_TARGET_HIGH_MS: u32 = 16;
 #[cfg(target_os = "linux")]

@@ -548,23 +548,17 @@ impl Compressor {
         self.non_presence_band_env_sq = coeff * self.non_presence_band_env_sq
             + (1.0 - coeff) * non_presence_component * non_presence_component;
 
-        let low_rms = self.low_band_env_sq.sqrt();
-        let voiced_rms = self
-            .voiced_band_env_sq
-            .sqrt()
-            .max(util::AUDIO_FLOOR_LINEAR as f64);
-        let presence_rms = self.presence_band_env_sq.sqrt();
-        let non_presence_rms = self
-            .non_presence_band_env_sq
-            .sqrt()
-            .max(util::AUDIO_FLOOR_LINEAR as f64);
-        self.plosive_ratio = (low_rms / voiced_rms).clamp(0.0, 32.0);
+        const FLOOR_SQ: f64 = (util::AUDIO_FLOOR_LINEAR as f64) * (util::AUDIO_FLOOR_LINEAR as f64);
+        let plosive_ratio_sq = self.low_band_env_sq / self.voiced_band_env_sq.max(FLOOR_SQ);
+        self.plosive_ratio = plosive_ratio_sq.sqrt().clamp(0.0, 32.0);
 
         let plosive_amount = ((self.plosive_ratio - PLOSIVE_RATIO_START)
             / (PLOSIVE_RATIO_FULL - PLOSIVE_RATIO_START))
             .clamp(0.0, 1.0);
         let plosive_penalty = 1.0 - plosive_amount * (1.0 - PLOSIVE_MIN_DETECTOR_GAIN);
-        let presence_ratio = (presence_rms / non_presence_rms).clamp(0.0, 4.0);
+        let presence_ratio_sq =
+            self.presence_band_env_sq / self.non_presence_band_env_sq.max(FLOOR_SQ);
+        let presence_ratio = presence_ratio_sq.sqrt().clamp(0.0, 4.0);
         let presence_weight = 1.0 + 0.18 * (presence_ratio - 0.75).clamp(0.0, 1.0);
         (plosive_penalty * presence_weight).clamp(PLOSIVE_MIN_DETECTOR_GAIN, 1.15)
     }
@@ -753,8 +747,11 @@ impl Compressor {
 
         self.makeup.advance_gain(detector_db);
 
-        let mut output_gain = util::db_to_linear(-self.current_gain_reduction_db)
-            * util::db_to_linear(self.makeup.current_makeup_gain());
+        let mut output_gain = if self.current_gain_reduction_db == 0.0 {
+            self.makeup.current_makeup_gain_linear()
+        } else {
+            util::db_to_linear(self.makeup.current_makeup_gain() - self.current_gain_reduction_db)
+        };
         if let Some(mix) = self.enable_ramp.advance(self.enabled) {
             output_gain = 1.0 + mix * (output_gain - 1.0);
         }

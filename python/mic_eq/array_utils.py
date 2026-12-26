@@ -54,6 +54,10 @@ def zeros_f64(length: int) -> array:
     return out
 
 
+_NUMERIC_MV_FORMATS = frozenset(("f", "d", "b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "?"))
+_INT_MV_FORMATS = frozenset(("b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "?"))
+
+
 def _iter_flat_numbers(data: Any) -> Iterable[float]:
     """Yield numeric values in C order from nested sequences or buffers."""
     if isinstance(data, (int, float, bool)):
@@ -78,7 +82,7 @@ def _iter_flat_numbers(data: Any) -> Iterable[float]:
                 if mv.ndim == 0:
                     yield float(cast(Any, mv.tolist()))
                     return
-                if mv.ndim == 1 and mv.format in ("f", "d", "b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "?"):
+                if mv.ndim == 1 and mv.format in _NUMERIC_MV_FORMATS:
                     yield from mv
                     return
                 yield from _iter_flat_numbers(mv.tolist())
@@ -94,8 +98,11 @@ def _iter_flat_numbers(data: Any) -> Iterable[float]:
 
 def as_f32_array(data: Any, *, copy: bool = False) -> array:
     """Convert a 1D/N-D buffer or sequence to a flat C-contiguous ``array('f')``."""
-    if isinstance(data, array) and data.typecode == "f":
-        return array("f", data) if copy else data
+    if isinstance(data, array):
+        if data.typecode == "f":
+            return array("f", data) if copy else data
+        if data.typecode not in ("u", "w"):
+            return array("f", data)
     if not isinstance(data, (bytes, bytearray, str)):
         try:
             mv = memoryview(data)
@@ -106,17 +113,27 @@ def as_f32_array(data: Any, *, copy: bool = False) -> array:
                 if mv.format == "f" and mv.c_contiguous:
                     out = array("f")
                     if mv.nbytes:
-                        out.frombytes(mv.tobytes("C"))
+                        out.frombytes(mv.cast("B") if mv.ndim >= 1 else mv.tobytes("C"))
                     return out
+                if mv.ndim == 1 and mv.format in _NUMERIC_MV_FORMATS:
+                    return array("f", mv)
             finally:
                 mv.release()
+    if isinstance(data, (list, tuple)):
+        try:
+            return array("f", data)
+        except TypeError:
+            pass
     return array("f", _iter_flat_numbers(data))
 
 
 def as_f64_array(data: Any, *, copy: bool = False) -> array:
     """Convert a 1D/N-D buffer or sequence to a flat C-contiguous ``array('d')``."""
-    if isinstance(data, array) and data.typecode == "d":
-        return array("d", data) if copy else data
+    if isinstance(data, array):
+        if data.typecode == "d":
+            return array("d", data) if copy else data
+        if data.typecode not in ("u", "w"):
+            return array("d", data)
     if not isinstance(data, (bytes, bytearray, str)):
         try:
             mv = memoryview(data)
@@ -127,17 +144,32 @@ def as_f64_array(data: Any, *, copy: bool = False) -> array:
                 if mv.format == "d" and mv.c_contiguous:
                     out = array("d")
                     if mv.nbytes:
-                        out.frombytes(mv.tobytes("C"))
+                        out.frombytes(mv.cast("B") if mv.ndim >= 1 else mv.tobytes("C"))
                     return out
+                if mv.ndim == 1 and mv.format in _NUMERIC_MV_FORMATS:
+                    return array("d", mv)
             finally:
                 mv.release()
+    if isinstance(data, (list, tuple)):
+        try:
+            return array("d", data)
+        except TypeError:
+            pass
     return array("d", _iter_flat_numbers(data))
 
 
 def as_i64_array(data: Any, *, copy: bool = False) -> array:
     """Convert a 1D/N-D buffer or sequence to a flat C-contiguous ``array('q')``."""
-    if isinstance(data, array) and data.typecode == "q":
-        return array("q", data) if copy else data
+    if isinstance(data, array):
+        if data.typecode == "q":
+            return array("q", data) if copy else data
+        if data.typecode in ("f", "d"):
+            return array("q", (int(v) for v in data))
+        if data.typecode not in ("u", "w"):
+            try:
+                return array("q", data)
+            except (TypeError, OverflowError):
+                pass
     if not isinstance(data, (bytes, bytearray, str)):
         try:
             mv = memoryview(data)
@@ -148,10 +180,22 @@ def as_i64_array(data: Any, *, copy: bool = False) -> array:
                 if mv.format == "q" and mv.c_contiguous:
                     out = array("q")
                     if mv.nbytes:
-                        out.frombytes(mv.tobytes("C"))
+                        out.frombytes(mv.cast("B") if mv.ndim >= 1 else mv.tobytes("C"))
                     return out
+                if mv.ndim == 1 and mv.format in _INT_MV_FORMATS:
+                    try:
+                        return array("q", mv)
+                    except (TypeError, OverflowError):
+                        pass
+                if mv.ndim == 1 and mv.format in ("f", "d"):
+                    return array("q", (int(v) for v in mv))
             finally:
                 mv.release()
+    if isinstance(data, (list, tuple)):
+        try:
+            return array("q", data)
+        except (TypeError, OverflowError):
+            pass
     return array("q", (int(v) for v in _iter_flat_numbers(data)))
 
 

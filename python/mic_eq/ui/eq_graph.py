@@ -6,6 +6,7 @@ import math
 from bisect import bisect_left
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import count
 
 from PySide6.QtCore import Property, QLineF, QObject, QPointF, QRect, QRectF, Qt, Signal, Slot
 from PySide6.QtGui import (
@@ -15,6 +16,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPen,
+    QPixmap,
     QPolygonF,
 )
 
@@ -305,6 +307,11 @@ class EQGraphGeometry:
         return nearest[1] if nearest else None
 
 
+# Monotonic process-wide revision tokens for curve and frequency-grid caches;
+# avoids id() reuse bugs and per-paint float tuple hashing.
+_CURVE_VERSION_COUNTER = count(1)
+
+
 class EQGraphModel(QObject):
     """One EQ graph snapshot and interaction state."""
 
@@ -389,6 +396,8 @@ class EQGraphModel(QObject):
         self._base_freq_points = self.generate_log_frequencies(20, 20_000, 100)
         self._drag_started = False
         self.freq_points = list(self._base_freq_points)
+        self._freq_version = next(_CURVE_VERSION_COUNTER)
+        self._curve_version = next(_CURVE_VERSION_COUNTER)
         self.response_db = [0.0] * len(self.freq_points)
         # The user's bands alone, without the Auto-EQ layer.
         self.tone_response_db = self.response_db
@@ -433,6 +442,7 @@ class EQGraphModel(QObject):
         if band_index == self._selected_band_index:
             return
         self._selected_band_index = band_index
+        self._curve_version = next(_CURVE_VERSION_COUNTER)
         self.changed.emit()
         self.bandSelected.emit(band_index)
 
@@ -657,10 +667,15 @@ class EQGraphModel(QObject):
         self.changed.emit()
 
     def set_band_markers(self, frequencies_hz) -> None:
-        self.band_markers = [float(freq) for freq in frequencies_hz]
+        markers = [float(freq) for freq in frequencies_hz]
+        if markers == self.band_markers:
+            return
+        self.band_markers = markers
         self.changed.emit()
 
     def clear_band_markers(self) -> None:
+        if not self.band_markers:
+            return
         self.band_markers = []
         self.changed.emit()
 
@@ -906,6 +921,7 @@ class EQGraphModel(QObject):
 
     def _update_dynamic_response(self) -> None:
         """Update live band, tone, EQ, and total curves from cached static curves and dynamic offsets."""
+        self._curve_version = next(_CURVE_VERSION_COUNTER)
         if not any(abs(offset) >= 1e-6 for offset in self.dynamic_gains_db):
             self.band_curves_db = self.static_band_curves_db
             self.tone_response_db = self.static_tone_response_db
@@ -924,37 +940,25 @@ class EQGraphModel(QObject):
             return
 
         effective_bands = self._effective_bands()
-        live_curves: list[list[float]] = []
-        delta_tone: list[float] = [0.0] * len(self.freq_points)
-        any_band_moved = False
-        for index, (band, static_curve, offset) in enumerate(
-            zip(
-                effective_bands,
-                self.static_band_curves_db,
-                self.dynamic_gains_db,
-                strict=True,
+        active_indices = [
+            index
+            for index, (band, static_curve, offset) in enumerate(
+                zip(
+                    effective_bands,
+                    self.static_band_curves_db,
+                    self.dynamic_gains_db,
+                    strict=True,
+                )
             )
-        ):
-            filter_type, _freq, _gain, _q, _slope, enabled = band
             if (
-                enabled
-                and filter_type in self.GAIN_FILTER_TYPES
+                band[5]
+                and band[0] in self.GAIN_FILTER_TYPES
                 and abs(offset) >= 1e-6
                 and static_curve
-            ):
-                live_curve = self._response(
-                    self._band_alone(index, source=effective_bands)
-                )
-                live_curves.append(live_curve)
-                any_band_moved = True
-                for i, (live_db, static_db) in enumerate(
-                    zip(live_curve, static_curve, strict=True)
-                ):
-                    delta_tone[i] += live_db - static_db
-            else:
-                live_curves.append(static_curve)
+            )
+        ]
 
-        if not any_band_moved:
+        if not active_indices:
             self.band_curves_db = self.static_band_curves_db
             self.tone_response_db = self.static_tone_response_db
             if self.correction_response_db:
@@ -970,6 +974,41 @@ class EQGraphModel(QObject):
                 self.response_db = self.static_tone_response_db
             self.total_response_db = self.static_total_response_db
             return
+
+        if len(active_indices) > 1:
+            # Batch multiple simultaneous dynamic bands into a single native call
+            # while keeping static curve/handle/warning references unchanged.
+            curves = compute_eq_graph_curves(
+                self._base_freq_points,
+                self.bands,
+                self.sample_rate,
+                correction_bands=self.correction_bands or None,
+                cleanup_mode=self.cleanup_mode,
+                engine_mode=self.engine_mode,
+                eq_enabled=self.eq_enabled,
+                dynamic_gains_db=self.dynamic_gains_db,
+                handle_min_db=self.GEOMETRY.GAIN_MIN_DB,
+                handle_max_db=self.GEOMETRY.GAIN_MAX_DB,
+            )
+            if len(curves.freq_points) == len(self.freq_points):
+                self.band_curves_db = curves.band_curves_db
+                self.tone_response_db = curves.tone_response_db
+                self.response_db = curves.response_db
+                self.total_response_db = curves.total_response_db
+                return
+
+        live_curves = list(self.static_band_curves_db)
+        delta_tone: list[float] = [0.0] * len(self.freq_points)
+        for index in active_indices:
+            static_curve = self.static_band_curves_db[index]
+            live_curve = self._response(
+                self._band_alone(index, source=effective_bands)
+            )
+            live_curves[index] = live_curve
+            for i, (live_db, static_db) in enumerate(
+                zip(live_curve, static_curve, strict=True)
+            ):
+                delta_tone[i] += live_db - static_db
 
         self.band_curves_db = live_curves
         self.tone_response_db = [
@@ -1013,7 +1052,10 @@ class EQGraphModel(QObject):
             handle_min_db=self.GEOMETRY.GAIN_MIN_DB,
             handle_max_db=self.GEOMETRY.GAIN_MAX_DB,
         )
+        if curves.freq_points != self.freq_points:
+            self._freq_version = next(_CURVE_VERSION_COUNTER)
         self.freq_points = curves.freq_points
+        self._curve_version = next(_CURVE_VERSION_COUNTER)
         self.static_tone_response_db = curves.static_tone_response_db
         self.correction_response_db = curves.correction_response_db
         self.static_band_curves_db = curves.static_band_curves_db
@@ -1145,31 +1187,50 @@ class EQGraphRenderer:
     LABEL_PADDING = (6.0, 3.0)
     READOUT_GAP = 14.0
     CAPTION_INSET = 6.0
+    _BACKGROUND_CACHE_MAX = 8
+    _CURVES_CACHE_MAX = 8
+    _XS_CACHE_MAX = 8
+    _background_cache: dict[tuple, QPixmap] = {}
+    _curves_cache: dict[tuple, QPixmap] = {}
+    _xs_cache: dict[tuple[int, int, int, int], list[float]] = {}
+
+    @staticmethod
+    def _font_cache_key() -> tuple[str, float, int, int]:
+        app_font = QGuiApplication.font()
+        return (
+            app_font.family(),
+            app_font.pointSizeF(),
+            app_font.pixelSize(),
+            int(app_font.weight()),
+        )
 
     @classmethod
-    def paint(
-        cls,
-        painter: QPainter,
-        model: EQGraphModel,
-        width: float,
-        height: float,
-        *,
-        handles: bool = True,
-        show: str = "total",
-    ) -> None:
-        """``handles`` False paints the curves only, as a preview that cannot be edited.
-
-        ``show`` picks the layers, one of ``SHOW_LAYERS``: the total draws what
-        the signal gets with every layer; the tone draws the user's bands and
-        their sum; the Auto-EQ draws the correction layer alone.
-        """
-        view = graph_view(show)
+    def _cached_xs(cls, model: EQGraphModel, width: int, height: int) -> list[float]:
+        key = (model._freq_version, width, height, len(model.freq_points))
+        cached = cls._xs_cache.get(key)
+        if cached is not None:
+            return cached
         geometry = cls.GEOMETRY
-        width = max(1, int(round(width)))
-        height = max(1, int(round(height)))
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        plot_width, _plot_height = geometry.plot_size(width, height)
+        log_min = math.log10(geometry.FREQUENCY_MIN_HZ)
+        log_max = math.log10(geometry.FREQUENCY_MAX_HZ)
+        scale = plot_width / (log_max - log_min)
+        margin_left = geometry.MARGIN_LEFT
+        f_min = geometry.FREQUENCY_MIN_HZ
+        f_max = geometry.FREQUENCY_MAX_HZ
+        xs = [
+            margin_left + (math.log10(f_max if f > f_max else (f_min if f < f_min else float(f))) - log_min) * scale
+            for f in model.freq_points
+        ]
+        if len(cls._xs_cache) >= cls._XS_CACHE_MAX:
+            cls._xs_cache.pop(next(iter(cls._xs_cache)), None)
+        cls._xs_cache[key] = xs
+        return xs
 
+    @classmethod
+    def _paint_background_layer(cls, painter: QPainter, width: int, height: int) -> None:
+        geometry = cls.GEOMETRY
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(qcolor(PALETTE.data_surface))
         painter.drawRoundedRect(QRect(0, 0, width, height), RADIUS_CONTROL, RADIUS_CONTROL)
@@ -1222,7 +1283,152 @@ class EQGraphRenderer:
             box.moveRight(min(box.right(), width - 1.0))
             painter.drawText(box, centered, label)
 
-        cls._paint_curves(painter, model, width, height, show)
+    @classmethod
+    def _cached_background(
+        cls,
+        width: int,
+        height: int,
+        dpr: float,
+        font_key: tuple[str, float, int, int] | None = None,
+    ) -> QPixmap | None:
+        if font_key is None:
+            font_key = cls._font_cache_key()
+        cache_key = (width, height, dpr, PALETTE, font_key)
+        cached = cls._background_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        px_w = max(1, round(width * dpr))
+        px_h = max(1, round(height * dpr))
+        pixmap = QPixmap(px_w, px_h)
+        if pixmap.isNull():
+            return None
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        bg_painter = QPainter(pixmap)
+        if not bg_painter.isActive():
+            return None
+        cls._paint_background_layer(bg_painter, width, height)
+        bg_painter.end()
+        if len(cls._background_cache) >= cls._BACKGROUND_CACHE_MAX:
+            oldest = next(iter(cls._background_cache))
+            cls._background_cache.pop(oldest, None)
+        cls._background_cache[cache_key] = pixmap
+        return pixmap
+
+    @classmethod
+    def _cached_curves(
+        cls,
+        model: EQGraphModel,
+        width: int,
+        height: int,
+        dpr: float,
+        show: str,
+        font_key: tuple[str, float, int, int] | None = None,
+    ) -> QPixmap | None:
+        if font_key is None:
+            font_key = cls._font_cache_key()
+        cache_key = (
+            width,
+            height,
+            dpr,
+            show,
+            PALETTE,
+            font_key,
+            model._curve_version,
+            model.eq_running,
+            model.selected_band_index,
+            model.engine_mode,
+            model.cleanup_mode,
+        )
+        cached = cls._curves_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        px_w = max(1, round(width * dpr))
+        px_h = max(1, round(height * dpr))
+        pixmap = QPixmap(px_w, px_h)
+        if pixmap.isNull():
+            return None
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        curves_painter = QPainter(pixmap)
+        if not curves_painter.isActive():
+            return None
+        curves_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cls._paint_curves_foreground(curves_painter, model, width, height, show)
+        curves_painter.end()
+        if len(cls._curves_cache) >= cls._CURVES_CACHE_MAX:
+            cls._curves_cache.pop(next(iter(cls._curves_cache)), None)
+        cls._curves_cache[cache_key] = pixmap
+        return pixmap
+
+    @classmethod
+    def paint(
+        cls,
+        painter: QPainter,
+        model: EQGraphModel,
+        width: float,
+        height: float,
+        *,
+        handles: bool = True,
+        show: str = "total",
+    ) -> None:
+        """``handles`` False paints the curves only, as a preview that cannot be edited.
+
+        ``show`` picks the layers, one of ``SHOW_LAYERS``: the total draws what
+        the signal gets with every layer; the tone draws the user's bands and
+        their sum; the Auto-EQ draws the correction layer alone.
+        """
+        view = graph_view(show)
+        geometry = cls.GEOMETRY
+        width = max(1, int(round(width)))
+        height = max(1, int(round(height)))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        is_plain_painter = type(painter) is QPainter
+        font_key: tuple[str, float, int, int] | None = None
+        dpr = 1.0
+        if is_plain_painter:
+            device = painter.device()
+            raw_dpr = float(device.devicePixelRatio()) if device is not None else 1.0
+            dpr = raw_dpr if raw_dpr > 0.0 and math.isfinite(raw_dpr) else 1.0
+            font_key = cls._font_cache_key()
+            background = cls._cached_background(width, height, dpr, font_key)
+        else:
+            background = None
+        if background is not None:
+            painter.drawPixmap(0, 0, background)
+        else:
+            cls._paint_background_layer(painter, width, height)
+
+        margin_top = geometry.MARGIN_TOP
+        margin_bottom = geometry.MARGIN_BOTTOM
+        plot_height = height - margin_top - margin_bottom
+        db_min = geometry.DISPLAY_DB_MIN
+        db_max = geometry.DISPLAY_DB_MAX
+        db_range = db_max - db_min
+
+        def db_to_y(db: float) -> float:
+            normalized = (db_max - db) / db_range
+            return margin_top + normalized * plot_height
+
+        def freq_to_x(freq: float) -> float:
+            return geometry.frequency_to_x(freq, width, height)
+
+        plot = cls._plot_rect(width, height)
+        if is_plain_painter:
+            if model.input_spectrum_db is not None:
+                painter.save()
+                painter.setClipRect(plot)
+                cls._paint_analyser(painter, model, plot, width, height)
+                painter.restore()
+            curves = cls._cached_curves(model, width, height, dpr, show, font_key)
+            if curves is not None:
+                painter.drawPixmap(0, 0, curves)
+            else:
+                cls._paint_curves_foreground(painter, model, width, height, show)
+        else:
+            cls._paint_curves(painter, model, width, height, show)
 
         caption = cls.caption_layout(model, width, height)
         if caption is not None:
@@ -1264,7 +1470,9 @@ class EQGraphRenderer:
             painter.restore()
             return
         ring = cls.HANDLE_RING_WIDTH
-        plot = cls._plot_rect(width, height)
+        surface_color = qcolor(PALETTE.data_surface)
+        ring_pen = QPen(surface_color, ring)
+        selected_ring_pen = QPen(qcolor(PALETTE.data_handle_selected), cls.SELECTION_RING_WIDTH)
         # The selected handle last, so its ring lies over its neighbours.
         selected_index = model.selected_band_index
         for index in sorted(range(len(model.bands)), key=lambda i: i == selected_index):
@@ -1335,7 +1543,7 @@ class EQGraphRenderer:
                 painter.setBrush(qcolor(color_hex, alpha=halo_alpha))
                 painter.drawEllipse(center, outer + halo_reach, outer + halo_reach)
             if selected:
-                painter.setPen(QPen(qcolor(PALETTE.data_handle_selected), cls.SELECTION_RING_WIDTH))
+                painter.setPen(selected_ring_pen)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(
                     center, geometry.SELECTION_RING_RADIUS, geometry.SELECTION_RING_RADIUS
@@ -1343,15 +1551,15 @@ class EQGraphRenderer:
             if selected or enabled:
                 # The ring of the ground lies outside the fill, so the fill keeps its
                 # full radius. A selected band that is off covers the curve behind it.
-                painter.setPen(QPen(qcolor(PALETTE.data_surface), ring))
-                painter.setBrush(fill if enabled else qcolor(PALETTE.data_surface))
+                painter.setPen(ring_pen)
+                painter.setBrush(fill if enabled else surface_color)
                 painter.drawEllipse(center, radius + ring / 2, radius + ring / 2)
             if not enabled:
                 painter.setPen(QPen(fill, 1.5))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(center, radius, radius)
             if live_dot_y is not None:
-                painter.setPen(QPen(qcolor(PALETTE.data_surface), 1.0))
+                painter.setPen(QPen(surface_color, 1.0))
                 painter.setBrush(qcolor(color_hex, alpha=cls.DYNAMIC_STEM_ALPHA))
                 painter.drawEllipse(
                     QPointF(x, live_dot_y), cls.DYNAMIC_DOT_RADIUS, cls.DYNAMIC_DOT_RADIUS
@@ -1571,9 +1779,22 @@ class EQGraphRenderer:
         if levels is None or not len(levels) or max(levels) <= geometry.ANALYSER_FLOOR_DBFS:
             return
         # The first and last levels carry on to the plot's edges, so the area leaves no gap there.
+        plot_width = plot.width()
+        plot_height = plot.height()
+        margin_left = geometry.MARGIN_LEFT
+        margin_top = geometry.MARGIN_TOP
+        f_min = geometry.FREQUENCY_MIN_HZ
+        f_max = geometry.FREQUENCY_MAX_HZ
+        log_min = math.log10(f_min)
+        log_scale = plot_width / (math.log10(f_max) - log_min)
+        zero_line = -geometry.DISPLAY_DB_MIN / (geometry.DISPLAY_DB_MAX - geometry.DISPLAY_DB_MIN)
+        floor_dbfs = geometry.ANALYSER_FLOOR_DBFS
+        inv_dbfs_span = zero_line / (geometry.ANALYSER_ZERO_LINE_DBFS - floor_dbfs)
         points = [
-            QPointF(geometry.frequency_to_x(frequency, width, height),
-                    geometry.analyser_to_y(level, width, height))
+            QPointF(
+                margin_left + (math.log10(f_max if frequency > f_max else (f_min if frequency < f_min else float(frequency))) - log_min) * log_scale,
+                margin_top + plot_height * (1.0 - min(1.0, max(0.0, (float(level) - floor_dbfs) * inv_dbfs_span))),
+            )
             for frequency, level in zip(frequencies, levels)
         ]
         points = [QPointF(plot.left(), points[0].y()), *points, QPointF(plot.right(), points[-1].y())]
@@ -1653,6 +1874,23 @@ class EQGraphRenderer:
         height: int,
         show: str,
     ) -> None:
+        """Draw the analyser behind the curves, then the curves foreground."""
+        plot = cls._plot_rect(width, height)
+        painter.save()
+        painter.setClipRect(plot)
+        cls._paint_analyser(painter, model, plot, width, height)
+        painter.restore()
+        cls._paint_curves_foreground(painter, model, width, height, show)
+
+    @classmethod
+    def _paint_curves_foreground(
+        cls,
+        painter: QPainter,
+        model: EQGraphModel,
+        width: int,
+        height: int,
+        show: str,
+    ) -> None:
         """Draw, back to front: the fill, each band, the input filter, the thick curve, the Auto-EQ layer.
 
         The thick curve is the total, or with ``show`` "tone" the sum of the
@@ -1664,7 +1902,7 @@ class EQGraphRenderer:
         plot_width, plot_height = geometry.plot_size(width, height)
         top = geometry.MARGIN_TOP
         pixels_per_db = plot_height / (geometry.DISPLAY_DB_MAX - geometry.DISPLAY_DB_MIN)
-        xs = [geometry.frequency_to_x(f, width, height) for f in model.freq_points]
+        xs = cls._cached_xs(model, width, height)
 
         def ys(values: list[float]) -> list[float]:
             return [top + (geometry.DISPLAY_DB_MAX - db) * pixels_per_db for db in values]
@@ -1690,7 +1928,6 @@ class EQGraphRenderer:
         plot = QRectF(geometry.MARGIN_LEFT, top, plot_width, plot_height)
         painter.setClipRect(plot)
         zero_y = top + geometry.DISPLAY_DB_MAX * pixels_per_db
-        cls._paint_analyser(painter, model, plot, width, height)
         view = graph_view(show)
         thick = model.thick_response_db(show)
         # The tone is what the EQ would do; it is muted, as the bands are, when the EQ does not run.

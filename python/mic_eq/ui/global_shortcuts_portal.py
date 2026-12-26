@@ -111,6 +111,9 @@ class GlobalShortcutsSession:
             pass
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2)
+            if self._thread.is_alive():
+                logger.warning("GlobalShortcuts portal worker did not stop before close timeout")
+                return
         self._connection.close()
 
     def _report(self, callback: Callable[[str], None], text: str) -> None:
@@ -138,9 +141,16 @@ class GlobalShortcutsSession:
         except PortalError as error:
             logger.warning("GlobalShortcuts portal refused the shortcut: %s", error)
             self._report(self.on_failed, str(error))
+        except ValueError:
+            if not self._closed.is_set():
+                raise
         except Exception as error:  # noqa: BLE001 - the bus went away or answered nonsense
             if not self._closed.is_set():
                 self._unavailable(error)
+        finally:
+            if self._closed.is_set():
+                with contextlib.suppress(OSError):
+                    connection.close()
 
     def _serve(self, connection: DBusConnection) -> None:
         # One queue takes all four signals; no message matches two of the rules.

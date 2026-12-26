@@ -24,7 +24,7 @@ nnnoiseless = { version = "0.5", default-features = false }
 # See: rust-core/src/dsp/deepfilter_ort/ and rust-core/src/dsp/deepfilter_ffi.rs
 
 # Python bindings
-pyo3 = "0.29"
+pyo3 = "0.30"
 
 # Lock-free ring buffers
 ringbuf = "0.6.0"

@@ -7,7 +7,7 @@
 //! - Band 9: High shelf (16 kHz)
 
 use super::biquad::{coefficient_crossfade_samples, Biquad, BiquadType};
-use super::svf::SvfSection;
+use super::svf::{SvfEvalConstants, SvfParams, SvfSection, UNITY_GAIN_EPS_DB};
 use super::util;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -615,6 +615,212 @@ impl EqBand {
     }
 }
 
+/// Precomputed stack-only SVF section evaluator for one `EqBandConfig`.
+///
+/// Zero heap allocation and zero `rt_scan`-forbidden tokens.
+#[derive(Clone, Copy)]
+pub(crate) struct EqBandResponseEvaluator {
+    sections: [SvfEvalConstants; MAX_PASS_SECTIONS],
+    section_count: usize,
+}
+
+impl EqBandResponseEvaluator {
+    /// Build an evaluator for `config` at `sample_rate`.
+    ///
+    /// Disabled bands and gain filters within `UNITY_GAIN_EPS_DB` of 0 dB
+    /// produce an empty evaluator (`is_unity() == true`).
+    #[inline]
+    pub(crate) fn from_config(config: &EqBandConfig, sample_rate: f64) -> Self {
+        let empty = Self {
+            sections: [SvfEvalConstants::UNITY; MAX_PASS_SECTIONS],
+            section_count: 0,
+        };
+        if !config.enabled {
+            return empty;
+        }
+        if matches!(
+            config.filter_type,
+            EqFilterType::Bell | EqFilterType::LowShelf | EqFilterType::HighShelf
+        ) && config.gain_db.abs() < UNITY_GAIN_EPS_DB
+        {
+            return empty;
+        }
+        let count = EqBand::required_sections(*config);
+        if count == 0 {
+            return empty;
+        }
+        let mut sections = [SvfEvalConstants::UNITY; MAX_PASS_SECTIONS];
+        for (section_index, slot) in sections.iter_mut().take(count).enumerate() {
+            let (sec_type, gain_db, q) = EqBand::section_parameters(*config, section_index, count);
+            let params = SvfParams::compute_sanitized(
+                sec_type,
+                config.frequency_hz,
+                gain_db,
+                q,
+                sample_rate,
+            );
+            *slot = params.eval_constants();
+        }
+        Self {
+            sections,
+            section_count: count,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_unity(&self) -> bool {
+        self.section_count == 0
+    }
+
+    /// Evaluate this band's magnitude response (dB) at a single frequency.
+    #[inline]
+    pub(crate) fn response_db_at(&self, freq: f64, sample_rate: f64) -> f64 {
+        if self.section_count == 0 {
+            return 0.0;
+        }
+        let (freq_kind, w_tan, w2) = if freq <= 0.0 {
+            (1, 0.0, 0.0)
+        } else if freq >= 0.5 * sample_rate {
+            (2, 0.0, 0.0)
+        } else {
+            let wt = (PI * freq / sample_rate).tan();
+            (0, wt, wt * wt)
+        };
+        let mut pow_prod = 1.0_f64;
+        for section in &self.sections[..self.section_count] {
+            pow_prod *= section.eval_pow(freq_kind, w_tan, w2);
+        }
+        10.0 * pow_prod.log10()
+    }
+
+    /// Write this band's magnitude response (dB) across precomputed frequencies
+    /// directly into `out`.
+    #[inline]
+    pub(crate) fn write_response_db_precomputed(
+        &self,
+        freq_kind: &[u8],
+        w_tan: &[f64],
+        w2: &[f64],
+        out: &mut [f64],
+    ) {
+        if self.section_count == 0 {
+            out.fill(0.0);
+            return;
+        }
+        match self.section_count {
+            1 => {
+                let s0 = self.sections[0];
+                for ((out_db, &kind), (&wt, &w_sq)) in out
+                    .iter_mut()
+                    .zip(freq_kind.iter())
+                    .zip(w_tan.iter().zip(w2.iter()))
+                {
+                    *out_db = 10.0 * s0.eval_pow(kind, wt, w_sq).log10();
+                }
+            }
+            2 => {
+                let s0 = self.sections[0];
+                let s1 = self.sections[1];
+                for ((out_db, &kind), (&wt, &w_sq)) in out
+                    .iter_mut()
+                    .zip(freq_kind.iter())
+                    .zip(w_tan.iter().zip(w2.iter()))
+                {
+                    *out_db =
+                        10.0 * (s0.eval_pow(kind, wt, w_sq) * s1.eval_pow(kind, wt, w_sq)).log10();
+                }
+            }
+            _ => {
+                let active = &self.sections[..self.section_count];
+                for ((out_db, &kind), (&wt, &w_sq)) in out
+                    .iter_mut()
+                    .zip(freq_kind.iter())
+                    .zip(w_tan.iter().zip(w2.iter()))
+                {
+                    let mut pow_prod = 1.0_f64;
+                    for section in active {
+                        pow_prod *= section.eval_pow(kind, wt, w_sq);
+                    }
+                    *out_db = 10.0 * pow_prod.log10();
+                }
+            }
+        }
+    }
+
+    /// Multiply this band's squared magnitude response into `pow_acc`, flushing
+    /// entries outside `[1e-200, 1e200]` into `db_acc` so stacked extreme
+    /// bands cannot overflow or underflow `f64`.
+    #[inline]
+    pub(crate) fn mul_response_pow_precomputed(
+        &self,
+        freq_kind: &[u8],
+        w_tan: &[f64],
+        w2: &[f64],
+        pow_acc: &mut [f64],
+        db_acc: &mut [f64],
+    ) {
+        if self.section_count == 0 {
+            return;
+        }
+        let active = &self.sections[..self.section_count];
+        for (((pow_slot, db_slot), &kind), (&wt, &w_sq)) in pow_acc
+            .iter_mut()
+            .zip(db_acc.iter_mut())
+            .zip(freq_kind.iter())
+            .zip(w_tan.iter().zip(w2.iter()))
+        {
+            let mut p = *pow_slot;
+            for section in active {
+                p *= section.eval_pow(kind, wt, w_sq);
+            }
+            if !(1.0e-200..=1.0e200).contains(&p) {
+                *db_slot += 10.0 * p.log10();
+                p = 1.0;
+            }
+            *pow_slot = p;
+        }
+    }
+}
+
+/// Evaluate a single `EqBandConfig`'s target magnitude response in dB at `freq`
+/// Hz without allocating a `ParametricEQ`.
+pub(crate) fn config_magnitude_response_db_at(
+    config: &EqBandConfig,
+    freq: f64,
+    sample_rate: f64,
+) -> f64 {
+    if !config.enabled {
+        return 0.0;
+    }
+    if matches!(
+        config.filter_type,
+        EqFilterType::Bell | EqFilterType::LowShelf | EqFilterType::HighShelf
+    ) && config.gain_db.abs() < UNITY_GAIN_EPS_DB
+    {
+        return 0.0;
+    }
+    let count = EqBand::required_sections(*config);
+    if count == 0 {
+        return 0.0;
+    }
+    let (freq_kind, w_tan, w2) = if freq <= 0.0 {
+        (1, 0.0, 0.0)
+    } else if freq >= 0.5 * sample_rate {
+        (2, 0.0, 0.0)
+    } else {
+        let wt = (PI * freq / sample_rate).tan();
+        (0, wt, wt * wt)
+    };
+    let mut total_db = 0.0_f64;
+    for section_index in 0..count {
+        let (sec_type, gain_db, q) = EqBand::section_parameters(*config, section_index, count);
+        let params =
+            SvfParams::compute_sanitized(sec_type, config.frequency_hz, gain_db, q, sample_rate);
+        total_db += params.magnitude_response_db_precomputed(sec_type, freq_kind, w_tan, w2);
+    }
+    total_db
+}
+
 /// 10-Band Parametric Equalizer
 ///
 /// Provides professional-quality equalization with configurable
@@ -824,6 +1030,36 @@ impl ParametricEQ {
                     .map(|band| band.target_magnitude_response_db(*frequency_hz))
                     .sum()
             })
+            .collect()
+    }
+
+    /// Calculate one band's target magnitude response in dB at `freq` Hz.
+    ///
+    /// Returns `0.0` if the EQ is bypassed, the band is disabled, or
+    /// `band_index` is out of bounds.
+    pub fn band_magnitude_response_db_at(&self, band_index: usize, freq: f64) -> f64 {
+        if !self.enabled {
+            return 0.0;
+        }
+        self.bands
+            .get(band_index)
+            .map_or(0.0, |band| band.target_magnitude_response_db(freq))
+    }
+
+    /// Calculate one band's target magnitude response in dB across `freqs`.
+    ///
+    /// Returns all zeros if the EQ is bypassed, the band is disabled, or
+    /// `band_index` is out of bounds.
+    pub fn band_magnitude_response_db(&self, band_index: usize, freqs: &[f64]) -> Vec<f64> {
+        if !self.enabled {
+            return vec![0.0; freqs.len()];
+        }
+        let Some(band) = self.bands.get(band_index) else {
+            return vec![0.0; freqs.len()];
+        };
+        freqs
+            .iter()
+            .map(|&freq| band.target_magnitude_response_db(freq))
             .collect()
     }
 }

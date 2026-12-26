@@ -5,10 +5,13 @@
 //! optimization, dynamic mud proposal, headroom validation hook, and
 //! multi-criteria failure detection directly in Rust.
 
+use std::sync::atomic::Ordering;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyTuple};
 
+use crate::analysis::cancel::CancelToken;
 use crate::analysis::dynamic_bands::SAMPLE_RATE;
 use crate::analysis::dynamic_mud::{
     propose_dynamic_mud_band, DynamicMudInputs, DynamicMudProposal,
@@ -18,8 +21,8 @@ use crate::analysis::failure_detection::{
     ValidationResult,
 };
 use crate::analysis::optimizer::{
-    calculate_eq_bands_fit, check_py_cancelled, fit_context_to_pydict, OptimizerError,
-    OptimizerRequest, OptimizerResult,
+    calculate_eq_bands_fit, check_py_cancelled_with_token, fit_context_to_pydict,
+    optimizer_err_to_py, OptimizerError, OptimizerRequest, OptimizerResult,
 };
 use crate::analysis::spectrum::{
     analyze_voice_spectrum, smooth_spectrum_perceptual, SmoothingStrength, VoiceSpectrumResult,
@@ -592,6 +595,7 @@ fn merge_validation_details<'py>(
     noise_reference_reasons = None,
     tilt_policy = "voice_safe",
     cancel_check = None,
+    cancel_token = None,
     headroom_callback = None,
     calculate_eq_bands_hook = None,
     analyze_voice_spectrum_hook = None,
@@ -619,6 +623,7 @@ pub(crate) fn auto_eq_analyze<'py>(
     noise_reference_reasons: Option<&Bound<'py, PyAny>>,
     tilt_policy: &str,
     cancel_check: Option<&Bound<'py, PyAny>>,
+    cancel_token: Option<&CancelToken>,
     headroom_callback: Option<&Bound<'py, PyAny>>,
     calculate_eq_bands_hook: Option<&Bound<'py, PyAny>>,
     analyze_voice_spectrum_hook: Option<&Bound<'py, PyAny>>,
@@ -626,7 +631,8 @@ pub(crate) fn auto_eq_analyze<'py>(
     validate_analysis_hook: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     catch_panic(|| {
-        check_py_cancelled(py, cancel_check)?;
+        let cancel_handle = cancel_token.map(CancelToken::handle);
+        check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
         let requested_rate = parse_sample_rate_py(sample_rate)?;
 
         // Offline VAD resolution (mirrors pipeline.py).
@@ -647,7 +653,7 @@ pub(crate) fn auto_eq_analyze<'py>(
                     }
                 }
             };
-        check_py_cancelled(py, cancel_check)?;
+        check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
 
         let audio_vec = read_1d_f64(audio_data, "audio_data")?;
         let vad_vec = match &vad_probs_py {
@@ -695,265 +701,481 @@ pub(crate) fn auto_eq_analyze<'py>(
             None => Vec::new(),
         };
 
-        // Step 1: Spectrum analysis (pure Rust unless hooked).
-        let spectrum_res: VoiceSpectrumResult = if let Some(hook) =
-            analyze_voice_spectrum_hook.filter(|h| !h.is_none())
-        {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item(
-                "vad_probabilities",
-                match &vad_probs_py {
-                    Some(v) => v.clone().into_any(),
-                    None => py.None().into_bound(py),
-                },
-            )?;
-            kwargs.set_item(
-                "noise_audio",
-                match noise_audio {
-                    Some(v) => v.clone().into_any(),
-                    None => py.None().into_bound(py),
-                },
-            )?;
-            kwargs.set_item(
-                "noise_spectrum_override",
-                match noise_spectrum_override {
-                    Some(v) => v.clone().into_any(),
-                    None => py.None().into_bound(py),
-                },
-            )?;
-            if noise_override_vec.is_some() {
-                kwargs.set_item("noise_reference_source_override", "validated_conservative")?;
-            } else {
-                kwargs.set_item("noise_reference_source_override", py.None())?;
-            }
-            let sr_obj = hook.call((audio_data, sample_rate), Some(&kwargs))?;
-            let freqs = read_1d_f64(&sr_obj.getattr("freqs")?, "spectrum.freqs")?;
-            let median_spectrum_db = read_1d_f64(
-                &sr_obj.getattr("median_spectrum_db")?,
-                "spectrum.median_spectrum_db",
-            )?;
-            let spectral_repeatability = read_1d_f64(
-                &sr_obj.getattr("spectral_repeatability")?,
-                "spectrum.spectral_repeatability",
-            )?;
-            let unc_attr = sr_obj.getattr("measurement_uncertainty_db")?;
-            let measurement_uncertainty_db = if unc_attr.is_none() {
-                vec![f64::INFINITY; freqs.len()]
-            } else {
-                read_1d_f64(&unc_attr, "spectrum.measurement_uncertainty_db")?
+        let no_hooks_and_detached = analyze_voice_spectrum_hook.is_none_or(|h| h.is_none())
+            && get_target_curve_hook.is_none_or(|h| h.is_none())
+            && calculate_eq_bands_hook.is_none_or(|h| h.is_none())
+            && cancel_check.is_none_or(|c| c.is_none());
+
+        #[allow(clippy::type_complexity)]
+        let (
+            spectrum_res,
+            spectrum_smoothed,
+            target_db,
+            fit_context_dict,
+            mut eq_dict,
+            dynamic_mud_opt,
+        ): (
+            VoiceSpectrumResult,
+            Vec<f64>,
+            Vec<f64>,
+            Bound<'py, PyDict>,
+            Bound<'py, PyDict>,
+            Option<DynamicMudProposal>,
+        ) = if no_hooks_and_detached {
+            // Fully detached pure-Rust fast path: spectrum -> smoothing -> target
+            // -> optimizer -> dynamic mud run in one `py.detach` without holding the GIL.
+            let handle_ref = cancel_handle.as_ref();
+            let check_token = || {
+                if handle_ref.is_some_and(|h| h.load(Ordering::Acquire)) {
+                    Err(PipelineError::Cancelled)
+                } else {
+                    Ok(())
+                }
             };
-            let snr_attr = sr_obj.getattr("spectral_snr_db")?;
-            let spectral_snr_db = if snr_attr.is_none() {
-                None
-            } else {
-                Some(read_1d_f64(&snr_attr, "spectrum.spectral_snr_db")?)
-            };
-            VoiceSpectrumResult {
-                window_spectra_cols: freqs.len(),
-                window_spectra_rows: 1,
-                window_spectra_db: Vec::new(),
-                freqs,
-                median_spectrum_db,
-                voiced_window_ratio: sr_obj.getattr("voiced_window_ratio")?.extract::<f64>()?,
-                snr_db: sr_obj.getattr("snr_db")?.extract::<f64>()?,
-                spectral_repeatability,
-                spectral_tilt_db_per_octave: sr_obj
-                    .getattr("spectral_tilt_db_per_octave")?
-                    .extract::<f64>()?,
-                residual_confidence: sr_obj.getattr("residual_confidence")?.extract::<f64>()?,
-                used_single_spectrum_fallback: sr_obj
-                    .getattr("used_single_spectrum_fallback")?
-                    .is_truthy()?,
-                measurement_coverage: sr_obj.getattr("measurement_coverage")?.extract::<f64>()?,
-                outlier_rejection_ratio: sr_obj
-                    .getattr("outlier_rejection_ratio")?
-                    .extract::<f64>()?,
-                vad_probability_used: sr_obj.getattr("vad_probability_used")?.is_truthy()?,
-                vad_active_window_ratio: sr_obj
-                    .getattr("vad_active_window_ratio")?
-                    .extract::<f64>()?,
-                spectral_snr_db,
-                noise_spectrum_db: None,
-                noise_reference_source: sr_obj
-                    .getattr("noise_reference_source")?
-                    .str()?
-                    .extract::<String>()?,
-                measurement_uncertainty_db,
-                phonetic_coverage: sr_obj.getattr("phonetic_coverage")?.extract::<f64>()?,
-                effective_measurement_blocks: sr_obj
-                    .getattr("effective_measurement_blocks")?
-                    .extract::<f64>()?,
-            }
+            let detached_res = py.detach(|| -> Result<_, PipelineError> {
+                check_token()?;
+                let noise_override_ref = noise_override_vec
+                    .as_ref()
+                    .map(|(f, s)| (f.as_slice(), s.as_slice()));
+                let noise_source_override = noise_override_ref.map(|_| "validated_conservative");
+                let spectrum_res = analyze_voice_spectrum(
+                    &audio_vec,
+                    requested_rate,
+                    None,
+                    vad_vec.as_deref(),
+                    noise_vec.as_deref(),
+                    noise_override_ref,
+                    noise_source_override,
+                )
+                .map_err(PipelineError::InvalidInput)?;
+                check_token()?;
+
+                let smoothing = SmoothingStrength::parse(smoothing_strength)
+                    .map_err(PipelineError::InvalidInput)?;
+                let spectrum_smoothed = smooth_spectrum_perceptual(
+                    &spectrum_res.freqs,
+                    &spectrum_res.median_spectrum_db,
+                    smoothing,
+                )
+                .map_err(PipelineError::InvalidInput)?;
+                check_token()?;
+
+                let target_profile = if spectrum_res.used_single_spectrum_fallback {
+                    format!("{target_preset}:{target_mode}:fallback")
+                } else {
+                    format!("{target_preset}:{target_mode}")
+                };
+                let target_db = match band_targets_vec.as_deref() {
+                    Some(bt) => get_target_curve_from_band_targets(
+                        &spectrum_res.freqs,
+                        bt,
+                        target_preset,
+                        Some(&spectrum_smoothed),
+                        target_mode,
+                    ),
+                    None => get_target_curve(
+                        &spectrum_res.freqs,
+                        target_preset,
+                        Some(&spectrum_smoothed),
+                        target_mode,
+                    ),
+                }
+                .map_err(PipelineError::InvalidInput)?;
+                check_token()?;
+
+                let opt_req = OptimizerRequest {
+                    freqs: &spectrum_res.freqs,
+                    measured_db: &spectrum_smoothed,
+                    target_db: &target_db,
+                    spectral_repeatability: Some(&spectrum_res.spectral_repeatability),
+                    spectral_uncertainty_db: Some(&spectrum_res.measurement_uncertainty_db),
+                    phonetic_coverage: Some(spectrum_res.phonetic_coverage),
+                    voiced_window_ratio: spectrum_res.voiced_window_ratio,
+                    analysis_confidence: Some(spectrum_res.residual_confidence),
+                    global_snr_db: Some(spectrum_res.snr_db),
+                    spectral_snr_db: spectrum_res.spectral_snr_db.as_deref(),
+                    noise_reference_source: &spectrum_res.noise_reference_source,
+                    noise_reference_quality,
+                    noise_reference_status,
+                    noise_reference_reasons: reasons_strings,
+                    target_profile: &target_profile,
+                    used_spectrum_fallback: spectrum_res.used_single_spectrum_fallback,
+                    smoothing_strength,
+                    tilt_policy,
+                    sample_rate: requested_rate,
+                };
+                let eq_res = calculate_eq_bands_fit(&opt_req, || {
+                    if handle_ref.is_some_and(|h| h.load(Ordering::Acquire)) {
+                        Err(OptimizerError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                })?;
+                check_token()?;
+
+                let mud_inputs = DynamicMudInputs {
+                    apply_recommended: eq_res.apply_recommended,
+                    capture_confidence: Some(eq_res.capture_confidence),
+                    global_snr_db: if eq_res.snr_reference_available {
+                        eq_res.noise_referenced_snr_db
+                    } else {
+                        None
+                    },
+                };
+                let mud_proposal = propose_dynamic_mud_band(
+                    &audio_vec,
+                    requested_rate,
+                    &spectrum_res.freqs,
+                    &spectrum_smoothed,
+                    &target_db,
+                    &mud_inputs,
+                    vad_vec.as_deref(),
+                );
+                Ok((
+                    spectrum_res,
+                    spectrum_smoothed,
+                    target_db,
+                    eq_res,
+                    mud_proposal,
+                ))
+            });
+            let (spectrum_res, spectrum_smoothed, target_db, eq_res, mud_proposal) =
+                match detached_res {
+                    Ok(val) => val,
+                    Err(PipelineError::Cancelled) => {
+                        return Err(optimizer_err_to_py(py, OptimizerError::Cancelled));
+                    }
+                    Err(PipelineError::InvalidInput(msg)) => {
+                        return Err(PyValueError::new_err(msg))
+                    }
+                    Err(PipelineError::ValidationFailed { reason, failures }) => {
+                        return Err(validation_error_to_py(py, &reason, &failures));
+                    }
+                };
+            let fit_context_dict = PyDict::new(py);
+            fit_context_dict
+                .call_method1("update", (fit_context_to_pydict(py, &eq_res.fit_context)?,))?;
+            let eq_dict = build_eq_dict(py, &eq_res, raw_reasons_list.as_ref())?;
+            (
+                spectrum_res,
+                spectrum_smoothed,
+                target_db,
+                fit_context_dict,
+                eq_dict,
+                mud_proposal,
+            )
         } else {
-            let noise_override_ref = noise_override_vec
-                .as_ref()
-                .map(|(f, s)| (f.as_slice(), s.as_slice()));
-            let noise_source_override = noise_override_ref.map(|_| "validated_conservative");
-            analyze_voice_spectrum(
+            // Step 1: Spectrum analysis (pure Rust unless hooked).
+            let spectrum_res: VoiceSpectrumResult = if let Some(hook) =
+                analyze_voice_spectrum_hook.filter(|h| !h.is_none())
+            {
+                let kwargs = PyDict::new(py);
+                kwargs.set_item(
+                    "vad_probabilities",
+                    match &vad_probs_py {
+                        Some(v) => v.clone().into_any(),
+                        None => py.None().into_bound(py),
+                    },
+                )?;
+                kwargs.set_item(
+                    "noise_audio",
+                    match noise_audio {
+                        Some(v) => v.clone().into_any(),
+                        None => py.None().into_bound(py),
+                    },
+                )?;
+                kwargs.set_item(
+                    "noise_spectrum_override",
+                    match noise_spectrum_override {
+                        Some(v) => v.clone().into_any(),
+                        None => py.None().into_bound(py),
+                    },
+                )?;
+                if noise_override_vec.is_some() {
+                    kwargs.set_item("noise_reference_source_override", "validated_conservative")?;
+                } else {
+                    kwargs.set_item("noise_reference_source_override", py.None())?;
+                }
+                let sr_obj = hook.call((audio_data, sample_rate), Some(&kwargs))?;
+                let freqs = read_1d_f64(&sr_obj.getattr("freqs")?, "spectrum.freqs")?;
+                let median_spectrum_db = read_1d_f64(
+                    &sr_obj.getattr("median_spectrum_db")?,
+                    "spectrum.median_spectrum_db",
+                )?;
+                let spectral_repeatability = read_1d_f64(
+                    &sr_obj.getattr("spectral_repeatability")?,
+                    "spectrum.spectral_repeatability",
+                )?;
+                let unc_attr = sr_obj.getattr("measurement_uncertainty_db")?;
+                let measurement_uncertainty_db = if unc_attr.is_none() {
+                    vec![f64::INFINITY; freqs.len()]
+                } else {
+                    read_1d_f64(&unc_attr, "spectrum.measurement_uncertainty_db")?
+                };
+                let snr_attr = sr_obj.getattr("spectral_snr_db")?;
+                let spectral_snr_db = if snr_attr.is_none() {
+                    None
+                } else {
+                    Some(read_1d_f64(&snr_attr, "spectrum.spectral_snr_db")?)
+                };
+                VoiceSpectrumResult {
+                    window_spectra_cols: freqs.len(),
+                    window_spectra_rows: 1,
+                    window_spectra_db: Vec::new(),
+                    freqs,
+                    median_spectrum_db,
+                    voiced_window_ratio: sr_obj.getattr("voiced_window_ratio")?.extract::<f64>()?,
+                    snr_db: sr_obj.getattr("snr_db")?.extract::<f64>()?,
+                    spectral_repeatability,
+                    spectral_tilt_db_per_octave: sr_obj
+                        .getattr("spectral_tilt_db_per_octave")?
+                        .extract::<f64>()?,
+                    residual_confidence: sr_obj.getattr("residual_confidence")?.extract::<f64>()?,
+                    used_single_spectrum_fallback: sr_obj
+                        .getattr("used_single_spectrum_fallback")?
+                        .is_truthy()?,
+                    measurement_coverage: sr_obj
+                        .getattr("measurement_coverage")?
+                        .extract::<f64>()?,
+                    outlier_rejection_ratio: sr_obj
+                        .getattr("outlier_rejection_ratio")?
+                        .extract::<f64>()?,
+                    vad_probability_used: sr_obj.getattr("vad_probability_used")?.is_truthy()?,
+                    vad_active_window_ratio: sr_obj
+                        .getattr("vad_active_window_ratio")?
+                        .extract::<f64>()?,
+                    spectral_snr_db,
+                    noise_spectrum_db: None,
+                    noise_reference_source: sr_obj
+                        .getattr("noise_reference_source")?
+                        .str()?
+                        .extract::<String>()?,
+                    measurement_uncertainty_db,
+                    phonetic_coverage: sr_obj.getattr("phonetic_coverage")?.extract::<f64>()?,
+                    effective_measurement_blocks: sr_obj
+                        .getattr("effective_measurement_blocks")?
+                        .extract::<f64>()?,
+                }
+            } else {
+                let noise_override_ref = noise_override_vec
+                    .as_ref()
+                    .map(|(f, s)| (f.as_slice(), s.as_slice()));
+                let noise_source_override = noise_override_ref.map(|_| "validated_conservative");
+                analyze_voice_spectrum(
+                    &audio_vec,
+                    requested_rate,
+                    None,
+                    vad_vec.as_deref(),
+                    noise_vec.as_deref(),
+                    noise_override_ref,
+                    noise_source_override,
+                )
+                .map_err(PyValueError::new_err)?
+            };
+            check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
+
+            // Step 2: Perceptual smoothing (pure Rust).
+            let smoothing =
+                SmoothingStrength::parse(smoothing_strength).map_err(PyValueError::new_err)?;
+            let spectrum_smoothed = smooth_spectrum_perceptual(
+                &spectrum_res.freqs,
+                &spectrum_res.median_spectrum_db,
+                smoothing,
+            )
+            .map_err(PyValueError::new_err)?;
+            check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
+
+            let freqs_arr = py_buffer::to_py_f64_array(py, &spectrum_res.freqs)?;
+            let smooth_arr = py_buffer::to_py_f64_array(py, &spectrum_smoothed)?;
+
+            // Step 3: Target curve (pure Rust unless hooked).
+            let target_profile = if spectrum_res.used_single_spectrum_fallback {
+                format!("{target_preset}:{target_mode}:fallback")
+            } else {
+                format!("{target_preset}:{target_mode}")
+            };
+            let target_db: Vec<f64> =
+                if let Some(hook) = get_target_curve_hook.filter(|h| !h.is_none()) {
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("measured_db", &smooth_arr)?;
+                    kwargs.set_item("target_mode", target_mode)?;
+                    let res = hook.call((&freqs_arr, target_preset), Some(&kwargs))?;
+                    read_1d_f64(&res, "target_db")?
+                } else {
+                    match band_targets_vec.as_deref() {
+                        Some(bt) => get_target_curve_from_band_targets(
+                            &spectrum_res.freqs,
+                            bt,
+                            target_preset,
+                            Some(&spectrum_smoothed),
+                            target_mode,
+                        ),
+                        None => get_target_curve(
+                            &spectrum_res.freqs,
+                            target_preset,
+                            Some(&spectrum_smoothed),
+                            target_mode,
+                        ),
+                    }
+                    .map_err(PyValueError::new_err)?
+                };
+            check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
+            let target_arr = py_buffer::to_py_f64_array(py, &target_db)?;
+
+            // Step 4: Optimizer (pure Rust unless hooked).
+            let fit_context_dict = PyDict::new(py);
+            let eq_dict: Bound<'py, PyDict> = if let Some(hook) =
+                calculate_eq_bands_hook.filter(|h| !h.is_none())
+            {
+                let kwargs = PyDict::new(py);
+                kwargs.set_item(
+                    "spectral_repeatability",
+                    py_buffer::to_py_f64_array(py, &spectrum_res.spectral_repeatability)?,
+                )?;
+                kwargs.set_item(
+                    "spectral_uncertainty_db",
+                    py_buffer::to_py_f64_array(py, &spectrum_res.measurement_uncertainty_db)?,
+                )?;
+                kwargs.set_item("phonetic_coverage", spectrum_res.phonetic_coverage)?;
+                kwargs.set_item("voiced_window_ratio", spectrum_res.voiced_window_ratio)?;
+                kwargs.set_item("analysis_confidence", spectrum_res.residual_confidence)?;
+                kwargs.set_item("global_snr_db", spectrum_res.snr_db)?;
+                match &spectrum_res.spectral_snr_db {
+                    Some(s) => {
+                        kwargs.set_item("spectral_snr_db", py_buffer::to_py_f64_array(py, s)?)?
+                    }
+                    None => kwargs.set_item("spectral_snr_db", py.None())?,
+                }
+                kwargs.set_item(
+                    "noise_reference_source",
+                    &spectrum_res.noise_reference_source,
+                )?;
+                kwargs.set_item("noise_reference_quality", noise_reference_quality)?;
+                kwargs.set_item("noise_reference_status", noise_reference_status)?;
+                match &raw_reasons_list {
+                    Some(r) => kwargs.set_item("noise_reference_reasons", r)?,
+                    None => kwargs.set_item("noise_reference_reasons", py.None())?,
+                }
+                kwargs.set_item("target_profile", &target_profile)?;
+                kwargs.set_item(
+                    "used_spectrum_fallback",
+                    spectrum_res.used_single_spectrum_fallback,
+                )?;
+                kwargs.set_item("smoothing_strength", smoothing_strength)?;
+                kwargs.set_item("tilt_policy", tilt_policy)?;
+                kwargs.set_item("fit_context", &fit_context_dict)?;
+                kwargs.set_item(
+                    "cancel_check",
+                    match cancel_check {
+                        Some(c) => c.clone().into_any(),
+                        None => py.None().into_bound(py),
+                    },
+                )?;
+                kwargs.set_item("sample_rate", requested_rate)?;
+                hook.call((&freqs_arr, &smooth_arr, &target_arr), Some(&kwargs))?
+                    .cast_into::<PyDict>()?
+            } else {
+                let opt_req = OptimizerRequest {
+                    freqs: &spectrum_res.freqs,
+                    measured_db: &spectrum_smoothed,
+                    target_db: &target_db,
+                    spectral_repeatability: Some(&spectrum_res.spectral_repeatability),
+                    spectral_uncertainty_db: Some(&spectrum_res.measurement_uncertainty_db),
+                    phonetic_coverage: Some(spectrum_res.phonetic_coverage),
+                    voiced_window_ratio: spectrum_res.voiced_window_ratio,
+                    analysis_confidence: Some(spectrum_res.residual_confidence),
+                    global_snr_db: Some(spectrum_res.snr_db),
+                    spectral_snr_db: spectrum_res.spectral_snr_db.as_deref(),
+                    noise_reference_source: &spectrum_res.noise_reference_source,
+                    noise_reference_quality,
+                    noise_reference_status,
+                    noise_reference_reasons: reasons_strings,
+                    target_profile: &target_profile,
+                    used_spectrum_fallback: spectrum_res.used_single_spectrum_fallback,
+                    smoothing_strength,
+                    tilt_policy,
+                    sample_rate: requested_rate,
+                };
+                let mut cancel_err: Option<PyErr> = None;
+                let opt_res = calculate_eq_bands_fit(&opt_req, || {
+                    if let Err(e) =
+                        check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())
+                    {
+                        cancel_err = Some(e);
+                        return Err(OptimizerError::Cancelled);
+                    }
+                    Ok(())
+                });
+                let eq_res = match opt_res {
+                    Ok(v) => v,
+                    Err(OptimizerError::Cancelled) => {
+                        return Err(cancel_err.unwrap_or_else(|| {
+                            optimizer_err_to_py(py, OptimizerError::Cancelled)
+                        }));
+                    }
+                    Err(OptimizerError::InvalidInput(msg)) => {
+                        return Err(PyValueError::new_err(msg))
+                    }
+                };
+                fit_context_dict
+                    .call_method1("update", (fit_context_to_pydict(py, &eq_res.fit_context)?,))?;
+                build_eq_dict(py, &eq_res, raw_reasons_list.as_ref())?
+            };
+            check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
+
+            // Dynamic mud band proposal (pure Rust).
+            let apply_recommended = eq_dict
+                .call_method1("get", ("apply_recommended", false))?
+                .is_truthy()?;
+            let capture_confidence = match eq_dict.get_item("capture_confidence")? {
+                Some(v) if !v.is_none() => v.extract::<f64>().ok().filter(|f| f.is_finite()),
+                _ => None,
+            };
+            let mut global_snr_for_mud = None;
+            for key in [
+                "noise_referenced_snr_db",
+                "spectrum_snr_db",
+                "global_snr_db",
+            ] {
+                if let Some(v) = eq_dict.get_item(key)? {
+                    if !v.is_none() {
+                        if let Ok(parsed) = v.extract::<f64>() {
+                            if parsed.is_finite() {
+                                global_snr_for_mud = Some(parsed);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let mud_inputs = DynamicMudInputs {
+                apply_recommended,
+                capture_confidence,
+                global_snr_db: global_snr_for_mud,
+            };
+            let mud_proposal = propose_dynamic_mud_band(
                 &audio_vec,
                 requested_rate,
-                None,
+                &spectrum_res.freqs,
+                &spectrum_smoothed,
+                &target_db,
+                &mud_inputs,
                 vad_vec.as_deref(),
-                noise_vec.as_deref(),
-                noise_override_ref,
-                noise_source_override,
+            );
+            (
+                spectrum_res,
+                spectrum_smoothed,
+                target_db,
+                fit_context_dict,
+                eq_dict,
+                mud_proposal,
             )
-            .map_err(PyValueError::new_err)?
         };
-        check_py_cancelled(py, cancel_check)?;
-
-        // Step 2: Perceptual smoothing (pure Rust).
-        let smoothing =
-            SmoothingStrength::parse(smoothing_strength).map_err(PyValueError::new_err)?;
-        let spectrum_smoothed = smooth_spectrum_perceptual(
-            &spectrum_res.freqs,
-            &spectrum_res.median_spectrum_db,
-            smoothing,
-        )
-        .map_err(PyValueError::new_err)?;
-        check_py_cancelled(py, cancel_check)?;
 
         let freqs_arr = py_buffer::to_py_f64_array(py, &spectrum_res.freqs)?;
         let raw_spec_arr = py_buffer::to_py_f64_array(py, &spectrum_res.median_spectrum_db)?;
         let smooth_arr = py_buffer::to_py_f64_array(py, &spectrum_smoothed)?;
-
-        // Step 3: Target curve (pure Rust unless hooked).
-        let target_profile = if spectrum_res.used_single_spectrum_fallback {
-            format!("{target_preset}:{target_mode}:fallback")
-        } else {
-            format!("{target_preset}:{target_mode}")
-        };
-        let target_db: Vec<f64> = if let Some(hook) = get_target_curve_hook.filter(|h| !h.is_none())
-        {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("measured_db", &smooth_arr)?;
-            kwargs.set_item("target_mode", target_mode)?;
-            let res = hook.call((&freqs_arr, target_preset), Some(&kwargs))?;
-            read_1d_f64(&res, "target_db")?
-        } else {
-            match band_targets_vec.as_deref() {
-                Some(bt) => get_target_curve_from_band_targets(
-                    &spectrum_res.freqs,
-                    bt,
-                    target_preset,
-                    Some(&spectrum_smoothed),
-                    target_mode,
-                ),
-                None => get_target_curve(
-                    &spectrum_res.freqs,
-                    target_preset,
-                    Some(&spectrum_smoothed),
-                    target_mode,
-                ),
-            }
-            .map_err(PyValueError::new_err)?
-        };
-        check_py_cancelled(py, cancel_check)?;
         let target_arr = py_buffer::to_py_f64_array(py, &target_db)?;
-
-        // Step 4: Optimizer (pure Rust unless hooked).
-        let fit_context_dict = PyDict::new(py);
-        let mut eq_dict: Bound<'py, PyDict> = if let Some(hook) =
-            calculate_eq_bands_hook.filter(|h| !h.is_none())
-        {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item(
-                "spectral_repeatability",
-                py_buffer::to_py_f64_array(py, &spectrum_res.spectral_repeatability)?,
-            )?;
-            kwargs.set_item(
-                "spectral_uncertainty_db",
-                py_buffer::to_py_f64_array(py, &spectrum_res.measurement_uncertainty_db)?,
-            )?;
-            kwargs.set_item("phonetic_coverage", spectrum_res.phonetic_coverage)?;
-            kwargs.set_item("voiced_window_ratio", spectrum_res.voiced_window_ratio)?;
-            kwargs.set_item("analysis_confidence", spectrum_res.residual_confidence)?;
-            kwargs.set_item("global_snr_db", spectrum_res.snr_db)?;
-            match &spectrum_res.spectral_snr_db {
-                Some(s) => {
-                    kwargs.set_item("spectral_snr_db", py_buffer::to_py_f64_array(py, s)?)?
-                }
-                None => kwargs.set_item("spectral_snr_db", py.None())?,
-            }
-            kwargs.set_item(
-                "noise_reference_source",
-                &spectrum_res.noise_reference_source,
-            )?;
-            kwargs.set_item("noise_reference_quality", noise_reference_quality)?;
-            kwargs.set_item("noise_reference_status", noise_reference_status)?;
-            match &raw_reasons_list {
-                Some(r) => kwargs.set_item("noise_reference_reasons", r)?,
-                None => kwargs.set_item("noise_reference_reasons", py.None())?,
-            }
-            kwargs.set_item("target_profile", &target_profile)?;
-            kwargs.set_item(
-                "used_spectrum_fallback",
-                spectrum_res.used_single_spectrum_fallback,
-            )?;
-            kwargs.set_item("smoothing_strength", smoothing_strength)?;
-            kwargs.set_item("tilt_policy", tilt_policy)?;
-            kwargs.set_item("fit_context", &fit_context_dict)?;
-            kwargs.set_item(
-                "cancel_check",
-                match cancel_check {
-                    Some(c) => c.clone().into_any(),
-                    None => py.None().into_bound(py),
-                },
-            )?;
-            kwargs.set_item("sample_rate", requested_rate)?;
-            hook.call((&freqs_arr, &smooth_arr, &target_arr), Some(&kwargs))?
-                .cast_into::<PyDict>()?
-        } else {
-            let opt_req = OptimizerRequest {
-                freqs: &spectrum_res.freqs,
-                measured_db: &spectrum_smoothed,
-                target_db: &target_db,
-                spectral_repeatability: Some(&spectrum_res.spectral_repeatability),
-                spectral_uncertainty_db: Some(&spectrum_res.measurement_uncertainty_db),
-                phonetic_coverage: Some(spectrum_res.phonetic_coverage),
-                voiced_window_ratio: spectrum_res.voiced_window_ratio,
-                analysis_confidence: Some(spectrum_res.residual_confidence),
-                global_snr_db: Some(spectrum_res.snr_db),
-                spectral_snr_db: spectrum_res.spectral_snr_db.as_deref(),
-                noise_reference_source: &spectrum_res.noise_reference_source,
-                noise_reference_quality,
-                noise_reference_status,
-                noise_reference_reasons: reasons_strings,
-                target_profile: &target_profile,
-                used_spectrum_fallback: spectrum_res.used_single_spectrum_fallback,
-                smoothing_strength,
-                tilt_policy,
-                sample_rate: requested_rate,
-            };
-            let mut cancel_err: Option<PyErr> = None;
-            let opt_res = calculate_eq_bands_fit(&opt_req, || {
-                if let Err(e) = check_py_cancelled(py, cancel_check) {
-                    cancel_err = Some(e);
-                    return Err(OptimizerError::Cancelled);
-                }
-                Ok(())
-            });
-            let eq_res = match opt_res {
-                Ok(v) => v,
-                Err(OptimizerError::Cancelled) => {
-                    return Err(cancel_err.unwrap_or_else(|| {
-                        match py
-                            .import("mic_eq.analysis.cancellation")
-                            .and_then(|m| m.getattr("AnalysisCancelled"))
-                            .and_then(|cls| cls.call1(("analysis cancelled",)))
-                        {
-                            Ok(exc) => PyErr::from_value(exc),
-                            Err(e) => e,
-                        }
-                    }));
-                }
-                Err(OptimizerError::InvalidInput(msg)) => return Err(PyValueError::new_err(msg)),
-            };
-            fit_context_dict
-                .call_method1("update", (fit_context_to_pydict(py, &eq_res.fit_context)?,))?;
-            build_eq_dict(py, &eq_res, raw_reasons_list.as_ref())?
-        };
-        check_py_cancelled(py, cancel_check)?;
 
         attach_measurement_metadata(
             &eq_dict,
@@ -964,45 +1186,7 @@ pub(crate) fn auto_eq_analyze<'py>(
             noise_reference_status,
         )?;
 
-        // Dynamic mud band proposal (pure Rust).
-        let apply_recommended = eq_dict
-            .call_method1("get", ("apply_recommended", false))?
-            .is_truthy()?;
-        let capture_confidence = match eq_dict.get_item("capture_confidence")? {
-            Some(v) if !v.is_none() => v.extract::<f64>().ok().filter(|f| f.is_finite()),
-            _ => None,
-        };
-        let mut global_snr_for_mud = None;
-        for key in [
-            "noise_referenced_snr_db",
-            "spectrum_snr_db",
-            "global_snr_db",
-        ] {
-            if let Some(v) = eq_dict.get_item(key)? {
-                if !v.is_none() {
-                    if let Ok(parsed) = v.extract::<f64>() {
-                        if parsed.is_finite() {
-                            global_snr_for_mud = Some(parsed);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let mud_inputs = DynamicMudInputs {
-            apply_recommended,
-            capture_confidence,
-            global_snr_db: global_snr_for_mud,
-        };
-        if let Some(proposal) = propose_dynamic_mud_band(
-            &audio_vec,
-            requested_rate,
-            &spectrum_res.freqs,
-            &spectrum_smoothed,
-            &target_db,
-            &mud_inputs,
-            vad_vec.as_deref(),
-        ) {
+        if let Some(proposal) = dynamic_mud_opt {
             eq_dict.set_item(
                 "dynamic_mud_proposal",
                 mud_proposal_to_pydict(py, &proposal)?,
@@ -1045,6 +1229,9 @@ pub(crate) fn auto_eq_analyze<'py>(
                     None => py.None().into_bound(py),
                 },
             )?;
+            if let Some(tok) = cancel_token {
+                kwargs.set_item("cancel_token", tok.clone())?;
+            }
             eq_dict = hc
                 .call((audio_for_headroom, sample_rate, &eq_dict), Some(&kwargs))?
                 .cast_into::<PyDict>()?;
@@ -1056,7 +1243,7 @@ pub(crate) fn auto_eq_analyze<'py>(
         if !post_apply {
             let _ = eq_dict.del_item("dynamic_mud_proposal");
         }
-        check_py_cancelled(py, cancel_check)?;
+        check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
 
         // Step 5: Validation on unsmoothed spectrum_db.
         let val_dict: Bound<'py, PyDict> =

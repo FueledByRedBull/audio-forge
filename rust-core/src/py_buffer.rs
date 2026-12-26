@@ -16,6 +16,8 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyList, PyString, PyType};
 
+const MAX_NESTING_DEPTH: usize = 32;
+
 static ARRAY_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 fn array_type<'py>(py: Python<'py>) -> PyResult<&'py Bound<'py, PyType>> {
@@ -35,7 +37,23 @@ fn new_typed_array<'py>(
     let cls = array_type(py)?;
     let arr = cls.call1((typecode,))?;
     if !bytes.is_empty() {
-        arr.call_method1("frombytes", (PyBytes::new(py, bytes),))?;
+        // SAFETY: `bytes` is a valid immutable slice that outlives the temporary
+        // `memoryview`; `array.frombytes` reads synchronously, and we release the
+        // view before returning so no dangling pointer can escape.
+        let mv_ptr = unsafe {
+            pyo3::ffi::PyMemoryView_FromMemory(
+                bytes.as_ptr() as *mut std::ffi::c_char,
+                bytes.len() as pyo3::ffi::Py_ssize_t,
+                pyo3::ffi::PyBUF_READ,
+            )
+        };
+        if mv_ptr.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        let mv = unsafe { Bound::from_owned_ptr(py, mv_ptr) };
+        let res = arr.call_method1(pyo3::intern!(py, "frombytes"), (&mv,));
+        let _ = mv.call_method0(pyo3::intern!(py, "release"));
+        res?;
     }
     Ok(arr)
 }
@@ -82,8 +100,23 @@ pub(crate) fn to_py_isize_array<'py>(
     py: Python<'py>,
     data: &[isize],
 ) -> PyResult<Bound<'py, PyAny>> {
-    let wide: Vec<i64> = data.iter().map(|&v| v as i64).collect();
-    to_py_i64_array(py, &wide)
+    #[cfg(target_pointer_width = "64")]
+    {
+        let byte_len = std::mem::size_of_val(data);
+        let bytes = if byte_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: On 64-bit targets `isize` has identical size/layout to `i64`
+            // with no padding bytes.
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) }
+        };
+        new_typed_array(py, "q", bytes)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let wide: Vec<i64> = data.iter().map(|&v| v as i64).collect();
+        to_py_i64_array(py, &wide)
+    }
 }
 
 /// Convert a Rust `&[bool]` slice to Python `list[bool]`.
@@ -163,6 +196,18 @@ fn validate_numeric_buffer_format(
     Ok(())
 }
 
+fn read_typed_buf_map<Src, Dst>(
+    py: Python<'_>,
+    untyped: PyUntypedBuffer,
+    convert: impl Fn(Src) -> Dst,
+) -> PyResult<Vec<Dst>>
+where
+    Src: pyo3::buffer::Element + Copy,
+{
+    let typed: PyBuffer<Src> = untyped.into_typed()?;
+    Ok(typed.to_vec(py)?.into_iter().map(convert).collect())
+}
+
 fn try_read_buffer_as_f64(value: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<usize>, Vec<f64>)>> {
     if value.is_instance_of::<PyBytes>() || value.is_instance_of::<PyByteArray>() {
         return Err(PyTypeError::new_err(
@@ -189,40 +234,31 @@ fn try_read_buffer_as_f64(value: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<usiz
             typed.to_vec(py)?
         }
         (ElementType::Float { bytes: 4 }, 4) => {
-            let typed: PyBuffer<f32> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(f64::from).collect()
+            read_typed_buf_map::<f32, f64>(py, untyped, f64::from)?
         }
         (ElementType::SignedInteger { bytes: 8 }, 8) => {
-            let typed: PyBuffer<i64> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(|v| v as f64).collect()
+            read_typed_buf_map(py, untyped, |v: i64| v as f64)?
         }
         (ElementType::SignedInteger { bytes: 4 }, 4) => {
-            let typed: PyBuffer<i32> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(f64::from).collect()
+            read_typed_buf_map::<i32, f64>(py, untyped, f64::from)?
         }
         (ElementType::SignedInteger { bytes: 2 }, 2) => {
-            let typed: PyBuffer<i16> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(f64::from).collect()
+            read_typed_buf_map::<i16, f64>(py, untyped, f64::from)?
         }
         (ElementType::SignedInteger { bytes: 1 }, 1) => {
-            let typed: PyBuffer<i8> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(f64::from).collect()
+            read_typed_buf_map::<i8, f64>(py, untyped, f64::from)?
         }
         (ElementType::UnsignedInteger { bytes: 8 }, 8) => {
-            let typed: PyBuffer<u64> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(|v| v as f64).collect()
+            read_typed_buf_map(py, untyped, |v: u64| v as f64)?
         }
         (ElementType::UnsignedInteger { bytes: 4 }, 4) => {
-            let typed: PyBuffer<u32> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(f64::from).collect()
+            read_typed_buf_map::<u32, f64>(py, untyped, f64::from)?
         }
         (ElementType::UnsignedInteger { bytes: 2 }, 2) => {
-            let typed: PyBuffer<u16> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(f64::from).collect()
+            read_typed_buf_map::<u16, f64>(py, untyped, f64::from)?
         }
         (ElementType::UnsignedInteger { bytes: 1 }, 1) => {
-            let typed: PyBuffer<u8> = untyped.into_typed()?;
-            typed.to_vec(py)?.into_iter().map(f64::from).collect()
+            read_typed_buf_map::<u8, f64>(py, untyped, f64::from)?
         }
         (ElementType::Bool, 1) => {
             drop(untyped);
@@ -262,15 +298,52 @@ fn try_read_buffer_as_f32(value: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<usiz
         return Ok(Some((shape, Vec::new())));
     }
 
-    if elem_type == (ElementType::Float { bytes: 4 }) && item_size == 4 {
-        let typed: PyBuffer<f32> = untyped.into_typed()?;
-        return Ok(Some((shape, typed.to_vec(py)?)));
-    }
-    drop(untyped);
-    let Some((shape, vals)) = try_read_buffer_as_f64(value)? else {
-        return Ok(None);
+    let out = match (elem_type, item_size) {
+        (ElementType::Float { bytes: 4 }, 4) => {
+            let typed: PyBuffer<f32> = untyped.into_typed()?;
+            typed.to_vec(py)?
+        }
+        (ElementType::Float { bytes: 8 }, 8) => read_typed_buf_map(py, untyped, |v: f64| v as f32)?,
+        (ElementType::SignedInteger { bytes: 8 }, 8) => {
+            read_typed_buf_map(py, untyped, |v: i64| v as f32)?
+        }
+        (ElementType::SignedInteger { bytes: 4 }, 4) => {
+            read_typed_buf_map(py, untyped, |v: i32| v as f32)?
+        }
+        (ElementType::SignedInteger { bytes: 2 }, 2) => {
+            read_typed_buf_map::<i16, f32>(py, untyped, f32::from)?
+        }
+        (ElementType::SignedInteger { bytes: 1 }, 1) => {
+            read_typed_buf_map::<i8, f32>(py, untyped, f32::from)?
+        }
+        (ElementType::UnsignedInteger { bytes: 8 }, 8) => {
+            read_typed_buf_map(py, untyped, |v: u64| v as f32)?
+        }
+        (ElementType::UnsignedInteger { bytes: 4 }, 4) => {
+            read_typed_buf_map(py, untyped, |v: u32| v as f32)?
+        }
+        (ElementType::UnsignedInteger { bytes: 2 }, 2) => {
+            read_typed_buf_map::<u16, f32>(py, untyped, f32::from)?
+        }
+        (ElementType::UnsignedInteger { bytes: 1 }, 1) => {
+            read_typed_buf_map::<u8, f32>(py, untyped, f32::from)?
+        }
+        (ElementType::Bool, 1) => {
+            drop(untyped);
+            let bytes = copy_bool_buffer_bytes(py, value)?;
+            bytes
+                .into_iter()
+                .map(|b| if b != 0 { 1.0 } else { 0.0 })
+                .collect()
+        }
+        _ => {
+            return Err(PyTypeError::new_err(format!(
+                "unsupported buffer format {:?} (itemsize={item_size})",
+                String::from_utf8_lossy(fmt_bytes)
+            )));
+        }
     };
-    Ok(Some((shape, vals.into_iter().map(|v| v as f32).collect())))
+    Ok(Some((shape, out)))
 }
 
 fn try_read_buffer_as_i64(value: &Bound<'_, PyAny>) -> PyResult<Option<(Vec<usize>, Vec<i64>)>> {
@@ -420,6 +493,15 @@ fn extract_scalar_i64(value: &Bound<'_, PyAny>) -> Option<i64> {
 
 /// Extract any buffer, nested sequence, or scalar as `(shape, flat_f64_values)` in C order.
 pub(crate) fn flattened_f64(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<f64>)> {
+    flattened_f64_depth(value, 0)
+}
+
+fn flattened_f64_depth(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<(Vec<usize>, Vec<f64>)> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(PyValueError::new_err(
+            "sequence nesting depth exceeds limit",
+        ));
+    }
     reject_non_array_object(value)?;
     if let Some(pair) = try_read_buffer_as_f64(value)? {
         return Ok(pair);
@@ -438,7 +520,7 @@ pub(crate) fn flattened_f64(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, V
     let mut child_shape: Option<Vec<usize>> = None;
     let mut flat = Vec::new();
     for item in &items {
-        let (sub_shape, sub_vals) = flattened_f64(item)?;
+        let (sub_shape, sub_vals) = flattened_f64_depth(item, depth + 1)?;
         match &child_shape {
             None => {
                 flat.reserve(items.len().saturating_mul(sub_vals.len()));
@@ -467,12 +549,21 @@ pub(crate) fn flattened_f32(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, V
     if let Some(pair) = try_read_buffer_as_f32(value)? {
         return Ok(pair);
     }
-    let (shape, vals) = flattened_f64(value)?;
+    let (shape, vals) = flattened_f64_depth(value, 0)?;
     Ok((shape, vals.into_iter().map(|v| v as f32).collect()))
 }
 
 /// Extract any buffer, nested sequence, or scalar as `(shape, flat_i64_values)` in C order.
 pub(crate) fn flattened_i64(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<i64>)> {
+    flattened_i64_depth(value, 0)
+}
+
+fn flattened_i64_depth(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<(Vec<usize>, Vec<i64>)> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(PyValueError::new_err(
+            "sequence nesting depth exceeds limit",
+        ));
+    }
     reject_non_array_object(value)?;
     if let Some(pair) = try_read_buffer_as_i64(value)? {
         return Ok(pair);
@@ -491,7 +582,7 @@ pub(crate) fn flattened_i64(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, V
     let mut child_shape: Option<Vec<usize>> = None;
     let mut flat = Vec::new();
     for item in &items {
-        let (sub_shape, sub_vals) = flattened_i64(item)?;
+        let (sub_shape, sub_vals) = flattened_i64_depth(item, depth + 1)?;
         match &child_shape {
             None => {
                 flat.reserve(items.len().saturating_mul(sub_vals.len()));
@@ -516,6 +607,18 @@ pub(crate) fn flattened_i64(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, V
 
 /// Extract any buffer, nested sequence, or scalar as `(shape, flat_bool_values)` in C order.
 pub(crate) fn flattened_bool(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<bool>)> {
+    flattened_bool_depth(value, 0)
+}
+
+fn flattened_bool_depth(
+    value: &Bound<'_, PyAny>,
+    depth: usize,
+) -> PyResult<(Vec<usize>, Vec<bool>)> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(PyValueError::new_err(
+            "sequence nesting depth exceeds limit",
+        ));
+    }
     reject_non_array_object(value)?;
     if let Some(pair) = try_read_buffer_as_bool(value)? {
         return Ok(pair);
@@ -537,7 +640,7 @@ pub(crate) fn flattened_bool(value: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, 
     let mut child_shape: Option<Vec<usize>> = None;
     let mut flat = Vec::new();
     for item in &items {
-        let (sub_shape, sub_vals) = flattened_bool(item)?;
+        let (sub_shape, sub_vals) = flattened_bool_depth(item, depth + 1)?;
         match &child_shape {
             None => {
                 flat.reserve(items.len().saturating_mul(sub_vals.len()));
@@ -790,6 +893,24 @@ mod tests {
                 validate_numeric_buffer_format(b"f", ElementType::Float { bytes: 4 }, 4, "")
                     .is_ok()
             );
+        });
+    }
+
+    #[test]
+    fn cyclic_lists_are_rejected_with_value_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let cyclic = PyList::empty(py);
+            cyclic.append(&cyclic).unwrap();
+            for result in [
+                flattened_f64(cyclic.as_any()).map(|_| ()),
+                flattened_f32(cyclic.as_any()).map(|_| ()),
+                flattened_i64(cyclic.as_any()).map(|_| ()),
+                flattened_bool(cyclic.as_any()).map(|_| ()),
+            ] {
+                let err = result.expect_err("cyclic list must be rejected");
+                assert!(err.is_instance_of::<PyValueError>(py), "got {err}");
+            }
         });
     }
 }

@@ -63,7 +63,7 @@ use std::time::Instant;
 /// Gate operating modes
 #[cfg(feature = "vad")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[pyclass(eq, eq_int, skip_from_py_object)]
+#[pyclass(eq, eq_int)]
 pub enum PyGateMode {
     /// Traditional gate using only level threshold
     ThresholdOnly = 0,
@@ -313,18 +313,25 @@ fn linear_to_db(value: f32) -> f32 {
 }
 
 fn percentile_f32(values: &mut [f32], percentile: f32) -> f32 {
-    if values.is_empty() {
+    let len = values.len();
+    if len == 0 {
         return 0.0;
     }
-    values.sort_by(f32::total_cmp);
-    let position = (values.len().saturating_sub(1) as f32) * percentile.clamp(0.0, 1.0);
+    let position = (len.saturating_sub(1) as f32) * percentile.clamp(0.0, 1.0);
     let lower = position.floor() as usize;
     let upper = position.ceil() as usize;
+    values.select_nth_unstable_by(lower, f32::total_cmp);
+    let lower_val = values[lower];
     if lower == upper {
-        values[lower]
+        lower_val
     } else {
+        let upper_val = values[lower + 1..]
+            .iter()
+            .copied()
+            .min_by(f32::total_cmp)
+            .unwrap_or(lower_val);
         let fraction = position - lower as f32;
-        values[lower] + fraction * (values[upper] - values[lower])
+        lower_val + fraction * (upper_val - lower_val)
     }
 }
 
@@ -354,7 +361,7 @@ fn compressor_pumping_score(gr_trace_db: &[f32], cadence_hz: f32) -> f32 {
         deltas.push((value - previous_input).abs() * cadence_hz / 50.0);
         previous_input = value;
     }
-    let robust_limit = percentile_f32(&mut bandpass_abs.clone(), 0.95);
+    let robust_limit = percentile_f32(&mut bandpass_abs, 0.95);
     let robust_rms = if bandpass_abs.is_empty() {
         0.0
     } else {
@@ -935,21 +942,17 @@ pub fn simulate_auto_makeup_control(
         diagnostics.set_item("gain_reduction_db", gain_reduction_db)?;
         diagnostics.set_item("input_rms_db", input_rms_db)?;
         diagnostics.set_item("output_rms_db", output_rms_db)?;
-        diagnostics.set_item(
-            "p95_block_runtime_ms",
-            percentile_f32(&mut block_runtime_ms.clone(), 0.95),
-        )?;
-        diagnostics.set_item(
-            "p99_block_runtime_ms",
-            percentile_f32(&mut block_runtime_ms.clone(), 0.99),
-        )?;
-        diagnostics.set_item(
-            "max_block_runtime_ms",
-            block_runtime_ms
-                .into_iter()
-                .max_by(f32::total_cmp)
-                .unwrap_or(0.0),
-        )?;
+        let mut block_runtime_ms = block_runtime_ms;
+        let max_block_runtime_ms = block_runtime_ms
+            .iter()
+            .copied()
+            .max_by(f32::total_cmp)
+            .unwrap_or(0.0);
+        let p95_block_runtime_ms = percentile_f32(&mut block_runtime_ms, 0.95);
+        let p99_block_runtime_ms = percentile_f32(&mut block_runtime_ms, 0.99);
+        diagnostics.set_item("p95_block_runtime_ms", p95_block_runtime_ms)?;
+        diagnostics.set_item("p99_block_runtime_ms", p99_block_runtime_ms)?;
+        diagnostics.set_item("max_block_runtime_ms", max_block_runtime_ms)?;
         if return_output_audio {
             diagnostics.set_item(
                 "output_audio",
@@ -1040,6 +1043,202 @@ fn build_offline_gate_from_params(
     gate
 }
 
+/// Resolve a DeepFilter `.afdf` path for pooled offline inference when enabled
+/// and verified, returning `None` to fall back to `new_noise_suppression_engine`
+/// for full diagnostic error reporting.
+#[cfg(all(feature = "vad", feature = "deepfilter"))]
+fn resolve_offline_deepfilter_path(
+    model: crate::dsp::deepfilter_ffi::DeepFilterModel,
+) -> Option<std::path::PathBuf> {
+    crate::dsp::deepfilter_ffi::DeepFilterProcessor::verified_model_path(model)
+}
+
+#[cfg(all(feature = "vad", feature = "deepfilter"))]
+fn run_gate_suppressor_order_cached_deepfilter(
+    audio: &[f32],
+    vad_probabilities: &[f32],
+    params: &GateSuppressorOrderParams,
+    df_model: crate::dsp::deepfilter_ffi::DeepFilterModel,
+    model_path: &std::path::Path,
+) -> Result<GateSuppressorOrderMetrics, String> {
+    let block_count = audio.len().div_ceil(RNNOISE_FRAME_SIZE);
+    let mut gate = build_offline_gate_from_params(params, 48_000.0);
+    let latency_samples = df_model.latency_samples();
+    let latency_frames = latency_samples.div_ceil(RNNOISE_FRAME_SIZE);
+    let compensation_delay = match df_model {
+        crate::dsp::deepfilter_ffi::DeepFilterModel::LowLatency => RNNOISE_FRAME_SIZE,
+        crate::dsp::deepfilter_ffi::DeepFilterModel::Standard => 0,
+    };
+    let strength = crate::dsp::util::unit_or(params.suppressor_strength, 1.0);
+    let suppressor_before_gate = params.suppressor_before_gate;
+    let vad_available = params.vad_available;
+    let gate_enabled = params.gate_enabled;
+    let started = Instant::now();
+
+    crate::dsp::deepfilter_ort::with_cached_offline_deepfilter(
+        model_path,
+        params.attenuation_limit_db,
+        |df| {
+            df.reset();
+            df.set_post_filter_beta(0.0);
+            let mut gate_compensation =
+                crate::dsp::noise_suppressor::GateCompensation::new(compensation_delay);
+            let mut dry_delay = [0.0_f32; RNNOISE_FRAME_SIZE * 3];
+            let mut dry_delay_index = 0_usize;
+            let mut aligned_dry = [0.0_f32; RNNOISE_FRAME_SIZE];
+            let mut wet = [0.0_f32; RNNOISE_FRAME_SIZE];
+            let mut output = Vec::with_capacity(audio.len() + latency_samples);
+            let mut gate_gain = Vec::with_capacity(block_count);
+            let mut dry_audio = params
+                .return_dry_audio
+                .then(|| Vec::with_capacity(audio.len()));
+            let mut activity_evidence = Vec::with_capacity(block_count);
+
+            let mut process_df_frame = |input: &[f32; RNNOISE_FRAME_SIZE],
+                                        controls: &[GateControl; RNNOISE_FRAME_SIZE],
+                                        out: &mut [f32; RNNOISE_FRAME_SIZE]|
+             -> Result<(), String> {
+                for (&src, dst) in input.iter().zip(aligned_dry.iter_mut()) {
+                    *dst = dry_delay[dry_delay_index];
+                    dry_delay[dry_delay_index] = src;
+                    dry_delay_index += 1;
+                    if dry_delay_index == latency_samples {
+                        dry_delay_index = 0;
+                    }
+                }
+                df.process_frame(input, &mut wet)
+                    .map_err(|e| format!("DeepFilterNet ONNX inference failed: {e}"))?;
+                if wet.iter().any(|s| !s.is_finite()) {
+                    return Err("DeepFilterNet processing produced non-finite output".to_string());
+                }
+                for (i, (&w, &d)) in wet.iter().zip(aligned_dry.iter()).enumerate() {
+                    let ratio = gate_compensation.next_ratio(controls[i]);
+                    let compensated = if ratio != 1.0 { w * ratio } else { w };
+                    out[i] = compensated * strength + d * (1.0 - strength);
+                }
+                Ok(())
+            };
+
+            for (block_index, chunk) in audio.chunks(RNNOISE_FRAME_SIZE).enumerate() {
+                let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+                frame[..chunk.len()].copy_from_slice(chunk);
+                let mut processed = [0.0_f32; RNNOISE_FRAME_SIZE];
+                if suppressor_before_gate {
+                    let controls = [GateControl::BYPASS; RNNOISE_FRAME_SIZE];
+                    process_df_frame(&frame, &controls, &mut processed)?;
+                    if block_index >= latency_frames {
+                        let source_index = block_index - latency_frames;
+                        gate.set_external_vad_probability(
+                            vad_probabilities[source_index],
+                            vad_available,
+                        );
+                        gate.process_block_inplace(&mut processed);
+                        gate_gain.push(gate.current_gain());
+                        activity_evidence.push(gate_auto_makeup_activity(
+                            &gate,
+                            vad_probabilities[source_index],
+                            if vad_available { 1.0 } else { 0.0 },
+                            gate_enabled,
+                        ));
+                        output.extend_from_slice(&processed);
+                    }
+                } else {
+                    let mut gate_controls = [GateControl::BYPASS; RNNOISE_FRAME_SIZE];
+                    gate.set_external_vad_probability(
+                        vad_probabilities[block_index],
+                        vad_available,
+                    );
+                    gate.process_block_with_gate_control(&mut frame, &mut gate_controls);
+                    gate_gain.push(gate.current_gain());
+                    activity_evidence.push(gate_auto_makeup_activity(
+                        &gate,
+                        vad_probabilities[block_index],
+                        if vad_available { 1.0 } else { 0.0 },
+                        gate_enabled,
+                    ));
+                    if let Some(dry_audio) = dry_audio.as_mut() {
+                        dry_audio.extend_from_slice(&frame);
+                    }
+                    process_df_frame(&frame, &gate_controls, &mut processed)?;
+                    if block_index >= latency_frames {
+                        output.extend_from_slice(&processed);
+                    }
+                }
+            }
+
+            let gate_diagnostics_before_flush = (
+                gate.chatter_event_count(),
+                gate.noise_floor(),
+                gate.noise_floor_reliability(),
+            );
+            for flush_index in 0..latency_frames {
+                let mut frame = [0.0_f32; RNNOISE_FRAME_SIZE];
+                let mut processed = [0.0_f32; RNNOISE_FRAME_SIZE];
+                let controls = if suppressor_before_gate {
+                    [GateControl::BYPASS; RNNOISE_FRAME_SIZE]
+                } else {
+                    let mut gate_controls = [GateControl::BYPASS; RNNOISE_FRAME_SIZE];
+                    gate.process_block_with_gate_control(&mut frame, &mut gate_controls);
+                    gate_controls
+                };
+                process_df_frame(&frame, &controls, &mut processed)?;
+                let output_frame_index = block_count + flush_index;
+                if output_frame_index >= latency_frames && block_count > 0 {
+                    if suppressor_before_gate {
+                        let source_index = output_frame_index - latency_frames;
+                        gate.set_external_vad_probability(
+                            vad_probabilities[source_index],
+                            vad_available,
+                        );
+                        gate.process_block_inplace(&mut processed);
+                        gate_gain.push(gate.current_gain());
+                        activity_evidence.push(gate_auto_makeup_activity(
+                            &gate,
+                            vad_probabilities[source_index],
+                            if vad_available { 1.0 } else { 0.0 },
+                            gate_enabled,
+                        ));
+                    }
+                    output.extend_from_slice(&processed);
+                }
+            }
+
+            output.truncate(audio.len());
+            if let Some(dry_audio) = dry_audio.as_mut() {
+                dry_audio.truncate(audio.len());
+            }
+
+            Ok(GateSuppressorOrderMetrics {
+                output_audio: output,
+                dry_audio,
+                gate_gain,
+                gate_chatter_event_count: if suppressor_before_gate {
+                    gate.chatter_event_count()
+                } else {
+                    gate_diagnostics_before_flush.0
+                },
+                gate_noise_floor_db: if suppressor_before_gate {
+                    gate.noise_floor()
+                } else {
+                    gate_diagnostics_before_flush.1
+                },
+                gate_noise_floor_reliability: if suppressor_before_gate {
+                    gate.noise_floor_reliability()
+                } else {
+                    gate_diagnostics_before_flush.2
+                },
+                noise_model: params.noise_model.id(),
+                gate_mode: params.gate_mode as u8,
+                suppressor_latency_samples: latency_samples,
+                runtime_ms: started.elapsed().as_secs_f64() * 1000.0,
+                auto_makeup_activity: params
+                    .return_auto_makeup_activity
+                    .then_some(activity_evidence),
+            })
+        },
+    )
+}
+
 /// Pure-Rust offline gate/suppressor order simulator (zero Python/GIL interaction).
 #[cfg(feature = "vad")]
 pub(crate) fn run_simulate_gate_suppressor_order(
@@ -1066,6 +1265,30 @@ pub(crate) fn run_simulate_gate_suppressor_order(
     }
     if params.return_dry_audio && params.suppressor_before_gate {
         return Err("return_dry_audio requires suppressor_before_gate=false".to_string());
+    }
+
+    #[cfg(feature = "deepfilter")]
+    {
+        let df_model = match params.noise_model {
+            NoiseModel::DeepFilterNet => {
+                Some(crate::dsp::deepfilter_ffi::DeepFilterModel::Standard)
+            }
+            NoiseModel::DeepFilterNetLL => {
+                Some(crate::dsp::deepfilter_ffi::DeepFilterModel::LowLatency)
+            }
+            _ => None,
+        };
+        if let Some(df_model) = df_model {
+            if let Some(model_path) = resolve_offline_deepfilter_path(df_model) {
+                return run_gate_suppressor_order_cached_deepfilter(
+                    audio,
+                    vad_probabilities,
+                    params,
+                    df_model,
+                    &model_path,
+                );
+            }
+        }
     }
 
     let mut gate = build_offline_gate_from_params(params, 48_000.0);
@@ -1553,6 +1776,19 @@ pub(crate) fn run_simulate_auto_eq_chain(
     sample_rate: f64,
     params: &OfflineChainParams,
 ) -> Result<OfflineChainMetrics, String> {
+    run_simulate_auto_eq_chain_with_reference_input(audio, sample_rate, params, None, None)
+}
+
+/// Pure-Rust offline downstream DSP chain simulator with optional pre-stage
+/// reference input RMS/block levels (used when invariant upstream stages were
+/// pre-rendered once across a multi-candidate parameter search).
+pub(crate) fn run_simulate_auto_eq_chain_with_reference_input(
+    audio: &[f32],
+    sample_rate: f64,
+    params: &OfflineChainParams,
+    reference_input_rms_db: Option<f32>,
+    reference_input_block_rms_db: Option<&[f32]>,
+) -> Result<OfflineChainMetrics, String> {
     let simulation_started = Instant::now();
     if !sample_rate.is_finite() || !(8_000.0..=768_000.0).contains(&sample_rate) {
         return Err("sample_rate must be finite and between 8000 and 768000 Hz".to_string());
@@ -1633,28 +1869,43 @@ pub(crate) fn run_simulate_auto_eq_chain(
 
     processor.set_compressor_enabled(params.compressor_enabled && full_processing);
     if params.compressor_enabled && full_processing {
+        let threshold_db = params
+            .compressor_threshold_db
+            .clamp(COMPRESSOR_THRESHOLD_MIN_DB, COMPRESSOR_THRESHOLD_MAX_DB);
+        let ratio = params
+            .compressor_ratio
+            .clamp(COMPRESSOR_RATIO_MIN, COMPRESSOR_RATIO_MAX);
+        let attack_ms = params
+            .compressor_attack_ms
+            .clamp(COMPRESSOR_ATTACK_MIN_MS, COMPRESSOR_ATTACK_MAX_MS);
+        let release_ms = params
+            .compressor_release_ms
+            .clamp(COMPRESSOR_RELEASE_MIN_MS, COMPRESSOR_RELEASE_MAX_MS);
+        let makeup_gain_db = params
+            .compressor_makeup_gain_db
+            .clamp(COMPRESSOR_MAKEUP_MIN_DB, COMPRESSOR_MAKEUP_MAX_DB);
         let compressor = processor.compressor_mut();
-        // Render an established configuration, not a live makeup-slider transition.
-        // Starting the ramp at zero would understate short-capture headroom use.
-        *compressor = Compressor::new(
-            params
-                .compressor_threshold_db
-                .clamp(COMPRESSOR_THRESHOLD_MIN_DB, COMPRESSOR_THRESHOLD_MAX_DB),
-            params
-                .compressor_ratio
-                .clamp(COMPRESSOR_RATIO_MIN, COMPRESSOR_RATIO_MAX),
-            params
-                .compressor_attack_ms
-                .clamp(COMPRESSOR_ATTACK_MIN_MS, COMPRESSOR_ATTACK_MAX_MS),
-            params
-                .compressor_release_ms
-                .clamp(COMPRESSOR_RELEASE_MIN_MS, COMPRESSOR_RELEASE_MAX_MS),
-            params
-                .compressor_makeup_gain_db
-                .clamp(COMPRESSOR_MAKEUP_MIN_DB, COMPRESSOR_MAKEUP_MAX_DB),
-            6.0,
-            sample_rate,
-        );
+        if makeup_gain_db == 0.0 {
+            compressor.set_threshold(threshold_db);
+            compressor.set_ratio(ratio);
+            compressor.set_attack_time(attack_ms);
+            compressor.set_release_time(release_ms);
+            compressor.set_makeup_gain(0.0);
+            compressor.set_enabled(true);
+            compressor.finish_enable_transition();
+        } else {
+            // Render an established configuration, not a live makeup-slider transition.
+            // Starting the ramp at zero would understate short-capture headroom use.
+            *compressor = Compressor::new(
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                makeup_gain_db,
+                6.0,
+                sample_rate,
+            );
+        }
         compressor.set_adaptive_release(params.compressor_adaptive_release);
         if params.compressor_adaptive_release {
             compressor.set_base_release_time(params.compressor_base_release_ms.clamp(
@@ -1739,13 +1990,11 @@ pub(crate) fn run_simulate_auto_eq_chain(
     let mut compressor_gain_reduction_db = 0.0_f32;
     let mut deesser_gain_reduction_db = 0.0_f32;
     let mut true_peak_limited_events = 0_u64;
-    let mut analysis_rows: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut non_finite_output = false;
     let downstream_latency_samples = processor.latency_samples();
     let chain_latency_samples = frontend_latency_samples.saturating_add(downstream_latency_samples);
     let tail_flush_samples = (sample_rate * 0.250).round() as usize;
     let flush_samples = chain_latency_samples.saturating_add(tail_flush_samples);
-    let mut rendered_with_latency = Vec::with_capacity(audio_slice.len() + flush_samples);
 
     let analysis_block_samples = (if frontend_activity_evidence.is_some() {
         ten_ms_control_block_size(sample_rate)
@@ -1753,8 +2002,54 @@ pub(crate) fn run_simulate_auto_eq_chain(
         (sample_rate * 0.020).round() as usize
     })
     .clamp(1, RT_PROCESS_BUFFER_CAPACITY);
+    let mut analysis_rows: Vec<(f32, f32, f32, f32)> =
+        Vec::with_capacity(audio_slice.len().div_ceil(analysis_block_samples));
+    let mut block_buf = vec![0.0_f32; RT_PROCESS_BUFFER_CAPACITY];
+    let mut rendered_audio = if params.return_output_audio {
+        Vec::with_capacity(audio_slice.len())
+    } else {
+        Vec::new()
+    };
+    let mut stream_skip = downstream_latency_samples;
+    let mut stream_written = 0_usize;
+    let mut block_out_sq_sum = 0.0_f64;
+    let mut block_out_count = 0_usize;
+    let mut block_out_row_idx = 0_usize;
+    let target_output_len = audio_slice.len();
+    let return_output_audio = params.return_output_audio;
+
+    let mut push_output_sample = |sample: f32, rows: &mut [(f32, f32, f32, f32)]| {
+        let clean = if sample.is_finite() {
+            sample
+        } else {
+            non_finite_output = true;
+            0.0
+        };
+        if stream_skip > 0 {
+            stream_skip -= 1;
+        } else if stream_written < target_output_len {
+            let sq = (clean as f64) * (clean as f64);
+            output_square_sum += sq;
+            block_out_sq_sum += sq;
+            block_out_count += 1;
+            if return_output_audio {
+                rendered_audio.push(clean);
+            }
+            stream_written += 1;
+            if block_out_count == analysis_block_samples {
+                if let Some(row) = rows.get_mut(block_out_row_idx) {
+                    row.1 = linear_to_db((block_out_sq_sum / block_out_count as f64).sqrt() as f32);
+                }
+                block_out_row_idx += 1;
+                block_out_sq_sum = 0.0;
+                block_out_count = 0;
+            }
+        }
+    };
+
     for (block_index, chunk) in audio_slice.chunks(analysis_block_samples).enumerate() {
-        let mut block = chunk.to_vec();
+        let block = &mut block_buf[..chunk.len()];
+        block.copy_from_slice(chunk);
         let mut block_input_square_sum = 0.0_f64;
         for sample in block.iter_mut() {
             if !sample.is_finite() {
@@ -1767,36 +2062,21 @@ pub(crate) fn run_simulate_auto_eq_chain(
 
         let activity =
             frontend_activity_evidence.and_then(|evidence| evidence.get(block_index).copied());
-        let stats = processor.process_block_with_stats_and_activity_control(
-            &mut block,
-            &mut output,
-            activity,
-        );
-        let block_input_rms = if chunk.is_empty() {
-            0.0
-        } else {
-            (block_input_square_sum / chunk.len() as f64).sqrt() as f32
-        };
-        let block_output_square_sum = output
-            .as_slice()
-            .iter()
-            .map(|sample| {
-                if !sample.is_finite() {
-                    non_finite_output = true;
+        let stats =
+            processor.process_block_with_stats_and_activity_control(block, &mut output, activity);
+        let block_input_rms_db = reference_input_block_rms_db
+            .and_then(|rows| rows.get(block_index).copied())
+            .unwrap_or_else(|| {
+                let block_input_rms = if chunk.is_empty() {
                     0.0
                 } else {
-                    (*sample as f64) * (*sample as f64)
-                }
-            })
-            .sum::<f64>();
-        let block_output_rms = if output.as_slice().is_empty() {
-            0.0
-        } else {
-            (block_output_square_sum / output.as_slice().len() as f64).sqrt() as f32
-        };
+                    (block_input_square_sum / chunk.len() as f64).sqrt() as f32
+                };
+                linear_to_db(block_input_rms)
+            });
         analysis_rows.push((
-            linear_to_db(block_input_rms),
-            linear_to_db(block_output_rms),
+            block_input_rms_db,
+            linear_to_db(0.0),
             stats.compressor_gain_reduction_db,
             stats.deesser_gain_reduction_db,
         ));
@@ -1817,7 +2097,7 @@ pub(crate) fn run_simulate_auto_eq_chain(
             true_peak_limited_events.saturating_add(stats.true_peak_limited_events);
 
         for &sample in output.as_slice() {
-            rendered_with_latency.push(if sample.is_finite() { sample } else { 0.0 });
+            push_output_sample(sample, &mut analysis_rows);
         }
     }
 
@@ -1825,13 +2105,11 @@ pub(crate) fn run_simulate_auto_eq_chain(
         .step_by(analysis_block_samples)
         .map(|start| (flush_samples - start).min(analysis_block_samples))
     {
-        let mut block = vec![0.0_f32; chunk_len];
-        let stats = processor.process_block_with_stats(&mut block, &mut output);
+        let block = &mut block_buf[..chunk_len];
+        block.fill(0.0);
+        let stats = processor.process_block_with_stats(block, &mut output);
         for &sample in output.as_slice() {
-            if !sample.is_finite() {
-                non_finite_output = true;
-            }
-            rendered_with_latency.push(if sample.is_finite() { sample } else { 0.0 });
+            push_output_sample(sample, &mut analysis_rows);
         }
         output_sample_peak = output_sample_peak.max(stats.output_sample_peak);
         pre_limiter_true_peak = pre_limiter_true_peak.max(stats.pre_limiter_true_peak);
@@ -1849,31 +2127,23 @@ pub(crate) fn run_simulate_auto_eq_chain(
             true_peak_limited_events.saturating_add(stats.true_peak_limited_events);
     }
 
-    let aligned_start = downstream_latency_samples.min(rendered_with_latency.len());
-    let aligned_end = aligned_start
-        .saturating_add(audio_slice.len())
-        .min(rendered_with_latency.len());
-    let mut rendered_audio = rendered_with_latency[aligned_start..aligned_end].to_vec();
-    rendered_audio.resize(audio_slice.len(), 0.0);
-    for &sample in &rendered_audio {
-        output_square_sum += (sample as f64) * (sample as f64);
+    if return_output_audio && rendered_audio.len() < target_output_len {
+        rendered_audio.resize(target_output_len, 0.0);
     }
-    let output_samples = rendered_audio.len();
-    for (index, row) in analysis_rows.iter_mut().enumerate() {
-        let start = index * analysis_block_samples;
-        let end = (start + analysis_block_samples).min(rendered_audio.len());
-        let block = &rendered_audio[start..end];
-        let square_sum = block
-            .iter()
-            .map(|sample| (*sample as f64) * (*sample as f64))
-            .sum::<f64>();
-        let rms = if block.is_empty() {
+    while block_out_row_idx < analysis_rows.len() {
+        let start = block_out_row_idx * analysis_block_samples;
+        let end = (start + analysis_block_samples).min(target_output_len);
+        let expected_len = end.saturating_sub(start);
+        let rms = if expected_len == 0 {
             0.0
         } else {
-            (square_sum / block.len() as f64).sqrt() as f32
+            (block_out_sq_sum / expected_len as f64).sqrt() as f32
         };
-        row.1 = linear_to_db(rms);
+        analysis_rows[block_out_row_idx].1 = linear_to_db(rms);
+        block_out_sq_sum = 0.0;
+        block_out_row_idx += 1;
     }
+    let output_samples = target_output_len;
 
     let input_rms = if input_samples > 0 {
         (input_square_sum / input_samples as f64).sqrt() as f32
@@ -1888,9 +2158,9 @@ pub(crate) fn run_simulate_auto_eq_chain(
     let output_sample_peak_db = linear_to_db(output_sample_peak);
     let pre_limiter_true_peak_db = linear_to_db(pre_limiter_true_peak);
     let output_true_peak_db = linear_to_db(output_true_peak);
-    let input_rms_rows: Vec<f32> = analysis_rows.iter().map(|row| row.0).collect();
-    let input_floor_db = percentile_f32(&mut input_rms_rows.clone(), 0.20);
-    let input_p90_db = percentile_f32(&mut input_rms_rows.clone(), 0.90);
+    let mut input_rms_rows: Vec<f32> = analysis_rows.iter().map(|row| row.0).collect();
+    let input_floor_db = percentile_f32(&mut input_rms_rows, 0.20);
+    let input_p90_db = percentile_f32(&mut input_rms_rows, 0.90);
     let active_threshold_db = (input_floor_db + 6.0).max(input_p90_db - 24.0).max(-60.0);
     let mut active_compressor_reduction: Vec<f32> = analysis_rows
         .iter()
@@ -1916,10 +2186,9 @@ pub(crate) fn run_simulate_auto_eq_chain(
     } else {
         0.0
     };
-    let compressor_reduction_median_db =
-        percentile_f32(&mut active_compressor_reduction.clone(), 0.50);
+    let compressor_reduction_median_db = percentile_f32(&mut active_compressor_reduction, 0.50);
     let compressor_reduction_p95_db = percentile_f32(&mut active_compressor_reduction, 0.95);
-    let deesser_reduction_median_db = percentile_f32(&mut active_deesser_reduction.clone(), 0.50);
+    let deesser_reduction_median_db = percentile_f32(&mut active_deesser_reduction, 0.50);
     let deesser_reduction_p95_db = percentile_f32(&mut active_deesser_reduction, 0.95);
     let mut active_output_gain_db: Vec<f32> = analysis_rows
         .iter()
@@ -1952,7 +2221,7 @@ pub(crate) fn run_simulate_auto_eq_chain(
 
     Ok(OfflineChainMetrics {
         input_sample_peak_db: linear_to_db(input_sample_peak),
-        input_rms_db: linear_to_db(input_rms),
+        input_rms_db: reference_input_rms_db.unwrap_or_else(|| linear_to_db(input_rms)),
         output_sample_peak_db,
         pre_limiter_true_peak_db,
         true_peak_limiter_input_db: params
@@ -2597,23 +2866,22 @@ pub(crate) fn silero_offline_probabilities(
             "audio must contain only finite samples",
         ));
     }
-    let mut vad = SileroVAD::new(sample_rate, threshold)
-        .map_err(|error| OfflineVadError::Model(error.to_string()))?;
-    let window_size = vad.window_size().max(1);
-    let frame_count = samples.len().div_ceil(window_size);
-    let mut frame = vec![0.0_f32; window_size];
-    let mut probabilities = Vec::with_capacity(frame_count);
+    crate::dsp::vad::with_cached_offline_silero_vad(sample_rate, 0.5, |vad| {
+        let window_size = vad.window_size().max(1);
+        let frame_count = samples.len().div_ceil(window_size);
+        let mut frame = vec![0.0_f32; window_size];
+        let mut probabilities = Vec::with_capacity(frame_count);
 
-    for chunk in samples.chunks(window_size) {
-        frame.fill(0.0);
-        frame[..chunk.len()].copy_from_slice(chunk);
-        let probability = vad
-            .process(&frame)
-            .map_err(|error| OfflineVadError::Model(error.to_string()))?;
-        probabilities.push(probability.clamp(0.0, 1.0));
-    }
+        for chunk in samples.chunks(window_size) {
+            frame.fill(0.0);
+            frame[..chunk.len()].copy_from_slice(chunk);
+            let probability = vad.process(&frame).map_err(|error| error.to_string())?;
+            probabilities.push(probability.clamp(0.0, 1.0));
+        }
 
-    Ok(probabilities)
+        Ok(probabilities)
+    })
+    .map_err(OfflineVadError::Model)
 }
 
 #[cfg(test)]

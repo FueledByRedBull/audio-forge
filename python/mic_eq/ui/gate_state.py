@@ -17,6 +17,7 @@ GATE_RANGES = CONTROL_RANGES["gate"]
 GATE_MODES = control_spec("gate", "gate_mode").choices
 # The engine's gate modes, in GATE_MODES order.
 GATE_MODE_THRESHOLD_ONLY, GATE_MODE_VAD_ASSISTED, GATE_MODE_VAD_ONLY = range(3)
+_UNSET: object = object()
 
 
 def _gate_mode(value: object) -> int:
@@ -135,30 +136,60 @@ class GateState(RateLimitedStageState[dict]):
             self.effective_threshold_db = effective
             self.telemetryChanged.emit()
 
-    def update_vad_confidence(self, confidence: float | None) -> None:
+    def update_vad_confidence(
+        self,
+        confidence: float | None,
+        *,
+        vad_backend_available: object = _UNSET,
+        vad_result_fresh: object = _UNSET,
+        noise_floor_db: object = _UNSET,
+        gate_effective_threshold_db: object = _UNSET,
+    ) -> None:
         previous = (
             self.vad_available,
             self.confidence,
             self.noise_floor_db,
             self.effective_threshold_db,
         )
-        self.vad_available = self._read_vad_available()
+        if vad_backend_available is _UNSET:
+            self.vad_available = self._read_vad_available()
+        else:
+            self.vad_available = bool(vad_backend_available)
         self.confidence = None
         self.noise_floor_db = None
-        self.effective_threshold_db = self._read_effective_threshold_db()
+        if gate_effective_threshold_db is _UNSET:
+            self.effective_threshold_db = self._read_effective_threshold_db()
+        elif isinstance(gate_effective_threshold_db, (int, float)) and not isinstance(
+            gate_effective_threshold_db, bool
+        ):
+            parsed_eff = float(gate_effective_threshold_db)
+            self.effective_threshold_db = parsed_eff if math.isfinite(parsed_eff) else None
+        else:
+            self.effective_threshold_db = None
         if (
             confidence is not None
             and math.isfinite(confidence)
             and self.vad_available
-            and self._read_vad_result_fresh()
+            and (
+                self._read_vad_result_fresh()
+                if vad_result_fresh is _UNSET
+                else bool(vad_result_fresh)
+            )
         ):
             self.confidence = min(1.0, max(0.0, confidence))
-            try:
-                floor = float(self.processor.get_noise_floor())
+            if noise_floor_db is _UNSET:
+                try:
+                    floor = float(self.processor.get_noise_floor())
+                    if math.isfinite(floor):
+                        self.noise_floor_db = floor
+                except (AttributeError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
+                    pass
+            elif isinstance(noise_floor_db, (int, float)) and not isinstance(
+                noise_floor_db, bool
+            ):
+                floor = float(noise_floor_db)
                 if math.isfinite(floor):
                     self.noise_floor_db = floor
-            except (AttributeError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
-                pass
         if previous[0] != self.vad_available:
             self.changed.emit()
         elif previous != (

@@ -17,6 +17,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyMapping, PyTuple};
 
+use super::cancel::CancelToken;
 use super::clamp;
 use super::compressor_cal::{
     compressor_p95_target_status, py_calibrate_compressor_threshold,
@@ -36,11 +37,10 @@ use super::spectrum::{
 use super::voice_setup_features::{
     active_speech_gain_db, bounded_quality_score, fit_loudness_to_headroom, frame_rms_db,
     gate_range_db_bounds, headroom_safe, input_too_hot, limiter_allowance_db, loudness_floor,
-    peak_db, raw_capture_is_clipped, recommend_compressor_settings, recommend_deesser_settings,
-    recommend_gate_settings, released_excess_db, rms_db, vad_masked_speech_features,
-    CompressorRecommendationInput, DeesserEvidenceInput, GateRecommendationInput, HeadroomMetrics,
-    SpeechFeatures, GATE_MODE_LABELS, LIMITER_ALLOWANCE_DB, NOISE_MIN_DURATION_S,
-    SPEECH_MIN_DURATION_S,
+    peak_db, recommend_compressor_settings, recommend_deesser_settings, recommend_gate_settings,
+    released_excess_db, rms_db, vad_masked_speech_features, CompressorRecommendationInput,
+    DeesserEvidenceInput, GateRecommendationInput, HeadroomMetrics, SpeechFeatures,
+    GATE_MODE_LABELS, LIMITER_ALLOWANCE_DB, NOISE_MIN_DURATION_S, SPEECH_MIN_DURATION_S,
 };
 use crate::audio::processor::simulate_auto_eq_chain;
 use crate::catch_panic;
@@ -128,6 +128,11 @@ pub fn finalize_setup_confidence(raw_confidence: f64, weak_capture: bool) -> f64
     np_clip_nan(capped, 0.0, 1.0)
 }
 
+/// Check `raw_capture_is_clipped` directly on `&[f32]` without widening to `Vec<f64>`.
+fn raw_capture_is_clipped_f32(audio: &[f32], sample_rate: i64) -> bool {
+    super::voice_setup_verify::raw_capture_is_clipped(audio, sample_rate.max(0) as usize)
+}
+
 /// Pure-Rust validation for raw and filtered setup capture lengths and finiteness.
 pub fn validate_capture_arrays(
     noise: &[f64],
@@ -148,14 +153,12 @@ pub fn validate_capture_arrays(
         }
     }
     if let Some(rn) = raw_noise {
-        let rn_f64: Vec<f64> = rn.iter().map(|&v| f64::from(v)).collect();
-        if raw_capture_is_clipped(&rn_f64, sample_rate) {
+        if raw_capture_is_clipped_f32(rn, sample_rate) {
             return Err("raw setup captures are non-finite or clipped");
         }
     }
     if let Some(rs) = raw_speech {
-        let rs_f64: Vec<f64> = rs.iter().map(|&v| f64::from(v)).collect();
-        if raw_capture_is_clipped(&rs_f64, sample_rate) {
+        if raw_capture_is_clipped_f32(rs, sample_rate) {
             return Err("raw setup captures are non-finite or clipped");
         }
     }
@@ -246,13 +249,38 @@ fn make_cancelled_err(py: Python<'_>) -> PyErr {
     }
 }
 
-fn check_cancel_py(py: Python<'_>, cancel_check: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+fn check_cancel_py(
+    py: Python<'_>,
+    cancel_check: Option<&Bound<'_, PyAny>>,
+    cancel_token: Option<&CancelToken>,
+) -> PyResult<()> {
+    if let Some(token) = cancel_token {
+        if token.is_cancelled_fast() {
+            return Err(make_cancelled_err(py));
+        }
+    }
     if let Some(cb) = cancel_check.filter(|c| !c.is_none()) {
         if cb.call0()?.is_truthy()? {
             return Err(make_cancelled_err(py));
         }
     }
     Ok(())
+}
+
+fn cancel_check_from_token<'py>(
+    py: Python<'py>,
+    token: &CancelToken,
+) -> PyResult<Bound<'py, PyAny>> {
+    let handle = token.handle();
+    Ok(pyo3::types::PyCFunction::new_closure(
+        py,
+        None,
+        None,
+        move |_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>| {
+            handle.load(std::sync::atomic::Ordering::Acquire)
+        },
+    )?
+    .into_any())
 }
 
 fn emit_progress(
@@ -824,8 +852,7 @@ fn py_clipped_hooked(
         cb.call1((to_py_f32_array(py, audio_f32)?, sample_rate))?
             .is_truthy()
     } else {
-        let widened: Vec<f64> = audio_f32.iter().map(|&s| f64::from(s)).collect();
-        Ok(raw_capture_is_clipped(&widened, sample_rate))
+        Ok(raw_capture_is_clipped_f32(audio_f32, sample_rate))
     }
 }
 
@@ -869,6 +896,7 @@ fn build_simulation_eq_default<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDi
         noise_metadata = None,
         speech_metadata = None,
         cancel_check = None,
+        cancel_token = None,
         progress_callback = None,
         hooks = None,
         joint_workers = None,
@@ -900,6 +928,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
     noise_metadata: Option<&Bound<'py, PyAny>>,
     speech_metadata: Option<&Bound<'py, PyAny>>,
     cancel_check: Option<&Bound<'py, PyAny>>,
+    cancel_token: Option<&CancelToken>,
     progress_callback: Option<&Bound<'py, PyAny>>,
     hooks: Option<&Bound<'py, PyDict>>,
     joint_workers: Option<usize>,
@@ -940,7 +969,15 @@ pub(crate) fn py_voice_setup_analyze<'py>(
             None => None,
         };
 
-        check_cancel_py(py, cancel_check)?;
+        let raw_cancel_check = cancel_check.filter(|c| !c.is_none());
+        let token_cancel_cb: Option<Bound<'py, PyAny>> = match (raw_cancel_check, cancel_token) {
+            (None, Some(token)) => Some(cancel_check_from_token(py, token)?),
+            _ => None,
+        };
+        let effective_cancel_check = raw_cancel_check.or(token_cancel_cb.as_ref());
+        let cancel_check = effective_cancel_check;
+
+        check_cancel_py(py, cancel_check, cancel_token)?;
         emit_progress(progress_callback, "Measuring speech and room noise...", 5)?;
 
         if sample_rate != VOICE_SETUP_SAMPLE_RATE {
@@ -991,8 +1028,13 @@ pub(crate) fn py_voice_setup_analyze<'py>(
             .ok_or_else(|| PyValueError::new_err("warmth settings are incomplete"))?
         };
 
-        let (_ns, noise_arr) = flattened_f64(noise_audio)?;
-        let (_ss, speech_arr) = flattened_f64(speech_audio)?;
+        let (ns, noise_arr) = flattened_f64(noise_audio)?;
+        let (ss, speech_arr) = flattened_f64(speech_audio)?;
+        if ns.len() != 1 || ss.len() != 1 {
+            return Err(PyValueError::new_err(
+                "setup captures must be mono one-dimensional arrays",
+            ));
+        }
         let raw_noise_parsed = match raw_noise_audio.filter(|v| !v.is_none()) {
             Some(v) => Some(flattened_f32(v)?),
             None => None,
@@ -1002,20 +1044,33 @@ pub(crate) fn py_voice_setup_analyze<'py>(
             None => None,
         };
 
-        if let (Some((rn_shape, rn_vec)), Some((rs_shape, rs_vec))) =
-            (&raw_noise_parsed, &raw_speech_parsed)
-        {
-            if rn_shape.len() != 1 || rs_shape.len() != 1 {
+        if let Some((ref rn_shape, ref rn_vec)) = raw_noise_parsed {
+            if rn_shape.len() != 1 {
                 return Err(PyValueError::new_err(
                     "raw setup captures must be mono one-dimensional arrays",
                 ));
             }
-            if rn_vec.len() != noise_arr.len() || rs_vec.len() != speech_arr.len() {
+            if rn_vec.len() != noise_arr.len() {
                 return Err(PyValueError::new_err(
                     "raw and filtered setup captures must have matching lengths",
                 ));
             }
-            if rn_vec.is_empty() || rs_vec.is_empty() {
+            if rn_vec.is_empty() {
+                return Err(PyValueError::new_err("raw setup captures are empty"));
+            }
+        }
+        if let Some((ref rs_shape, ref rs_vec)) = raw_speech_parsed {
+            if rs_shape.len() != 1 {
+                return Err(PyValueError::new_err(
+                    "raw setup captures must be mono one-dimensional arrays",
+                ));
+            }
+            if rs_vec.len() != speech_arr.len() {
+                return Err(PyValueError::new_err(
+                    "raw and filtered setup captures must have matching lengths",
+                ));
+            }
+            if rs_vec.is_empty() {
                 return Err(PyValueError::new_err("raw setup captures are empty"));
             }
         }
@@ -1067,7 +1122,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                 None,
                 None,
             )?;
-            check_cancel_py(py, cancel_check)?;
+            check_cancel_py(py, cancel_check, cancel_token)?;
             res
         } else {
             (None, "energy_fallback".to_string())
@@ -1083,7 +1138,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                 None,
                 None,
             )?;
-            check_cancel_py(py, cancel_check)?;
+            check_cancel_py(py, cancel_check, cancel_token)?;
             res
         } else {
             (None, "energy_fallback".to_string())
@@ -1203,7 +1258,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                 diag,
             )
         };
-        check_cancel_py(py, cancel_check)?;
+        check_cancel_py(py, cancel_check, cancel_token)?;
 
         // Speech features.
         let (native_features, features_py_opt): (
@@ -1242,7 +1297,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                 .map_err(PyValueError::new_err)?;
             (Some(feats), None)
         };
-        check_cancel_py(py, cancel_check)?;
+        check_cancel_py(py, cancel_check, cancel_token)?;
 
         let (
             feat_frame_db,
@@ -1448,7 +1503,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                 res.noise_reference_source,
             )
         };
-        check_cancel_py(py, cancel_check)?;
+        check_cancel_py(py, cancel_check, cancel_token)?;
 
         let smoothed_spectrum = if let Some(cb) = hk_smooth.as_ref() {
             let obj = cb.call1((
@@ -1466,7 +1521,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
             })
             .map_err(PyValueError::new_err)?
         };
-        check_cancel_py(py, cancel_check)?;
+        check_cancel_py(py, cancel_check, cancel_token)?;
 
         let snr_confidence = if let Some(cb) = hk_snr_weight.as_ref() {
             py_float(&cb.call1((noise_referenced_snr_db,))?)?
@@ -1597,7 +1652,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                 Some(gate_vad_threshold),
                 Some(gate_vad_pre_gain),
             )?;
-            check_cancel_py(py, cancel_check)?;
+            check_cancel_py(py, cancel_check, cancel_token)?;
             joint_vad_probs = jv;
             joint_vad_backend = jvb;
             joint_noise_vad_probs = jnv;
@@ -1871,7 +1926,8 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                     &nr_status,
                     Some(&reasons_py),
                     "voice_safe",
-                    cancel_check,
+                    raw_cancel_check,
+                    cancel_token,
                     Some(&headroom_cb),
                     None,
                     None,
@@ -1941,7 +1997,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
         compressor_calibration.set_item("target_p95_met", false)?;
         compressor_calibration.set_item("iterations", 0)?;
 
-        check_cancel_py(py, cancel_check)?;
+        check_cancel_py(py, cancel_check, cancel_token)?;
 
         // Joint tuning step.
         if joint_withheld_for.is_none() {
@@ -2174,7 +2230,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
         // Compressor calibration on selected frontend render.
         if eq_settings.is_some() {
             if let Some(ref fc_eq) = full_chain_eq_settings {
-                check_cancel_py(py, cancel_check)?;
+                check_cancel_py(py, cancel_check, cancel_token)?;
                 emit_progress(
                     progress_callback,
                     "Preparing selected input processing for compression...",
@@ -2341,7 +2397,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
             );
 
             let render_with = |comp_dict: &Bound<'py, PyDict>| -> PyResult<Bound<'py, PyDict>> {
-                check_cancel_py(py, cancel_check)?;
+                check_cancel_py(py, cancel_check, cancel_token)?;
                 let chain = full_chain_settings.copy()?;
                 chain.set_item("compressor", comp_dict)?;
                 call_simulate(
@@ -2374,7 +2430,7 @@ pub(crate) fn py_voice_setup_analyze<'py>(
                         let comp_in = args.get_item(0)?;
                         let comp_d = py_copy_dict(py, &comp_in)?;
                         if let Some(ref c) = cancel_owned {
-                            check_cancel_py(py, Some(c.bind(py)))?;
+                            check_cancel_py(py, Some(c.bind(py)), None)?;
                         }
                         let chain = chain_owned.bind(py).copy()?;
                         chain.set_item("compressor", &comp_d)?;

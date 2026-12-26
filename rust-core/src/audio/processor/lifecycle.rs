@@ -299,7 +299,7 @@ impl AudioProcessor {
 
         let (input_resampler, output_resampler) =
             self.build_resamplers(input_sample_rate_for_thread, output_sample_rate_for_thread)?;
-        let monitor_producer = self.reset_monitor_tap(output_sample_rate_for_thread);
+        let monitor_producer = self.reset_monitor_tap(self.sample_rate);
 
         #[cfg(feature = "vad")]
         let (vad_queue, vad_worker_consumer) =
@@ -400,7 +400,7 @@ impl AudioProcessor {
 
     /// Create a fresh monitor ring for the run and park its consumer until
     /// live headphone monitoring is enabled.
-    fn reset_monitor_tap(&self, output_sample_rate: u32) -> AudioProducer {
+    fn reset_monitor_tap(&self, source_sample_rate: u32) -> AudioProducer {
         self.shared.monitor.enabled.store(false, Ordering::Release);
         self.shared.monitor.failed.store(false, Ordering::Release);
         self.shared.monitor.error_code.store(0, Ordering::Release);
@@ -413,7 +413,7 @@ impl AudioProcessor {
             .monitor
             .flush_epoch
             .fetch_add(1, Ordering::Release);
-        let capacity = (output_sample_rate as usize / 2).max(4096);
+        let capacity = (source_sample_rate.max(48_000) as usize / 2).max(4096);
         let (producer, consumer) = AudioRingBuffer::new(capacity).split();
         let mut slot = self
             .shared
@@ -534,12 +534,7 @@ impl AudioProcessor {
         let mut drain_buf = [0.0_f32; 1024];
         while consumer.read(&mut drain_buf) > 0 {}
 
-        let source_rate = self
-            .shared
-            .output
-            .sample_rate
-            .load(Ordering::Relaxed)
-            .max(1);
+        let source_rate = self.sample_rate.max(1);
         self.shared.monitor.failed.store(false, Ordering::Release);
         self.shared.monitor.error_code.store(0, Ordering::Release);
         self.shared.monitor.error_count.store(0, Ordering::Relaxed);
@@ -665,7 +660,7 @@ impl AudioProcessor {
             .input
             .exclusive_mode_requested
             .load(Ordering::Acquire);
-        let stream = AudioInput::from_setup(
+        let mut stream = AudioInput::from_setup(
             setup,
             producer,
             last_callback_time_us,
@@ -676,6 +671,7 @@ impl AudioProcessor {
             exclusive_requested,
         )
         .map_err(|e| format!("Failed to start audio input: {}", e))?;
+        stream.set_wake_signal(Some(Arc::clone(&self.shared.dsp.wake_signal)));
 
         let input_buffer = stream.device_buffer();
         let input_low_period = stream.low_period_frames();
@@ -881,11 +877,12 @@ impl AudioProcessor {
             &self.shared.suppressor.dirty,
             &self.shared.dsp.lock_contention_count,
         );
-        let engine = new_noise_suppression_engine(
+        let mut engine = new_noise_suppression_engine(
             control.model,
             Arc::clone(&self.shared.suppressor.strength),
         );
         engine.set_attenuation_limit_db(control.attenuation_limit_db);
+        engine.set_done_wake(Arc::clone(&self.shared.dsp.wake_signal));
         // Before the stream is marked running: a model selected from now on has
         // to reach the loop as a queued engine, and one selected earlier has.
         self.shared
@@ -1001,6 +998,7 @@ impl AudioProcessor {
     pub(super) fn stop_locked(&self, streams: &mut Streams) {
         self.shared.stream.stop_epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.stream.running.store(false, Ordering::SeqCst);
+        self.shared.dsp.wake_signal.notify();
         self.shared.monitor.enabled.store(false, Ordering::Release);
         if let Some(monitor) = streams.monitor.take() {
             monitor.pause();

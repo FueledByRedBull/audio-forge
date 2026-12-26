@@ -66,11 +66,12 @@ macro_rules! dispatch_sample_format {
 
 const MIN_FIXED_BUFFER_FRAMES: u32 = 16;
 const MAX_FIXED_BUFFER_FRAMES: u32 = 8192;
-/// What the streams ask for when no variable says otherwise. 480 frames (10 ms
-/// at 48 kHz) matches RNNoise and DeepFilterNet's 480-sample frame size 1:1,
-/// avoiding the 512/480 beat-pattern buffering delay and 1024-quantum overhead.
+/// What the streams ask for when no variable says otherwise. 128 frames
+/// (2.67 ms at 48 kHz) is a power-of-2 PipeWire quantum matching
+/// `RESAMPLER_CHUNK_SIZE = 128`, saving 14.67 ms across 2 PipeWire graph
+/// cycles compared to 480 frames.
 const DEFAULT_FIXED_BUFFER_FRAMES: Option<u32> = if cfg!(target_os = "linux") {
-    Some(480)
+    Some(128)
 } else {
     None
 };
@@ -199,6 +200,7 @@ pub mod rt;
 pub(crate) mod scheduling;
 #[cfg(target_os = "linux")]
 pub mod virtual_mic;
+pub(crate) mod wake_signal;
 #[cfg(windows)]
 pub(crate) mod wasapi_capture;
 #[cfg(windows)]

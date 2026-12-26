@@ -30,7 +30,10 @@ use super::spectral_ops::{
 };
 use super::spectrum::{analyze_voice_spectrum, VoiceSpectrumResult};
 use super::target::get_target_curve;
-use super::{clamp, numpy_mean, numpy_sum, reduced_rates, resample_poly};
+use super::{
+    clamp, numpy_mean, numpy_sum, pairwise_sum_sq, pairwise_sum_sq_f32_as_f64, reduced_rates,
+    resample_poly,
+};
 use crate::audio::processor::python_api::{run_simulate_auto_eq_chain, OfflineChainParams};
 use crate::catch_panic;
 use crate::config_ranges::{
@@ -488,14 +491,8 @@ pub fn rms_db(audio: &[f32]) -> f64 {
     if audio.is_empty() {
         return -120.0;
     }
-    let squares: Vec<f64> = audio
-        .iter()
-        .map(|&s| {
-            let v = f64::from(s);
-            v * v
-        })
-        .collect();
-    20.0 * (numpy_mean(&squares).sqrt() + 1.0e-9).log10()
+    let mean_sq = (0.0 + pairwise_sum_sq_f32_as_f64(audio)) / audio.len() as f64;
+    20.0 * (mean_sq.sqrt() + 1.0e-9).log10()
 }
 
 /// Median active-frame level gain in dB between source and rendered frames.
@@ -590,8 +587,7 @@ fn active_loudness_windows(
         let stop = start + window_samples;
         let active_count = active_mask[start..stop].iter().filter(|&&v| v).count();
         if (active_count as f64 / window_samples as f64) >= 0.55 {
-            let squares: Vec<f64> = weighted[start..stop].iter().map(|&x| x * x).collect();
-            let mean_sq = numpy_mean(&squares);
+            let mean_sq = (0.0 + pairwise_sum_sq(&weighted[start..stop])) / window_samples as f64;
             values.push(-0.691 + 10.0 * (mean_sq + 1.0e-12).log10());
         }
         start += hop_samples;
@@ -615,11 +611,11 @@ pub fn energy_masked_speech_features(
     let hop_size = ((sample_rate as f64 * HOP_MS / 1000.0) as usize).max(128);
 
     let (starts, frame_db): (Vec<usize>, Vec<f64>) = if signal.len() < frame_size {
-        let squares: Vec<f64> = signal.iter().map(|&x| x * x).collect();
         let db = if signal.is_empty() {
             -120.0
         } else {
-            10.0 * (numpy_mean(&squares) + 1.0e-12).log10()
+            let mean_sq = (0.0 + pairwise_sum_sq(&signal)) / signal.len() as f64;
+            10.0 * (mean_sq + 1.0e-12).log10()
         };
         (vec![0], vec![db])
     } else {
@@ -629,11 +625,9 @@ pub fn energy_masked_speech_features(
         for frame_idx in 0..n_frames {
             let start = frame_idx * hop_size;
             starts.push(start);
-            let squares: Vec<f64> = signal[start..start + frame_size]
-                .iter()
-                .map(|&x| x * x)
-                .collect();
-            frame_db.push(10.0 * (numpy_mean(&squares) + 1.0e-12).log10());
+            let mean_sq =
+                (0.0 + pairwise_sum_sq(&signal[start..start + frame_size])) / frame_size as f64;
+            frame_db.push(10.0 * (mean_sq + 1.0e-12).log10());
         }
         (starts, frame_db)
     };
@@ -2249,8 +2243,25 @@ pub(crate) fn py_voice_setup_validate_verification<'py>(
                     raw_verification_speech_audio.filter(|a| !a.is_none()),
                 );
                 let (rn, rv) = if let (Some(rn_obj), Some(rv_obj)) = raw_pair {
+                    let rn_vec = py_f32_vec(rn_obj)?;
+                    let rv_vec = py_f32_vec(rv_obj)?;
+                    if rn_vec.is_empty()
+                        || rv_vec.is_empty()
+                        || rn_vec.len() != noise.len()
+                        || rv_vec.len() != verification.len()
+                    {
+                        return outcome_to_py_dict(
+                            py,
+                            &verification_outcome(
+                                "retry",
+                                vec!["raw and filtered verification captures must have matching non-empty lengths".to_string()],
+                                vec!["verification_capture_invalid".to_string()],
+                                Vec::new(),
+                            ),
+                        );
+                    }
                     chain.set_item("input_pre_filtered", false)?;
-                    (py_f32_vec(rn_obj)?, py_f32_vec(rv_obj)?)
+                    (rn_vec, rv_vec)
                 } else {
                     chain.set_item("input_pre_filtered", true)?;
                     (noise.clone(), verification.clone())

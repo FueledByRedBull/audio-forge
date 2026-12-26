@@ -1890,9 +1890,13 @@ def test_the_status_dot_shows_sound_running_and_heard(engine_window, qapp) -> No
     window, engine = engine_window
     dot = _status_dot(window)
 
-    def colour() -> str:
+    def colour(expected_name: str | None = None) -> str:
         # The dot fades to its new colour over the theme's status time.
-        QTest.qWait(window.quick_bridge.model["theme"]["motionStatus"] + 30)
+        _wait_for_colour(
+            window,
+            lambda: dot.property("color"),
+            None if expected_name is None else palette(expected_name),
+        )
         return dot.property("color").name()
 
     def palette(name: str) -> str:
@@ -1909,18 +1913,18 @@ def test_the_status_dot_shows_sound_running_and_heard(engine_window, qapp) -> No
     window._sync_processing_controls()
 
     window.start_btn_action.trigger()
-    assert colour() == palette("status_ok_text")
+    assert colour("status_ok_text") == palette("status_ok_text")
     window.user_mute_checkbox_action.setChecked(True)
-    assert colour() == palette("mute")
+    assert colour("mute") == palette("mute")
     window.user_mute_checkbox_action.setChecked(False)
-    assert colour() == palette("status_ok_text")
+    assert colour("status_ok_text") == palette("status_ok_text")
     engine.mute_error = True
     window.user_mute_checkbox_action.setChecked(True)
     assert window.shell_texts["transmission_status_label"].text.endswith("Mute pending")
-    assert colour() == palette("status_warn_text")
+    assert colour("status_warn_text") == palette("status_warn_text")
 
     window.stop_btn_action.trigger()
-    assert colour() == palette("control_edge")
+    assert colour("control_edge") == palette("control_edge")
 
 
 def _scene_item(window, name: str):
@@ -1939,8 +1943,22 @@ def _nav_detail(window, name: str) -> str:
     )
 
 
-def _wait_for_colour(window) -> None:
-    QTest.qWait(window.quick_bridge.model["theme"]["motionStatus"] + 30)
+def _wait_for_colour(
+    window,
+    read=None,
+    expected: str | QColor | None = None,
+    timeout_ms: int | None = None,
+) -> None:
+    """Wait for a themed colour animation to finish, even under heavy CPU contention."""
+    motion_ms = int(window.quick_bridge.model["theme"]["motionStatus"])
+    if read is None or expected is None:
+        QTest.qWait(motion_ms + 30)
+        return
+    target = expected.name() if isinstance(expected, QColor) else QColor(expected).name()
+    limit = max(motion_ms * 4, 1000) if timeout_ms is None else timeout_ms
+    deadline = time.monotonic() + limit / 1000
+    while QColor(read()).name() != target and time.monotonic() < deadline:
+        QTest.qWait(15)
 
 
 def _voice_setup_saved(window, scope: str, monkeypatch) -> None:
@@ -1961,7 +1979,9 @@ def test_the_no_mic_overview_says_what_was_checked_and_how_to_go_on(quick_window
     assert _scene_item(window, "overviewChecks").property("visible")
     assert _scene_item(window, "overviewRefresh").property("text") == "Refresh audio devices"
     assert _scene_item(window, "ribbonCaption").property("text") == "Level · waiting for audio"
-    _wait_for_colour(window)
+    _wait_for_colour(
+        window, lambda: _status_dot(window).property("color"), PALETTE.status_warn_text
+    )
     assert _status_dot(window).property("color").name() == QColor(PALETTE.status_warn_text).name()
 
 
@@ -2538,7 +2558,12 @@ def test_the_mute_keeps_its_violet_while_the_callers_notice_shows(engine_window,
 
     assert _scene_item(window, "overviewCallersNotice").property("visible")
     assert mute is not None and mute.property("on")
-    _wait_for_colour(window)
+    _wait_for_colour(
+        window, lambda: QQmlProperty.read(mute, "background.color"), PALETTE.mute_fill
+    )
+    _wait_for_colour(
+        window, lambda: QQmlProperty.read(mute, "background.border.color"), PALETTE.mute_edge
+    )
     assert QQmlProperty.read(mute, "background.color") == QColor(PALETTE.mute_fill)
     assert QQmlProperty.read(mute, "background.border.color") == QColor(PALETTE.mute_edge)
 
@@ -2602,8 +2627,10 @@ def test_each_live_state_is_said_in_words_and_marked_by_the_dot(engine_window, q
     window, engine = engine_window
     texts = window.shell_texts
 
-    def dot() -> str:
-        _wait_for_colour(window)
+    def dot(expected_name: str) -> str:
+        _wait_for_colour(
+            window, lambda: _status_dot(window).property("color"), palette(expected_name)
+        )
         return _status_dot(window).property("color").name()
 
     def palette(name: str) -> str:
@@ -2613,24 +2640,24 @@ def test_each_live_state_is_said_in_words_and_marked_by_the_dot(engine_window, q
     assert _sentence(window)[0] == "Live · your voice is clean"
     assert _nav_detail(window, "Overview") == "Live · all stages"
     assert _scene_item(window, "ribbonCaption").property("text") == "Level · last 10 seconds"
-    assert dot() == palette("status_ok_text")
+    assert dot("status_ok_text") == palette("status_ok_text")
 
     window.user_mute_checkbox_action.setChecked(True)
     assert _sentence(window) == ("Muted · others hear silence", MUTED_DETAIL)
-    assert dot() == palette("mute")
+    assert dot("mute") == palette("mute")
     window.user_mute_checkbox_action.setChecked(False)
 
     texts["input_health_label"].update(text="Input: CLIPPING", status="bad")
     headline, detail = _sentence(window)
     assert headline == "Live · your mic is clipping" and detail.endswith(CLIPPING_NOTE)
-    assert dot() == palette("status_bad_text")
+    assert dot("status_bad_text") == palette("status_bad_text")
     texts["input_health_label"].update(text="Input: OK", status="ok")
 
     texts["callback_health_label"].update(text="Callbacks: stalled", status="bad")
     headline_item = _scene_item(window, "overviewHeadline")
     assert headline_item.property("text") == "Your callers can't hear you"
     assert window.quick_bridge.model["overview"].callersAffected
-    assert dot() == palette("callers_affected")
+    assert dot("callers_affected") == palette("callers_affected")
     assert headline_item.property("color").name() == palette("callers_affected_text")
     texts["callback_health_label"].update(text="Callbacks: OK", status="ok")
     assert _sentence(window)[0] == "Live · your voice is clean"
@@ -2648,7 +2675,9 @@ def test_a_refused_mute_is_an_issue_and_never_says_others_hear_silence(engine_wi
     qapp.processEvents()
     assert _sentence(window) == ("Live · 1 issue", MUTE_PENDING_ISSUE)
     assert window.quick_bridge.model["overview"].state == "live_issue"
-    _wait_for_colour(window)
+    _wait_for_colour(
+        window, lambda: _status_dot(window).property("color"), PALETTE.status_warn_text
+    )
     assert _status_dot(window).property("color").name() == QColor(PALETTE.status_warn_text).name()
     # Once the engine takes the mute, callers hear silence.
     engine.mute_error = False

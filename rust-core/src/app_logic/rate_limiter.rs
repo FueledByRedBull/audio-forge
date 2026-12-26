@@ -10,7 +10,7 @@ use crate::catch_panic;
 /// Unlike debouncing, throttling runs the first call immediately once at least
 /// `interval_ms` has elapsed since the previous execution, and coalesces bursts
 /// into a single pending call scheduled for the remaining interval.
-#[pyclass(name = "RateLimiter", skip_from_py_object)]
+#[pyclass(name = "RateLimiter")]
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
     interval_ms: f64,

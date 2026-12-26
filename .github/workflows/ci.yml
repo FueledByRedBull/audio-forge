@@ -26,10 +26,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
+          cache: "pip"
+          cache-dependency-path: "requirements/*.txt"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16
         with:
           toolchain: 1.94.0
           components: rustfmt, clippy
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "lint"
       - name: Install Linux audio dev headers
         run: |
           sudo apt-get update
@@ -38,6 +44,12 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+      - name: Cache CPU ONNX Runtime asset
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/onnxruntime-cpu
+          key: ${{ runner.os }}-assets-cpu-${{ hashFiles('release-assets.json') }}
       - name: Hydrate CPU ONNX Runtime for Rust checks
         run: .venv/bin/python python/tools/fetch_release_assets.py --only-cpu-runtime
       - name: Ruff, Pyright, Pip-Audit & Version check
@@ -86,6 +98,9 @@ jobs:
         os: [windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,10 +108,24 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
+          cache: "pip"
+          cache-dependency-path: "requirements/*.txt"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16
         with:
           toolchain: 1.94.0
           components: rustfmt, clippy
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "rust-tests"
+      - name: Cache hydrated runtime assets
+        id: assets-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            models
+            target/onnxruntime-cpu
+          key: ${{ runner.os }}-assets-rust-${{ hashFiles('release-assets.json') }}
       - name: Install Linux audio dev headers
         if: runner.os == 'Linux'
         run: |
@@ -104,12 +133,23 @@ jobs:
           sudo apt-get install -y libasound2-dev libclang-dev libdbus-1-dev libpipewire-0.3-dev libpulse-dev pkg-config
       - name: Install build packages & hydrate assets (Windows)
         if: runner.os == 'Windows'
+        env:
+          ASSETS_CACHE_HIT: ${{ steps.assets-cache.outputs.cache-hit }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $assetsValid = $false
+          if ($env:ASSETS_CACHE_HIT -eq 'true') {
+            $PSNativeCommandUseErrorActionPreference = $false
+            python python/tools/verify_release_assets.py
+            $assetsValid = ($LASTEXITCODE -eq 0)
+            $PSNativeCommandUseErrorActionPreference = $true
+          }
+          if (-not $assetsValid) {
+            python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           python python/tools/fetch_release_assets.py --only-cpu-runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python python/tools/fetch_release_assets.py --only-silero-model
@@ -118,8 +158,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install build packages & hydrate assets (Linux)
         if: runner.os == 'Linux'
+        env:
+          ASSETS_CACHE_HIT: ${{ steps.assets-cache.outputs.cache-hit }}
         run: |
-          python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+          if [ "${ASSETS_CACHE_HIT:-}" != "true" ] || ! python python/tools/verify_release_assets.py; then
+            python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+          fi
           python python/tools/fetch_release_assets.py --only-cpu-runtime
           python python/tools/fetch_release_assets.py --only-silero-model
           python python/tools/fetch_release_assets.py --only-deepfilter-models
@@ -131,16 +175,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --release --locked -p mic_eq_core --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --release --locked -p mic_eq_core --test stress_tests
+          cargo test --release --locked -p mic_eq_core --lib --test stress_tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Rust unit & stress tests (Linux)
         if: runner.os == 'Linux'
         run: |
           export ORT_DYLIB_PATH="$GITHUB_WORKSPACE/target/onnxruntime-cpu/lib/libonnxruntime.so.1.23.2"
-          cargo test --release --locked -p mic_eq_core --lib
-          cargo test --release --locked -p mic_eq_core --test stress_tests
+          cargo test --release --locked -p mic_eq_core --lib --test stress_tests
 
   python-tests:
     strategy:
@@ -152,6 +193,8 @@ jobs:
     env:
       QT_QPA_PLATFORM: offscreen
       AUDIOFORGE_DISABLE_UPDATE_CHECK: "1"
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,10 +202,23 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
+          cache: "pip"
+          cache-dependency-path: "requirements/*.txt"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16
         with:
           toolchain: 1.94.0
           components: rustfmt, clippy
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "python-tests"
+      - name: Cache hydrated runtime assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            models
+            target/onnxruntime-cpu
+          key: ${{ runner.os }}-assets-python-sources-${{ hashFiles('release-assets.json') }}
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |

@@ -11,6 +11,7 @@ use std::ops::{AddAssign, Mul};
 
 use realfft::num_complex::Complex;
 
+pub mod cancel;
 pub mod compressor_cal;
 pub mod deesser_fusion;
 pub mod dynamic_bands;
@@ -82,6 +83,115 @@ fn pairwise_sum(values: &[f64]) -> f64 {
     }
 }
 
+/// NumPy's pairwise summation of squared elements of a contiguous float64 slice
+/// without allocating an intermediate squared buffer.
+pub(crate) fn pairwise_sum_sq(values: &[f64]) -> f64 {
+    let count = values.len();
+    if count < 8 {
+        let mut sum = 0.0;
+        for &value in values {
+            sum += value * value;
+        }
+        sum
+    } else if count <= 128 {
+        let mut lanes = [0.0; 8];
+        for (lane, &value) in lanes.iter_mut().zip(&values[..8]) {
+            *lane = value * value;
+        }
+        let blocked = count - count % 8;
+        for block in values[8..blocked].chunks_exact(8) {
+            for (lane, &value) in lanes.iter_mut().zip(block) {
+                *lane += value * value;
+            }
+        }
+        let mut sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+            + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+        for &value in &values[blocked..] {
+            sum += value * value;
+        }
+        sum
+    } else {
+        let mut half = count / 2;
+        half -= half % 8;
+        pairwise_sum_sq(&values[..half]) + pairwise_sum_sq(&values[half..])
+    }
+}
+
+/// NumPy's pairwise summation of `(value - mean)^2` without allocating.
+pub(crate) fn pairwise_sum_centered_sq(values: &[f64], mean: f64) -> f64 {
+    let count = values.len();
+    if count < 8 {
+        let mut sum = 0.0;
+        for &value in values {
+            let c = value - mean;
+            sum += c * c;
+        }
+        sum
+    } else if count <= 128 {
+        let mut lanes = [0.0; 8];
+        for (lane, &value) in lanes.iter_mut().zip(&values[..8]) {
+            let c = value - mean;
+            *lane = c * c;
+        }
+        let blocked = count - count % 8;
+        for block in values[8..blocked].chunks_exact(8) {
+            for (lane, &value) in lanes.iter_mut().zip(block) {
+                let c = value - mean;
+                *lane += c * c;
+            }
+        }
+        let mut sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+            + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+        for &value in &values[blocked..] {
+            let c = value - mean;
+            sum += c * c;
+        }
+        sum
+    } else {
+        let mut half = count / 2;
+        half -= half % 8;
+        pairwise_sum_centered_sq(&values[..half], mean)
+            + pairwise_sum_centered_sq(&values[half..], mean)
+    }
+}
+
+/// NumPy's pairwise summation of squared `f32` samples widened to `f64` without allocating.
+pub(crate) fn pairwise_sum_sq_f32_as_f64(values: &[f32]) -> f64 {
+    let count = values.len();
+    if count < 8 {
+        let mut sum = 0.0;
+        for &value in values {
+            let v = f64::from(value);
+            sum += v * v;
+        }
+        sum
+    } else if count <= 128 {
+        let mut lanes = [0.0; 8];
+        for (lane, &value) in lanes.iter_mut().zip(&values[..8]) {
+            let v = f64::from(value);
+            *lane = v * v;
+        }
+        let blocked = count - count % 8;
+        for block in values[8..blocked].chunks_exact(8) {
+            for (lane, &value) in lanes.iter_mut().zip(block) {
+                let v = f64::from(value);
+                *lane += v * v;
+            }
+        }
+        let mut sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+            + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+        for &value in &values[blocked..] {
+            let v = f64::from(value);
+            sum += v * v;
+        }
+        sum
+    } else {
+        let mut half = count / 2;
+        half -= half % 8;
+        pairwise_sum_sq_f32_as_f64(&values[..half]) + pairwise_sum_sq_f32_as_f64(&values[half..])
+    }
+}
+
 /// `np.sum`: the reduction starts from the identity `+0.0`.
 fn numpy_sum(values: &[f64]) -> f64 {
     0.0 + pairwise_sum(values)
@@ -97,17 +207,29 @@ pub fn band_mean(freqs: &[f64], values: &[f64], low: f64, high: f64) -> Result<f
     if freqs.len() != values.len() {
         return Err("freqs and values must have the same length");
     }
-    let selected: Vec<f64> = freqs
-        .iter()
-        .zip(values)
-        .filter(|(frequency, _)| **frequency >= low && **frequency <= high)
-        .map(|(_, value)| *value)
-        .collect();
-    Ok(if selected.is_empty() {
-        numpy_mean(values)
+    let mut chunk = [0.0_f64; 128];
+    let mut chunk_len = 0usize;
+    let mut total = 0.0_f64;
+    let mut count = 0usize;
+    for (&frequency, &value) in freqs.iter().zip(values) {
+        if frequency >= low && frequency <= high {
+            chunk[chunk_len] = value;
+            chunk_len += 1;
+            count += 1;
+            if chunk_len == chunk.len() {
+                total += pairwise_sum(&chunk);
+                chunk_len = 0;
+            }
+        }
+    }
+    if count == 0 {
+        Ok(numpy_mean(values))
     } else {
-        numpy_mean(&selected)
-    })
+        if chunk_len > 0 {
+            total += pairwise_sum(&chunk[..chunk_len]);
+        }
+        Ok(total / count as f64)
+    }
 }
 
 /// A sample type the polyphase resampler runs in; it accumulates in its own precision.
@@ -164,6 +286,11 @@ pub fn resample_tap_count(up: usize, down: usize) -> usize {
     2 * 10 * up.max(down) + 1
 }
 
+/// Checked tap count for reduced rates `up`/`down`.
+pub(crate) fn resample_tap_count_checked(up: usize, down: usize) -> Option<usize> {
+    20usize.checked_mul(up.max(down))?.checked_add(1)
+}
+
 /// Zero-phase, zero-padded resampling by reduced rates `up`/`down` with
 /// SciPy `resample_poly`'s centered output.
 ///
@@ -178,7 +305,9 @@ pub fn resample_poly<T: ResampleSample>(
     if up < 1 || down < 1 || gcd(up, down) != 1 {
         return Err("up and down must be positive, reduced rates");
     }
-    if taps.len() != resample_tap_count(up, down) {
+    let expected_taps = resample_tap_count_checked(up, down)
+        .ok_or("resampling filter length overflows platform size")?;
+    if taps.len() != expected_taps {
         return Err("the filter must have 20 * max(up, down) + 1 taps");
     }
     if up == 1 && down == 1 {
@@ -188,24 +317,45 @@ pub fn resample_poly<T: ResampleSample>(
         return Ok(Vec::new());
     }
 
-    let half_length = 10 * up.max(down);
+    let half_length = 10usize
+        .checked_mul(up.max(down))
+        .ok_or("resampling filter length overflows platform size")?;
     let pad_before = down - half_length % down;
     let trim_before = (half_length + pad_before) / down;
-    let mut padded_taps = vec![T::default(); pad_before];
+    let padded_tap_len = pad_before
+        .checked_add(taps.len())
+        .ok_or("resampling filter length overflows platform size")?;
+    let mut padded_taps = Vec::with_capacity(padded_tap_len);
+    padded_taps.resize(pad_before, T::default());
     padded_taps.extend(taps.iter().copied().map(T::from_f64));
     let taps = padded_taps;
 
-    let output_size = (samples.len() * up).div_ceil(down);
+    let output_size = samples
+        .len()
+        .checked_mul(up)
+        .ok_or("resampled output length overflows platform size")?
+        .div_ceil(down);
     let terms = taps.len().div_ceil(up);
-    let mut padded = vec![T::default(); samples.len() + 2 * (terms - 1)];
+    let padded_len = samples
+        .len()
+        .checked_add(
+            terms
+                .saturating_sub(1)
+                .checked_mul(2)
+                .ok_or("resampled buffer length overflows platform size")?,
+        )
+        .ok_or("resampled buffer length overflows platform size")?;
+    let mut padded = vec![T::default(); padded_len];
     padded[terms - 1..terms - 1 + samples.len()].copy_from_slice(samples);
     let mut output = vec![T::default(); output_size];
+    let mut phase_taps = Vec::with_capacity(terms);
     for residue in 0..up.min(output_size) {
         let group_size = (output_size - 1 - residue) / up + 1;
         let first_high_rate_position = (residue + trim_before) * down;
         let phase = first_high_rate_position % up;
         let first_center = first_high_rate_position / up;
-        let phase_taps: Vec<T> = taps[phase..].iter().step_by(up).copied().collect();
+        phase_taps.clear();
+        phase_taps.extend(taps[phase..].iter().step_by(up).copied());
         let skip = terms - phase_taps.len();
         for row in 0..group_size {
             let start = first_center + row * down + skip;
@@ -270,16 +420,23 @@ pub fn select_peaks(
         return Err("the priority order must be a permutation of the candidates");
     }
 
-    let priority: Vec<usize> = ascending_order.iter().rev().copied().collect();
     let mut keep = vec![true; candidates.len()];
-    for (order_index, &candidate) in priority.iter().enumerate() {
-        if !keep[candidate] {
-            continue;
-        }
-        if priority[..order_index].iter().any(|&higher| {
-            keep[higher] && (candidates[candidate].abs_diff(candidates[higher]) as f64) < distance
-        }) {
+    let mut kept_positions = std::collections::BTreeSet::<usize>::new();
+    for &candidate in ascending_order.iter().rev() {
+        let pos = candidates[candidate];
+        let blocked_left = kept_positions
+            .range(..=pos)
+            .next_back()
+            .is_some_and(|&higher_pos| (pos.abs_diff(higher_pos) as f64) < distance);
+        let blocked_right = !blocked_left
+            && kept_positions
+                .range(pos..)
+                .next()
+                .is_some_and(|&higher_pos| (pos.abs_diff(higher_pos) as f64) < distance);
+        if blocked_left || blocked_right {
             keep[candidate] = false;
+        } else {
+            kept_positions.insert(pos);
         }
     }
 

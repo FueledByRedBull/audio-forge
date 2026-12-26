@@ -410,9 +410,12 @@ def analyze_voice_setup(
     request: VoiceSetupRequest,
     *,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: Any | None = None,
     progress_callback: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
     """Analyze 48 kHz captures and validate the combined recommended chain."""
+    if cancel_token is not None and getattr(cancel_check, "__self__", None) is cancel_token:
+        cancel_check = None
     return dict(
         _core.voice_setup_analyze(
             request.noise_audio,
@@ -437,6 +440,7 @@ def analyze_voice_setup(
             noise_metadata=request.noise_metadata,
             speech_metadata=request.speech_metadata,
             cancel_check=cancel_check,
+            cancel_token=cancel_token,
             progress_callback=progress_callback,
             hooks=_collect_analyze_hooks(),
             joint_workers=max(1, int(_joint_tuning_mod.ANALYSIS_WORKERS)),

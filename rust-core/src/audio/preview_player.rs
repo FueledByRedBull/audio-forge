@@ -307,6 +307,7 @@ struct PreviewRenderer {
     fade_in_pos: usize,
     fade_len: usize,
     stop_fade_pos: usize,
+    stop_fade_start_env: f32,
     stopping_with_fade: bool,
     gain_alpha: f32,
     current_gain: f32,
@@ -339,6 +340,7 @@ impl PreviewRenderer {
             fade_in_pos: 0,
             fade_len,
             stop_fade_pos: 0,
+            stop_fade_start_env: 1.0,
             stopping_with_fade: false,
             gain_alpha,
             current_gain: 0.0,
@@ -371,36 +373,84 @@ impl PreviewRenderer {
         let total_frames = self.clips.total_frames;
         let clip_count = self.clips.clips.len();
 
-        let seek = self.shared.seek_request.swap(SEEK_NONE, Ordering::AcqRel);
-        if seek != SEEK_NONE {
-            self.pos_frames = (seek as usize).min(total_frames);
-            self.fade_in_pos = 0;
-            self.crossfade_pos = self.crossfade_len;
-            self.shared
-                .position_frames
-                .store(self.pos_frames as u64, Ordering::Release);
-        }
-
+        let state = self.shared.state.load(Ordering::Acquire);
         let epoch = self.shared.play_epoch.load(Ordering::Acquire);
         if epoch != self.seen_play_epoch {
             self.seen_play_epoch = epoch;
             self.fade_in_pos = 0;
             self.stopping_with_fade = false;
             self.stop_fade_pos = 0;
+            self.stop_fade_start_env = 1.0;
             self.current_gain = 0.0;
         }
 
-        if self.shared.stop_fade_request.swap(false, Ordering::AcqRel) && self.was_playing {
+        let fade_req = self.shared.stop_fade_request.swap(false, Ordering::AcqRel);
+        if fade_req && self.was_playing && !self.stopping_with_fade {
+            let fade_len = self.fade_len.max(1);
             self.stopping_with_fade = true;
             self.stop_fade_pos = 0;
+            self.stop_fade_start_env = (self.fade_in_pos as f32 / fade_len as f32).min(1.0);
         }
 
-        let state = self.shared.state.load(Ordering::Acquire);
+        if state == STATE_PLAYING || !self.stopping_with_fade {
+            let seek = self.shared.seek_request.swap(SEEK_NONE, Ordering::AcqRel);
+            if seek != SEEK_NONE {
+                self.pos_frames = (seek as usize).min(total_frames);
+                self.fade_in_pos = 0;
+                self.crossfade_pos = self.crossfade_len;
+                self.shared
+                    .position_frames
+                    .store(self.pos_frames as u64, Ordering::Release);
+            }
+        }
+
         if state != STATE_PLAYING || total_frames == 0 || clip_count == 0 {
+            if self.stopping_with_fade && total_frames > 0 && clip_count > 0 {
+                let fade_len = self.fade_len.max(1);
+                let mut done = false;
+                for frame in 0..frames {
+                    let cursor = self.pos_frames.saturating_add(self.stop_fade_pos);
+                    if done || self.stop_fade_pos >= fade_len || cursor >= total_frames {
+                        done = true;
+                        let base = frame * num_channels;
+                        for ch in 0..num_channels {
+                            data[base + ch] = silence;
+                        }
+                        continue;
+                    }
+                    let t = self.stop_fade_pos as f32 / fade_len as f32;
+                    let fade_env =
+                        self.stop_fade_start_env * 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                    let sample = self.clips.sample_at(self.current_clip, cursor)
+                        * self.current_gain
+                        * fade_env;
+                    let converted = Self::convert_sample::<T>(sample);
+                    let base = frame * num_channels;
+                    for ch in 0..num_channels {
+                        data[base + ch] = converted;
+                    }
+                    self.stop_fade_pos = self.stop_fade_pos.saturating_add(1);
+                    if self.stop_fade_pos >= fade_len {
+                        done = true;
+                    }
+                }
+                if done {
+                    self.stopping_with_fade = false;
+                    self.was_playing = false;
+                    self.current_gain = 0.0;
+                    self.stop_fade_start_env = 1.0;
+                    if state == STATE_STOPPED {
+                        self.pos_frames = 0;
+                    }
+                }
+                return;
+            }
             if state == STATE_STOPPED {
                 self.pos_frames = 0;
                 self.shared.position_frames.store(0, Ordering::Release);
                 self.stopping_with_fade = false;
+                self.stop_fade_pos = 0;
+                self.stop_fade_start_env = 1.0;
             }
             self.was_playing = false;
             self.current_gain = 0.0;
@@ -490,7 +540,9 @@ impl PreviewRenderer {
                     finished = true;
                     env = 0.0;
                 } else {
-                    env *= 1.0 - (self.stop_fade_pos as f32) / (fade_len as f32);
+                    let t = self.stop_fade_pos as f32 / fade_len as f32;
+                    env *=
+                        self.stop_fade_start_env * 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
                     self.stop_fade_pos = self.stop_fade_pos.saturating_add(1);
                 }
             }
@@ -510,6 +562,7 @@ impl PreviewRenderer {
             self.was_playing = false;
             if self.stopping_with_fade {
                 self.stopping_with_fade = false;
+                self.stop_fade_start_env = 1.0;
                 self.pos_frames = 0;
                 self.shared.position_frames.store(0, Ordering::Release);
                 self.shared.state.store(STATE_STOPPED, Ordering::Release);
@@ -704,36 +757,53 @@ impl PreviewInner {
         (frames as f64 / f64::from(rate)).clamp(0.0, self.duration_seconds())
     }
 
+    fn validate_and_stage_gains_db(
+        clip_indices: &HashMap<String, usize>,
+        gains_db: &HashMap<String, f64>,
+        level_match_safety_gain_db: f64,
+        raw_safety_gain_db: f64,
+    ) -> Result<([u32; MAX_CLIPS], u32, u32), String> {
+        if !level_match_safety_gain_db.is_finite() || !raw_safety_gain_db.is_finite() {
+            return Err("safety gain must be finite".to_string());
+        }
+        let mut staged = [1.0_f32.to_bits(); MAX_CLIPS];
+        for (name, &gain_db) in gains_db {
+            if !gain_db.is_finite() {
+                return Err(format!("level-match gain for clip {name:?} must be finite"));
+            }
+            if let Some(&idx) = clip_indices.get(name) {
+                if let Some(slot) = staged.get_mut(idx) {
+                    *slot = linear_from_db(gain_db.clamp(-120.0, 60.0)).to_bits();
+                }
+            }
+        }
+        let lm_safety_bits =
+            linear_from_db(level_match_safety_gain_db.clamp(-120.0, 60.0)).to_bits();
+        let raw_safety_bits = linear_from_db(raw_safety_gain_db.clamp(-120.0, 60.0)).to_bits();
+        Ok((staged, lm_safety_bits, raw_safety_bits))
+    }
+
     fn apply_gains_db(
         &self,
         gains_db: &HashMap<String, f64>,
         level_match_safety_gain_db: f64,
         raw_safety_gain_db: f64,
     ) -> Result<(), String> {
-        if !level_match_safety_gain_db.is_finite() || !raw_safety_gain_db.is_finite() {
-            return Err("safety gain must be finite".to_string());
+        let (staged, lm_safety_bits, raw_safety_bits) = Self::validate_and_stage_gains_db(
+            &self.clip_indices,
+            gains_db,
+            level_match_safety_gain_db,
+            raw_safety_gain_db,
+        )?;
+        for (slot, bits) in self.shared.clip_gains_bits.iter().zip(staged.iter()) {
+            slot.store(*bits, Ordering::Relaxed);
         }
-        for slot in &self.shared.clip_gains_bits {
-            slot.store(1.0_f32.to_bits(), Ordering::Relaxed);
-        }
-        for (name, &gain_db) in gains_db {
-            if !gain_db.is_finite() {
-                return Err(format!("level-match gain for clip {name:?} must be finite"));
-            }
-            if let Some(&idx) = self.clip_indices.get(name) {
-                if let Some(slot) = self.shared.clip_gains_bits.get(idx) {
-                    slot.store(linear_from_db(gain_db).to_bits(), Ordering::Relaxed);
-                }
-            }
-        }
-        self.shared.level_match_safety_bits.store(
-            linear_from_db(level_match_safety_gain_db).to_bits(),
-            Ordering::Release,
-        );
-        self.shared.raw_safety_bits.store(
-            linear_from_db(raw_safety_gain_db).to_bits(),
-            Ordering::Release,
-        );
+        self.shared
+            .level_match_safety_bits
+            .store(lm_safety_bits, Ordering::Release);
+        self.shared
+            .raw_safety_bits
+            .store(raw_safety_bits, Ordering::Release);
         Ok(())
     }
 
@@ -781,7 +851,7 @@ fn extract_mono_f32(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f32>> 
 }
 
 /// Dedicated CPAL playback engine for listening comparison clips.
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 pub struct PreviewPlayer {
     inner: Mutex<PreviewInner>,
 }
@@ -859,6 +929,14 @@ impl PreviewPlayer {
             }
 
             let gains = level_match_gains_db.unwrap_or_default();
+            let (staged_gains, lm_safety_bits, raw_safety_bits) =
+                PreviewInner::validate_and_stage_gains_db(
+                    &indices,
+                    &gains,
+                    level_match_safety_gain_db,
+                    raw_safety_gain_db,
+                )
+                .map_err(PyValueError::new_err)?;
             py.detach(|| {
                 let mut inner = self.lock_inner();
                 inner.stop_and_drop_stream();
@@ -870,9 +948,17 @@ impl PreviewPlayer {
                 inner.device_clips = None;
                 inner.active_clip_name = inner.clip_names.first().cloned();
                 inner.shared.active_clip.store(0, Ordering::Release);
+                for (slot, bits) in inner.shared.clip_gains_bits.iter().zip(staged_gains.iter()) {
+                    slot.store(*bits, Ordering::Relaxed);
+                }
                 inner
-                    .apply_gains_db(&gains, level_match_safety_gain_db, raw_safety_gain_db)
-                    .map_err(PyValueError::new_err)?;
+                    .shared
+                    .level_match_safety_bits
+                    .store(lm_safety_bits, Ordering::Release);
+                inner
+                    .shared
+                    .raw_safety_bits
+                    .store(raw_safety_bits, Ordering::Release);
                 // Pre-resample for already selected device rate if one was opened.
                 if let Some(info) = &inner.device_info {
                     let rate = info.sample_rate;
@@ -1093,6 +1179,12 @@ impl PreviewPlayer {
         catch_panic(|| {
             let inner = self.lock_inner();
             if inner.shared.state.load(Ordering::Acquire) == STATE_PLAYING {
+                if inner.stream.is_some() {
+                    inner
+                        .shared
+                        .stop_fade_request
+                        .store(true, Ordering::Release);
+                }
                 inner.shared.state.store(STATE_PAUSED, Ordering::Release);
             }
             Ok(())
@@ -1102,16 +1194,24 @@ impl PreviewPlayer {
     fn stop(&self) -> PyResult<()> {
         catch_panic(|| {
             let inner = self.lock_inner();
-            inner.shared.state.store(STATE_STOPPED, Ordering::Release);
+            let was_playing = inner.shared.state.load(Ordering::Acquire) == STATE_PLAYING;
+            if inner.stream.is_some() && was_playing {
+                inner
+                    .shared
+                    .stop_fade_request
+                    .store(true, Ordering::Release);
+            } else {
+                inner
+                    .shared
+                    .stop_fade_request
+                    .store(false, Ordering::Release);
+            }
             inner.shared.position_frames.store(0, Ordering::Release);
             inner
                 .shared
                 .seek_request
                 .store(SEEK_NONE, Ordering::Release);
-            inner
-                .shared
-                .stop_fade_request
-                .store(false, Ordering::Release);
+            inner.shared.state.store(STATE_STOPPED, Ordering::Release);
             Ok(())
         })
     }
@@ -1416,5 +1516,106 @@ mod tests {
         renderer.render(&mut out);
         assert!(out.iter().all(|s| s.is_finite()));
         assert!(out.iter().any(|&s| s.abs() > 0.05));
+    }
+
+    #[test]
+    fn preview_renderer_fades_out_click_free_on_pause_and_stop_without_allocating() {
+        let clip = vec![0.5_f32; 9_600];
+        let (mut renderer, shared) = make_test_renderer(vec![clip], 48_000, 1);
+        shared.state.store(STATE_PLAYING, Ordering::Release);
+
+        let mut warmup = vec![0.0_f32; 512];
+        renderer.render(&mut warmup);
+        assert!((warmup[511] - 0.5).abs() < 1e-4);
+        assert_eq!(shared.position_frames.load(Ordering::Acquire), 512);
+
+        // Pause fade-out: request fade before state transition, verify smooth ramp and intact pos.
+        shared.stop_fade_request.store(true, Ordering::Release);
+        shared.state.store(STATE_PAUSED, Ordering::Release);
+        let mut tail_a = vec![0.0_f32; 128];
+        let mut tail_b = vec![0.0_f32; 256];
+        crate::test_alloc::assert_no_allocations("preview pause fade-out", || {
+            renderer.render(&mut tail_a);
+            renderer.render(&mut tail_b);
+        });
+        let mut prev = warmup[511];
+        for &sample in tail_a.iter().chain(tail_b.iter()) {
+            assert!(
+                (sample - prev).abs() < 0.02,
+                "pause fade click: {prev} -> {sample}"
+            );
+            prev = sample;
+        }
+        assert!(tail_b[200..].iter().all(|&s| s == 0.0));
+        assert_eq!(renderer.pos_frames, 512);
+        assert_eq!(shared.position_frames.load(Ordering::Acquire), 512);
+        assert_eq!(shared.state.load(Ordering::Acquire), STATE_PAUSED);
+
+        // Resume and test stop fade-out: shared.position_frames stays 0, local pos resets after tail.
+        shared.play_epoch.fetch_add(1, Ordering::AcqRel);
+        shared.stop_fade_request.store(false, Ordering::Release);
+        shared.state.store(STATE_PLAYING, Ordering::Release);
+        renderer.render(&mut warmup);
+        assert!((warmup[511] - 0.5).abs() < 1e-4);
+
+        shared.stop_fade_request.store(true, Ordering::Release);
+        shared.position_frames.store(0, Ordering::Release);
+        shared.seek_request.store(SEEK_NONE, Ordering::Release);
+        shared.state.store(STATE_STOPPED, Ordering::Release);
+        crate::test_alloc::assert_no_allocations("preview stop fade-out", || {
+            renderer.render(&mut tail_a);
+            renderer.render(&mut tail_b);
+        });
+        let mut prev = warmup[511];
+        for &sample in tail_a.iter().chain(tail_b.iter()) {
+            assert!(
+                (sample - prev).abs() < 0.02,
+                "stop fade click: {prev} -> {sample}"
+            );
+            prev = sample;
+        }
+        assert!(tail_b[200..].iter().all(|&s| s == 0.0));
+        assert_eq!(renderer.pos_frames, 0);
+        assert_eq!(shared.position_frames.load(Ordering::Acquire), 0);
+        assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+    }
+
+    #[test]
+    fn preview_apply_gains_db_is_atomic_on_invalid_mid_map_entry() {
+        let mut inner = PreviewInner::new();
+        inner.clip_indices.insert("a".to_string(), 0);
+        inner.clip_indices.insert("b".to_string(), 1);
+        inner.shared.clip_gains_bits[0].store(0.25_f32.to_bits(), Ordering::Relaxed);
+        inner.shared.clip_gains_bits[1].store(0.5_f32.to_bits(), Ordering::Relaxed);
+        inner
+            .shared
+            .level_match_safety_bits
+            .store(0.75_f32.to_bits(), Ordering::Relaxed);
+        inner
+            .shared
+            .raw_safety_bits
+            .store(0.85_f32.to_bits(), Ordering::Relaxed);
+
+        let mut bad = HashMap::new();
+        bad.insert("a".to_string(), -6.0);
+        bad.insert("b".to_string(), f64::NAN);
+        assert!(inner.apply_gains_db(&bad, -3.0, -1.0).is_err());
+
+        assert_eq!(
+            f32::from_bits(inner.shared.clip_gains_bits[0].load(Ordering::Relaxed)),
+            0.25
+        );
+        assert_eq!(
+            f32::from_bits(inner.shared.clip_gains_bits[1].load(Ordering::Relaxed)),
+            0.5
+        );
+        assert_eq!(
+            f32::from_bits(inner.shared.level_match_safety_bits.load(Ordering::Relaxed)),
+            0.75
+        );
+        assert_eq!(
+            f32::from_bits(inner.shared.raw_safety_bits.load(Ordering::Relaxed)),
+            0.85
+        );
     }
 }

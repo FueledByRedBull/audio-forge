@@ -121,6 +121,10 @@ pub fn filter_biquad(audio: &[f64], b: [f64; 3], a: [f64; 3]) -> Result<Vec<f64>
 }
 
 /// Estimate the `eq.rs` dynamic sidechain envelope level (dBFS) per frame.
+///
+/// Fuses the Direct Form II Transposed biquad filter directly into the block
+/// mean-square and envelope recursion so no sample-rate scratch buffer is
+/// allocated.
 #[allow(clippy::too_many_arguments)]
 pub fn detector_envelope_db(
     audio: &[f64],
@@ -132,27 +136,24 @@ pub fn detector_envelope_db(
     frame_ends: &[i64],
     frame_size: Option<usize>,
 ) -> Vec<f64> {
-    let (b, a) = rbj_bandpass_coeffs(frequency_hz, q, sample_rate);
-    let Ok(sc) = filter_biquad(audio, b, a) else {
-        return Vec::new();
-    };
-    if sc.is_empty() || frame_ends.is_empty() {
+    if audio.is_empty() || frame_ends.is_empty() {
         return Vec::new();
     }
+    let (b, a) = rbj_bandpass_coeffs(frequency_hz, q, sample_rate);
+    let a0 = a[0];
+    if !a0.is_finite() || a0 == 0.0 {
+        return Vec::new();
+    }
+    let b0 = b[0] / a0;
+    let b1 = b[1] / a0;
+    let b2 = b[2] / a0;
+    let a1 = a[1] / a0;
+    let a2 = a[2] / a0;
 
     let block_len =
         ((sample_rate * DETECTOR_BLOCK_DURATION_S).round_ties_even() as isize).max(1) as usize;
-    let num_full = sc.len() / block_len;
-    let rem = sc.len() % block_len;
-    let mut block_sq = Vec::with_capacity(num_full + usize::from(rem > 0));
-    for chunk in sc[..num_full * block_len].chunks_exact(block_len) {
-        let sum_sq: f64 = chunk.iter().map(|&s| s * s).sum();
-        block_sq.push(sum_sq / block_len as f64);
-    }
-    if rem > 0 {
-        let sum_sq: f64 = sc[num_full * block_len..].iter().map(|&s| s * s).sum();
-        block_sq.push(sum_sq / rem as f64);
-    }
+    let rem = audio.len() % block_len;
+    let num_blocks = audio.len() / block_len + usize::from(rem > 0);
 
     // Reuse `eq.rs`'s `power_envelope_time_constant_to_coeff` at the block rate
     // (`sr / block_len`) so power tracks `E(t)^2` at exact -8.6859 dB per tau.
@@ -167,21 +168,34 @@ pub fn detector_envelope_db(
     let atk_tail = power_envelope_time_constant_to_coeff(attack_ms, tail_rate);
     let rel_tail = power_envelope_time_constant_to_coeff(release_ms, tail_rate);
 
+    let mut env_blocks = Vec::with_capacity(num_blocks);
+    let mut z1 = 0.0_f64;
+    let mut z2 = 0.0_f64;
     let mut env_sq = 0.0_f64;
-    let mut env_blocks = Vec::with_capacity(block_sq.len());
-    let last_idx = block_sq.len() - 1;
-    for (idx, &val) in block_sq.iter().enumerate() {
-        let coeff = if rem > 0 && idx == last_idx {
-            if val > env_sq {
-                atk_tail
-            } else {
-                rel_tail
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+
+    for &x in audio {
+        let y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        sum_sq += y * y;
+        count += 1;
+        if count == block_len {
+            let val = sum_sq / block_len as f64;
+            let coeff = if val > env_sq { atk } else { rel };
+            env_sq = coeff * env_sq + (1.0 - coeff) * val;
+            if env_sq < DETECTOR_ENV_FLOOR_SQ || !env_sq.is_finite() {
+                env_sq = 0.0;
             }
-        } else if val > env_sq {
-            atk
-        } else {
-            rel
-        };
+            env_blocks.push(env_sq);
+            sum_sq = 0.0;
+            count = 0;
+        }
+    }
+    if count > 0 {
+        let val = sum_sq / count as f64;
+        let coeff = if val > env_sq { atk_tail } else { rel_tail };
         env_sq = coeff * env_sq + (1.0 - coeff) * val;
         if env_sq < DETECTOR_ENV_FLOOR_SQ || !env_sq.is_finite() {
             env_sq = 0.0;
@@ -207,23 +221,27 @@ pub fn detector_envelope_db(
 
 /// NumPy-compatible linear-interpolated percentile in `[0, 100]`.
 fn percentile(values: &[f64], q_pct: f64) -> f64 {
-    if values.is_empty() {
+    if values.is_empty() || values.iter().any(|v| v.is_nan()) {
         return f64::NAN;
     }
-    if values.iter().any(|v| v.is_nan()) {
-        return f64::NAN;
+    if values.len() == 1 {
+        return values[0];
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let virtual_idx = (sorted.len() - 1) as f64 * (q_pct / 100.0);
+    let mut buf = values.to_vec();
+    let virtual_idx = (buf.len() - 1) as f64 * (q_pct / 100.0);
     let lo = virtual_idx.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
+    let hi = (lo + 1).min(buf.len() - 1);
     let gamma = virtual_idx - lo as f64;
-    let below = sorted[lo];
-    let above = sorted[hi];
+    let (_, &mut below, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+    let above = if hi == lo {
+        below
+    } else {
+        right
+            .iter()
+            .copied()
+            .min_by(f64::total_cmp)
+            .unwrap_or(below)
+    };
     let diff = above - below;
     if gamma >= 0.5 {
         above - diff * (1.0 - gamma)
@@ -236,17 +254,13 @@ fn median(values: &[f64]) -> f64 {
     percentile(values, 50.0)
 }
 
-/// Estimate median voiced fundamental frequency (Hz) via `realfft` autocorrelation.
-pub fn estimate_voiced_f0_hz(
-    active_frames: &[f64],
+fn estimate_voiced_f0_from_slices<'a>(
     num_frames: usize,
     frame_size: usize,
     sample_rate: f64,
+    get_frame: impl Fn(usize) -> &'a [f64],
 ) -> Option<f64> {
     if num_frames == 0 || frame_size < 16 || sample_rate <= 0.0 || !sample_rate.is_finite() {
-        return None;
-    }
-    if active_frames.len() != num_frames.checked_mul(frame_size)? {
         return None;
     }
 
@@ -279,7 +293,7 @@ pub fn estimate_voiced_f0_hz(
 
     let mut f0_estimates = Vec::new();
     for &frame_idx in &sampled_indices {
-        let frame = &active_frames[frame_idx * frame_size..(frame_idx + 1) * frame_size];
+        let frame = get_frame(frame_idx);
         let mean: f64 = frame.iter().sum::<f64>() / frame_size as f64;
         for (dst, &src) in time_buf[..frame_size].iter_mut().zip(frame.iter()) {
             *dst = src - mean;
@@ -352,6 +366,21 @@ pub fn estimate_voiced_f0_hz(
         return None;
     }
     Some(median(&f0_estimates))
+}
+
+/// Estimate median voiced fundamental frequency (Hz) via `realfft` autocorrelation.
+pub fn estimate_voiced_f0_hz(
+    active_frames: &[f64],
+    num_frames: usize,
+    frame_size: usize,
+    sample_rate: f64,
+) -> Option<f64> {
+    if active_frames.len() != num_frames.checked_mul(frame_size)? {
+        return None;
+    }
+    estimate_voiced_f0_from_slices(num_frames, frame_size, sample_rate, |idx| {
+        &active_frames[idx * frame_size..(idx + 1) * frame_size]
+    })
 }
 
 fn within_dynamic_bounds(
@@ -557,21 +586,17 @@ pub fn propose_dynamic_mud_band(
         return None;
     }
 
-    // Collect DC-removed active frames into a contiguous buffer.
-    let mut active_frames = Vec::with_capacity(active_count * frame_size);
-    for (frame_idx, &is_active) in active_mask.iter().enumerate() {
-        if !is_active {
-            continue;
-        }
-        let start = frame_idx * hop_size;
-        let frame = &audio_data[start..start + frame_size];
-        let mean: f64 = frame.iter().sum::<f64>() / frame_size as f64;
-        for &s in frame {
-            active_frames.push(s - mean);
-        }
-    }
+    // Index active frames directly inside `audio_data` without materializing a copy.
+    let active_indices: Vec<usize> = active_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(frame_idx, &is_active)| is_active.then_some(frame_idx))
+        .collect();
 
-    let f0_hz = estimate_voiced_f0_hz(&active_frames, active_count, frame_size, sample_rate);
+    let f0_hz = estimate_voiced_f0_from_slices(active_count, frame_size, sample_rate, |idx| {
+        let start = active_indices[idx] * hop_size;
+        &audio_data[start..start + frame_size]
+    });
     if let Some(f0) = f0_hz {
         if raw_peak_freq.is_finite()
             && raw_peak_freq > 0.0
@@ -630,10 +655,12 @@ pub fn propose_dynamic_mud_band(
     let mut scratch = r2c.make_scratch_vec();
 
     let mut mud_to_mid_db = Vec::with_capacity(active_count);
-    for frame_idx in 0..active_count {
-        let frame = &active_frames[frame_idx * frame_size..(frame_idx + 1) * frame_size];
+    for &frame_idx in &active_indices {
+        let start = frame_idx * hop_size;
+        let frame = &audio_data[start..start + frame_size];
+        let mean: f64 = frame.iter().sum::<f64>() / frame_size as f64;
         for ((dst, &src), &w) in time_buf.iter_mut().zip(frame.iter()).zip(window.iter()) {
-            *dst = src * w;
+            *dst = (src - mean) * w;
         }
         r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch)
             .ok()?;

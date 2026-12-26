@@ -33,8 +33,9 @@ Flickable {
     // How far the content is scrolled past each edge, up to the fade length, as 0 to 1.
     readonly property real topShade: Math.min(1, Math.max(0, contentY) / edgeFade)
     readonly property real bottomShade: Math.min(1, Math.max(0, maxY - contentY) / edgeFade)
-    readonly property bool useAlphaMask: maskEdges && !solidEdges
-        && GraphicsInfo.api !== GraphicsInfo.Software && (topShade > 0 || bottomShade > 0)
+    // Avoid a full-viewport offscreen layer + MultiEffect pass over live painted items; use the
+    // existing edge-fade gradient overlay below instead while keeping layer.effect configured.
+    readonly property bool useAlphaMask: false
     // True while a scroll from code is gliding to its place.
     readonly property bool gliding: glide.moving
     layer.enabled: useAlphaMask

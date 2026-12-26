@@ -17,7 +17,9 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt};
 
 use super::headroom::headroom_excess_db;
 use super::spectral_ops::np_percentile;
-use crate::audio::processor::python_api::{run_simulate_auto_eq_chain, OfflineChainParams};
+use crate::audio::processor::python_api::{
+    run_simulate_auto_eq_chain, run_simulate_auto_eq_chain_with_reference_input, OfflineChainParams,
+};
 use crate::catch_panic;
 use crate::config_ranges as defaults;
 use crate::dsp::eq::{EqBandConfig, NUM_BANDS};
@@ -536,9 +538,97 @@ fn headroom_is_safe(metrics: &CandidateMetrics) -> bool {
     headroom_excess_db(pre, lim, tp) <= 0.0
 }
 
+/// Pre-rendered invariant `EQ -> DeEsser` audio for the threshold search fast path.
+struct PreRenderedSearchInput<'a> {
+    audio: &'a [f32],
+    eq_deesser_applied: bool,
+    orig_input_rms_db: Option<f32>,
+    orig_block_rms_db: Option<&'a [f32]>,
+}
+
+#[inline]
+fn linear_to_db_f32(value: f32) -> f32 {
+    20.0 * value.max(1.0e-12).log10()
+}
+
+/// Pre-render EQ + DeEsser ONCE before the 10–68× compressor threshold search.
+///
+/// Falls back to full-chain evaluation if the pre-render is non-finite or hits
+/// `>= 0.999` (where normal-mode output protection would clamp samples that the
+/// compressor inside a full chain sees unclamped).
+fn prepare_prerendered_search_input<'a>(
+    speech_audio: &'a [f32],
+    sample_rate: usize,
+    input: &CompressorCalInput,
+    storage: &'a mut Option<(Vec<f32>, f32, Vec<f32>)>,
+) -> PreRenderedSearchInput<'a> {
+    let fallback = PreRenderedSearchInput {
+        audio: speech_audio,
+        eq_deesser_applied: false,
+        orig_input_rms_db: None,
+        orig_block_rms_db: None,
+    };
+    if !input.eq_enabled && !input.deesser.enabled {
+        return fallback;
+    }
+    let mut pre_params = build_chain_params(
+        input,
+        input.compressor.threshold_db,
+        input.compressor.ratio,
+        input.compressor.attack_ms,
+        input.compressor.release_ms,
+        false,
+    );
+    pre_params.compressor_enabled = false;
+    pre_params.warmth_enabled = false;
+    pre_params.limiter_enabled = false;
+    pre_params.return_output_audio = true;
+    let Ok(pre_m) = run_simulate_auto_eq_chain(speech_audio, sample_rate as f64, &pre_params)
+    else {
+        return fallback;
+    };
+    let Some(pre_audio) = pre_m.output_audio else {
+        return fallback;
+    };
+    if pre_m.non_finite_output || pre_audio.len() != speech_audio.len() {
+        return fallback;
+    }
+    let pre_peak = pre_audio.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    if !pre_peak.is_finite() || pre_peak >= 0.999 {
+        return fallback;
+    }
+    let block_samples = (pre_m.analysis_block_ms * sample_rate as f64 / 1000.0)
+        .round()
+        .max(1.0) as usize;
+    let mut orig_block_rms_db = Vec::with_capacity(speech_audio.len().div_ceil(block_samples));
+    for chunk in speech_audio.chunks(block_samples) {
+        let sum_sq: f64 = chunk
+            .iter()
+            .map(|&s| {
+                let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+                v * v
+            })
+            .sum();
+        let rms = if chunk.is_empty() {
+            0.0
+        } else {
+            (sum_sq / chunk.len() as f64).sqrt() as f32
+        };
+        orig_block_rms_db.push(linear_to_db_f32(rms));
+    }
+    *storage = Some((pre_audio, pre_m.input_rms_db, orig_block_rms_db));
+    let (audio, orig_rms, orig_blocks) = storage.as_ref().expect("just stored");
+    PreRenderedSearchInput {
+        audio: audio.as_slice(),
+        eq_deesser_applied: true,
+        orig_input_rms_db: Some(*orig_rms),
+        orig_block_rms_db: Some(orig_blocks.as_slice()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_native_metrics(
-    speech_audio: &[f32],
+fn run_native_metrics_with_prerender(
+    pre: &PreRenderedSearchInput<'_>,
     sample_rate: usize,
     input: &CompressorCalInput,
     threshold_db: f64,
@@ -547,7 +637,7 @@ fn run_native_metrics(
     release_ms: f64,
     include_warmth: bool,
 ) -> Result<CandidateMetrics, String> {
-    let params = build_chain_params(
+    let mut params = build_chain_params(
         input,
         threshold_db,
         ratio,
@@ -555,7 +645,17 @@ fn run_native_metrics(
         release_ms,
         include_warmth,
     );
-    let m = run_simulate_auto_eq_chain(speech_audio, sample_rate as f64, &params)?;
+    if pre.eq_deesser_applied {
+        params.eq_enabled = false;
+        params.deesser_enabled = false;
+    }
+    let m = run_simulate_auto_eq_chain_with_reference_input(
+        pre.audio,
+        sample_rate as f64,
+        &params,
+        pre.orig_input_rms_db,
+        pre.orig_block_rms_db,
+    )?;
     Ok(CandidateMetrics {
         simulation_backend_is_rust: true,
         compressor_gain_reduction_db: f64::from(m.compressor_gain_reduction_db),
@@ -575,6 +675,35 @@ fn run_native_metrics(
         silence_analysis_block_count: m.silence_analysis_block_count,
         non_finite_output: m.non_finite_output,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_metrics(
+    speech_audio: &[f32],
+    sample_rate: usize,
+    input: &CompressorCalInput,
+    threshold_db: f64,
+    ratio: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    include_warmth: bool,
+) -> Result<CandidateMetrics, String> {
+    let raw = PreRenderedSearchInput {
+        audio: speech_audio,
+        eq_deesser_applied: false,
+        orig_input_rms_db: None,
+        orig_block_rms_db: None,
+    };
+    run_native_metrics_with_prerender(
+        &raw,
+        sample_rate,
+        input,
+        threshold_db,
+        ratio,
+        attack_ms,
+        release_ms,
+        include_warmth,
+    )
 }
 
 fn coarse_thresholds(
@@ -738,6 +867,7 @@ fn build_finished_result(
         };
     };
 
+    let has_winner_override = winner_override.is_some();
     let best_metrics = winner_override
         .filter(|m| m.simulation_backend_is_rust)
         .unwrap_or_else(|| chosen.metrics.clone());
@@ -755,7 +885,7 @@ fn build_finished_result(
         .values()
         .map(|entry| entry.score)
         .fold(f64::INFINITY, |acc, v| if v < acc { v } else { acc });
-    let candidate_count = evaluated.len() + 1;
+    let candidate_count = evaluated.len() + usize::from(has_winner_override);
     let diagnostics = CompressorCalDiagnostics {
         backend: "rust".to_string(),
         target_p95_gain_reduction_db: input.target_p95_db,
@@ -945,6 +1075,10 @@ pub fn calibrate_compressor_threshold(
     );
     let mut evaluated: BTreeMap<i64, EvaluatedCandidate> = BTreeMap::new();
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    let mut pre_storage = None;
+    let pre_input =
+        prepare_prerendered_search_input(speech_audio, sample_rate, input, &mut pre_storage);
+    let pre_ref = &pre_input;
 
     let eval_chunk =
         |chunk: &[(i64, f64)]| -> Result<Vec<(i64, EvaluatedCandidate)>, CompressorCalError> {
@@ -959,8 +1093,8 @@ pub fn calibrate_compressor_threshold(
                         COMPRESSOR_THRESHOLD_BOUNDS.0,
                         COMPRESSOR_THRESHOLD_BOUNDS.1,
                     );
-                    let metrics = run_native_metrics(
-                        speech_audio,
+                    let metrics = run_native_metrics_with_prerender(
+                        pre_ref,
                         sample_rate,
                         input,
                         t,
@@ -1010,8 +1144,8 @@ pub fn calibrate_compressor_threshold(
                                     COMPRESSOR_THRESHOLD_BOUNDS.0,
                                     COMPRESSOR_THRESHOLD_BOUNDS.1,
                                 );
-                                let metrics = run_native_metrics(
-                                    speech_audio,
+                                let metrics = run_native_metrics_with_prerender(
+                                    pre_ref,
                                     sample_rate,
                                     input,
                                     t,
@@ -1276,6 +1410,12 @@ pub(crate) fn parse_eq_settings_from_py(
         })
     } else {
         let (vec_bands, enabled) = super::headroom::band_array_eq_inputs(eq_settings)?;
+        if vec_bands.len() < NUM_BANDS {
+            return Err(PyValueError::new_err(format!(
+                "expected {NUM_BANDS} EQ bands, got {}",
+                vec_bands.len()
+            )));
+        }
         Ok(ParsedEqSettings {
             enabled,
             bands: std::array::from_fn(|i| vec_bands[i]),
@@ -1840,8 +1980,17 @@ pub(crate) fn py_calibrate_compressor_threshold(
                 );
                 let mut evaluated: BTreeMap<i64, EvaluatedCandidate> = BTreeMap::new();
                 let started = Instant::now();
-                let speech_slice: &[f32] = &speech_vec;
                 let input_ref: &CompressorCalInput = &input;
+                let mut pre_storage = None;
+                let pre_input = py.detach(|| {
+                    prepare_prerendered_search_input(
+                        &speech_vec,
+                        sample_rate,
+                        input_ref,
+                        &mut pre_storage,
+                    )
+                });
+                let pre_ref: &PreRenderedSearchInput<'_> = &pre_input;
 
                 let run_batch = |evaluated: &mut BTreeMap<i64, EvaluatedCandidate>,
                                  thresholds: &[f64]|
@@ -1863,8 +2012,8 @@ pub(crate) fn py_calibrate_compressor_threshold(
                                             COMPRESSOR_THRESHOLD_BOUNDS.0,
                                             COMPRESSOR_THRESHOLD_BOUNDS.1,
                                         );
-                                        let metrics = run_native_metrics(
-                                            speech_slice,
+                                        let metrics = run_native_metrics_with_prerender(
+                                            pre_ref,
                                             sample_rate,
                                             input_ref,
                                             t,
@@ -1908,8 +2057,8 @@ pub(crate) fn py_calibrate_compressor_threshold(
                                                     COMPRESSOR_THRESHOLD_BOUNDS.0,
                                                     COMPRESSOR_THRESHOLD_BOUNDS.1,
                                                 );
-                                                let metrics = run_native_metrics(
-                                                    speech_slice,
+                                                let metrics = run_native_metrics_with_prerender(
+                                                    pre_ref,
                                                     sample_rate,
                                                     input_ref,
                                                     t,

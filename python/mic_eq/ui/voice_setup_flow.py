@@ -371,9 +371,13 @@ class VoiceSetupWorker(CancellableWorker):
     def _run(self) -> None:
         if self._should_stop():
             return
+        cancel_token = getattr(self, "_cancel_token", None)
         result = analyze_voice_setup(
             self.request,
-            cancel_check=self._should_stop,
+            cancel_check=(
+                cancel_token.is_cancelled if cancel_token is not None else self._should_stop
+            ),
+            cancel_token=cancel_token,
             progress_callback=self.step_progress.emit,
         )
         if self._should_stop():

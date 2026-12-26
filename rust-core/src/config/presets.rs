@@ -212,6 +212,47 @@ fn validate_value_provenance(
     Ok(out)
 }
 
+fn is_omitted_strict_eq_dynamic_path(raw_eq: Option<&JsonObject>, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("eq.") else {
+        return false;
+    };
+    if !rest.contains(".dynamic_") {
+        return false;
+    }
+    let Some(eq_obj) = raw_eq else {
+        return true;
+    };
+    if let Some(after_bands) = rest.strip_prefix("bands.") {
+        if let Some((idx_str, field)) = after_bands.split_once('.') {
+            if let Ok(index) = idx_str.parse::<usize>() {
+                return eq_obj
+                    .get("bands")
+                    .and_then(JsonValue::as_array)
+                    .and_then(|bands| bands.get(index))
+                    .and_then(JsonValue::as_object)
+                    .is_none_or(|band| !band.contains_key(field));
+            }
+        }
+    } else if let Some(after_layers) = rest.strip_prefix("layers.") {
+        let mut parts = after_layers.splitn(3, '.');
+        if let (Some(layer_name), Some(idx_str), Some(field)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            if let Ok(index) = idx_str.parse::<usize>() {
+                return eq_obj
+                    .get("layers")
+                    .and_then(JsonValue::as_object)
+                    .and_then(|layers| layers.get(layer_name))
+                    .and_then(JsonValue::as_array)
+                    .and_then(|bands| bands.get(index))
+                    .and_then(JsonValue::as_object)
+                    .is_none_or(|band| !band.contains_key(field));
+            }
+        }
+    }
+    false
+}
+
 fn check_section_fields(
     section: &str,
     data: &JsonObject,
@@ -267,17 +308,14 @@ pub(crate) fn validate_preset_value(data: &JsonValue) -> Result<JsonValue, Prese
             .to_string(),
     };
     let mut provenance = validate_value_provenance(obj.get("value_provenance"))?;
-    for path in collect_preset_value_paths(obj) {
-        provenance
-            .entry(path)
-            .or_insert_with(|| PROVENANCE_EXPLICIT.to_string());
-    }
 
     let version_str = match obj.get("version") {
         None => "",
         Some(JsonValue::Null) => "None",
         Some(JsonValue::String(s)) => s.as_str(),
-        Some(_) => "",
+        Some(_) => {
+            return Err(wrap_validation_err("preset version must be a string"));
+        }
     };
     let version_display = match obj.get("version") {
         Some(JsonValue::String(s)) => s.clone(),
@@ -427,10 +465,38 @@ pub(crate) fn validate_preset_value(data: &JsonValue) -> Result<JsonValue, Prese
     out.insert("bypass", JsonValue::Bool(bypass));
 
     let valid_paths = collect_preset_value_paths(&out);
-    for path in &valid_paths {
-        provenance
-            .entry(path.clone())
-            .or_insert_with(|| PROVENANCE_MIGRATION_DEFAULT.to_string());
+    if !strict {
+        for path in collect_preset_value_paths(obj) {
+            provenance
+                .entry(path)
+                .or_insert_with(|| PROVENANCE_EXPLICIT.to_string());
+        }
+        for path in &valid_paths {
+            provenance
+                .entry(path.clone())
+                .or_insert_with(|| PROVENANCE_MIGRATION_DEFAULT.to_string());
+        }
+    } else {
+        let has_warmth = obj.contains_key("warmth");
+        let has_atten_limit = obj
+            .get("rnnoise")
+            .and_then(JsonValue::as_object)
+            .is_some_and(|r| r.contains_key("attenuation_limit_db"));
+        let raw_eq = obj.get("eq").and_then(JsonValue::as_object);
+        for path in &valid_paths {
+            if provenance.contains_key(path) {
+                continue;
+            }
+            let is_defaulted = (!has_warmth && path.starts_with("warmth."))
+                || (!has_atten_limit && path == "rnnoise.attenuation_limit_db")
+                || is_omitted_strict_eq_dynamic_path(raw_eq, path);
+            let source = if is_defaulted {
+                PROVENANCE_MIGRATION_DEFAULT
+            } else {
+                PROVENANCE_EXPLICIT
+            };
+            provenance.insert(path.clone(), source.to_string());
+        }
     }
     let mut unknown_prov: Vec<&str> = provenance
         .keys()
@@ -444,9 +510,9 @@ pub(crate) fn validate_preset_value(data: &JsonValue) -> Result<JsonValue, Prese
             unknown_prov.join(", ")
         )));
     }
-    let mut prov_obj = JsonObject::new();
+    let mut prov_obj = JsonObject::with_capacity(provenance.len());
     for (k, v) in provenance {
-        prov_obj.insert(k, JsonValue::String(v));
+        prov_obj.insert_unchecked(k, JsonValue::String(v));
     }
     out.insert("value_provenance", JsonValue::Object(prov_obj));
 
@@ -907,6 +973,15 @@ mod tests {
         }
         assert!(matches!(
             validate_preset_value(&future),
+            Err(PresetError::Validation(_))
+        ));
+
+        let mut bad_version = default_preset_json("BadVersion");
+        if let JsonValue::Object(ref mut obj) = bad_version {
+            obj.insert("version", JsonValue::Int(123));
+        }
+        assert!(matches!(
+            validate_preset_value(&bad_version),
             Err(PresetError::Validation(_))
         ));
     }

@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 
 /// Information about an audio device.
 #[derive(Clone, Debug)]
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 pub struct DeviceInfo {
     #[pyo3(get)]
     pub name: String,

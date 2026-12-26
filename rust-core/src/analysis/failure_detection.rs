@@ -117,6 +117,7 @@ pub fn headroom_refusal(headroom: Option<&HeadroomInput>) -> String {
             shortfall = Some(recording.ceil() as i64);
         }
     }
+    // Kept as `user_reasons.push(...)` for `test_setup_messages.py`'s reason-literal scanner.
     let mut user_reasons: Vec<String> = Vec::with_capacity(1);
     if let Some(db) = shortfall {
         user_reasons.push(format!(
@@ -160,7 +161,14 @@ fn select_band(
 pub fn calculate_spectral_flatness(spectrum_db: &[f64], freqs: Option<&[f64]>) -> f64 {
     let linear: Vec<f64> = spectrum_db
         .iter()
-        .map(|&s| 10.0_f64.powf(s / 10.0).max(MIN_LINEAR_POWER))
+        .map(|&s| {
+            let p = 10.0_f64.powf(s / 10.0);
+            if p.is_nan() || p > MIN_LINEAR_POWER {
+                p
+            } else {
+                MIN_LINEAR_POWER
+            }
+        })
         .collect();
 
     let (geometric_mean, arithmetic_mean) = if let Some(freq_slice) = freqs {
@@ -292,10 +300,11 @@ pub fn validate_analysis(
     let flatness = calculate_spectral_flatness(&spectrum_voice, Some(&freqs_voice));
 
     // Check 5: Excessive correction request suggests unreliable capture.
+    let non_finite_gains = input.band_gains.iter().any(|g| !g.is_finite());
     let clipped_gains = input
         .band_gains
         .iter()
-        .filter(|g| g.abs() >= CLIPPED_GAIN_THRESHOLD_DB)
+        .filter(|g| !g.is_finite() || g.abs() >= CLIPPED_GAIN_THRESHOLD_DB)
         .count();
     let gain_rms = if input.band_gains.is_empty() {
         0.0
@@ -319,16 +328,42 @@ pub fn validate_analysis(
         hard_fail_reasons.push(format!("peak_count ({peak_count} too low)"));
         hard_fail_codes.insert("peak_count");
     }
-    if flatness > 0.92_f64.min(ANALYSIS_MAX_SPECTRAL_FLATNESS + 0.10) {
-        hard_fail_reasons.push(format!("flatness ({flatness:.2} too noise-like)"));
+    if !dynamic_range.is_finite() {
+        hard_fail_reasons.push("dynamic_range (non-finite)".to_string());
+        hard_fail_codes.insert("dynamic_range");
+    }
+    if let Some(snr) = snr_db {
+        if !snr.is_finite() {
+            hard_fail_reasons.push("snr (non-finite)".to_string());
+            hard_fail_codes.insert("snr");
+        }
+    }
+    if !snr_reference_available && !spectral_contrast_db.is_finite() {
+        hard_fail_reasons.push("spectral_contrast (non-finite)".to_string());
+        hard_fail_codes.insert("spectral_contrast");
+    }
+    if !flatness.is_finite() || flatness > 0.92_f64.min(ANALYSIS_MAX_SPECTRAL_FLATNESS + 0.10) {
+        if !flatness.is_finite() {
+            hard_fail_reasons.push("flatness (non-finite)".to_string());
+        } else {
+            hard_fail_reasons.push(format!("flatness ({flatness:.2} too noise-like)"));
+        }
         hard_fail_codes.insert("flatness");
     }
-    if clipped_gains >= 6 {
-        hard_fail_reasons.push(format!("clipped_gains ({clipped_gains} >= 6)"));
+    if non_finite_gains || clipped_gains >= 6 {
+        if non_finite_gains {
+            hard_fail_reasons.push("clipped_gains (non-finite)".to_string());
+        } else {
+            hard_fail_reasons.push(format!("clipped_gains ({clipped_gains} >= 6)"));
+        }
         hard_fail_codes.insert("clipped_gains");
     }
-    if gain_rms > 10.0 {
-        hard_fail_reasons.push(format!("gain_rms ({gain_rms:.1} > 10.0 dB)"));
+    if !gain_rms.is_finite() || gain_rms > 10.0 {
+        if !gain_rms.is_finite() {
+            hard_fail_reasons.push("gain_rms (non-finite)".to_string());
+        } else {
+            hard_fail_reasons.push(format!("gain_rms ({gain_rms:.1} > 10.0 dB)"));
+        }
         hard_fail_codes.insert("gain_rms");
     }
     if !headroom_safe && !headroom_unavailable && !headroom_explained {
@@ -342,7 +377,7 @@ pub fn validate_analysis(
         ));
         soft_fail_codes.insert("peak_count");
     }
-    if dynamic_range < ANALYSIS_MIN_DYNAMIC_RANGE {
+    if !dynamic_range.is_finite() || dynamic_range < ANALYSIS_MIN_DYNAMIC_RANGE {
         soft_failures.push(format!(
             "dynamic_range ({dynamic_range:.1} < {} dB)",
             ANALYSIS_MIN_DYNAMIC_RANGE as i64
@@ -350,29 +385,31 @@ pub fn validate_analysis(
         soft_fail_codes.insert("dynamic_range");
     }
     if let Some(snr) = snr_db {
-        if snr < ANALYSIS_MIN_SNR {
+        if !snr.is_finite() || snr < ANALYSIS_MIN_SNR {
             soft_failures.push(format!("snr ({snr:.1} < {} dB)", ANALYSIS_MIN_SNR as i64));
             soft_fail_codes.insert("snr");
         }
     }
-    if !snr_reference_available && spectral_contrast_db < ANALYSIS_MIN_SNR {
+    if !snr_reference_available
+        && (!spectral_contrast_db.is_finite() || spectral_contrast_db < ANALYSIS_MIN_SNR)
+    {
         soft_failures.push(format!(
             "spectral_contrast ({spectral_contrast_db:.1} < {} dB)",
             ANALYSIS_MIN_SNR as i64
         ));
         soft_fail_codes.insert("spectral_contrast");
     }
-    if flatness > ANALYSIS_MAX_SPECTRAL_FLATNESS {
+    if !flatness.is_finite() || flatness > ANALYSIS_MAX_SPECTRAL_FLATNESS {
         soft_failures.push(format!(
             "flatness ({flatness:.2} > {ANALYSIS_MAX_SPECTRAL_FLATNESS})"
         ));
         soft_fail_codes.insert("flatness");
     }
-    if clipped_gains >= 4 {
+    if non_finite_gains || clipped_gains >= 4 {
         soft_failures.push(format!("clipped_gains ({clipped_gains} >= 4)"));
         soft_fail_codes.insert("clipped_gains");
     }
-    if gain_rms > 8.0 {
+    if !gain_rms.is_finite() || gain_rms > 8.0 {
         soft_failures.push(format!("gain_rms ({gain_rms:.1} > 8.0 dB)"));
         soft_fail_codes.insert("gain_rms");
     }
@@ -438,6 +475,7 @@ pub fn validate_analysis(
                     .to_string(),
             );
         }
+        // Kept as `user_reasons.push(...)` for `test_setup_messages.py`'s reason-literal scanner.
         let mut user_reasons: Vec<String> = Vec::with_capacity(1);
         if !hints.is_empty() {
             user_reasons.push(format!(
@@ -879,6 +917,51 @@ mod tests {
         assert_eq!(
             headroom_excess_split_db(Some(3.0), Some(1.0)),
             Some((1.0, 2.0))
+        );
+    }
+
+    #[test]
+    fn validate_analysis_rejects_nan_metrics() {
+        let freqs = log_freqs(512);
+        let peak_hz = [200.0, 500.0, 1200.0, 3000.0];
+        let spec: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                let mut val = -55.0;
+                for &p in &peak_hz {
+                    let dist = (f / p).log2();
+                    val += 30.0 * (-dist * dist / 0.02).exp();
+                }
+                val
+            })
+            .collect();
+        let base_input = AnalysisValidationInput {
+            band_gains: vec![1.0, -1.0, 0.5, -0.5, 0.0, 1.5, -1.5, 0.0, 0.5, -0.5],
+            band_snr_db: vec![20.0; 10],
+            snr_reference_available: true,
+            noise_referenced_snr_db: Some(20.0),
+            headroom: HeadroomInput {
+                safe: true,
+                status: Some("safe".to_string()),
+                before_excess_db: Some(-2.0),
+                flat_excess_db: None,
+            },
+        };
+
+        let mut nan_gains = base_input.clone();
+        nan_gains.band_gains[0] = f64::NAN;
+        assert!(!validate_analysis(&nan_gains, &spec, &freqs).unwrap().passed);
+
+        let mut nan_snr = base_input.clone();
+        nan_snr.noise_referenced_snr_db = Some(f64::NAN);
+        assert!(!validate_analysis(&nan_snr, &spec, &freqs).unwrap().passed);
+
+        let mut nan_spec = spec.clone();
+        nan_spec[100] = f64::NAN;
+        assert!(
+            !validate_analysis(&base_input, &nan_spec, &freqs)
+                .unwrap()
+                .passed
         );
     }
 }

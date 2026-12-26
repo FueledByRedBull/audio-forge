@@ -11,10 +11,11 @@ pub mod stft;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use ndarray::{Array4, ArrayD, IxDyn};
 use ort::session::builder::GraphOptimizationLevel;
@@ -369,6 +370,375 @@ pub(crate) fn apply_stages_with_hysteresis(
     (next, decision)
 }
 
+#[cfg_attr(not(feature = "vad"), allow(dead_code))]
+const MAX_POOLED_DEEPFILTERS_PER_KEY: usize = 8;
+
+#[cfg_attr(not(feature = "vad"), allow(dead_code))]
+type DeepFilterCacheKey = (PathBuf, u64, Option<SystemTime>);
+#[cfg_attr(not(feature = "vad"), allow(dead_code))]
+type DeepFilterPool = HashMap<DeepFilterCacheKey, Vec<DeepFilterOrt>>;
+
+#[cfg_attr(not(feature = "vad"), allow(dead_code))]
+fn offline_deepfilter_pool() -> &'static Mutex<DeepFilterPool> {
+    static POOL: OnceLock<Mutex<DeepFilterPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Borrow a pooled offline [`DeepFilterOrt`] instance keyed by
+/// `(canonical_path, file_len, mtime)` so modified or replaced files invalidate
+/// cleanly and parallel offline callers run without lock contention during
+/// inference. Returns the instance to the pool only when `f` returns `Ok`.
+#[cfg_attr(not(feature = "vad"), allow(dead_code))]
+pub(crate) fn with_cached_offline_deepfilter<R, F>(
+    model_path: &Path,
+    atten_lim_db: f32,
+    f: F,
+) -> Result<R, String>
+where
+    F: FnOnce(&mut DeepFilterOrt) -> Result<R, String>,
+{
+    let meta = fs::metadata(model_path)
+        .map_err(|e| format!("Failed to read AFDF model {}: {e}", model_path.display()))?;
+    let key_path = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    let key: DeepFilterCacheKey = (key_path, meta.len(), meta.modified().ok());
+
+    let cached = {
+        let mut pool = offline_deepfilter_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pool.get_mut(&key).and_then(Vec::pop)
+    };
+
+    let mut df = match cached {
+        Some(instance) => instance,
+        None => DeepFilterOrt::from_file(model_path)?,
+    };
+    df.reset();
+    df.set_post_filter_beta(0.0);
+    df.set_silence_skip_power_floor(DEFAULT_SILENCE_SKIP_POWER_FLOOR);
+    df.set_lsnr_thresholds(
+        DEFAULT_MIN_DB_THRESH,
+        DEFAULT_MAX_DB_ERB_THRESH,
+        DEFAULT_MAX_DB_DF_THRESH,
+    );
+    df.set_atten_lim(atten_lim_db);
+
+    let result = f(&mut df);
+    if result.is_ok() {
+        let mut pool = offline_deepfilter_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entries = pool.entry(key).or_default();
+        if entries.len() < MAX_POOLED_DEEPFILTERS_PER_KEY {
+            entries.push(df);
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+enum EncInputSource {
+    FeatErb,
+    FeatSpec,
+    State(usize),
+}
+
+#[derive(Clone, Copy)]
+enum ErbInputSource {
+    Emb,
+    E3,
+    E2,
+    E1,
+    E0,
+    State(usize),
+}
+
+#[derive(Clone, Copy)]
+enum DfInputSource {
+    Emb,
+    C0,
+    State(usize),
+}
+
+struct EncIoLayout {
+    inputs: Vec<EncInputSource>,
+    out_e0: usize,
+    out_e1: usize,
+    out_e2: usize,
+    out_e3: usize,
+    out_emb: usize,
+    out_c0: usize,
+    out_lsnr: usize,
+    out_states: Vec<usize>,
+}
+
+struct ErbIoLayout {
+    inputs: Vec<ErbInputSource>,
+    out_m: usize,
+    out_states: Vec<usize>,
+}
+
+struct DfIoLayout {
+    inputs: Vec<DfInputSource>,
+    out_coefs: usize,
+    out_states: Vec<usize>,
+}
+
+macro_rules! run_session_arity {
+    ($session:expr, $make:expr, $err_prefix:expr, $(($var:ident, $idx:literal)),+ $(,)?) => {{
+        let mut first_err: Option<String> = None;
+        $(
+            let $var = if first_err.is_none() {
+                match $make($idx) {
+                    Ok(value) => Some(value),
+                    Err(err) => {
+                        first_err = Some(err);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+        )+
+        if let Some(err) = first_err {
+            Err(err)
+        } else if let ($(Some($var),)+) = ($($var,)+) {
+            $session
+                .run(SessionInputs::ValueArray([$($var),+]))
+                .map_err(|e| format!("{}: {e}", $err_prefix))
+        } else {
+            Err(format!("{}: failed to assemble positional inputs", $err_prefix))
+        }
+    }};
+}
+
+macro_rules! run_session_positional {
+    ($session:expr, $len:expr, $make:expr, $err_prefix:expr) => {
+        match $len {
+            1 => run_session_arity!($session, $make, $err_prefix, (a0, 0)),
+            2 => run_session_arity!($session, $make, $err_prefix, (a0, 0), (a1, 1)),
+            3 => run_session_arity!($session, $make, $err_prefix, (a0, 0), (a1, 1), (a2, 2)),
+            4 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3)
+            ),
+            5 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4)
+            ),
+            6 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5)
+            ),
+            7 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6)
+            ),
+            8 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7)
+            ),
+            9 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8)
+            ),
+            10 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8),
+                (a9, 9)
+            ),
+            11 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8),
+                (a9, 9),
+                (a10, 10)
+            ),
+            12 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8),
+                (a9, 9),
+                (a10, 10),
+                (a11, 11)
+            ),
+            13 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8),
+                (a9, 9),
+                (a10, 10),
+                (a11, 11),
+                (a12, 12)
+            ),
+            14 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8),
+                (a9, 9),
+                (a10, 10),
+                (a11, 11),
+                (a12, 12),
+                (a13, 13)
+            ),
+            15 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8),
+                (a9, 9),
+                (a10, 10),
+                (a11, 11),
+                (a12, 12),
+                (a13, 13),
+                (a14, 14)
+            ),
+            16 => run_session_arity!(
+                $session,
+                $make,
+                $err_prefix,
+                (a0, 0),
+                (a1, 1),
+                (a2, 2),
+                (a3, 3),
+                (a4, 4),
+                (a5, 5),
+                (a6, 6),
+                (a7, 7),
+                (a8, 8),
+                (a9, 9),
+                (a10, 10),
+                (a11, 11),
+                (a12, 12),
+                (a13, 13),
+                (a14, 14),
+                (a15, 15)
+            ),
+            n => {
+                let mut values = Vec::with_capacity(n);
+                let mut idx = 0usize;
+                let mut err_opt: Option<String> = None;
+                while idx < n {
+                    match $make(idx) {
+                        Ok(value) => values.push(value),
+                        Err(err) => {
+                            err_opt = Some(err);
+                            break;
+                        }
+                    }
+                    idx += 1;
+                }
+                if let Some(err) = err_opt {
+                    Err(err)
+                } else {
+                    $session
+                        .run(SessionInputs::<0>::ValueSlice(values.as_slice()))
+                        .map_err(|e| format!("{}: {e}", $err_prefix))
+                }
+            }
+        }
+    };
+}
+
 /// Stateful DeepFilterNet3 processor backed by ONNX Runtime.
 pub struct DeepFilterOrt {
     metadata: AfdfMetadata,
@@ -376,6 +746,9 @@ pub struct DeepFilterOrt {
     enc: Session,
     erb_dec: Session,
     df_dec: Session,
+    enc_io: EncIoLayout,
+    erb_io: ErbIoLayout,
+    df_io: DfIoLayout,
     enc_states: Vec<ArrayD<f32>>,
     erb_dec_states: Vec<ArrayD<f32>>,
     df_dec_states: Vec<ArrayD<f32>>,
@@ -435,6 +808,61 @@ impl DeepFilterOrt {
             &meta.df_dec_states,
         )?;
 
+        let enc_io = EncIoLayout {
+            inputs: build_input_sources(
+                "enc",
+                &enc,
+                &meta.enc_states,
+                |name| match name {
+                    "feat_erb" => Some(EncInputSource::FeatErb),
+                    "feat_spec" => Some(EncInputSource::FeatSpec),
+                    _ => None,
+                },
+                EncInputSource::State,
+            )?,
+            out_e0: find_output_index("enc", &enc, "e0")?,
+            out_e1: find_output_index("enc", &enc, "e1")?,
+            out_e2: find_output_index("enc", &enc, "e2")?,
+            out_e3: find_output_index("enc", &enc, "e3")?,
+            out_emb: find_output_index("enc", &enc, "emb")?,
+            out_c0: find_output_index("enc", &enc, "c0")?,
+            out_lsnr: find_output_index("enc", &enc, "lsnr")?,
+            out_states: find_state_output_indices("enc", &enc, &meta.enc_states)?,
+        };
+        let erb_io = ErbIoLayout {
+            inputs: build_input_sources(
+                "erb_dec",
+                &erb_dec,
+                &meta.erb_dec_states,
+                |name| match name {
+                    "emb" => Some(ErbInputSource::Emb),
+                    "e3" => Some(ErbInputSource::E3),
+                    "e2" => Some(ErbInputSource::E2),
+                    "e1" => Some(ErbInputSource::E1),
+                    "e0" => Some(ErbInputSource::E0),
+                    _ => None,
+                },
+                ErbInputSource::State,
+            )?,
+            out_m: find_output_index("erb_dec", &erb_dec, "m")?,
+            out_states: find_state_output_indices("erb_dec", &erb_dec, &meta.erb_dec_states)?,
+        };
+        let df_io = DfIoLayout {
+            inputs: build_input_sources(
+                "df_dec",
+                &df_dec,
+                &meta.df_dec_states,
+                |name| match name {
+                    "emb" => Some(DfInputSource::Emb),
+                    "c0" => Some(DfInputSource::C0),
+                    _ => None,
+                },
+                DfInputSource::State,
+            )?,
+            out_coefs: find_output_index("df_dec", &df_dec, "coefs")?,
+            out_states: find_state_output_indices("df_dec", &df_dec, &meta.df_dec_states)?,
+        };
+
         let n_freqs = meta.fft_size / 2 + 1;
         let lookahead = meta.lookahead();
         let cap_y = meta.df_order + meta.conv_lookahead;
@@ -468,6 +896,9 @@ impl DeepFilterOrt {
             enc,
             erb_dec,
             df_dec,
+            enc_io,
+            erb_io,
+            df_io,
             enc_states,
             erb_dec_states,
             df_dec_states,
@@ -567,7 +998,7 @@ impl DeepFilterOrt {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "vad"), allow(dead_code))]
     pub fn reset(&mut self) {
         self.stft.reset();
         for state in self
@@ -617,6 +1048,18 @@ impl DeepFilterOrt {
             self.skip_counter = 0;
         }
         if self.skip_counter > SILENCE_SKIP_FRAMES {
+            if self.skip_counter == SILENCE_SKIP_FRAMES + 1 {
+                self.stft.clear_overlap_mem();
+                for frame in self
+                    .rolling_spec_y
+                    .iter_mut()
+                    .chain(self.rolling_spec_x.iter_mut())
+                {
+                    frame.fill(Complex32::new(0.0, 0.0));
+                }
+                self.ring_y_head = 0;
+                self.ring_x_head = 0;
+            }
             output.fill(0.0);
             return Ok(self.min_db_thresh);
         }
@@ -632,7 +1075,13 @@ impl DeepFilterOrt {
         self.ring_x_head = (self.ring_x_head + 1) % cap_x;
 
         if self.atten_lim == Some(1.0) {
-            output.copy_from_slice(input);
+            let noisy_offset = self.lookahead.max(self.metadata.df_order) - self.lookahead - 1;
+            let noisy_idx = (self.ring_x_head + noisy_offset) % cap_x;
+            self.stft
+                .synthesis(&self.rolling_spec_x[noisy_idx], output)?;
+            if output.iter().any(|s| !s.is_finite()) {
+                return Err("DeepFilterOrt produced non-finite output sample".to_string());
+            }
             return Ok(self.max_db_erb_thresh);
         }
 
@@ -653,47 +1102,49 @@ impl DeepFilterOrt {
         self.stft
             .feat_cplx_t(&self.spec_buf[..nb_df], alpha, feat_re, feat_im);
 
-        // Run encoder, keeping its output tensors alive for zero-copy decoder input.
-        let mut enc_inputs = Vec::with_capacity(2 + self.metadata.enc_states.len());
-        enc_inputs.push((
-            Cow::Borrowed("feat_erb"),
-            SessionInputValue::from(
-                TensorRef::from_array_view(&self.feat_erb)
-                    .map_err(|e| format!("Failed to wrap feat_erb: {e}"))?,
-            ),
-        ));
-        enc_inputs.push((
-            Cow::Borrowed("feat_spec"),
-            SessionInputValue::from(
-                TensorRef::from_array_view(&self.feat_spec)
-                    .map_err(|e| format!("Failed to wrap feat_spec: {e}"))?,
-            ),
-        ));
-        for (spec, state) in self.metadata.enc_states.iter().zip(self.enc_states.iter()) {
-            enc_inputs.push((
-                Cow::Borrowed(spec.input_name.as_str()),
-                SessionInputValue::from(
-                    TensorRef::from_array_view(state).map_err(|e| {
-                        format!("Failed to wrap enc state {}: {e}", spec.input_name)
+        // Run encoder with positional stack inputs and keep outputs alive for
+        // zero-copy decoder input.
+        let enc_out = {
+            let feat_erb = &self.feat_erb;
+            let feat_spec = &self.feat_spec;
+            let enc_states = &self.enc_states;
+            let enc_inputs = &self.enc_io.inputs;
+            let meta_enc_states = &self.metadata.enc_states;
+            let make_enc_input = |idx: usize| match enc_inputs[idx] {
+                EncInputSource::FeatErb => Ok(SessionInputValue::from(
+                    TensorRef::from_array_view(feat_erb)
+                        .map_err(|e| format!("Failed to wrap feat_erb: {e}"))?,
+                )),
+                EncInputSource::FeatSpec => Ok(SessionInputValue::from(
+                    TensorRef::from_array_view(feat_spec)
+                        .map_err(|e| format!("Failed to wrap feat_spec: {e}"))?,
+                )),
+                EncInputSource::State(state_idx) => Ok(SessionInputValue::from(
+                    TensorRef::from_array_view(&enc_states[state_idx]).map_err(|e| {
+                        format!(
+                            "Failed to wrap enc state {}: {e}",
+                            meta_enc_states[state_idx].input_name
+                        )
                     })?,
-                ),
-            ));
-        }
-        let enc_out = self
-            .enc
-            .run(SessionInputs::<0>::ValueMap(enc_inputs))
-            .map_err(|e| format!("DeepFilter encoder inference failed: {e}"))?;
+                )),
+            };
+            run_session_positional!(
+                &mut self.enc,
+                enc_inputs.len(),
+                make_enc_input,
+                "DeepFilter encoder inference failed"
+            )?
+        };
 
         update_states(
             "enc",
             &self.metadata.enc_states,
+            &self.enc_io.out_states,
             &mut self.enc_states,
             &enc_out,
         )?;
 
-        let lsnr_val = enc_out
-            .get("lsnr")
-            .ok_or_else(|| "DeepFilter encoder missing 'lsnr' output".to_string())?;
+        let lsnr_val = output_at("encoder", &enc_out, self.enc_io.out_lsnr, "lsnr")?;
         let (_lsnr_shape, lsnr_data) = lsnr_val
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("Failed to extract 'lsnr': {e}"))?;
@@ -715,58 +1166,50 @@ impl DeepFilterOrt {
                 self.stage_state,
             );
         self.stage_state = next_stage_state;
-        let emb_val = enc_out
-            .get("emb")
-            .ok_or_else(|| "DeepFilter encoder missing 'emb' output".to_string())?;
+        let emb_val = output_at("encoder", &enc_out, self.enc_io.out_emb, "emb")?;
 
         let has_gains = if apply_gains {
-            let e0 = enc_out
-                .get("e0")
-                .ok_or_else(|| "DeepFilter encoder missing 'e0' output".to_string())?;
-            let e1 = enc_out
-                .get("e1")
-                .ok_or_else(|| "DeepFilter encoder missing 'e1' output".to_string())?;
-            let e2 = enc_out
-                .get("e2")
-                .ok_or_else(|| "DeepFilter encoder missing 'e2' output".to_string())?;
-            let e3 = enc_out
-                .get("e3")
-                .ok_or_else(|| "DeepFilter encoder missing 'e3' output".to_string())?;
+            let e0 = output_at("encoder", &enc_out, self.enc_io.out_e0, "e0")?;
+            let e1 = output_at("encoder", &enc_out, self.enc_io.out_e1, "e1")?;
+            let e2 = output_at("encoder", &enc_out, self.enc_io.out_e2, "e2")?;
+            let e3 = output_at("encoder", &enc_out, self.enc_io.out_e3, "e3")?;
 
-            let mut erb_inputs = Vec::with_capacity(5 + self.metadata.erb_dec_states.len());
-            erb_inputs.push((Cow::Borrowed("emb"), SessionInputValue::from(emb_val)));
-            erb_inputs.push((Cow::Borrowed("e3"), SessionInputValue::from(e3)));
-            erb_inputs.push((Cow::Borrowed("e2"), SessionInputValue::from(e2)));
-            erb_inputs.push((Cow::Borrowed("e1"), SessionInputValue::from(e1)));
-            erb_inputs.push((Cow::Borrowed("e0"), SessionInputValue::from(e0)));
-            for (spec, state) in self
-                .metadata
-                .erb_dec_states
-                .iter()
-                .zip(self.erb_dec_states.iter())
-            {
-                erb_inputs.push((
-                    Cow::Borrowed(spec.input_name.as_str()),
-                    SessionInputValue::from(TensorRef::from_array_view(state).map_err(|e| {
-                        format!("Failed to wrap erb_dec state {}: {e}", spec.input_name)
-                    })?),
-                ));
-            }
-            let erb_out = self
-                .erb_dec
-                .run(SessionInputs::<0>::ValueMap(erb_inputs))
-                .map_err(|e| format!("DeepFilter ERB decoder inference failed: {e}"))?;
+            let erb_out = {
+                let erb_states = &self.erb_dec_states;
+                let erb_inputs = &self.erb_io.inputs;
+                let meta_erb_states = &self.metadata.erb_dec_states;
+                let make_erb_input = |idx: usize| match erb_inputs[idx] {
+                    ErbInputSource::Emb => Ok(SessionInputValue::from(emb_val)),
+                    ErbInputSource::E3 => Ok(SessionInputValue::from(e3)),
+                    ErbInputSource::E2 => Ok(SessionInputValue::from(e2)),
+                    ErbInputSource::E1 => Ok(SessionInputValue::from(e1)),
+                    ErbInputSource::E0 => Ok(SessionInputValue::from(e0)),
+                    ErbInputSource::State(state_idx) => Ok(SessionInputValue::from(
+                        TensorRef::from_array_view(&erb_states[state_idx]).map_err(|e| {
+                            format!(
+                                "Failed to wrap erb_dec state {}: {e}",
+                                meta_erb_states[state_idx].input_name
+                            )
+                        })?,
+                    )),
+                };
+                run_session_positional!(
+                    &mut self.erb_dec,
+                    erb_inputs.len(),
+                    make_erb_input,
+                    "DeepFilter ERB decoder inference failed"
+                )?
+            };
 
             update_states(
                 "erb_dec",
                 &self.metadata.erb_dec_states,
+                &self.erb_io.out_states,
                 &mut self.erb_dec_states,
                 &erb_out,
             )?;
 
-            let m_val = erb_out
-                .get("m")
-                .ok_or_else(|| "DeepFilter ERB decoder missing 'm' output".to_string())?;
+            let m_val = output_at("ERB decoder", &erb_out, self.erb_io.out_m, "m")?;
             let (_m_shape, m_data) = m_val
                 .try_extract_tensor::<f32>()
                 .map_err(|e| format!("Failed to extract 'm': {e}"))?;
@@ -790,40 +1233,40 @@ impl DeepFilterOrt {
         };
 
         let has_coefs = if apply_df {
-            let c0 = enc_out
-                .get("c0")
-                .ok_or_else(|| "DeepFilter encoder missing 'c0' output".to_string())?;
-            let mut df_inputs = Vec::with_capacity(2 + self.metadata.df_dec_states.len());
-            df_inputs.push((Cow::Borrowed("emb"), SessionInputValue::from(emb_val)));
-            df_inputs.push((Cow::Borrowed("c0"), SessionInputValue::from(c0)));
-            for (spec, state) in self
-                .metadata
-                .df_dec_states
-                .iter()
-                .zip(self.df_dec_states.iter())
-            {
-                df_inputs.push((
-                    Cow::Borrowed(spec.input_name.as_str()),
-                    SessionInputValue::from(TensorRef::from_array_view(state).map_err(|e| {
-                        format!("Failed to wrap df_dec state {}: {e}", spec.input_name)
-                    })?),
-                ));
-            }
-            let df_out = self
-                .df_dec
-                .run(SessionInputs::<0>::ValueMap(df_inputs))
-                .map_err(|e| format!("DeepFilter DF decoder inference failed: {e}"))?;
+            let c0 = output_at("encoder", &enc_out, self.enc_io.out_c0, "c0")?;
+            let df_out = {
+                let df_states = &self.df_dec_states;
+                let df_inputs = &self.df_io.inputs;
+                let meta_df_states = &self.metadata.df_dec_states;
+                let make_df_input = |idx: usize| match df_inputs[idx] {
+                    DfInputSource::Emb => Ok(SessionInputValue::from(emb_val)),
+                    DfInputSource::C0 => Ok(SessionInputValue::from(c0)),
+                    DfInputSource::State(state_idx) => Ok(SessionInputValue::from(
+                        TensorRef::from_array_view(&df_states[state_idx]).map_err(|e| {
+                            format!(
+                                "Failed to wrap df_dec state {}: {e}",
+                                meta_df_states[state_idx].input_name
+                            )
+                        })?,
+                    )),
+                };
+                run_session_positional!(
+                    &mut self.df_dec,
+                    df_inputs.len(),
+                    make_df_input,
+                    "DeepFilter DF decoder inference failed"
+                )?
+            };
 
             update_states(
                 "df_dec",
                 &self.metadata.df_dec_states,
+                &self.df_io.out_states,
                 &mut self.df_dec_states,
                 &df_out,
             )?;
 
-            let coefs_val = df_out
-                .get("coefs")
-                .ok_or_else(|| "DeepFilter DF decoder missing 'coefs' output".to_string())?;
+            let coefs_val = output_at("DF decoder", &df_out, self.df_io.out_coefs, "coefs")?;
             let (_c_shape, c_data) = coefs_val
                 .try_extract_tensor::<f32>()
                 .map_err(|e| format!("Failed to extract 'coefs': {e}"))?;
@@ -895,19 +1338,32 @@ fn alloc_states(specs: &[StateSpec]) -> Vec<ArrayD<f32>> {
         .collect()
 }
 
+#[inline]
+fn output_at<'a>(
+    stage: &str,
+    outputs: &'a ort::session::SessionOutputs<'_>,
+    index: usize,
+    label: &str,
+) -> Result<&'a ort::value::DynValue, String> {
+    if index < outputs.len() {
+        Ok(&outputs[index])
+    } else {
+        Err(format!(
+            "DeepFilter {stage} output index {index} ({label}) out of bounds (len={})",
+            outputs.len()
+        ))
+    }
+}
+
 fn update_states(
     stage: &str,
     specs: &[StateSpec],
+    out_indices: &[usize],
     buffers: &mut [ArrayD<f32>],
     outputs: &ort::session::SessionOutputs<'_>,
 ) -> Result<(), String> {
-    for (spec, buf) in specs.iter().zip(buffers.iter_mut()) {
-        let out_val = outputs.get(spec.output_name.as_str()).ok_or_else(|| {
-            format!(
-                "DeepFilter {stage} missing state output {:?}",
-                spec.output_name
-            )
-        })?;
+    for ((spec, &out_idx), buf) in specs.iter().zip(out_indices.iter()).zip(buffers.iter_mut()) {
+        let out_val = output_at(stage, outputs, out_idx, spec.output_name.as_str())?;
         let (_shape, data) = out_val.try_extract_tensor::<f32>().map_err(|e| {
             format!(
                 "Failed to extract {stage} state output {:?}: {e}",
@@ -943,10 +1399,73 @@ fn build_session(
         .map_err(|e| format!("Failed to set {name} intra threads: {e}"))?
         .with_inter_threads(1)
         .map_err(|e| format!("Failed to set {name} inter threads: {e}"))?
+        .with_intra_op_spinning(false)
+        .map_err(|e| format!("Failed to disable {name} intra-op spinning: {e}"))?
+        .with_inter_op_spinning(false)
+        .map_err(|e| format!("Failed to disable {name} inter-op spinning: {e}"))?
+        .with_flush_to_zero()
+        .map_err(|e| format!("Failed to enable {name} flush-to-zero: {e}"))?
         .with_memory_pattern(true)
         .map_err(|e| format!("Failed to set {name} memory pattern: {e}"))?
         .commit_from_memory(model_bytes)
         .map_err(|e| format!("Failed to load {name} ONNX model: {e}"))
+}
+
+fn build_input_sources<T>(
+    stage: &str,
+    session: &Session,
+    states: &[StateSpec],
+    map_required: impl Fn(&str) -> Option<T>,
+    map_state: impl Fn(usize) -> T,
+) -> Result<Vec<T>, String> {
+    let mut state_index_by_name = HashMap::with_capacity(states.len());
+    for (idx, spec) in states.iter().enumerate() {
+        state_index_by_name.insert(spec.input_name.as_str(), idx);
+    }
+    let mut sources = Vec::with_capacity(session.inputs().len());
+    for input in session.inputs() {
+        let name = input.name();
+        if let Some(src) = map_required(name) {
+            sources.push(src);
+        } else if let Some(&idx) = state_index_by_name.get(name) {
+            sources.push(map_state(idx));
+        } else {
+            return Err(format!(
+                "DeepFilter {stage} model has unexpected input {name:?}"
+            ));
+        }
+    }
+    Ok(sources)
+}
+
+fn find_output_index(stage: &str, session: &Session, name: &str) -> Result<usize, String> {
+    session
+        .outputs()
+        .iter()
+        .position(|o| o.name() == name)
+        .ok_or_else(|| format!("DeepFilter {stage} model missing required output {name:?}"))
+}
+
+fn find_state_output_indices(
+    stage: &str,
+    session: &Session,
+    states: &[StateSpec],
+) -> Result<Vec<usize>, String> {
+    states
+        .iter()
+        .map(|spec| {
+            session
+                .outputs()
+                .iter()
+                .position(|o| o.name() == spec.output_name.as_str())
+                .ok_or_else(|| {
+                    format!(
+                        "DeepFilter {stage} model missing state output {:?}",
+                        spec.output_name
+                    )
+                })
+        })
+        .collect()
 }
 
 fn validate_io(

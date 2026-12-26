@@ -23,12 +23,12 @@ use super::headroom::{
 };
 use super::noise_reference::MIN_NOISE_DURATION_S;
 use super::spectral_ops::{
-    hanning_window, np_clip_nan, np_median, np_percentile, rfft_mag_sq_frames, rfftfreq,
-    VAD_SPEECH_EVIDENCE_THRESHOLD, VAD_STRONG_SPEECH_THRESHOLD,
+    cached_r2c_plan, hanning_window, np_clip_nan, np_median, np_percentile, rfft_mag_sq_frames,
+    rfftfreq, VAD_SPEECH_EVIDENCE_THRESHOLD, VAD_STRONG_SPEECH_THRESHOLD,
 };
 use super::{
-    band_mean, clamp, map_causal_vad_probabilities, numpy_mean, numpy_sum, reduced_rates,
-    resample_poly,
+    band_mean, clamp, map_causal_vad_probabilities, numpy_mean, numpy_sum, pairwise_sum_sq,
+    reduced_rates, resample_poly,
 };
 use crate::audio::processor::python_api::{
     run_simulate_auto_eq_chain, OfflineChainMetrics, OfflineChainParams,
@@ -415,8 +415,8 @@ pub fn rms_db(audio: &[f64]) -> f64 {
     if audio.is_empty() {
         return -120.0;
     }
-    let sq: Vec<f64> = audio.iter().map(|&x| x * x).collect();
-    20.0 * (numpy_mean(&sq).sqrt() + 1e-9).log10()
+    let mean_sq = (0.0 + pairwise_sum_sq(audio)) / audio.len() as f64;
+    20.0 * (mean_sq.sqrt() + 1e-9).log10()
 }
 
 /// Peak sample level in dBFS with `1e-9` amplitude floor (`-120 dB` when empty).
@@ -486,14 +486,9 @@ pub fn frame_rms_db(audio: &[f64], sample_rate: i64) -> Vec<f64> {
     }
     let n_frames = (audio.len() - frame_size) / hop_size + 1;
     let mut out = Vec::with_capacity(n_frames);
-    let mut sq_buf = Vec::with_capacity(frame_size);
     for f in 0..n_frames {
         let start = f * hop_size;
-        sq_buf.clear();
-        for &s in &audio[start..start + frame_size] {
-            sq_buf.push(s * s);
-        }
-        let power = numpy_mean(&sq_buf);
+        let power = (0.0 + pairwise_sum_sq(&audio[start..start + frame_size])) / frame_size as f64;
         out.push(10.0 * (power + 1e-12).log10());
     }
     out
@@ -598,7 +593,6 @@ pub fn active_loudness_windows(
     if window_samples == 0 || hop_samples == 0 || weighted.len() < window_samples {
         return values;
     }
-    let mut sq_buf = Vec::with_capacity(window_samples);
     let last_start = weighted.len() - window_samples;
     let mut start = 0usize;
     while start <= last_start {
@@ -611,11 +605,8 @@ pub fn active_loudness_windows(
         let mask_slice = &active_mask[start..mask_stop];
         let active_count = mask_slice.iter().filter(|&&b| b).count();
         if (active_count as f64 / mask_slice.len() as f64) >= 0.55 {
-            sq_buf.clear();
-            for &s in &weighted[start..stop] {
-                sq_buf.push(s * s);
-            }
-            let mean_square = numpy_mean(&sq_buf);
+            let mean_square =
+                (0.0 + pairwise_sum_sq(&weighted[start..stop])) / window_samples as f64;
             values.push(-0.691 + 10.0 * (mean_square + 1e-12).log10());
         }
         start += hop_samples;
@@ -658,8 +649,7 @@ pub fn vad_masked_speech_features(
         let power = if speech.is_empty() {
             0.0
         } else {
-            let sq: Vec<f64> = speech.iter().map(|&x| x * x).collect();
-            numpy_mean(&sq)
+            (0.0 + pairwise_sum_sq(speech)) / speech.len() as f64
         };
         (
             vec![0usize],
@@ -670,15 +660,11 @@ pub fn vad_masked_speech_features(
         let n_frames = (speech.len() - frame_size) / hop_size + 1;
         let mut starts = Vec::with_capacity(n_frames);
         let mut frame_db = Vec::with_capacity(n_frames);
-        let mut sq_buf = Vec::with_capacity(frame_size);
         for f in 0..n_frames {
             let start = f * hop_size;
             starts.push(start);
-            sq_buf.clear();
-            for &s in &speech[start..start + frame_size] {
-                sq_buf.push(s * s);
-            }
-            let power = numpy_mean(&sq_buf);
+            let power =
+                (0.0 + pairwise_sum_sq(&speech[start..start + frame_size])) / frame_size as f64;
             frame_db.push(10.0 * (power + 1e-12).log10());
         }
         (starts, frame_size, frame_db)
@@ -931,26 +917,46 @@ pub fn vad_masked_speech_features(
             if let Some(noise_arr) = noise_audio {
                 if noise_arr.len() >= frame_size {
                     let n_noise = (noise_arr.len() - frame_size) / hop_size + 1;
-                    let mut noise_centered = vec![0.0; n_noise * frame_size];
-                    for nf in 0..n_noise {
-                        let start = nf * hop_size;
-                        let frame = &noise_arr[start..start + frame_size];
-                        let mean = numpy_mean(frame);
-                        let dst = &mut noise_centered[nf * frame_size..(nf + 1) * frame_size];
-                        for (d, &s) in dst.iter_mut().zip(frame.iter()) {
-                            *d = s - mean;
-                        }
-                    }
-                    let noise_power =
-                        rfft_mag_sq_frames(&noise_centered, n_noise, frame_size, &window);
                     let mut noise_levels = Vec::with_capacity(n_noise);
-                    for nf in 0..n_noise {
-                        let row = &noise_power[nf * n_bins..(nf + 1) * n_bins];
-                        buf.clear();
-                        for &idx in &sib_indices {
-                            buf.push(row[idx] + 1e-18);
+                    if frame_size == 1 {
+                        let w = window[0];
+                        for nf in 0..n_noise {
+                            let start = nf * hop_size;
+                            let frame = &noise_arr[start..start + 1];
+                            let mean = numpy_mean(frame);
+                            let x = (frame[0] - mean) * w;
+                            let p = x * x;
+                            buf.clear();
+                            for &idx in &sib_indices {
+                                if idx == 0 {
+                                    buf.push(p + 1e-18);
+                                }
+                            }
+                            noise_levels.push(10.0 * (numpy_sum(&buf) + 1e-18).log10());
                         }
-                        noise_levels.push(10.0 * (numpy_sum(&buf) + 1e-18).log10());
+                    } else {
+                        let plan = cached_r2c_plan(frame_size);
+                        let mut input = plan.make_input_vec();
+                        let mut spectrum = plan.make_output_vec();
+                        let mut scratch = plan.make_scratch_vec();
+                        for nf in 0..n_noise {
+                            let start = nf * hop_size;
+                            let frame = &noise_arr[start..start + frame_size];
+                            let mean = numpy_mean(frame);
+                            for ((dst, &s), &w) in
+                                input.iter_mut().zip(frame.iter()).zip(window.iter())
+                            {
+                                *dst = (s - mean) * w;
+                            }
+                            plan.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
+                                .expect("realfft buffers come from plan");
+                            buf.clear();
+                            for &idx in &sib_indices {
+                                let c = spectrum[idx];
+                                buf.push(c.re * c.re + c.im * c.im + 1e-18);
+                            }
+                            noise_levels.push(10.0 * (numpy_sum(&buf) + 1e-18).log10());
+                        }
                     }
                     if !noise_levels.is_empty() {
                         noise_sibilance_db = np_median(&noise_levels);
@@ -1020,13 +1026,15 @@ pub fn vad_masked_speech_features(
             let weights: Vec<f64> = frame_probabilities.iter().map(|&p| p.max(1e-6)).collect();
             let weight_sum = numpy_sum(&weights);
             let mut candidate_spectrum = vec![0.0; n_bins];
-            let mut col_terms = Vec::with_capacity(n_active);
-            for b in 0..n_bins {
-                col_terms.clear();
-                for r in 0..n_active {
-                    col_terms.push(active_power[r * n_bins + b] * weights[r]);
+            for r in 0..n_active {
+                let row = &active_power[r * n_bins..(r + 1) * n_bins];
+                let w = weights[r];
+                for (dst, &val) in candidate_spectrum.iter_mut().zip(row.iter()) {
+                    *dst += val * w;
                 }
-                candidate_spectrum[b] = numpy_sum(&col_terms) / weight_sum;
+            }
+            for dst in &mut candidate_spectrum {
+                *dst /= weight_sum;
             }
             let candidate_spectrum_db: Vec<f64> = candidate_spectrum
                 .iter()

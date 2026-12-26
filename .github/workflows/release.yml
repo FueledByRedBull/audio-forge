@@ -24,10 +24,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
+          cache: "pip"
+          cache-dependency-path: "requirements/*.txt"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16
         with:
           toolchain: 1.94.0
           components: rustfmt, clippy
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-windows"
       - name: Create venv & install hash-locked build tools
         shell: pwsh
         run: |
@@ -37,6 +43,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Cache hydrated runtime assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            models
+            target/onnxruntime-cpu
+          key: ${{ runner.os }}-assets-rust-${{ hashFiles('release-assets.json') }}
       - name: Hydrate runtime assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -116,10 +129,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
+          cache: "pip"
+          cache-dependency-path: "requirements/*.txt"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16
         with:
           toolchain: 1.94.0
           components: rustfmt, clippy
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-linux"
       - name: Install Linux build & XCB runtime dependencies
         run: |
           sudo apt-get update
@@ -134,6 +153,13 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
+      - name: Cache hydrated runtime assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            models
+            target/onnxruntime-cpu
+          key: ${{ runner.os }}-assets-rust-${{ hashFiles('release-assets.json') }}
       - name: Hydrate runtime assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

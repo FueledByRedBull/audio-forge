@@ -112,15 +112,15 @@ class Preset:
     @classmethod
     def _from_validated(cls, data: dict[str, Any]) -> Preset:
         eq_raw = data["eq"]
-        bands = [EQBandSettings(**b) for b in eq_raw["bands"]]
+        bands = [EQBandSettings._from_validated(b) for b in eq_raw["bands"]]
         layers = eq_raw.get("layers")
         correction_bands = (
-            [EQBandSettings(**b) for b in layers["correction"]]
+            [EQBandSettings._from_validated(b) for b in layers["correction"]]
             if isinstance(layers, dict) and "correction" in layers
             else None
         )
         tone_bands = (
-            [EQBandSettings(**b) for b in layers["tone"]]
+            [EQBandSettings._from_validated(b) for b in layers["tone"]]
             if isinstance(layers, dict) and "tone" in layers
             else None
         )

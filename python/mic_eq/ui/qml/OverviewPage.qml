@@ -429,7 +429,25 @@ Page {
                     width: ribbonBox.width + step
                     height: ribbonBox.height
                     // Hidden with its page, it takes each reading without sliding.
-                    onLevelsChanged: if (visible) scroll.restart()
+                    // Skip restarting the animation when reduced motion is active or all samples are silent.
+                    function hasSignal() {
+                        for (let i = 0; i < levels.length; ++i) {
+                            const p = levels[i]
+                            if (p[0] > -59.5 || p[1] > -59.5)
+                                return true
+                        }
+                        return false
+                    }
+                    onLevelsChanged: {
+                        if (!visible)
+                            return
+                        if (Look.reducedMotion || !hasSignal()) {
+                            scroll.stop()
+                            x = -step
+                            return
+                        }
+                        scroll.restart()
+                    }
                     NumberAnimation on x {
                         id: scroll
                         objectName: "ribbonScroll"

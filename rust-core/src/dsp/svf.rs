@@ -81,6 +81,67 @@ pub(crate) struct SvfParams {
     m2: f64,
 }
 
+/// Frequency-independent scalars extracted from `SvfParams` so evaluating a
+/// section across many frequency points avoids redundant multiplications.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SvfEvalConstants {
+    g2: f64,
+    kg: f64,
+    m0: f64,
+    m0k_m1_g: f64,
+    m2_g2: f64,
+    dc_pow: f64,
+    nyq_pow: f64,
+}
+
+impl SvfEvalConstants {
+    pub(crate) const UNITY: Self = Self {
+        g2: 0.0,
+        kg: 0.0,
+        m0: 1.0,
+        m0k_m1_g: 0.0,
+        m2_g2: 0.0,
+        dc_pow: 1.0,
+        nyq_pow: 1.0,
+    };
+
+    #[inline]
+    pub(crate) fn from_params(params: SvfParams) -> Self {
+        let g2 = params.g * params.g;
+        let dc = params.m0 + params.m2;
+        Self {
+            g2,
+            kg: params.k * params.g,
+            m0: params.m0,
+            m0k_m1_g: (params.m0 * params.k + params.m1) * params.g,
+            m2_g2: params.m2 * g2,
+            dc_pow: dc * dc,
+            nyq_pow: params.m0 * params.m0,
+        }
+    }
+
+    /// Evaluate squared magnitude response `|H(jw)|^2` clamped to `>= 1e-20`
+    /// using precomputed `freq_kind` (`0` = interior, `1` = DC `<= 0`,
+    /// `2` = Nyquist `>= fs/2`), `w_tan = tan(pi*f/fs)`, and `w2 = w_tan * w_tan`.
+    #[inline]
+    pub(crate) fn eval_pow(self, freq_kind: u8, w_tan: f64, w2: f64) -> f64 {
+        let mag_pow = match freq_kind {
+            1 => self.dc_pow,
+            2 => self.nyq_pow,
+            _ => {
+                let denom_re = self.g2 - w2;
+                let denom_im = self.kg * w_tan;
+                let num_re = self.m0 * denom_re + self.m2_g2;
+                let num_im = self.m0k_m1_g * w_tan;
+                let num_pow = num_re * num_re + num_im * num_im;
+                let denom_pow = denom_re * denom_re + denom_im * denom_im;
+                num_pow / denom_pow.max(f64::MIN_POSITIVE)
+            }
+        };
+        mag_pow.max(1.0e-20)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SvfCoeffs {
     a1: f64,
@@ -562,6 +623,64 @@ impl SvfParams {
             .unwrap_or_else(|| Self::compute_rbj(filter_type, frequency, gain_db, q, sample_rate))
     }
 
+    /// Compute SVF parameters after applying the exact same sample-rate and
+    /// parameter sanitization as `SvfSection::new`.
+    pub(crate) fn compute_sanitized(
+        filter_type: BiquadType,
+        frequency: f64,
+        gain_db: f64,
+        q: f64,
+        sample_rate: f64,
+    ) -> Self {
+        let sample_rate = sanitized_sample_rate(sample_rate);
+        let (frequency, gain_db, q) =
+            sanitized_parameters(sample_rate, frequency, gain_db, q, (1_000.0, 0.0, 1.0));
+        Self::compute(filter_type, frequency, gain_db, q, sample_rate)
+    }
+
+    /// Precompute frequency-independent scalars for repeated response evaluation.
+    #[inline]
+    pub(crate) fn eval_constants(self) -> SvfEvalConstants {
+        SvfEvalConstants::from_params(self)
+    }
+
+    /// Evaluate squared magnitude response `|H(jw)|^2` clamped to `>= 1e-20`
+    /// using precomputed `freq_kind` (`0` = interior, `1` = DC `<= 0`,
+    /// `2` = Nyquist `>= fs/2`), `w_tan = tan(pi*f/fs)`, and `w2 = w_tan * w_tan`.
+    #[inline]
+    pub(crate) fn magnitude_response_pow_precomputed(
+        self,
+        filter_type: BiquadType,
+        freq_kind: u8,
+        w_tan: f64,
+        w2: f64,
+    ) -> f64 {
+        if filter_type == BiquadType::Bypass {
+            return 1.0;
+        }
+        self.eval_constants().eval_pow(freq_kind, w_tan, w2)
+    }
+
+    /// Evaluate magnitude response in dB using precomputed `freq_kind`
+    /// (`0` = interior, `1` = DC `<= 0`, `2` = Nyquist `>= fs/2`),
+    /// `w_tan = tan(pi*f/fs)`, and `w2 = w_tan * w_tan`.
+    /// Avoids repeated `tan()` and `sqrt()` across bands.
+    #[inline]
+    pub(crate) fn magnitude_response_db_precomputed(
+        self,
+        filter_type: BiquadType,
+        freq_kind: u8,
+        w_tan: f64,
+        w2: f64,
+    ) -> f64 {
+        if filter_type == BiquadType::Bypass {
+            return 0.0;
+        }
+        10.0 * self
+            .magnitude_response_pow_precomputed(filter_type, freq_kind, w_tan, w2)
+            .log10()
+    }
+
     /// Exact closed-form magnitude response (dB) at `frequency_hz`.
     pub(crate) fn magnitude_response_db(
         self,
@@ -848,10 +967,47 @@ impl SvfSection {
 
     /// Process a block of samples in-place.
     pub fn process_block_inplace(&mut self, buffer: &mut [f32]) {
-        if self.crossfade_remaining == 0
-            && self.ramp_remaining == 0
-            && self.active_type == BiquadType::Bypass
-        {
+        if self.crossfade_remaining == 0 && self.ramp_remaining == 0 {
+            if self.active_type == BiquadType::Bypass
+                || (matches!(
+                    self.active_type,
+                    BiquadType::Peaking | BiquadType::LowShelf | BiquadType::HighShelf
+                ) && self.active_coeffs.m0 == 1.0
+                    && self.active_coeffs.m1 == 0.0
+                    && self.active_coeffs.m2 == 0.0)
+            {
+                return;
+            }
+            let c = self.active_coeffs;
+            let a1 = c.a1;
+            let a2 = c.a2;
+            let a3 = c.a3;
+            let m0 = c.m0;
+            let m1 = c.m1;
+            let m2 = c.m2;
+            let mut ic1eq = self.ic1eq;
+            let mut ic2eq = self.ic2eq;
+            for sample in buffer.iter_mut() {
+                let input = f64::from(*sample);
+                let v3 = input - ic2eq;
+                let v1 = a1 * ic1eq + a2 * v3;
+                let v2 = ic2eq + a2 * ic1eq + a3 * v3;
+                let next_ic1 = 2.0 * v1 - ic1eq;
+                let next_ic2 = 2.0 * v2 - ic2eq;
+                ic1eq = if next_ic1.abs() < SVF_STATE_DENORMAL_FLOOR {
+                    0.0
+                } else {
+                    next_ic1
+                };
+                ic2eq = if next_ic2.abs() < SVF_STATE_DENORMAL_FLOOR {
+                    0.0
+                } else {
+                    next_ic2
+                };
+                *sample = (m0 * input + m1 * v1 + m2 * v2) as f32;
+            }
+            self.ic1eq = ic1eq;
+            self.ic2eq = ic2eq;
             return;
         }
         for sample in buffer.iter_mut() {

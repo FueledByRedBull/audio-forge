@@ -52,6 +52,8 @@ pub(super) struct MakeupController {
     target_lufs: f64,
     /// Smoothed makeup gain (for transitions)
     smoothed_makeup_gain: f64,
+    /// Cached linear amplitude corresponding to `smoothed_makeup_gain`.
+    smoothed_makeup_gain_linear: f64,
     /// Makeup gain smoothing coefficient (200ms time constant)
     makeup_smoothing_coeff: f64,
     /// Gain the per-sample auto-makeup ramp is moving toward.
@@ -99,6 +101,7 @@ impl MakeupController {
             auto_makeup_requested: false,
             target_lufs: crate::config_ranges::COMPRESSOR_TARGET_LUFS_DEFAULT,
             smoothed_makeup_gain: makeup_gain_db,
+            smoothed_makeup_gain_linear: util::db_to_linear(makeup_gain_db),
             makeup_smoothing_coeff,
             auto_gain_target: makeup_gain_db,
             auto_gain_coeff: 1.0,
@@ -182,6 +185,11 @@ impl MakeupController {
 
     pub(super) fn current_makeup_gain(&self) -> f64 {
         self.smoothed_makeup_gain
+    }
+
+    #[inline]
+    pub(super) fn current_makeup_gain_linear(&self) -> f64 {
+        self.smoothed_makeup_gain_linear
     }
 
     pub(super) fn set_noise_reference_reliability(&mut self, reliability: f64) {
@@ -324,6 +332,7 @@ impl MakeupController {
             let target = self.makeup_gain_db;
             self.smoothed_makeup_gain =
                 makeup_coeff * self.smoothed_makeup_gain + (1.0 - makeup_coeff) * target;
+            self.smoothed_makeup_gain_linear = util::db_to_linear(self.smoothed_makeup_gain);
             return;
         }
 
@@ -412,13 +421,27 @@ impl MakeupController {
     /// auto gain ramps toward the target the latest loudness update chose, so it
     /// never steps at block or window boundaries.
     #[inline]
-    pub(super) fn advance_gain(&mut self, detector_db: f64) {
+    pub(super) fn advance_gain(&mut self, _detector_db: f64) {
         if self.auto_makeup_enabled {
-            self.smoothed_makeup_gain = self.auto_gain_coeff * self.smoothed_makeup_gain
+            let next = self.auto_gain_coeff * self.smoothed_makeup_gain
                 + (1.0 - self.auto_gain_coeff) * self.auto_gain_target;
-        } else {
-            let speech_activity = Self::speech_activity_from_rms_db(detector_db);
-            self.update_auto_makeup_gain(speech_activity, 1.0, 1);
+            if next != self.smoothed_makeup_gain {
+                self.smoothed_makeup_gain = next;
+                self.smoothed_makeup_gain_linear = util::db_to_linear(next);
+            }
+        } else if self.smoothed_makeup_gain != self.makeup_gain_db {
+            let target = self.makeup_gain_db;
+            let next = self.makeup_smoothing_coeff * self.smoothed_makeup_gain
+                + (1.0 - self.makeup_smoothing_coeff) * target;
+            let snapped = if (target - next).abs() < 1e-12 {
+                target
+            } else {
+                next
+            };
+            if snapped != self.smoothed_makeup_gain {
+                self.smoothed_makeup_gain = snapped;
+                self.smoothed_makeup_gain_linear = util::db_to_linear(snapped);
+            }
         }
     }
 

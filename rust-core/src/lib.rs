@@ -552,6 +552,7 @@ fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(config_ranges::processing_constants, m)?)?;
     m.add_function(wrap_pyfunction!(config_ranges::noise_model_ids, m)?)?;
 
+    analysis::cancel::register(m)?;
     analysis::headroom::register(m)?;
     analysis::qpc_latency::register(m)?;
     analysis::eq_response::register(m)?;

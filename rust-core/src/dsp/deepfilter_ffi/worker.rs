@@ -10,11 +10,12 @@
 use super::{DeepFilterFFI, DeepFilterProcessError, DEEPFILTER_FRAME_SIZE};
 use crate::audio::buffer::{AudioConsumer, AudioProducer, AudioRingBuffer};
 #[cfg(windows)]
-use crate::audio::scheduling::{HighResWaitTimer, ProAudioThread};
+use crate::audio::scheduling::ProAudioThread;
+use crate::audio::wake_signal::WakeSignal;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU32 as TransitAtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Frames the worker may owe the loop at once (10 ms each): enough for one pass
@@ -84,12 +85,29 @@ struct WorkerShared {
     transit_samples_ewma: TransitAtomicU32,
     /// Shared target attenuation limit (dB as `f32` bits), polled per frame.
     attenuation_limit_db: TransitAtomicU32,
+    /// Lock-free wakeup signal notified when a frame is offered or stop is requested.
+    work_wake: WakeSignal,
+    /// Optional lock-free wakeup signal notified when a result or failure is ready.
+    done_wake: OnceLock<Arc<WakeSignal>>,
     /// A `TestFault` the tests ask for; always 0 in production.
     #[cfg_attr(not(test), allow(dead_code))]
     fault: AtomicU8,
     /// Looks the worker took at the idle interval; counted by the tests only.
     #[cfg_attr(not(test), allow(dead_code))]
     idle_polls: AtomicU64,
+}
+
+impl WorkerShared {
+    fn set_done_wake(&self, wake: Arc<WakeSignal>) {
+        let _ = self.done_wake.set(wake);
+    }
+
+    #[inline]
+    fn notify_done(&self) {
+        if let Some(wake) = self.done_wake.get() {
+            wake.notify();
+        }
+    }
 }
 
 impl Default for WorkerShared {
@@ -102,6 +120,8 @@ impl Default for WorkerShared {
             attenuation_limit_db: TransitAtomicU32::new(
                 super::DEFAULT_DEEPFILTER_ATTENUATION_LIMIT_DB.to_bits(),
             ),
+            work_wake: WakeSignal::new(),
+            done_wake: OnceLock::new(),
             fault: AtomicU8::new(0),
             idle_polls: AtomicU64::new(0),
         }
@@ -157,6 +177,10 @@ impl InferenceWorker {
             .store(limit_db.to_bits(), Ordering::Relaxed);
     }
 
+    pub(super) fn set_done_wake(&self, wake: Arc<WakeSignal>) {
+        self.shared.set_done_wake(wake);
+    }
+
     /// Why the worker stopped, once it has. Read this before collecting
     /// results: it is stored after the last result is queued.
     pub(super) fn failure(&self) -> Option<DeepFilterProcessError> {
@@ -167,12 +191,17 @@ impl InferenceWorker {
     /// end. Does not wait for it.
     pub(super) fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.work_wake.notify();
     }
 
     /// Queue one frame. The caller keeps at most `WORKER_QUEUE_FRAMES` frames
     /// unanswered, so there is always room; false means there was none.
     pub(super) fn offer(&mut self, frame: &[f32; DEEPFILTER_FRAME_SIZE]) -> bool {
-        self.input.write(frame) == DEEPFILTER_FRAME_SIZE
+        let ok = self.input.write(frame) == DEEPFILTER_FRAME_SIZE;
+        if ok {
+            self.shared.work_wake.notify();
+        }
+        ok
     }
 
     /// Whether a finished frame is waiting.
@@ -345,11 +374,16 @@ impl WorkerLink {
         self.worker.set_attenuation_limit_db(limit_db);
     }
 
+    pub(super) fn set_done_wake(&self, wake: Arc<WakeSignal>) {
+        self.worker.set_done_wake(wake);
+    }
+
     /// Drop the results of abandoned frames that are back. `scratch` takes them.
     fn reap(&mut self, scratch: &mut [f32; DEEPFILTER_FRAME_SIZE]) {
         while self.stale > 0 && self.worker.take(scratch) {
             self.stale -= 1;
-            self.heard_from_worker();
+            self.forget_silence();
+            self.owed_head = (self.owed_head + 1) % WORKER_QUEUE_FRAMES;
         }
     }
 
@@ -512,6 +546,7 @@ impl Drop for Exit<'_> {
                 Ordering::Relaxed,
             );
         }
+        self.0.notify_done();
     }
 }
 
@@ -561,8 +596,6 @@ fn serve(
     let mut frame = [0.0_f32; DEEPFILTER_FRAME_SIZE];
     let mut wet = [0.0_f32; DEEPFILTER_FRAME_SIZE];
     let mut last_frame = Instant::now();
-    #[cfg(windows)]
-    let wait_timer = HighResWaitTimer::new();
     #[cfg(target_os = "linux")]
     let mut busy_since = Instant::now();
     while !shared.stop.load(Ordering::Acquire) {
@@ -570,16 +603,17 @@ fn serve(
         if shared.fault.load(Ordering::Acquire) == TestFault::Exit as u8 {
             return;
         }
+        shared.work_wake.prepare_wait();
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
         if input.len() < DEEPFILTER_FRAME_SIZE {
             let interval = poll_interval(last_frame.elapsed());
             #[cfg(test)]
             if interval == IDLE_POLL_INTERVAL {
                 shared.idle_polls.fetch_add(1, Ordering::Relaxed);
             }
-            #[cfg(windows)]
-            wait_timer.wait(interval);
-            #[cfg(not(windows))]
-            std::thread::sleep(interval);
+            shared.work_wake.wait_timeout(interval);
             #[cfg(target_os = "linux")]
             {
                 busy_since = Instant::now();
@@ -612,14 +646,19 @@ fn serve(
         }));
         let failure = match inference {
             Ok(Ok(_)) => {
-                output.write(&wet);
-                shared.inferred_frames.fetch_add(1, Ordering::Release);
-                continue;
+                if output.write(&wet) != DEEPFILTER_FRAME_SIZE {
+                    DeepFilterProcessError::OutputSizeMismatch
+                } else {
+                    shared.inferred_frames.fetch_add(1, Ordering::Release);
+                    shared.notify_done();
+                    continue;
+                }
             }
             Ok(Err(error)) => error,
             Err(_) => DeepFilterProcessError::WorkerPanicked,
         };
         shared.failure.store(failure.code(), Ordering::Release);
+        shared.notify_done();
         return;
     }
 }

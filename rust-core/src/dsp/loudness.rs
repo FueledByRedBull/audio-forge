@@ -1,7 +1,7 @@
-//! EBU R128 loudness measurement
+//! ITU-R BS.1770-4 / EBU R128 loudness measurement
 //!
-//! Implements EBU R128 standard for loudness measurement.
-//! Uses momentary integration (400ms) for real-time control.
+//! Implements momentary loudness integration (400 ms) for real-time control
+//! with a zero-allocation, O(1) sliding window over 40 x 10 ms energy slots.
 //!
 //! # Usage
 //!
@@ -14,8 +14,13 @@
 //! let lufs = meter.loudness_momentary();
 //! ```
 
-use ebur128::{EbuR128, Mode};
+use std::f64::consts::PI;
 use thiserror::Error;
+
+const MOMENTARY_SLOTS: usize = 40;
+/// Flush recursive filter state well above `f64::MIN_POSITIVE` so callers
+/// without hardware FTZ/DAZ never hit x86 subnormal stalls.
+const DENORMAL_FLOOR: f64 = 1e-100;
 
 /// Errors related to loudness measurement
 #[derive(Debug, Error)]
@@ -61,13 +66,104 @@ pub(crate) fn k_weighted_48k_inplace(samples: &mut [f64]) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct KWeightStage {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl KWeightStage {
+    #[inline]
+    fn process(&mut self, input: f64) -> f64 {
+        let output = self.z1 + self.b0 * input;
+        let next_z1 = self.z2 + self.b1 * input - self.a1 * output;
+        let next_z2 = self.b2 * input - self.a2 * output;
+        self.z1 = if next_z1.abs() < DENORMAL_FLOOR {
+            0.0
+        } else {
+            next_z1
+        };
+        self.z2 = if next_z2.abs() < DENORMAL_FLOOR {
+            0.0
+        } else {
+            next_z2
+        };
+        output
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// Compute ITU-R BS.1770-4 / `ebur128`-exact K-weighting biquad stages for any
+/// positive sample rate.
+#[allow(non_snake_case)]
+fn k_weight_stages_for_rate(sample_rate: u32) -> (KWeightStage, KWeightStage) {
+    let rate = sample_rate as f64;
+
+    // Stage 1: +4 dB high-shelf head-model pre-filter.
+    let f0 = 1_681.974_450_955_533;
+    let G = 3.999_843_853_973_347;
+    let Q = 0.707_175_236_955_419_6;
+    let K = (PI * f0 / rate).tan();
+    let Vh = 10.0_f64.powf(G / 20.0);
+    let Vb = Vh.powf(0.499_666_774_154_541_6);
+    let a0 = 1.0 + K / Q + K * K;
+    let stage1 = KWeightStage {
+        b0: (Vh + Vb * K / Q + K * K) / a0,
+        b1: 2.0 * (K * K - Vh) / a0,
+        b2: (Vh - Vb * K / Q + K * K) / a0,
+        a1: 2.0 * (K * K - 1.0) / a0,
+        a2: (1.0 - K / Q + K * K) / a0,
+        z1: 0.0,
+        z2: 0.0,
+    };
+
+    // Stage 2: RLB high-pass weighting filter.
+    let f0 = 38.135_470_876_024_44;
+    let Q = 0.500_327_037_323_877_3;
+    let K = (PI * f0 / rate).tan();
+    let a0 = 1.0 + K / Q + K * K;
+    let stage2 = KWeightStage {
+        b0: 1.0,
+        b1: -2.0,
+        b2: 1.0,
+        a1: 2.0 * (K * K - 1.0) / a0,
+        a2: (1.0 - K / Q + K * K) / a0,
+        z1: 0.0,
+        z2: 0.0,
+    };
+
+    (stage1, stage2)
+}
+
 /// EBU R128 loudness meter
 ///
-/// Measures loudness according to EBU R128 standard.
-/// Uses momentary integration (400ms) for real-time control.
+/// Measures momentary loudness (400 ms sliding window) with ITU-R BS.1770-4
+/// K-weighting in O(1) time per sample and zero heap allocations.
 pub struct LoudnessMeter {
-    /// EBU R128 instance
-    meter: EbuR128,
+    stage1: KWeightStage,
+    stage2: KWeightStage,
+    /// Mean-free energy (sum of squares) for each completed 10 ms slot.
+    slot_energies: [f64; MOMENTARY_SLOTS],
+    /// Index of the oldest slot (next to be overwritten).
+    slot_idx: usize,
+    /// Samples accumulated in the current partial 10 ms slot.
+    slot_samples: usize,
+    /// Sum of squared K-weighted samples in the current partial 10 ms slot.
+    slot_energy: f64,
+    /// Samples per 10 ms slot (`40 * slot_len == 400 ms`).
+    slot_len: usize,
+    /// Total samples in the 400 ms integration window (`40 * slot_len`).
+    window_frames: usize,
     /// Sample rate
     sample_rate: u32,
     /// Current momentary loudness (LUFS)
@@ -87,16 +183,21 @@ impl LoudnessMeter {
     /// * `Ok(LoudnessMeter)` - Loudness meter ready for use
     /// * `Err(LoudnessError)` - If initialization fails
     pub fn new(sample_rate: u32) -> Result<Self, LoudnessError> {
-        // Validate sample rate (EBU R128 supports common rates)
         validate_sample_rate(sample_rate)?;
 
-        // Create EBU R128 meter with momentary mode
-        // Use mode M (momentary) for real-time control
-        let meter = EbuR128::new(1, sample_rate, Mode::M | Mode::HISTOGRAM)
-            .map_err(|e| LoudnessError::InitError(e.to_string()))?;
+        let (stage1, stage2) = k_weight_stages_for_rate(sample_rate);
+        let slot_len = ((sample_rate as usize + 50) / 100).max(1);
+        let window_frames = slot_len * MOMENTARY_SLOTS;
 
         Ok(Self {
-            meter,
+            stage1,
+            stage2,
+            slot_energies: [0.0; MOMENTARY_SLOTS],
+            slot_idx: 0,
+            slot_samples: 0,
+            slot_energy: 0.0,
+            slot_len,
+            window_frames,
             sample_rate,
             current_lufs: -100.0, // Start with very low loudness
             processing_failures: 0,
@@ -108,21 +209,61 @@ impl LoudnessMeter {
     /// # Arguments
     /// * `samples` - Audio samples (interleaved mono)
     pub fn process(&mut self, samples: &[f32]) {
-        // Process samples through EBU R128 meter
-        if self.meter.add_frames_f32(samples).is_err() {
-            self.processing_failures = self.processing_failures.saturating_add(1);
+        if samples.is_empty() {
             return;
         }
 
-        // Update momentary loudness (400ms integration)
-        match self.meter.loudness_momentary() {
-            Ok(lufs) => {
-                self.current_lufs = lufs as f32;
-            }
-            Err(_) => {
-                // Not enough data yet, keep previous value
+        let slot_len = self.slot_len;
+        let mut slot_energy = self.slot_energy;
+        let mut slot_samples = self.slot_samples;
+        let mut slot_idx = self.slot_idx;
+
+        for &sample in samples {
+            let input = if sample.is_finite() {
+                f64::from(sample)
+            } else {
+                0.0
+            };
+            let weighted = self.stage2.process(self.stage1.process(input));
+            slot_energy += weighted * weighted;
+            slot_samples += 1;
+            if slot_samples == slot_len {
+                self.slot_energies[slot_idx] = slot_energy;
+                slot_idx += 1;
+                if slot_idx == MOMENTARY_SLOTS {
+                    slot_idx = 0;
+                }
+                slot_energy = 0.0;
+                slot_samples = 0;
             }
         }
+
+        self.slot_energy = slot_energy;
+        self.slot_samples = slot_samples;
+        self.slot_idx = slot_idx;
+
+        // Re-sum 40 fixed f64 slots once per block to stay drift-free and O(1).
+        let mut total_energy = slot_energy;
+        for (idx, &energy) in self.slot_energies.iter().enumerate() {
+            if idx == slot_idx {
+                if slot_samples > 0 {
+                    // Fraction of the oldest slot still inside the 400 ms window.
+                    let remaining_frac = (slot_len - slot_samples) as f64 / slot_len as f64;
+                    total_energy += energy * remaining_frac;
+                } else {
+                    total_energy += energy;
+                }
+            } else {
+                total_energy += energy;
+            }
+        }
+
+        let mean_sq = total_energy / self.window_frames as f64;
+        self.current_lufs = if mean_sq <= 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            (10.0 * mean_sq.log10() - 0.691) as f32
+        };
     }
 
     /// Get current momentary loudness in LUFS
@@ -145,7 +286,12 @@ impl LoudnessMeter {
     /// Reset loudness meter state in place; the DSP loop calls this on a
     /// processing-path change, so it must not allocate.
     pub fn reset(&mut self) {
-        self.meter.reset();
+        self.stage1.reset();
+        self.stage2.reset();
+        self.slot_energies = [0.0; MOMENTARY_SLOTS];
+        self.slot_idx = 0;
+        self.slot_samples = 0;
+        self.slot_energy = 0.0;
         self.current_lufs = -100.0;
     }
 }
@@ -233,7 +379,7 @@ mod tests {
     fn supports_176_4khz_and_192khz_sample_rates() {
         for sample_rate in [176_400_u32, 192_000] {
             let mut meter =
-                LoudnessMeter::new(sample_rate).expect("ebur128 should accept high sample rates");
+                LoudnessMeter::new(sample_rate).expect("meter should accept high sample rates");
             let tone: Vec<f32> = (0..sample_rate as usize)
                 .map(|i| {
                     let phase =
@@ -248,6 +394,37 @@ mod tests {
                 "rate={sample_rate} unexpected LUFS: {lufs}"
             );
             assert_eq!(meter.processing_failures(), 0);
+        }
+    }
+
+    #[test]
+    fn matches_ebur128_momentary_across_supported_sample_rates() {
+        for sample_rate in [
+            8_000_u32, 16_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+        ] {
+            let mut meter = LoudnessMeter::new(sample_rate).unwrap();
+            let mut reference = ebur128::EbuR128::new(1, sample_rate, ebur128::Mode::M).unwrap();
+            let len = sample_rate as usize; // 1.0 s (> 400 ms window)
+            let tone: Vec<f32> = (0..len)
+                .map(|i| {
+                    let t = i as f64 / f64::from(sample_rate);
+                    (0.18 * (2.0 * PI * 300.0 * t).sin() + 0.12 * (2.0 * PI * 1_500.0 * t).sin())
+                        as f32
+                })
+                .collect();
+            let block_len = (sample_rate as usize / 100).max(1);
+            crate::test_alloc::assert_no_allocations("LoudnessMeter::process", || {
+                for chunk in tone.chunks(block_len) {
+                    meter.process(chunk);
+                }
+            });
+            reference.add_frames_f32(&tone).unwrap();
+            let expected = reference.loudness_momentary().unwrap() as f32;
+            let actual = meter.loudness_momentary();
+            assert!(
+                (actual - expected).abs() < 0.05,
+                "rate={sample_rate}: actual={actual} expected={expected}"
+            );
         }
     }
 }

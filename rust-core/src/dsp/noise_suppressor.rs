@@ -263,6 +263,10 @@ pub type NoiseSuppressionEngine = Box<dyn NoiseSuppressor>;
 
 pub(crate) trait ControlledNoiseSuppressor: NoiseSuppressor {
     fn push_controlled_samples(&mut self, samples: &[f32], controls: &[GateControl]) -> usize;
+
+    /// Attach a lock-free wakeup signal notified when a background worker
+    /// completes a frame or stops with a failure. No-op for inline engines.
+    fn set_done_wake(&mut self, _wake: Arc<crate::audio::wake_signal::WakeSignal>) {}
 }
 
 pub(crate) type ControlledNoiseSuppressionEngine = Box<dyn ControlledNoiseSuppressor>;

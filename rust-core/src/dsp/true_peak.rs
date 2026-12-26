@@ -14,6 +14,9 @@ use std::sync::OnceLock;
 const TRUE_PEAK_PHASES: usize = 8;
 const TRUE_PEAK_TAPS: usize = 767;
 const TRUE_PEAK_TAPS_PER_PHASE: usize = 96;
+/// Consecutive zero samples required to flush all 96 history taps and the
+/// 2-sample `prev_tail` so both are provably exact zero.
+const TRUE_PEAK_NONZERO_FLUSH_SAMPLES: u16 = (TRUE_PEAK_TAPS_PER_PHASE + 1) as u16;
 const TRUE_PEAK_KAISER_BETA: f64 = 5.0;
 const TRUE_PEAK_CUTOFF_SCALE: f64 = 1.012;
 const TRUE_PEAK_LIMITER_LOOKAHEAD_MS: f32 = 2.0;
@@ -35,16 +38,25 @@ const TRUE_PEAK_MAX_HOLD_SAMPLES: usize = 1920;
 const TRUE_PEAK_TARGET_MARGIN: f32 = 0.995;
 const DEFAULT_CEILING_DB: f32 = crate::config_ranges::CAREFUL_OUTPUT_CEILING_DB as f32;
 
+#[repr(C, align(32))]
 #[derive(Debug)]
 struct TruePeakFirBank {
-    coeffs: [[f32; TRUE_PEAK_TAPS_PER_PHASE]; TRUE_PEAK_PHASES],
+    /// Transposed phase-major -> tap-major layout: `coeffs_t[tap][phase]`.
+    /// Each row holds all 8 polyphase taps for one history sample, 32-byte
+    /// aligned for single-instruction AVX2+FMA loads.
+    coeffs_t: [[f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE],
 }
 
 impl TruePeakFirBank {
     fn new() -> Self {
-        Self {
-            coeffs: generate_fir::<TRUE_PEAK_TAPS_PER_PHASE>(TRUE_PEAK_TAPS),
+        let phase_major = generate_fir::<TRUE_PEAK_TAPS_PER_PHASE>(TRUE_PEAK_TAPS);
+        let mut coeffs_t = [[0.0_f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE];
+        for (phase, taps) in phase_major.iter().enumerate() {
+            for (tap, &coeff) in taps.iter().enumerate() {
+                coeffs_t[tap][phase] = coeff;
+            }
         }
+        Self { coeffs_t }
     }
 }
 
@@ -146,6 +158,7 @@ fn generate_fir<const TAPS_PER_PHASE: usize>(
     coefficients
 }
 
+#[cfg(test)]
 #[inline]
 fn dot_interleaved8(coefficients: &[f32], history: &[f32]) -> f32 {
     debug_assert_eq!(coefficients.len(), history.len());
@@ -171,6 +184,113 @@ fn dot_interleaved8(coefficients: &[f32], history: &[f32]) -> f32 {
     sums.iter().copied().sum()
 }
 
+/// Evaluate all 8 polyphase outputs simultaneously (AVX2 + FMA).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+unsafe fn eval_phases_avx2_fma(
+    coeffs_t: &[[f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE],
+    history: &[f32; TRUE_PEAK_TAPS_PER_PHASE],
+) -> [f32; TRUE_PEAK_PHASES] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_load_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_load_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+
+    // Unroll by 4 taps to hide FMA latency across independent accumulators.
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut t = 0;
+    while t < TRUE_PEAK_TAPS_PER_PHASE {
+        // SAFETY: `TRUE_PEAK_TAPS_PER_PHASE` (96) is a multiple of 4 so `t + 3 < 96`.
+        // `coeffs_t` resides in `#[repr(C, align(32))] TruePeakFirBank` and each row
+        // is 8 * 4 = 32 bytes, so every row pointer is 32-byte aligned.
+        // Caller verifies AVX2 and FMA support via `use_avx2_fma`.
+        unsafe {
+            let x0 = _mm256_set1_ps(*history.get_unchecked(t));
+            let c0 = _mm256_load_ps(coeffs_t.get_unchecked(t).as_ptr());
+            acc0 = _mm256_fmadd_ps(x0, c0, acc0);
+
+            let x1 = _mm256_set1_ps(*history.get_unchecked(t + 1));
+            let c1 = _mm256_load_ps(coeffs_t.get_unchecked(t + 1).as_ptr());
+            acc1 = _mm256_fmadd_ps(x1, c1, acc1);
+
+            let x2 = _mm256_set1_ps(*history.get_unchecked(t + 2));
+            let c2 = _mm256_load_ps(coeffs_t.get_unchecked(t + 2).as_ptr());
+            acc2 = _mm256_fmadd_ps(x2, c2, acc2);
+
+            let x3 = _mm256_set1_ps(*history.get_unchecked(t + 3));
+            let c3 = _mm256_load_ps(coeffs_t.get_unchecked(t + 3).as_ptr());
+            acc3 = _mm256_fmadd_ps(x3, c3, acc3);
+        }
+        t += 4;
+    }
+    let sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    let mut out = [0.0_f32; TRUE_PEAK_PHASES];
+    // SAFETY: `out` is a writable 8-float array matching the 256-bit store width.
+    unsafe {
+        _mm256_storeu_ps(out.as_mut_ptr(), sum);
+    }
+    out
+}
+
+/// Evaluate all 8 polyphase outputs simultaneously (SSE2 fallback for x86_64).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+#[allow(unsafe_code)]
+unsafe fn eval_phases_sse2(
+    coeffs_t: &[[f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE],
+    history: &[f32; TRUE_PEAK_TAPS_PER_PHASE],
+) -> [f32; TRUE_PEAK_PHASES] {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps,
+    };
+
+    let mut lo = _mm_setzero_ps();
+    let mut hi = _mm_setzero_ps();
+    for t in 0..TRUE_PEAK_TAPS_PER_PHASE {
+        // SAFETY: `t < TRUE_PEAK_TAPS_PER_PHASE`, each row holds 8 contiguous floats,
+        // and SSE2 is baseline on x86_64.
+        unsafe {
+            let x = _mm_set1_ps(*history.get_unchecked(t));
+            let ptr = coeffs_t.get_unchecked(t).as_ptr();
+            lo = _mm_add_ps(lo, _mm_mul_ps(x, _mm_loadu_ps(ptr)));
+            hi = _mm_add_ps(hi, _mm_mul_ps(x, _mm_loadu_ps(ptr.add(4))));
+        }
+    }
+    let mut out = [0.0_f32; TRUE_PEAK_PHASES];
+    // SAFETY: `out` holds 8 writable floats (two 4-float stores).
+    unsafe {
+        _mm_storeu_ps(out.as_mut_ptr(), lo);
+        _mm_storeu_ps(out.as_mut_ptr().add(4), hi);
+    }
+    out
+}
+
+/// Portable scalar fallback for non-x86 architectures (and x86 without AVX2+FMA).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn eval_phases_scalar(
+    coeffs_t: &[[f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE],
+    history: &[f32; TRUE_PEAK_TAPS_PER_PHASE],
+) -> [f32; TRUE_PEAK_PHASES] {
+    let mut acc = [0.0_f32; TRUE_PEAK_PHASES];
+    for (row, &x) in coeffs_t.iter().zip(history.iter()) {
+        for (dst, &c) in acc.iter_mut().zip(row.iter()) {
+            *dst += x * c;
+        }
+    }
+    acc
+}
+
 /// 3-point parabolic peak interpolation around a local extremum `center` with
 /// adjacent oversampled neighbors `left` and `right`. Handles both positive
 /// peaks and negative troughs; falls back to `|center|` if curvature is not
@@ -194,53 +314,276 @@ fn parabolic_peak(left: f32, center: f32, right: f32) -> f32 {
     abs_center
 }
 
+/// Update `running_peak` with parabolic refinement only when the quadratic
+/// vertex can exceed `running_peak`. Requires `running_peak >= max(|l|, |c|, |r|)`,
+/// which bounds the vertex by `(9 * |c| + running_peak) / 8`, so `|c| <= 0.777 * peak`
+/// (`0.777 < 7/9`) provably cannot exceed `running_peak`.
+#[inline]
+fn refine_peak(running_peak: f32, left: f32, center: f32, right: f32) -> f32 {
+    if center.abs() > running_peak * 0.777 {
+        running_peak.max(parabolic_peak(left, center, right))
+    } else {
+        running_peak
+    }
+}
+
+/// Evaluate one sample with 8x polyphase AVX2+FMA FIR and parabolic peak
+/// refinement, keeping all state in caller-owned locals/registers across a block.
+///
+/// # Safety
+/// Caller must guarantee AVX2 and FMA CPU support and that `coeffs_ptr` points
+/// to a 32-byte aligned `[[f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE]`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn observe_avx2_fma_raw(
+    coeffs_ptr: *const [f32; TRUE_PEAK_PHASES],
+    history: &mut [f32; TRUE_PEAK_TAPS_PER_PHASE * 2],
+    write_pos: &mut usize,
+    prev_tail: &mut [f32; 2],
+    nonzero_countdown: &mut u16,
+    sample: f32,
+) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_load_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_load_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+
+    if sample != 0.0 {
+        *nonzero_countdown = TRUE_PEAK_NONZERO_FLUSH_SAMPLES;
+    } else if *nonzero_countdown == 0 {
+        return 0.0;
+    } else {
+        *nonzero_countdown -= 1;
+    }
+
+    let pos = if *write_pos == 0 {
+        TRUE_PEAK_TAPS_PER_PHASE - 1
+    } else {
+        *write_pos - 1
+    };
+    *write_pos = pos;
+    // SAFETY: `pos < TRUE_PEAK_TAPS_PER_PHASE`, so both `pos` and
+    // `pos + TRUE_PEAK_TAPS_PER_PHASE` are within `history.len() == TRUE_PEAK_TAPS_PER_PHASE * 2`.
+    let hist_ptr = unsafe {
+        *history.get_unchecked_mut(pos) = sample;
+        *history.get_unchecked_mut(pos + TRUE_PEAK_TAPS_PER_PHASE) = sample;
+        history.as_ptr().add(pos)
+    };
+
+    // Unroll by 4 taps to hide FMA latency across independent accumulators.
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut t = 0;
+    while t < TRUE_PEAK_TAPS_PER_PHASE {
+        // SAFETY: `TRUE_PEAK_TAPS_PER_PHASE` (96) is a multiple of 4 so `t + 3 < 96`.
+        // `pos < 96` and `history.len() == 192`, so `hist_ptr.add(t + 3)` is in bounds.
+        // `coeffs_ptr` points to `#[repr(C, align(32))] TruePeakFirBank::coeffs_t` and
+        // each row is 8 * 4 = 32 bytes, so every row pointer is 32-byte aligned.
+        unsafe {
+            let x0 = _mm256_set1_ps(*hist_ptr.add(t));
+            let c0 = _mm256_load_ps(coeffs_ptr.add(t).cast::<f32>());
+            acc0 = _mm256_fmadd_ps(x0, c0, acc0);
+
+            let x1 = _mm256_set1_ps(*hist_ptr.add(t + 1));
+            let c1 = _mm256_load_ps(coeffs_ptr.add(t + 1).cast::<f32>());
+            acc1 = _mm256_fmadd_ps(x1, c1, acc1);
+
+            let x2 = _mm256_set1_ps(*hist_ptr.add(t + 2));
+            let c2 = _mm256_load_ps(coeffs_ptr.add(t + 2).cast::<f32>());
+            acc2 = _mm256_fmadd_ps(x2, c2, acc2);
+
+            let x3 = _mm256_set1_ps(*hist_ptr.add(t + 3));
+            let c3 = _mm256_load_ps(coeffs_ptr.add(t + 3).cast::<f32>());
+            acc3 = _mm256_fmadd_ps(x3, c3, acc3);
+        }
+        t += 4;
+    }
+    let sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    let mut vals = [0.0_f32; TRUE_PEAK_PHASES];
+    // SAFETY: `vals` is a writable 8-float array matching the 256-bit store width.
+    unsafe {
+        _mm256_storeu_ps(vals.as_mut_ptr(), sum);
+    }
+
+    // Pre-seed peak with all involved magnitudes so `refine_peak`'s
+    // `(9*|c| + peak)/8 <= peak` skip condition is provably exact.
+    let m01 = vals[0].abs().max(vals[1].abs());
+    let m23 = vals[2].abs().max(vals[3].abs());
+    let m45 = vals[4].abs().max(vals[5].abs());
+    let m67 = vals[6].abs().max(vals[7].abs());
+    let mut peak = sample
+        .abs()
+        .max(prev_tail[0].abs())
+        .max(prev_tail[1].abs())
+        .max(m01.max(m23).max(m45.max(m67)));
+    peak = refine_peak(peak, prev_tail[0], prev_tail[1], vals[0]);
+    peak = refine_peak(peak, prev_tail[1], vals[0], vals[1]);
+    for i in 1..TRUE_PEAK_PHASES - 1 {
+        peak = refine_peak(peak, vals[i - 1], vals[i], vals[i + 1]);
+    }
+    *prev_tail = [vals[TRUE_PEAK_PHASES - 2], vals[TRUE_PEAK_PHASES - 1]];
+    peak
+}
+
 #[derive(Debug, Clone)]
-struct BandlimitedPeak<const TAPS_PER_PHASE: usize> {
-    coefficients: &'static [[f32; TAPS_PER_PHASE]; TRUE_PEAK_PHASES],
-    history: [f32; TAPS_PER_PHASE],
+struct BandlimitedPeak {
+    coeffs_t: &'static [[f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE],
+    /// Double-buffered linear history ring so `&history[write_pos..write_pos + 96]`
+    /// is always a contiguous newest-to-oldest slice with zero `copy_within`.
+    history: [f32; TRUE_PEAK_TAPS_PER_PHASE * 2],
+    write_pos: usize,
     /// Last two oversampled points from the previous input sample so every
     /// point (including phase 7) is refined against both true neighbors.
     prev_tail: [f32; 2],
+    /// When zero, every slot of `history[0..192]` and `prev_tail` is exact zero.
+    nonzero_countdown: u16,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    use_avx2_fma: bool,
 }
 
-impl<const TAPS_PER_PHASE: usize> BandlimitedPeak<TAPS_PER_PHASE> {
-    fn new(coefficients: &'static [[f32; TAPS_PER_PHASE]; TRUE_PEAK_PHASES]) -> Self {
+impl BandlimitedPeak {
+    fn new(coeffs_t: &'static [[f32; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE]) -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
         Self {
-            coefficients,
-            history: [0.0; TAPS_PER_PHASE],
+            coeffs_t,
+            history: [0.0; TRUE_PEAK_TAPS_PER_PHASE * 2],
+            write_pos: 0,
             prev_tail: [0.0; 2],
+            nonzero_countdown: 0,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            use_avx2_fma,
         }
     }
 
     fn reset(&mut self) {
-        self.history = [0.0; TAPS_PER_PHASE];
+        self.history = [0.0; TRUE_PEAK_TAPS_PER_PHASE * 2];
+        self.write_pos = 0;
         self.prev_tail = [0.0; 2];
+        self.nonzero_countdown = 0;
     }
 
     #[inline]
     fn push_history_only(&mut self, sample: f32) {
-        self.history.copy_within(..TAPS_PER_PHASE - 1, 1);
-        self.history[0] = sample;
+        if sample != 0.0 {
+            self.nonzero_countdown = TRUE_PEAK_NONZERO_FLUSH_SAMPLES;
+        } else if self.nonzero_countdown == 0 {
+            return;
+        } else {
+            self.nonzero_countdown -= 1;
+        }
+        if self.write_pos == 0 {
+            self.write_pos = TRUE_PEAK_TAPS_PER_PHASE - 1;
+        } else {
+            self.write_pos -= 1;
+        }
+        let pos = self.write_pos;
+        self.history[pos] = sample;
+        self.history[pos + TRUE_PEAK_TAPS_PER_PHASE] = sample;
+    }
+
+    fn sync_prev_tail(&mut self) {
+        if self.nonzero_countdown == 0 {
+            self.prev_tail = [0.0; 2];
+            return;
+        }
+        let pos = self.write_pos;
+        let history: &[f32; TRUE_PEAK_TAPS_PER_PHASE] = self.history
+            [pos..pos + TRUE_PEAK_TAPS_PER_PHASE]
+            .try_into()
+            .expect("double-buffered ring slice has fixed length");
+        let vals = self.eval_phases(history);
+        self.prev_tail = [vals[TRUE_PEAK_PHASES - 2], vals[TRUE_PEAK_PHASES - 1]];
+    }
+
+    #[inline]
+    fn eval_phases(&self, history: &[f32; TRUE_PEAK_TAPS_PER_PHASE]) -> [f32; TRUE_PEAK_PHASES] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if self.use_avx2_fma {
+            // SAFETY: `self.use_avx2_fma` was probed once at construction via
+            // `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`.
+            return unsafe { eval_phases_avx2_fma(self.coeffs_t, history) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            unsafe { eval_phases_sse2(self.coeffs_t, history) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            eval_phases_scalar(self.coeffs_t, history)
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(unsafe_code)]
+    unsafe fn process_block_avx2_fma(&mut self, samples: &[f32]) -> f32 {
+        let coeffs_ptr = self.coeffs_t.as_ptr();
+        let mut write_pos = self.write_pos;
+        let mut prev_tail = self.prev_tail;
+        let mut nonzero_countdown = self.nonzero_countdown;
+        let mut peak = 0.0_f32;
+        for sample in samples.iter().copied() {
+            let sample = if sample.is_finite() { sample } else { 0.0 };
+            // SAFETY: Caller guarantees AVX2 and FMA support via `self.use_avx2_fma`,
+            // and `coeffs_ptr` points to 32-byte aligned `TruePeakFirBank::coeffs_t`.
+            let observed = unsafe {
+                observe_avx2_fma_raw(
+                    coeffs_ptr,
+                    &mut self.history,
+                    &mut write_pos,
+                    &mut prev_tail,
+                    &mut nonzero_countdown,
+                    sample,
+                )
+            };
+            peak = peak.max(observed);
+        }
+        self.write_pos = write_pos;
+        self.prev_tail = prev_tail;
+        self.nonzero_countdown = nonzero_countdown;
+        peak
     }
 
     #[inline]
     fn observe(&mut self, sample: f32) -> f32 {
+        if sample == 0.0 && self.nonzero_countdown == 0 {
+            return 0.0;
+        }
         self.push_history_only(sample);
 
-        let mut vals = [0.0_f32; TRUE_PEAK_PHASES];
-        for (dst, phase) in vals.iter_mut().zip(self.coefficients.iter()) {
-            *dst = dot_interleaved8(phase, &self.history);
-        }
+        let pos = self.write_pos;
+        let history: &[f32; TRUE_PEAK_TAPS_PER_PHASE] = self.history
+            [pos..pos + TRUE_PEAK_TAPS_PER_PHASE]
+            .try_into()
+            .expect("double-buffered ring slice has fixed length");
+        let vals = self.eval_phases(history);
 
-        let mut peak = sample.abs().max(vals[TRUE_PEAK_PHASES - 1].abs());
-        peak = peak.max(parabolic_peak(
-            self.prev_tail[0],
-            self.prev_tail[1],
-            vals[0],
-        ));
-        peak = peak.max(parabolic_peak(self.prev_tail[1], vals[0], vals[1]));
+        // Pre-seed peak with all involved magnitudes so `refine_peak`'s
+        // `(9*|c| + peak)/8 <= peak` skip condition is provably exact.
+        let mut peak = sample
+            .abs()
+            .max(self.prev_tail[0].abs())
+            .max(self.prev_tail[1].abs());
+        for &v in &vals {
+            peak = peak.max(v.abs());
+        }
+        peak = refine_peak(peak, self.prev_tail[0], self.prev_tail[1], vals[0]);
+        peak = refine_peak(peak, self.prev_tail[1], vals[0], vals[1]);
         for i in 1..TRUE_PEAK_PHASES - 1 {
-            peak = peak.max(parabolic_peak(vals[i - 1], vals[i], vals[i + 1]));
+            peak = refine_peak(peak, vals[i - 1], vals[i], vals[i + 1]);
         }
         self.prev_tail = [vals[TRUE_PEAK_PHASES - 2], vals[TRUE_PEAK_PHASES - 1]];
         peak
@@ -249,7 +592,7 @@ impl<const TAPS_PER_PHASE: usize> BandlimitedPeak<TAPS_PER_PHASE> {
 
 #[derive(Debug, Clone)]
 pub struct TruePeakDetector {
-    oversampler: BandlimitedPeak<TRUE_PEAK_TAPS_PER_PHASE>,
+    oversampler: BandlimitedPeak,
     last_peak: f32,
 }
 
@@ -257,7 +600,7 @@ impl TruePeakDetector {
     pub fn new() -> Self {
         let bank = true_peak_fir_bank();
         Self {
-            oversampler: BandlimitedPeak::new(&bank.coeffs),
+            oversampler: BandlimitedPeak::new(&bank.coeffs_t),
             last_peak: 0.0,
         }
     }
@@ -268,11 +611,28 @@ impl TruePeakDetector {
     }
 
     pub fn process_block(&mut self, samples: &[f32]) -> f32 {
-        let mut peak = 0.0_f32;
-        for sample in samples.iter().copied() {
-            let sample = if sample.is_finite() { sample } else { 0.0 };
-            peak = peak.max(self.oversampler.observe(sample));
-        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let peak = if self.oversampler.use_avx2_fma {
+            // SAFETY: `self.oversampler.use_avx2_fma` was probed once at construction via
+            // `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`.
+            unsafe { self.oversampler.process_block_avx2_fma(samples) }
+        } else {
+            let mut peak = 0.0_f32;
+            for sample in samples.iter().copied() {
+                let sample = if sample.is_finite() { sample } else { 0.0 };
+                peak = peak.max(self.oversampler.observe(sample));
+            }
+            peak
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let peak = {
+            let mut peak = 0.0_f32;
+            for sample in samples.iter().copied() {
+                let sample = if sample.is_finite() { sample } else { 0.0 };
+                peak = peak.max(self.oversampler.observe(sample));
+            }
+            peak
+        };
         self.last_peak = peak;
         peak
     }
@@ -308,7 +668,7 @@ impl Default for TruePeakLimiterBlockStats {
 
 #[derive(Debug, Clone)]
 struct MaxHoldDeque {
-    indices: [u64; TRUE_PEAK_MAX_HOLD_SAMPLES],
+    indices: [u32; TRUE_PEAK_MAX_HOLD_SAMPLES],
     values: [f32; TRUE_PEAK_MAX_HOLD_SAMPLES],
     head: usize,
     len: usize,
@@ -331,26 +691,37 @@ impl MaxHoldDeque {
         self.len = 0;
     }
 
-    fn expire_before(&mut self, current: u64) {
+    #[inline]
+    fn expire_before(&mut self, current: u32) {
         while self.len != 0
-            && current.wrapping_sub(self.indices[self.head]) >= self.window_len as u64
+            && current.wrapping_sub(self.indices[self.head]) >= self.window_len as u32
         {
-            self.head = (self.head + 1) % TRUE_PEAK_MAX_HOLD_SAMPLES;
+            self.head += 1;
+            if self.head == TRUE_PEAK_MAX_HOLD_SAMPLES {
+                self.head = 0;
+            }
             self.len -= 1;
         }
     }
 
-    fn push(&mut self, index: u64, value: f32) {
+    #[inline]
+    fn push(&mut self, index: u32, value: f32) {
         self.expire_before(index);
         while self.len != 0 {
-            let back = (self.head + self.len - 1) % TRUE_PEAK_MAX_HOLD_SAMPLES;
+            let mut back = self.head + self.len - 1;
+            if back >= TRUE_PEAK_MAX_HOLD_SAMPLES {
+                back -= TRUE_PEAK_MAX_HOLD_SAMPLES;
+            }
             if self.values[back] >= value {
                 break;
             }
             self.len -= 1;
         }
         debug_assert!(self.len < TRUE_PEAK_MAX_HOLD_SAMPLES);
-        let back = (self.head + self.len) % TRUE_PEAK_MAX_HOLD_SAMPLES;
+        let mut back = self.head + self.len;
+        if back >= TRUE_PEAK_MAX_HOLD_SAMPLES {
+            back -= TRUE_PEAK_MAX_HOLD_SAMPLES;
+        }
         self.indices[back] = index;
         self.values[back] = value;
         self.len += 1;
@@ -377,9 +748,9 @@ pub struct TruePeakLimiter {
     write_idx: usize,
     pre_delay_history: [f32; TRUE_PEAK_TAPS_PER_PHASE],
     pre_delay_idx: usize,
-    input_oversampler: BandlimitedPeak<TRUE_PEAK_TAPS_PER_PHASE>,
+    input_oversampler: BandlimitedPeak,
     held_peaks: MaxHoldDeque,
-    sample_index: u64,
+    sample_index: u32,
     gain_history: [f32; TRUE_PEAK_MAX_GAIN_AVERAGE_SAMPLES],
     gain_average_samples: usize,
     gain_history_idx: usize,
@@ -410,7 +781,7 @@ impl TruePeakLimiter {
             write_idx: 0,
             pre_delay_history: [0.0; TRUE_PEAK_TAPS_PER_PHASE],
             pre_delay_idx: 0,
-            input_oversampler: BandlimitedPeak::new(&bank.coeffs),
+            input_oversampler: BandlimitedPeak::new(&bank.coeffs_t),
             held_peaks: MaxHoldDeque::new(hold_samples_for_rate(sample_rate, lookahead_samples)),
             sample_index: 0,
             gain_history: [1.0; TRUE_PEAK_MAX_GAIN_AVERAGE_SAMPLES],
@@ -475,6 +846,7 @@ impl TruePeakLimiter {
             self.input_oversampler
                 .push_history_only(self.pre_delay_history[idx]);
         }
+        self.input_oversampler.sync_prev_tail();
         for offset in 0..self.lookahead_samples {
             let idx = (self.write_idx + offset) % self.lookahead_samples;
             let sample = self.delay[idx];
@@ -554,6 +926,116 @@ impl TruePeakLimiter {
         self.last_input_true_peak
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(unsafe_code)]
+    unsafe fn process_block_active_avx2_fma(
+        &mut self,
+        samples: &mut [f32],
+    ) -> TruePeakLimiterBlockStats {
+        let mut stats = TruePeakLimiterBlockStats::default();
+        let mut limited = false;
+        let lookahead = self.lookahead_samples;
+        let gain_average_samples = self.gain_average_samples;
+        let inv_gain_average = 1.0 / gain_average_samples as f64;
+        let ceiling_linear = self.ceiling_linear;
+        let ceiling_target = ceiling_linear * TRUE_PEAK_TARGET_MARGIN;
+        let release_coeff = self.release_coeff;
+        let one_minus_release = 1.0 - release_coeff;
+        let coeffs_ptr = self.input_oversampler.coeffs_t.as_ptr();
+        let mut os_write_pos = self.input_oversampler.write_pos;
+        let mut os_prev_tail = self.input_oversampler.prev_tail;
+        let mut os_nonzero_countdown = self.input_oversampler.nonzero_countdown;
+        let mut write_idx = self.write_idx;
+        let mut pre_delay_idx = self.pre_delay_idx;
+        let mut sample_index = self.sample_index;
+        let mut instant_gain = self.instant_gain;
+        let mut gain_history_idx = self.gain_history_idx;
+        let mut gain_history_sum = self.gain_history_sum;
+        let mut gain_reduction = self.gain_reduction;
+        let mut last_input_true_peak = self.last_input_true_peak;
+        let mut min_gain_reduction = 1.0_f32;
+
+        for sample in samples.iter_mut() {
+            let input = if sample.is_finite() { *sample } else { 0.0 };
+            let delayed = self.delay[write_idx];
+            self.delay[write_idx] = input;
+            write_idx += 1;
+            if write_idx == lookahead {
+                write_idx = 0;
+            }
+            self.pre_delay_history[pre_delay_idx] = delayed;
+            pre_delay_idx += 1;
+            if pre_delay_idx == TRUE_PEAK_TAPS_PER_PHASE {
+                pre_delay_idx = 0;
+            }
+
+            // SAFETY: Caller guarantees AVX2 and FMA support via `self.input_oversampler.use_avx2_fma`,
+            // and `coeffs_ptr` points to 32-byte aligned `TruePeakFirBank::coeffs_t`.
+            let detected_peak = unsafe {
+                observe_avx2_fma_raw(
+                    coeffs_ptr,
+                    &mut self.input_oversampler.history,
+                    &mut os_write_pos,
+                    &mut os_prev_tail,
+                    &mut os_nonzero_countdown,
+                    input,
+                )
+            };
+            last_input_true_peak = detected_peak;
+            stats.input_true_peak = stats.input_true_peak.max(detected_peak);
+
+            self.held_peaks.push(sample_index, detected_peak);
+            sample_index = sample_index.wrapping_add(1);
+            let held_peak = self.held_peaks.front();
+            let target_gain =
+                (ceiling_target / held_peak.max(util::AUDIO_FLOOR_POWER)).clamp(0.0, 1.0);
+            if target_gain < instant_gain {
+                limited = true;
+                instant_gain = target_gain;
+            } else {
+                instant_gain = release_coeff * instant_gain + one_minus_release * target_gain;
+            }
+
+            let old_gain = self.gain_history[gain_history_idx];
+            self.gain_history[gain_history_idx] = instant_gain;
+            gain_history_idx += 1;
+            if gain_history_idx == gain_average_samples {
+                gain_history_idx = 0;
+            }
+            gain_history_sum += f64::from(instant_gain) - f64::from(old_gain);
+            gain_reduction = (gain_history_sum * inv_gain_average).clamp(0.0, 1.0) as f32;
+            if gain_reduction < min_gain_reduction {
+                min_gain_reduction = gain_reduction;
+            }
+
+            let output = (delayed * gain_reduction).clamp(-ceiling_linear, ceiling_linear);
+            *sample = if output.is_finite() { output } else { 0.0 };
+        }
+
+        self.input_oversampler.write_pos = os_write_pos;
+        self.input_oversampler.prev_tail = os_prev_tail;
+        self.input_oversampler.nonzero_countdown = os_nonzero_countdown;
+        self.write_idx = write_idx;
+        self.pre_delay_idx = pre_delay_idx;
+        self.sample_index = sample_index;
+        self.instant_gain = instant_gain;
+        self.gain_history_idx = gain_history_idx;
+        self.gain_history_sum = gain_history_sum;
+        self.gain_reduction = gain_reduction;
+        self.last_input_true_peak = last_input_true_peak;
+
+        let block_max_gr_db = if !min_gain_reduction.is_finite() || min_gain_reduction >= 1.0 {
+            0.0
+        } else {
+            -util::linear_to_db_f32(min_gain_reduction)
+        };
+        self.peak_gain_reduction_db = self.peak_gain_reduction_db.max(block_max_gr_db);
+        stats.max_gain_reduction_db = block_max_gr_db;
+        stats.limited_events = u64::from(limited);
+        stats
+    }
+
     pub fn process_block_inplace(&mut self, samples: &mut [f32]) -> TruePeakLimiterBlockStats {
         let mut stats = TruePeakLimiterBlockStats::default();
         let mut limited = false;
@@ -564,9 +1046,15 @@ impl TruePeakLimiter {
                 let input = if sample.is_finite() { *sample } else { 0.0 };
                 let delayed = self.delay[self.write_idx];
                 self.delay[self.write_idx] = input;
-                self.write_idx = (self.write_idx + 1) % lookahead;
+                self.write_idx += 1;
+                if self.write_idx == lookahead {
+                    self.write_idx = 0;
+                }
                 self.pre_delay_history[self.pre_delay_idx] = delayed;
-                self.pre_delay_idx = (self.pre_delay_idx + 1) % TRUE_PEAK_TAPS_PER_PHASE;
+                self.pre_delay_idx += 1;
+                if self.pre_delay_idx == TRUE_PEAK_TAPS_PER_PHASE {
+                    self.pre_delay_idx = 0;
+                }
 
                 let abs_input = input.abs();
                 self.last_input_true_peak = abs_input;
@@ -576,7 +1064,10 @@ impl TruePeakLimiter {
                     self.release_coeff * self.instant_gain + (1.0 - self.release_coeff);
                 let old_gain = self.gain_history[self.gain_history_idx];
                 self.gain_history[self.gain_history_idx] = self.instant_gain;
-                self.gain_history_idx = (self.gain_history_idx + 1) % self.gain_average_samples;
+                self.gain_history_idx += 1;
+                if self.gain_history_idx == self.gain_average_samples {
+                    self.gain_history_idx = 0;
+                }
                 self.gain_history_sum += f64::from(self.instant_gain) - f64::from(old_gain);
                 self.gain_reduction = (self.gain_history_sum / self.gain_average_samples as f64)
                     .clamp(0.0, 1.0) as f32;
@@ -587,13 +1078,29 @@ impl TruePeakLimiter {
             return stats;
         }
 
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if self.input_oversampler.use_avx2_fma {
+            // SAFETY: `self.input_oversampler.use_avx2_fma` was probed once at construction via
+            // `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`.
+            return unsafe { self.process_block_active_avx2_fma(samples) };
+        }
+
+        let gain_average_samples = self.gain_average_samples;
+        let inv_gain_average = 1.0 / gain_average_samples as f64;
+        let mut min_gain_reduction = 1.0_f32;
         for sample in samples.iter_mut() {
             let input = if sample.is_finite() { *sample } else { 0.0 };
             let delayed = self.delay[self.write_idx];
             self.delay[self.write_idx] = input;
-            self.write_idx = (self.write_idx + 1) % lookahead;
+            self.write_idx += 1;
+            if self.write_idx == lookahead {
+                self.write_idx = 0;
+            }
             self.pre_delay_history[self.pre_delay_idx] = delayed;
-            self.pre_delay_idx = (self.pre_delay_idx + 1) % TRUE_PEAK_TAPS_PER_PHASE;
+            self.pre_delay_idx += 1;
+            if self.pre_delay_idx == TRUE_PEAK_TAPS_PER_PHASE {
+                self.pre_delay_idx = 0;
+            }
 
             let detected_peak = self.input_oversampler.observe(input);
             self.last_input_true_peak = detected_peak;
@@ -615,20 +1122,28 @@ impl TruePeakLimiter {
 
             let old_gain = self.gain_history[self.gain_history_idx];
             self.gain_history[self.gain_history_idx] = self.instant_gain;
-            self.gain_history_idx = (self.gain_history_idx + 1) % self.gain_average_samples;
+            self.gain_history_idx += 1;
+            if self.gain_history_idx == gain_average_samples {
+                self.gain_history_idx = 0;
+            }
             self.gain_history_sum += f64::from(self.instant_gain) - f64::from(old_gain);
-            self.gain_reduction =
-                (self.gain_history_sum / self.gain_average_samples as f64).clamp(0.0, 1.0) as f32;
-
-            let reduction_db = self.current_gain_reduction_db();
-            self.peak_gain_reduction_db = self.peak_gain_reduction_db.max(reduction_db);
-            stats.max_gain_reduction_db = stats.max_gain_reduction_db.max(reduction_db);
+            self.gain_reduction = (self.gain_history_sum * inv_gain_average).clamp(0.0, 1.0) as f32;
+            if self.gain_reduction < min_gain_reduction {
+                min_gain_reduction = self.gain_reduction;
+            }
 
             let output =
                 (delayed * self.gain_reduction).clamp(-self.ceiling_linear, self.ceiling_linear);
             *sample = if output.is_finite() { output } else { 0.0 };
         }
 
+        let block_max_gr_db = if !min_gain_reduction.is_finite() || min_gain_reduction >= 1.0 {
+            0.0
+        } else {
+            -util::linear_to_db_f32(min_gain_reduction)
+        };
+        self.peak_gain_reduction_db = self.peak_gain_reduction_db.max(block_max_gr_db);
+        stats.max_gain_reduction_db = block_max_gr_db;
         stats.limited_events = u64::from(limited);
         stats
     }
@@ -825,7 +1340,7 @@ mod tests {
         let mut deque = MaxHoldDeque::new(hold_len);
         let mut window = std::collections::VecDeque::new();
         let mut seed = 0x1234_5678_u32;
-        let start = u64::MAX - 2 * hold_len as u64;
+        let start = u32::MAX - 2 * hold_len as u32;
         for offset in 0..4 * hold_len {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let value = if offset < hold_len {
@@ -837,7 +1352,7 @@ mod tests {
             if window.len() > hold_len {
                 window.pop_front();
             }
-            deque.push(start.wrapping_add(offset as u64), value);
+            deque.push(start.wrapping_add(offset as u32), value);
             assert_eq!(
                 deque.front(),
                 window.iter().copied().fold(0.0_f32, f32::max)

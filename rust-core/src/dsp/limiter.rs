@@ -50,14 +50,20 @@ impl FixedMonoQueue {
         if self.len == 0 {
             None
         } else {
-            let idx = (self.head + self.len - 1) % MAX_LIMITER_LOOKAHEAD_SAMPLES;
+            let mut idx = self.head + self.len - 1;
+            if idx >= MAX_LIMITER_LOOKAHEAD_SAMPLES {
+                idx -= MAX_LIMITER_LOOKAHEAD_SAMPLES;
+            }
             Some(self.data[idx])
         }
     }
 
     fn pop_front(&mut self) {
         if self.len > 0 {
-            self.head = (self.head + 1) % MAX_LIMITER_LOOKAHEAD_SAMPLES;
+            self.head += 1;
+            if self.head == MAX_LIMITER_LOOKAHEAD_SAMPLES {
+                self.head = 0;
+            }
             self.len -= 1;
             if self.len == 0 {
                 self.head = 0;
@@ -78,7 +84,10 @@ impl FixedMonoQueue {
         if self.len == MAX_LIMITER_LOOKAHEAD_SAMPLES {
             self.pop_front();
         }
-        let idx = (self.head + self.len) % MAX_LIMITER_LOOKAHEAD_SAMPLES;
+        let mut idx = self.head + self.len;
+        if idx >= MAX_LIMITER_LOOKAHEAD_SAMPLES {
+            idx -= MAX_LIMITER_LOOKAHEAD_SAMPLES;
+        }
         self.data[idx] = value;
         self.len += 1;
     }
@@ -323,17 +332,21 @@ impl Limiter {
         sample.clamp(-self.ceiling_linear, self.ceiling_linear)
     }
 
-    /// Process a single sample
     #[inline]
-    pub fn process_sample(&mut self, input: f32) -> f32 {
+    fn process_sample_no_meter(&mut self, input: f32) -> f32 {
+        // Sanitize non-finite input before queue comparisons so NaN cannot
+        // evict the monotonic max queue and drop protection for queued peaks.
+        let input = if input.is_finite() { input } else { 0.0 };
+        let input_abs = (input as f64).abs();
+
         // Compute planning peak before overwriting the slot so the delayed
         // sample being output now remains part of the decision window.
         let delayed = self.delay_buffer[self.write_idx] as f64;
-        let peak = self.lookahead_peak_abs().max((input as f64).abs());
+        let peak = self.lookahead_peak_abs().max(input_abs);
 
         // Current sample is then written into the future side of the ring.
         self.delay_buffer[self.write_idx] = input;
-        self.push_lookahead_sample((input as f64).abs());
+        self.push_lookahead_sample(input_abs);
         let target_gain = if self.enabled && peak > self.ceiling_linear {
             self.ceiling_linear / peak
         } else {
@@ -355,24 +368,24 @@ impl Limiter {
         let old_stage1 = self.gain_stage1[self.gain_stage1_idx];
         self.gain_stage1[self.gain_stage1_idx] = self.instant_gain;
         self.gain_stage1_sum += self.instant_gain - old_stage1;
-        self.gain_stage1_idx = (self.gain_stage1_idx + 1) % stage1_len;
+        self.gain_stage1_idx += 1;
+        if self.gain_stage1_idx == stage1_len {
+            self.gain_stage1_idx = 0;
+        }
         let stage1_avg = self.gain_stage1_sum / stage1_len as f64;
 
         let stage2_len = self.gain_stage2.len();
         let old_stage2 = self.gain_stage2[self.gain_stage2_idx];
         self.gain_stage2[self.gain_stage2_idx] = stage1_avg;
         self.gain_stage2_sum += stage1_avg - old_stage2;
-        self.gain_stage2_idx = (self.gain_stage2_idx + 1) % stage2_len;
+        self.gain_stage2_idx += 1;
+        if self.gain_stage2_idx == stage2_len {
+            self.gain_stage2_idx = 0;
+        }
         self.gain_reduction = (self.gain_stage2_sum / stage2_len as f64).clamp(0.0, 1.0);
-        self.write_idx = (self.write_idx + 1) % self.lookahead_samples;
-
-        let reduction_db = if self.gain_reduction < 1.0 {
-            -util::linear_to_db(self.gain_reduction, 1e-10)
-        } else {
-            0.0
-        };
-        if reduction_db > self.peak_gain_reduction_db {
-            self.peak_gain_reduction_db = reduction_db;
+        self.write_idx += 1;
+        if self.write_idx == self.lookahead_samples {
+            self.write_idx = 0;
         }
 
         let limited = delayed * self.gain_reduction;
@@ -383,10 +396,35 @@ impl Limiter {
         }
     }
 
+    /// Process a single sample
+    #[inline]
+    pub fn process_sample(&mut self, input: f32) -> f32 {
+        let output = self.process_sample_no_meter(input);
+        let reduction_db = if self.gain_reduction < 1.0 {
+            -util::linear_to_db(self.gain_reduction, 1e-10)
+        } else {
+            0.0
+        };
+        if reduction_db > self.peak_gain_reduction_db {
+            self.peak_gain_reduction_db = reduction_db;
+        }
+        output
+    }
+
     /// Process a block of samples in-place
     pub fn process_block_inplace(&mut self, buffer: &mut [f32]) {
+        let mut min_gain_reduction = 1.0_f64;
         for sample in buffer.iter_mut() {
-            *sample = self.process_sample(*sample);
+            *sample = self.process_sample_no_meter(*sample);
+            if self.gain_reduction < min_gain_reduction {
+                min_gain_reduction = self.gain_reduction;
+            }
+        }
+        if min_gain_reduction < 1.0 {
+            let reduction_db = -util::linear_to_db(min_gain_reduction, 1e-10);
+            if reduction_db > self.peak_gain_reduction_db {
+                self.peak_gain_reduction_db = reduction_db;
+            }
         }
     }
 
@@ -725,5 +763,34 @@ mod tests {
             first_step < boxcar_step * 0.25,
             "first_step={first_step} boxcar_step={boxcar_step}"
         );
+    }
+
+    #[test]
+    fn nan_input_does_not_evict_queued_peak_protection() {
+        let mut lim = Limiter::new(-6.0, 50.0, 48_000.0);
+        let delay = lim.lookahead_samples();
+        lim.process_sample(0.95);
+        assert!(lim.lookahead_peak_abs() > 0.94);
+
+        // Inject non-finite samples while 0.95 is still inside the delay line.
+        lim.process_sample(f32::NAN);
+        lim.process_sample(f32::INFINITY);
+        lim.process_sample(f32::NEG_INFINITY);
+        assert!(
+            lim.lookahead_peak_abs() > 0.94,
+            "non-finite input evicted queued peak protection: {}",
+            lim.lookahead_peak_abs()
+        );
+
+        let mut delayed_output = 0.0_f32;
+        for _ in 3..delay {
+            delayed_output = lim.process_sample(0.0);
+        }
+        assert!(delayed_output.is_finite());
+        assert!(
+            delayed_output.abs() <= lim.ceiling_linear as f32 + 1e-6,
+            "delayed peak leaked past ceiling after NaN: {delayed_output}"
+        );
+        assert!(lim.gain_reduction < 0.95);
     }
 }

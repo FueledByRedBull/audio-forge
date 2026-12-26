@@ -44,6 +44,7 @@ mod worker;
 mod worker_tests;
 
 use crate::audio::rt::FixedAudioRing;
+use crate::audio::wake_signal::WakeSignal;
 use crate::dsp::deepfilter_ort::DeepFilterOrt;
 use crate::dsp::noise_suppressor::{
     ControlledNoiseSuppressor, ControlledSample, GateCompensation, GateControl, NoiseModel,
@@ -617,6 +618,8 @@ pub struct DeepFilterProcessor {
     df: Option<DeepFilterFFI>, // Option for graceful fallback if FFI fails
     /// Set instead of `df` once the library has moved to a worker thread.
     link: Option<WorkerLink>,
+    /// Optional wakeup signal passed to any existing or subsequently spawned worker.
+    done_wake: OnceLock<Arc<WakeSignal>>,
     input_buffer: FixedAudioRing<ControlledSample, DEEPFILTER_BUFFER_CAPACITY>,
     output_buffer: FixedAudioRing<f32, DEEPFILTER_BUFFER_CAPACITY>,
     input_frame: [ControlledSample; DEEPFILTER_FRAME_SIZE],
@@ -684,30 +687,34 @@ fn verify_model_identity_cached(model: DeepFilterModel, path: &Path) -> bool {
 }
 
 impl DeepFilterProcessor {
+    /// Resolve and verify the active `.afdf` model path for UI availability
+    /// checks and pooled offline inference without loading ONNX graphs.
+    pub(crate) fn verified_model_path(model: DeepFilterModel) -> Option<PathBuf> {
+        if !crate::dsp::noise_suppressor::deepfilter_experimental_enabled() {
+            return None;
+        }
+        let app_paths = configured_app_owned_paths();
+        let allow_external = external_deepfilter_paths_allowed();
+        let external_model = env::var_os("DEEPFILTER_MODEL_PATH").map(PathBuf::from);
+        let model_path =
+            find_model_path(model, &app_paths, allow_external, external_model.as_deref())?;
+        let chosen_externally = allow_external
+            && external_model.as_deref().is_some_and(|external| {
+                model_path == external || model_path == external.join(model.filename())
+            });
+        if chosen_externally || verify_model_identity_cached(model, &model_path) {
+            Some(model_path)
+        } else {
+            None
+        }
+    }
+
     /// Lightweight availability check for UI model listing: verifies that the
     /// requested `.afdf` model container exists on disk (and passes cached
     /// SHA-256 identity verification for bundled models) without loading ONNX
     /// graphs into RAM.
     pub fn is_model_available(model: DeepFilterModel) -> bool {
-        if !crate::dsp::noise_suppressor::deepfilter_experimental_enabled() {
-            return false;
-        }
-        let app_paths = configured_app_owned_paths();
-        let allow_external = external_deepfilter_paths_allowed();
-        let external_model = env::var_os("DEEPFILTER_MODEL_PATH").map(PathBuf::from);
-        let Some(model_path) =
-            find_model_path(model, &app_paths, allow_external, external_model.as_deref())
-        else {
-            return false;
-        };
-        let chosen_externally = allow_external
-            && external_model.as_deref().is_some_and(|external| {
-                model_path == external || model_path == external.join(model.filename())
-            });
-        if chosen_externally {
-            return true;
-        }
-        verify_model_identity_cached(model, &model_path)
+        Self::verified_model_path(model).is_some()
     }
 
     pub fn new(strength: Arc<AtomicU32>, model: DeepFilterModel) -> Self {
@@ -801,6 +808,7 @@ impl DeepFilterProcessor {
         Self {
             df,
             link: None,
+            done_wake: OnceLock::new(),
             input_buffer: FixedAudioRing::new(),
             output_buffer: FixedAudioRing::new(),
             input_frame: [ControlledSample::default(); DEEPFILTER_FRAME_SIZE],
@@ -1095,7 +1103,12 @@ impl DeepFilterProcessor {
             let initial_atten_db =
                 f32::from_bits(self.attenuation_limit_db.load(Ordering::Relaxed));
             match InferenceWorker::spawn(df, initial_atten_db) {
-                Ok(worker) => self.link = Some(WorkerLink::new(worker)),
+                Ok(worker) => {
+                    if let Some(wake) = self.done_wake.get() {
+                        worker.set_done_wake(Arc::clone(wake));
+                    }
+                    self.link = Some(WorkerLink::new(worker));
+                }
                 Err(error) => {
                     self.load_error = Some(format!(
                         "DeepFilterNet init failed: worker thread did not start: {error}"
@@ -1104,6 +1117,16 @@ impl DeepFilterProcessor {
             }
         }
         self
+    }
+
+    /// Attach a lock-free wakeup signal notified when the worker finishes a
+    /// frame or exits with a failure. Stored so a worker spawned later via
+    /// [`Self::with_worker`] receives it too.
+    pub(crate) fn set_done_wake(&self, wake: Arc<WakeSignal>) {
+        if let Some(link) = self.link.as_ref() {
+            link.set_done_wake(Arc::clone(&wake));
+        }
+        let _ = self.done_wake.set(wake);
     }
 
     /// Update the live DeepFilter attenuation limit (dB) lock-free.
@@ -1161,6 +1184,10 @@ impl DeepFilterProcessor {
 impl ControlledNoiseSuppressor for DeepFilterProcessor {
     fn push_controlled_samples(&mut self, samples: &[f32], controls: &[GateControl]) -> usize {
         self.push_samples_with_controls(samples, Some(controls))
+    }
+
+    fn set_done_wake(&mut self, wake: Arc<WakeSignal>) {
+        DeepFilterProcessor::set_done_wake(self, wake);
     }
 }
 

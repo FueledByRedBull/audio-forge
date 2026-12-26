@@ -91,6 +91,9 @@ fn sanitize_clamped(value: f64, fallback: f64, min: f64, max: f64) -> f64 {
 #[inline]
 fn ln_cosh(z: f64) -> f64 {
     let abs_z = z.abs();
+    if abs_z > 19.0 {
+        return abs_z - LN_2;
+    }
     abs_z + (-2.0 * abs_z).exp().ln_1p() - LN_2
 }
 
@@ -239,6 +242,7 @@ pub struct WarmthProcessor {
     upsampler: HalfBandUpsampler2x,
     downsampler: HalfBandDownsampler2x,
     prev_u_2x: f64,
+    prev_f1: f64,
 
     // 1x 10 Hz DC blocker state
     dc_r: f64,
@@ -275,6 +279,7 @@ impl WarmthProcessor {
             upsampler: HalfBandUpsampler2x::new(),
             downsampler: HalfBandDownsampler2x::new(),
             prev_u_2x: 0.0,
+            prev_f1: 0.0,
             dc_r,
             dc_x1: 0.0,
             dc_y1: 0.0,
@@ -293,6 +298,7 @@ impl WarmthProcessor {
         self.upsampler.reset();
         self.downsampler.reset();
         self.prev_u_2x = 0.0;
+        self.prev_f1 = 0.0;
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
     }
@@ -303,6 +309,12 @@ impl WarmthProcessor {
         self.character_smooth = self.character_target;
         self.mix_smooth = self.mix_target;
         self.nl = NonlinearCache::compute(self.drive_db_smooth, self.character_smooth);
+        self.prev_f1 = f1(
+            self.nl.drive * self.prev_u_2x,
+            self.nl.bias,
+            self.nl.tanh_b,
+            self.nl.ln_cosh_b,
+        );
     }
 
     /// Enable or disable warmth processing with a click-free 5 ms crossfade.
@@ -465,6 +477,12 @@ impl WarmthProcessor {
 
         if nl_dirty {
             self.nl = NonlinearCache::compute(self.drive_db_smooth, self.character_smooth);
+            self.prev_f1 = f1(
+                self.nl.drive * self.prev_u_2x,
+                self.nl.bias,
+                self.nl.tanh_b,
+                self.nl.ln_cosh_b,
+            );
         }
     }
 
@@ -473,13 +491,12 @@ impl WarmthProcessor {
         let nl = self.nl;
         let x_n = nl.drive * u_n;
         let x_prev = nl.drive * self.prev_u_2x;
+        let f1_n = f1(x_n, nl.bias, nl.tanh_b, nl.ln_cosh_b);
         let dx = x_n - x_prev;
         let dx_tol = ADAA_DX_EPS.max(ADAA_REL_DX_EPS * x_n.abs().max(x_prev.abs()));
 
         let raw = if dx.abs() > dx_tol {
-            (f1(x_n, nl.bias, nl.tanh_b, nl.ln_cosh_b)
-                - f1(x_prev, nl.bias, nl.tanh_b, nl.ln_cosh_b))
-                / dx
+            (f1_n - self.prev_f1) / dx
         } else {
             f_b(0.5 * (x_n + x_prev), nl.bias, nl.tanh_b)
         };
@@ -487,6 +504,7 @@ impl WarmthProcessor {
         let wet_2x = raw * nl.inv_lin_gain;
         let dry_2x = 0.5 * (u_n + self.prev_u_2x);
         self.prev_u_2x = u_n;
+        self.prev_f1 = f1_n;
         dry_2x + self.mix_smooth * (wet_2x - dry_2x)
     }
 

@@ -127,6 +127,73 @@ fn ensure_ort_telemetry_disabled() -> Result<&'static ort::environment::Environm
     crate::dsp::ort_init::ensure_ort_telemetry_disabled().map_err(VadError::ModelLoadError)
 }
 
+struct SileroIoLayout {
+    in_input: usize,
+    in_sr: usize,
+    in_state: usize,
+    out_prob: usize,
+    out_state_n: usize,
+}
+
+const MAX_POOLED_SILERO_VADS_PER_KEY: usize = 8;
+
+type SileroPoolKey = (u32, PathBuf, u64, Option<std::time::SystemTime>);
+type SileroPool = std::collections::HashMap<SileroPoolKey, Vec<SileroVAD>>;
+
+fn offline_silero_vad_pool() -> &'static Mutex<SileroPool> {
+    static POOL: OnceLock<Mutex<SileroPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Borrow a pooled offline [`SileroVAD`] instance keyed by
+/// `(sample_rate, canonical_model_path, file_len, mtime)`.
+///
+/// Respects `VAD_MODEL_PATH` overrides so tests swapping model files never
+/// reuse a stale cached session. Returns the instance to the pool only when
+/// `f` returns `Ok`.
+pub(crate) fn with_cached_offline_silero_vad<R, F>(
+    sample_rate: u32,
+    threshold: f32,
+    f: F,
+) -> Result<R, String>
+where
+    F: FnOnce(&mut SileroVAD) -> Result<R, String>,
+{
+    let model_path =
+        SileroVAD::find_model_path(env::var("VAD_MODEL_PATH").ok()).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&model_path)
+        .map_err(|e| format!("Failed to stat VAD model {}: {e}", model_path.display()))?;
+    let key_path = std::fs::canonicalize(&model_path).unwrap_or(model_path);
+    let key: SileroPoolKey = (sample_rate, key_path, meta.len(), meta.modified().ok());
+
+    let cached = {
+        let mut pool = offline_silero_vad_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pool.get_mut(&key).and_then(Vec::pop)
+    };
+
+    let mut vad = match cached {
+        Some(instance) => instance,
+        None => SileroVAD::new(sample_rate, threshold).map_err(|e| e.to_string())?,
+    };
+    vad.reset();
+    vad.set_threshold(threshold);
+    vad.set_pre_gain(1.0);
+
+    let result = f(&mut vad);
+    if result.is_ok() {
+        let mut pool = offline_silero_vad_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entries = pool.entry(key).or_default();
+        if entries.len() < MAX_POOLED_SILERO_VADS_PER_KEY {
+            entries.push(vad);
+        }
+    }
+    result
+}
+
 /// Silero VAD for voice activity detection
 ///
 /// IMPORTANT: This is a stateful model. The combined recurrent `state` tensor
@@ -134,6 +201,8 @@ fn ensure_ort_telemetry_disabled() -> Result<&'static ort::environment::Environm
 pub struct SileroVAD {
     /// ONNX Runtime session
     session: Session,
+    /// Validated positional input/output tensor indices
+    io: SileroIoLayout,
     /// Target sample rate (input audio rate, will be resampled to 16kHz)
     sample_rate: u32,
     /// Speech probability threshold (0.0-1.0)
@@ -276,6 +345,22 @@ impl SileroVAD {
             .map_err(|e| {
                 VadError::ModelLoadError(format!("Failed to set intra-op thread count: {}", e))
             })?
+            .with_inter_threads(1)
+            .map_err(|e| {
+                VadError::ModelLoadError(format!("Failed to set inter-op thread count: {}", e))
+            })?
+            .with_intra_op_spinning(false)
+            .map_err(|e| {
+                VadError::ModelLoadError(format!("Failed to disable intra-op spinning: {}", e))
+            })?
+            .with_inter_op_spinning(false)
+            .map_err(|e| {
+                VadError::ModelLoadError(format!("Failed to disable inter-op spinning: {}", e))
+            })?
+            .with_memory_pattern(true)
+            .map_err(|e| {
+                VadError::ModelLoadError(format!("Failed to enable memory pattern: {}", e))
+            })?
             .commit_from_memory(&model_bytes)
             .map_err(|e| {
                 VadError::ModelLoadError(format!(
@@ -283,7 +368,7 @@ impl SileroVAD {
                     model_path, e
                 ))
             })?;
-        validate_silero_outlets(&session)?;
+        let io = validate_silero_outlets(&session)?;
 
         // Calculate resampling ratio and preallocate reusable buffers.
         let resample_ratio = SILERO_SAMPLE_RATE as f32 / sample_rate as f32;
@@ -299,6 +384,7 @@ impl SileroVAD {
 
         Ok(Self {
             session,
+            io,
             sample_rate,
             threshold: unit_or(threshold, DEFAULT_VAD_THRESHOLD),
             resample_ratio,
@@ -401,7 +487,8 @@ impl SileroVAD {
         // Measure the actual 16 kHz model window before pre-gain. Include the
         // configured gain in dB so offline (gain-before-resample) and live
         // (gain-after-resample) paths use the same overload decision.
-        self.update_severe_level_state();
+        let level_db = self.effective_window_level_db();
+        self.update_severe_level_state(level_db);
 
         // Run inference
         let prob = self.run_inference()?;
@@ -416,14 +503,17 @@ impl SileroVAD {
         }
 
         let probability = calibrate_silero_probability(self.smoothed_prob);
-        self.update_speech_end_state(probability);
+        self.update_speech_end_state_with_level(probability, level_db);
         Ok(probability)
     }
 
-    fn update_severe_level_state(&mut self) {
+    #[inline]
+    fn effective_window_level_db(&self) -> f32 {
         let gain_db = 20.0 * self.pre_gain.max(0.1).log10();
-        let rms_db = compute_rms_db(&self.audio_512) + gain_db;
+        compute_rms_db(&self.audio_512) + gain_db
+    }
 
+    fn update_severe_level_state(&mut self, rms_db: f32) {
         if self.severe_rms_armed {
             if rms_db < VAD_SEVERE_RMS_END_DB {
                 self.reset_recurrent_state();
@@ -446,10 +536,13 @@ impl SileroVAD {
         }
     }
 
+    #[cfg(test)]
     fn update_speech_end_state(&mut self, probability: f32) {
-        let gain_db = 20.0 * self.pre_gain.max(0.1).log10();
-        let level_db = compute_rms_db(&self.audio_512) + gain_db;
+        let level_db = self.effective_window_level_db();
+        self.update_speech_end_state_with_level(probability, level_db);
+    }
 
+    fn update_speech_end_state_with_level(&mut self, probability: f32, level_db: f32) {
         if probability >= VAD_SPEECH_END_CONFIDENT_PROB_MIN {
             self.speech_end_low_frames = 0;
             self.speech_end_anchor_db = Some(
@@ -589,22 +682,40 @@ impl SileroVAD {
         let state_ref = TensorRef::from_array_view(&self.state).map_err(|e| {
             VadError::OnnxError(format!("Failed to create state tensor ref: {}", e))
         })?;
-        // Run inference with ort 2.0 API
+        // Run inference with positional array inputs and validated output indices
+        // (zero per-frame Vec allocation or linear name scans).
         // Note: Silero VAD uses "state" not "h"/"c"
+        let inputs: [ort::session::SessionInputValue<'_>; 3] =
+            match (self.io.in_input, self.io.in_sr, self.io.in_state) {
+                (0, 1, 2) => [audio_ref.into(), sr_ref.into(), state_ref.into()],
+                (0, 2, 1) => [audio_ref.into(), state_ref.into(), sr_ref.into()],
+                (1, 0, 2) => [sr_ref.into(), audio_ref.into(), state_ref.into()],
+                (1, 2, 0) => [sr_ref.into(), state_ref.into(), audio_ref.into()],
+                (2, 0, 1) => [state_ref.into(), audio_ref.into(), sr_ref.into()],
+                (2, 1, 0) => [state_ref.into(), sr_ref.into(), audio_ref.into()],
+                other => {
+                    return Err(VadError::OnnxError(format!(
+                        "Invalid validated Silero input layout: {other:?}"
+                    )));
+                }
+            };
         let outputs = self
             .session
-            .run(ort::inputs! {
-                "input" => audio_ref,
-                "sr" => sr_ref,
-                "state" => state_ref
-            })
+            .run(ort::session::SessionInputs::ValueArray(inputs))
             .map_err(|e| VadError::OnnxError(format!("Inference failed: {}", e)))?;
+
+        if self.io.out_prob >= outputs.len() || self.io.out_state_n >= outputs.len() {
+            return Err(VadError::OnnxError(format!(
+                "Validated Silero model returned {} outputs, expected indices {}, {}",
+                outputs.len(),
+                self.io.out_prob,
+                self.io.out_state_n
+            )));
+        }
 
         // Extract probability output
         // Silero VAD returns: "output" (probability), "stateN" (new combined state)
-        let prob_output = outputs
-            .get("output")
-            .ok_or_else(|| VadError::OnnxError("Missing 'output' in model outputs".to_string()))?;
+        let prob_output = &outputs[self.io.out_prob];
 
         let (_shape, prob_data) = prob_output
             .try_extract_tensor::<f32>()
@@ -621,29 +732,23 @@ impl SileroVAD {
         }
 
         // Update combined LSTM state from stateN output.
-        let state_n_output = outputs.get("stateN").ok_or_else(|| {
-            VadError::OnnxError(
-                "Validated Silero model did not return required 'stateN' output".to_string(),
-            )
-        })?;
+        let state_n_output = &outputs[self.io.out_state_n];
         let (_shape, state_n_data) = state_n_output
             .try_extract_tensor::<f32>()
             .map_err(|e| VadError::OnnxError(format!("Failed to extract stateN tensor: {}", e)))?;
 
-        // Copy data to self.state - shape [2, 1, 128].
-        let total_elements = LSTM_NUM_LAYERS * LSTM_STATE_DIM;
-        if state_n_data.len() != total_elements {
+        // Copy contiguous data directly into self.state - shape [2, 1, 128].
+        let dst = self.state.as_slice_mut().ok_or_else(|| {
+            VadError::OnnxError("Silero LSTM state buffer is not contiguous".to_string())
+        })?;
+        if state_n_data.len() != dst.len() {
             return Err(VadError::OnnxError(format!(
-                "Invalid stateN size: expected {total_elements}, got {}",
+                "Invalid stateN size: expected {}, got {}",
+                dst.len(),
                 state_n_data.len()
             )));
         }
-        for i in 0..LSTM_NUM_LAYERS {
-            for k in 0..LSTM_STATE_DIM {
-                let flat_idx = i * LSTM_STATE_DIM + k;
-                self.state[[i, 0, k]] = state_n_data[flat_idx];
-            }
-        }
+        dst.copy_from_slice(state_n_data);
 
         self.context_audio.copy_from_slice(
             &self.audio_512[SILERO_WINDOW_SIZE - SILERO_CONTEXT_SIZE..SILERO_WINDOW_SIZE],
@@ -664,7 +769,7 @@ fn calibrate_silero_probability(probability: f32) -> f32 {
     (1.0 / (1.0 + (-transformed).exp())).clamp(0.0, 1.0)
 }
 
-fn validate_silero_outlets(session: &Session) -> Result<(), VadError> {
+fn validate_silero_outlets(session: &Session) -> Result<SileroIoLayout, VadError> {
     let input_names = session
         .inputs()
         .iter()
@@ -684,6 +789,12 @@ fn validate_silero_outlets(session: &Session) -> Result<(), VadError> {
             )));
         }
     }
+    if input_names.len() != 3 {
+        return Err(VadError::ModelLoadError(format!(
+            "Silero model must have exactly 3 inputs ('input', 'sr', 'state'); available inputs: {}",
+            input_names.join(", ")
+        )));
+    }
     for required in ["output", "stateN"] {
         if !output_names.contains(&required) {
             return Err(VadError::ModelLoadError(format!(
@@ -692,7 +803,25 @@ fn validate_silero_outlets(session: &Session) -> Result<(), VadError> {
             )));
         }
     }
-    Ok(())
+    let find_in = |name: &str| {
+        input_names
+            .iter()
+            .position(|&n| n == name)
+            .expect("validated input present")
+    };
+    let find_out = |name: &str| {
+        output_names
+            .iter()
+            .position(|&n| n == name)
+            .expect("validated output present")
+    };
+    Ok(SileroIoLayout {
+        in_input: find_in("input"),
+        in_sr: find_in("sr"),
+        in_state: find_in("state"),
+        out_prob: find_out("output"),
+        out_state_n: find_out("stateN"),
+    })
 }
 
 fn prepare_silero_model_input(
@@ -716,14 +845,18 @@ fn prepare_silero_model_input(
 }
 
 struct ResampleKernelRow {
-    center_idx: i32,
-    weights: Vec<f32>,
+    start: usize,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_sum: f32,
 }
 
 struct ResampleKernel {
     input_len: usize,
     ratio_bits: u32,
-    taps: i32,
+    /// Shared truncated-row weight arena. Repeating interior polyphase rows
+    /// point to the same slice while edge rows keep their own boundary slices.
+    weights: Vec<f32>,
     rows: Vec<ResampleKernelRow>,
 }
 
@@ -757,28 +890,61 @@ impl ResampleKernel {
         let cutoff = resample_cutoff(ratio);
         let taps = resample_taps_for_ratio(ratio);
         let half_taps = taps / 2;
+        let mut weights: Vec<f32> = Vec::new();
+        let mut unique_rows: Vec<(usize, usize, f32)> = Vec::new();
         let mut rows = Vec::with_capacity(output_len);
+        let mut row_scratch = Vec::with_capacity(taps as usize);
+
         for out_idx in 0..output_len {
             let center = out_idx as f32 / ratio;
             let center_idx = center.floor() as i32;
-            let mut weights = vec![0.0; taps as usize];
-            for tap in -half_taps..=half_taps {
-                let input_idx = center_idx + tap;
-                if !(0..input_len as i32).contains(&input_idx) {
-                    continue;
-                }
-                weights[(tap + half_taps) as usize] =
-                    resample_tap_weight(center, input_idx, tap, taps, cutoff);
+            let start_i32 = (center_idx - half_taps).max(0);
+            let end_i32 = (center_idx + half_taps + 1)
+                .min(input_len as i32)
+                .max(start_i32);
+            let start = start_i32 as usize;
+            let end = end_i32 as usize;
+
+            row_scratch.clear();
+            let mut weight_sum = 0.0_f32;
+            for input_idx in start..end {
+                let tap = input_idx as i32 - center_idx;
+                let weight = resample_tap_weight(center, input_idx as i32, tap, taps, cutoff);
+                row_scratch.push(weight);
+                weight_sum += weight;
             }
+
+            let row_len = row_scratch.len();
+            // Check the most recently inserted unique row first so repeating
+            // interior polyphase rows hit in O(1).
+            let weight_offset = if let Some(&(off, _, _)) =
+                unique_rows.iter().rev().find(|&&(off, len, ws)| {
+                    len == row_len
+                        && ws.to_bits() == weight_sum.to_bits()
+                        && weights[off..off + len]
+                            .iter()
+                            .zip(row_scratch.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                }) {
+                off
+            } else {
+                let off = weights.len();
+                weights.extend_from_slice(&row_scratch);
+                unique_rows.push((off, row_len, weight_sum));
+                off
+            };
+
             rows.push(ResampleKernelRow {
-                center_idx,
-                weights,
+                start,
+                weight_offset,
+                weight_len: row_len,
+                weight_sum,
             });
         }
         Self {
             input_len,
             ratio_bits: ratio.to_bits(),
-            taps,
+            weights,
             rows,
         }
     }
@@ -801,22 +967,18 @@ fn anti_aliased_resample_into_with_kernel(
     {
         output.clear();
         output.resize(kernel.rows.len(), 0.0);
-        let half_taps = kernel.taps / 2;
         for (sample, row) in output.iter_mut().zip(&kernel.rows) {
-            let mut acc = 0.0_f32;
-            let mut weight_sum = 0.0_f32;
-            for (tap_idx, weight) in row.weights.iter().enumerate() {
-                let input_idx = row.center_idx + tap_idx as i32 - half_taps;
-                if (0..input.len() as i32).contains(&input_idx) {
-                    acc += input[input_idx as usize] * weight;
-                    weight_sum += weight;
-                }
+            if !row.weight_sum.is_finite() || row.weight_sum.abs() <= 1e-6 {
+                *sample = 0.0;
+                continue;
             }
-            *sample = if weight_sum.abs() > 1e-6 {
-                acc / weight_sum
-            } else {
-                0.0
-            };
+            let weights = &kernel.weights[row.weight_offset..row.weight_offset + row.weight_len];
+            let samples = &input[row.start..row.start + row.weight_len];
+            let mut acc = 0.0_f32;
+            for (&s, &w) in samples.iter().zip(weights.iter()) {
+                acc += s * w;
+            }
+            *sample = acc / row.weight_sum;
         }
         return;
     }

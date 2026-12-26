@@ -426,6 +426,7 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
                 ("validate_eq_dynamic_attack_ms", VALIDATION),
                 ("validate_eq_dynamic_release_ms", VALIDATION),
                 ("ParametricEQ::magnitude_response_db", OFFLINE),
+                ("ParametricEQ::band_magnitude_response_db", OFFLINE),
             ][..],
         ),
         ("dsp/gate.rs", include_str!("dsp/gate.rs"), &[][..]),
@@ -443,8 +444,8 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
                 ("configure_app_owned_paths", SETUP),
                 ("resolve_model_with_identity", SETUP),
                 (
-                    "DeepFilterProcessor::is_model_available",
-                    "UI model-list availability check; runs only on control threads, never in RT",
+                    "DeepFilterProcessor::verified_model_path",
+                    "UI model-list availability check and offline pool path resolution; never in RT",
                 ),
                 (
                     "verify_model_identity_cached",
@@ -483,11 +484,7 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
                 ),
             ][..],
         ),
-        (
-            "dsp/loudness.rs",
-            include_str!("dsp/loudness.rs"),
-            &[("LoudnessMeter::new", SETUP)][..],
-        ),
+        ("dsp/loudness.rs", include_str!("dsp/loudness.rs"), &[][..]),
         (
             "dsp/noise_suppressor.rs",
             include_str!("dsp/noise_suppressor.rs"),

@@ -504,6 +504,28 @@ impl Biquad {
         output as f32
     }
 
+    /// Whether the filter is in steady state (no active crossfade or coefficient ramp).
+    #[inline]
+    pub(crate) fn is_steady(&self) -> bool {
+        self.crossfade_remaining == 0 && self.coeff_ramp_remaining == 0
+    }
+
+    /// Process a single sample when `is_steady()` is true, skipping crossfade and ramp branches.
+    #[inline]
+    pub(crate) fn process_sample_steady(&mut self, input: f32) -> f32 {
+        debug_assert!(self.is_steady());
+        if !self.enabled
+            || (self.filter_type == BiquadType::Bypass && self.z1 == 0.0 && self.z2 == 0.0)
+        {
+            return input;
+        }
+        let input_f64 = input as f64;
+        let output = self.b0 * input_f64 + self.z1;
+        self.z1 = self.b1 * input_f64 - self.a1 * output + self.z2;
+        self.z2 = self.b2 * input_f64 - self.a2 * output;
+        output as f32
+    }
+
     /// Process a block of samples in-place
     pub fn process_block_inplace(&mut self, buffer: &mut [f32]) {
         if !self.enabled {

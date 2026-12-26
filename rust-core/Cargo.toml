@@ -12,7 +12,7 @@ name = "mic_eq_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rubato = "0.14"  # High-quality resampling
+rubato = "5.1"  # High-quality resampling
 # FFT correlation for latency calibration; the version rubato already resolves.
 realfft = "3.5"
 

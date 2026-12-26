@@ -13,12 +13,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use super::spectral_ops::{
-    column_medians, hamming_window, interpolate_vad_probabilities, log_freq_quadrature_weights,
-    np_clip_nan, np_interp, np_median, np_percentile, rfft_mag_sq_frames, rfftfreq,
-    snr_reliability_weight_scalar, welch_hamming_density, VAD_SPEECH_EVIDENCE_THRESHOLD,
-    VAD_STRONG_SPEECH_THRESHOLD,
+    cached_r2c_plan, column_medians, hamming_window, interpolate_vad_probabilities,
+    log_freq_quadrature_weights, np_clip_nan, np_interp, np_median, np_percentile,
+    rfft_mag_sq_frames, rfftfreq, snr_reliability_weight_scalar, welch_hamming_density,
+    VAD_SPEECH_EVIDENCE_THRESHOLD, VAD_STRONG_SPEECH_THRESHOLD,
 };
-use super::{numpy_mean, numpy_sum, pairwise_sum};
+use super::{numpy_mean, numpy_sum, pairwise_sum, pairwise_sum_sq};
 use crate::catch_panic;
 use crate::py_buffer;
 
@@ -127,8 +127,7 @@ pub fn select_voiced_samples(audio: &[f64], frame_size: usize, hop_size: usize) 
     let mut frame_rms = Vec::with_capacity(starts.len());
     for &start in &starts {
         let frame = &audio[start..start + frame_size];
-        let sq: Vec<f64> = frame.iter().map(|&s| s * s).collect();
-        let power = numpy_mean(&sq);
+        let power = (0.0 + pairwise_sum_sq(frame)) / frame_size as f64;
         frame_rms.push(10.0 * (power + 1e-12).log10());
     }
 
@@ -204,8 +203,8 @@ pub fn frame_rms_db(frames: &[f64], n_frames: usize, frame_size: usize) -> Vec<f
     let mut out = Vec::with_capacity(n_frames);
     for f in 0..n_frames {
         let row = &frames[f * frame_size..(f + 1) * frame_size];
-        let sq: Vec<f64> = row.iter().map(|&x| x * x).collect();
-        out.push(10.0 * (numpy_mean(&sq) + 1e-12).log10());
+        let power = (0.0 + pairwise_sum_sq(row)) / frame_size as f64;
+        out.push(10.0 * (power + 1e-12).log10());
     }
     out
 }
@@ -363,8 +362,7 @@ pub fn window_spectrum_db(frame: &[f64], fs: f64) -> (Vec<f64>, Vec<f64>) {
     let mean = numpy_mean(frame);
     let centered: Vec<f64> = frame.iter().map(|&x| x - mean).collect();
     let window = hamming_window(n);
-    let win_sq: Vec<f64> = window.iter().map(|&w| w * w).collect();
-    let window_energy = numpy_sum(&win_sq).max(1e-12);
+    let window_energy = (0.0 + pairwise_sum_sq(&window)).max(1e-12);
     let mag_sq = rfft_mag_sq_frames(&centered, 1, n, &window);
     let freqs = rfftfreq(n, 1.0 / fs);
     let spectrum_db = mag_sq
@@ -385,23 +383,37 @@ pub fn frame_spectra_db(
         return None;
     }
     let window = hamming_window(frame_size);
-    let win_sq: Vec<f64> = window.iter().map(|&w| w * w).collect();
-    let window_energy = numpy_sum(&win_sq).max(1e-12);
-
-    let mut centered = vec![0.0; n_frames * frame_size];
-    for f in 0..n_frames {
-        let src = &frames[f * frame_size..(f + 1) * frame_size];
-        let mean = numpy_mean(src);
-        let dst = &mut centered[f * frame_size..(f + 1) * frame_size];
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d = s - mean;
+    let window_energy = (0.0 + pairwise_sum_sq(&window)).max(1e-12);
+    let n_bins = frame_size / 2 + 1;
+    let mut spectra_db = vec![0.0; n_frames * n_bins];
+    if frame_size == 1 {
+        let w = window[0];
+        for f in 0..n_frames {
+            let src = &frames[f..f + 1];
+            let mean = numpy_mean(src);
+            let x = (src[0] - mean) * w;
+            spectra_db[f] = 10.0 * (x * x / window_energy + 1e-12).log10();
+        }
+    } else {
+        let plan = cached_r2c_plan(frame_size);
+        let mut input = plan.make_input_vec();
+        let mut spectrum = plan.make_output_vec();
+        let mut scratch = plan.make_scratch_vec();
+        for f in 0..n_frames {
+            let src = &frames[f * frame_size..(f + 1) * frame_size];
+            let mean = numpy_mean(src);
+            for ((dst, &s), &w) in input.iter_mut().zip(src.iter()).zip(window.iter()) {
+                *dst = (s - mean) * w;
+            }
+            plan.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
+                .expect("realfft buffers come from plan");
+            let dst = &mut spectra_db[f * n_bins..(f + 1) * n_bins];
+            for (d, c) in dst.iter_mut().zip(spectrum.iter()) {
+                let m = c.re * c.re + c.im * c.im;
+                *d = 10.0 * (m / window_energy + 1e-12).log10();
+            }
         }
     }
-    let mag_sq = rfft_mag_sq_frames(&centered, n_frames, frame_size, &window);
-    let spectra_db: Vec<f64> = mag_sq
-        .into_iter()
-        .map(|m| 10.0 * (m / window_energy + 1e-12).log10())
-        .collect();
     let freqs = rfftfreq(frame_size, 1.0 / fs);
     Some((freqs, spectra_db))
 }
@@ -429,12 +441,41 @@ pub fn audio_reference_spectrum_db(
     }
     let hop = (nperseg / 2).max(1);
     let n_frames = (audio.len() - nperseg) / hop + 1;
-    let mut frames = Vec::with_capacity(n_frames * nperseg);
-    for f in 0..n_frames {
-        let start = f * hop;
-        frames.extend_from_slice(&audio[start..start + nperseg]);
+    let window = hamming_window(nperseg);
+    let window_energy = (0.0 + pairwise_sum_sq(&window)).max(1e-12);
+    let n_bins = nperseg / 2 + 1;
+    let mut spectra_db = vec![0.0; n_frames * n_bins];
+    if nperseg == 1 {
+        let w = window[0];
+        for f in 0..n_frames {
+            let src = &audio[f * hop..f * hop + 1];
+            let mean = numpy_mean(src);
+            let x = (src[0] - mean) * w;
+            spectra_db[f] = 10.0 * (x * x / window_energy + 1e-12).log10();
+        }
+    } else {
+        let plan = cached_r2c_plan(nperseg);
+        let mut input = plan.make_input_vec();
+        let mut spectrum = plan.make_output_vec();
+        let mut scratch = plan.make_scratch_vec();
+        for f in 0..n_frames {
+            let start = f * hop;
+            let src = &audio[start..start + nperseg];
+            let mean = numpy_mean(src);
+            for ((dst, &s), &w) in input.iter_mut().zip(src.iter()).zip(window.iter()) {
+                *dst = (s - mean) * w;
+            }
+            plan.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
+                .expect("realfft buffers come from plan");
+            let dst = &mut spectra_db[f * n_bins..(f + 1) * n_bins];
+            for (d, c) in dst.iter_mut().zip(spectrum.iter()) {
+                let m = c.re * c.re + c.im * c.im;
+                *d = 10.0 * (m / window_energy + 1e-12).log10();
+            }
+        }
     }
-    median_frame_spectrum_db(&frames, n_frames, nperseg, fs)
+    let freqs = rfftfreq(nperseg, 1.0 / fs);
+    Some((freqs, column_medians(&spectra_db, n_frames, n_bins)))
 }
 
 /// Per-bin SNR in dB from matched total speech and noise dB spectra.
@@ -721,14 +762,14 @@ pub fn analyze_voice_spectrum(
 
     let hop = (nperseg / 2).max(1);
     let n_frames = (audio.len() - nperseg) / hop + 1;
-    let mut frames = Vec::with_capacity(n_frames * nperseg);
     let mut frame_starts = Vec::with_capacity(n_frames);
+    let mut frame_rms = Vec::with_capacity(n_frames);
     for f in 0..n_frames {
         let start = f * hop;
         frame_starts.push(start as i64);
-        frames.extend_from_slice(&audio[start..start + nperseg]);
+        let power = (0.0 + pairwise_sum_sq(&audio[start..start + nperseg])) / nperseg as f64;
+        frame_rms.push(10.0 * (power + 1e-12).log10());
     }
-    let frame_rms = frame_rms_db(&frames, n_frames, nperseg);
     let fs_i64 = fs as i64;
     let frame_vad_probabilities =
         interpolate_vad_probabilities(vad_probabilities, &frame_starts, nperseg as i64, fs_i64);
@@ -751,7 +792,8 @@ pub fn analyze_voice_spectrum(
     let mut unvoiced_frames = Vec::with_capacity((n_frames - voiced_count) * nperseg);
     let mut unvoiced_rms = Vec::with_capacity(n_frames - voiced_count);
     for f in 0..n_frames {
-        let row = &frames[f * nperseg..(f + 1) * nperseg];
+        let start = f * hop;
+        let row = &audio[start..start + nperseg];
         if voiced_mask[f] {
             voiced_frames.extend_from_slice(row);
             voiced_starts.push(frame_starts[f]);

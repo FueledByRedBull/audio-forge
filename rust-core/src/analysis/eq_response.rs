@@ -2,6 +2,8 @@
 //! prediction for arbitrary band counts, sharing coefficient and magnitude math
 //! directly with [`crate::dsp::svf`] and [`crate::dsp::biquad`].
 
+use std::f64::consts::PI;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt};
@@ -13,9 +15,7 @@ use crate::config_ranges::{
 };
 use crate::dsp::biquad::{rbj_biquad_coeffs_raw, BiquadType};
 use crate::dsp::eq::{butterworth_section_q, EqFilterType, EQ_NYQUIST_MARGIN_HZ};
-use crate::dsp::svf::{
-    biquad_to_svf, vicanek_biquad_coeffs, SvfParams, MIN_SVF_Q, UNITY_GAIN_EPS_DB,
-};
+use crate::dsp::svf::{biquad_to_svf, vicanek_biquad_coeffs, MIN_SVF_Q, UNITY_GAIN_EPS_DB};
 use crate::py_buffer;
 
 pub const FILTER_PEAK: &str = "peak";
@@ -109,11 +109,436 @@ pub fn vicanek_biquad_coefficients(
     rbj_biquad_coeffs_raw(biquad_type, fc, gain_db, q_safe, sample_rate)
 }
 
+const MIN_SVF_FREQUENCY_HZ: f64 = 1e-3;
+const SVF_NYQUIST_FRACTION_MAX: f64 = 0.5 * (1.0 - 1e-6);
+const MAX_SVF_GAIN_DB: f64 = 120.0;
+const VICANEK_PHI2_MIN: f64 = 1.0e-10;
+const MIN_MAG_POW: f64 = 1.0e-20;
+
+/// Mirror of [`crate::dsp::svf::SvfParams`] for offline frequency-response
+/// evaluation without `sqrt()` or repeated `tan()` calls.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastSvfParams {
+    g: f64,
+    k: f64,
+    m0: f64,
+    m1: f64,
+    m2: f64,
+}
+
+impl FastSvfParams {
+    const BYPASS: Self = Self {
+        g: 0.0,
+        k: 1.0,
+        m0: 1.0,
+        m1: 0.0,
+        m2: 0.0,
+    };
+
+    #[inline]
+    fn sanitize(sample_rate: f64, frequency: f64, gain_db: f64, q: f64) -> (f64, f64, f64) {
+        let max_freq = (sample_rate * SVF_NYQUIST_FRACTION_MAX).max(MIN_SVF_FREQUENCY_HZ);
+        let freq = if frequency.is_nan() {
+            1_000.0
+        } else {
+            frequency
+        }
+        .clamp(MIN_SVF_FREQUENCY_HZ, max_freq);
+        let gain =
+            if gain_db.is_nan() { 0.0 } else { gain_db }.clamp(-MAX_SVF_GAIN_DB, MAX_SVF_GAIN_DB);
+        let q_safe = if q.is_finite() {
+            q.clamp(MIN_SVF_Q, 1e3)
+        } else {
+            1.0
+        };
+        (freq, gain, q_safe)
+    }
+
+    #[inline]
+    fn from_normalized_biquad(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Option<Self> {
+        if !(b0.is_finite() && b1.is_finite() && b2.is_finite() && a1.is_finite() && a2.is_finite())
+        {
+            return None;
+        }
+        let s_plus = 1.0 + a1 + a2;
+        let s_minus = 1.0 - a1 + a2;
+        let one_minus_a2 = 1.0 - a2;
+        if !(s_plus > 0.0 && s_minus > 0.0 && one_minus_a2 > 0.0) {
+            return None;
+        }
+        let g = (s_plus / s_minus).sqrt();
+        let denom_prod = (s_plus * s_minus).sqrt();
+        if !(denom_prod > 0.0 && denom_prod.is_finite()) {
+            return None;
+        }
+        let k = 2.0 * one_minus_a2 / denom_prod;
+        let m0 = (b0 - b1 + b2) / s_minus;
+        let h_dc = (b0 + b1 + b2) / s_plus;
+        let m2 = h_dc - m0;
+        let m1 = 2.0 * (b0 - b2) / denom_prod - m0 * k;
+        if g.is_finite()
+            && g > 0.0
+            && k.is_finite()
+            && k > 0.0
+            && m0.is_finite()
+            && m1.is_finite()
+            && m2.is_finite()
+        {
+            Some(Self { g, k, m0, m1, m2 })
+        } else {
+            None
+        }
+    }
+
+    fn compute_rbj(
+        filter_type: BiquadType,
+        frequency: f64,
+        gain_db: f64,
+        q: f64,
+        sample_rate: f64,
+    ) -> Self {
+        if filter_type == BiquadType::Bypass {
+            return Self::BYPASS;
+        }
+        let g0 = (PI * frequency / sample_rate).tan();
+        let k0 = 1.0 / q.max(MIN_SVF_Q);
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        match filter_type {
+            BiquadType::Peaking => {
+                let k = k0 / a;
+                Self {
+                    g: g0,
+                    k,
+                    m0: 1.0,
+                    m1: k * (a * a - 1.0),
+                    m2: 0.0,
+                }
+            }
+            BiquadType::LowShelf => Self {
+                g: g0 / a.sqrt(),
+                k: k0,
+                m0: 1.0,
+                m1: k0 * (a - 1.0),
+                m2: a * a - 1.0,
+            },
+            BiquadType::HighShelf => Self {
+                g: g0 * a.sqrt(),
+                k: k0,
+                m0: a * a,
+                m1: k0 * (1.0 - a) * a,
+                m2: 1.0 - a * a,
+            },
+            BiquadType::LowPass => Self {
+                g: g0,
+                k: k0,
+                m0: 0.0,
+                m1: 0.0,
+                m2: 1.0,
+            },
+            BiquadType::HighPass => Self {
+                g: g0,
+                k: k0,
+                m0: 1.0,
+                m1: -k0,
+                m2: -1.0,
+            },
+            BiquadType::BandPass => Self {
+                g: g0,
+                k: k0,
+                m0: 0.0,
+                m1: k0,
+                m2: 0.0,
+            },
+            BiquadType::Notch => Self {
+                g: g0,
+                k: k0,
+                m0: 1.0,
+                m1: -k0,
+                m2: 0.0,
+            },
+            BiquadType::Bypass => Self::BYPASS,
+        }
+    }
+
+    pub(crate) fn compute(
+        filter_type: BiquadType,
+        frequency: f64,
+        gain_db: f64,
+        q: f64,
+        sample_rate: f64,
+    ) -> Self {
+        if filter_type == BiquadType::Bypass {
+            return Self::BYPASS;
+        }
+        let (fc, gain, q_safe) = Self::sanitize(sample_rate, frequency, gain_db, q);
+        if matches!(
+            filter_type,
+            BiquadType::Peaking | BiquadType::LowShelf | BiquadType::HighShelf
+        ) && gain.abs() < UNITY_GAIN_EPS_DB
+        {
+            return Self::BYPASS;
+        }
+        let w0 = 2.0 * PI * fc / sample_rate;
+        let sh = (0.5 * w0).sin();
+        let phi1 = sh * sh;
+        let phi2 = 4.0 * (1.0 - phi1) * phi1;
+        if phi2.is_finite() && phi2 >= VICANEK_PHI2_MIN {
+            if let Some((b0, b1, b2, a1, a2)) =
+                vicanek_biquad_coeffs(filter_type, fc, gain, q_safe, sample_rate)
+            {
+                if let Some(params) = Self::from_normalized_biquad(b0, b1, b2, a1, a2) {
+                    return params;
+                }
+            }
+        }
+        Self::compute_rbj(filter_type, fc, gain, q_safe, sample_rate)
+    }
+
+    #[inline]
+    pub(crate) fn magnitude_response_pow_fast(self, w_tan: f64, w2: f64) -> f64 {
+        let g2 = self.g * self.g;
+        let denom_re = g2 - w2;
+        let denom_im = self.k * self.g * w_tan;
+        let num_re = self.m0 * denom_re + self.m2 * g2;
+        let num_im = (self.m0 * self.k + self.m1) * self.g * w_tan;
+        let num_pow = num_re * num_re + num_im * num_im;
+        let denom_pow = denom_re * denom_re + denom_im * denom_im;
+        num_pow / denom_pow.max(f64::MIN_POSITIVE)
+    }
+
+    #[inline]
+    pub(crate) fn band_response_db_precomputed(
+        self,
+        biquad_type: BiquadType,
+        freq_kind: u8,
+        w_tan: f64,
+        w2: f64,
+    ) -> f64 {
+        if biquad_type == BiquadType::Bypass {
+            return 0.0;
+        }
+        match freq_kind {
+            1 => 20.0 * (self.m0 + self.m2).abs().max(1.0e-10).log10(),
+            2 => 20.0 * self.m0.abs().max(1.0e-10).log10(),
+            _ => {
+                10.0 * self
+                    .magnitude_response_pow_fast(w_tan, w2)
+                    .max(MIN_MAG_POW)
+                    .log10()
+            }
+        }
+    }
+}
+
+/// Precomputed frequency-grid workspace for fast multi-band and incremental
+/// single-band EQ response evaluation inside the Auto-EQ optimizer.
+pub(crate) struct EqResponseWorkspace {
+    sample_rate: f64,
+    num_bands: usize,
+    band_types: Vec<BiquadType>,
+    freq_kind: Vec<u8>,
+    w_tan: Vec<f64>,
+    w2: Vec<f64>,
+    band_db: Vec<Vec<f64>>,
+    total_db: Vec<f64>,
+    band_params: Vec<FastSvfParams>,
+    band_active: Vec<bool>,
+}
+
+impl EqResponseWorkspace {
+    pub(crate) fn new(freqs: &[f64], sample_rate: f64, num_bands: usize) -> Self {
+        let nyquist = 0.5 * sample_rate;
+        let n_freqs = freqs.len();
+        let mut freq_kind = Vec::with_capacity(n_freqs);
+        let mut w_tan = Vec::with_capacity(n_freqs);
+        let mut w2 = Vec::with_capacity(n_freqs);
+        for &f in freqs {
+            if f <= 0.0 {
+                freq_kind.push(1);
+                w_tan.push(0.0);
+                w2.push(0.0);
+            } else if f >= nyquist {
+                freq_kind.push(2);
+                w_tan.push(0.0);
+                w2.push(0.0);
+            } else {
+                let wt = (PI * f / sample_rate).tan();
+                freq_kind.push(0);
+                w_tan.push(wt);
+                w2.push(wt * wt);
+            }
+        }
+        let band_types = default_filter_types(num_bands)
+            .into_iter()
+            .map(EqFilterType::biquad_type)
+            .collect();
+        let band_db = (0..num_bands).map(|_| vec![0.0_f64; n_freqs]).collect();
+        Self {
+            sample_rate,
+            num_bands,
+            band_types,
+            freq_kind,
+            w_tan,
+            w2,
+            band_db,
+            total_db: vec![0.0_f64; n_freqs],
+            band_params: vec![FastSvfParams::BYPASS; num_bands],
+            band_active: vec![false; num_bands],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn freq_len(&self) -> usize {
+        self.freq_kind.len()
+    }
+
+    /// Evaluate the full legacy multi-band cascade into `out`, accumulating the
+    /// product of power ratios so `log10()` runs once per interior frequency.
+    pub(crate) fn eval_legacy_full_into(
+        &mut self,
+        gains: &[f64],
+        qs: &[f64],
+        centers: &[f64],
+        out: &mut [f64],
+    ) {
+        let nb = self.num_bands;
+        let nf = self.freq_kind.len();
+        debug_assert_eq!(out.len(), nf);
+        debug_assert_eq!(gains.len(), nb);
+        debug_assert_eq!(qs.len(), nb);
+        debug_assert_eq!(centers.len(), nb);
+
+        let mut active_count = 0usize;
+        for b in 0..nb {
+            let g = gains[b];
+            if g == 0.0 || g.abs() < UNITY_GAIN_EPS_DB {
+                self.band_active[b] = false;
+                self.band_params[b] = FastSvfParams::BYPASS;
+            } else {
+                self.band_active[b] = true;
+                self.band_params[b] = FastSvfParams::compute(
+                    self.band_types[b],
+                    centers[b],
+                    g,
+                    qs[b],
+                    self.sample_rate,
+                );
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            out.fill(0.0);
+            return;
+        }
+
+        for (f, out_slot) in out.iter_mut().enumerate().take(nf) {
+            let fk = self.freq_kind[f];
+            if fk == 0 {
+                let wt = self.w_tan[f];
+                let wt2 = self.w2[f];
+                let mut prod = 1.0_f64;
+                let mut log_sum = 0.0_f64;
+                for b in 0..nb {
+                    if !self.band_active[b] {
+                        continue;
+                    }
+                    let p = self.band_params[b].magnitude_response_pow_fast(wt, wt2);
+                    if !p.is_finite() || p < MIN_MAG_POW {
+                        log_sum += 10.0 * p.max(MIN_MAG_POW).log10();
+                    } else {
+                        let next = prod * p;
+                        if !(1.0e-100..=1.0e100).contains(&next) {
+                            log_sum += 10.0 * prod.log10();
+                            prod = p;
+                        } else {
+                            prod = next;
+                        }
+                    }
+                }
+                *out_slot = log_sum + 10.0 * prod.log10();
+            } else {
+                let mut sum = 0.0_f64;
+                for b in 0..nb {
+                    if !self.band_active[b] {
+                        continue;
+                    }
+                    sum += self.band_params[b].band_response_db_precomputed(
+                        self.band_types[b],
+                        fk,
+                        0.0,
+                        0.0,
+                    );
+                }
+                *out_slot = sum;
+            }
+        }
+    }
+
+    /// Cache per-band and total dB responses at an accepted parameter point for
+    /// drift-free single-band incremental Jacobian probes.
+    pub(crate) fn set_baseline_legacy(&mut self, gains: &[f64], qs: &[f64], centers: &[f64]) {
+        let nb = self.num_bands;
+        let nf = self.freq_kind.len();
+        self.total_db.fill(0.0);
+        for b in 0..nb {
+            let g = gains[b];
+            let bt = self.band_types[b];
+            let row = &mut self.band_db[b];
+            if g == 0.0 || g.abs() < UNITY_GAIN_EPS_DB {
+                row.fill(0.0);
+                continue;
+            }
+            let params = FastSvfParams::compute(bt, centers[b], g, qs[b], self.sample_rate);
+            for (f, row_slot) in row.iter_mut().enumerate().take(nf) {
+                let db = params.band_response_db_precomputed(
+                    bt,
+                    self.freq_kind[f],
+                    self.w_tan[f],
+                    self.w2[f],
+                );
+                *row_slot = db;
+                self.total_db[f] += db;
+            }
+        }
+    }
+
+    /// Evaluate the total response when ONLY band `band_idx` is perturbed from
+    /// the cached baseline, without mutating the baseline cache.
+    pub(crate) fn eval_single_band_perturbed(
+        &self,
+        band_idx: usize,
+        gain: f64,
+        q: f64,
+        center: f64,
+        out: &mut [f64],
+    ) {
+        let nf = self.freq_kind.len();
+        let bt = self.band_types[band_idx];
+        let cached_row = &self.band_db[band_idx];
+        if gain == 0.0 || gain.abs() < UNITY_GAIN_EPS_DB {
+            for f in 0..nf {
+                out[f] = self.total_db[f] - cached_row[f];
+            }
+            return;
+        }
+        let params = FastSvfParams::compute(bt, center, gain, q, self.sample_rate);
+        for f in 0..nf {
+            let new_db = params.band_response_db_precomputed(
+                bt,
+                self.freq_kind[f],
+                self.w_tan[f],
+                self.w2[f],
+            );
+            out[f] = self.total_db[f] + (new_db - cached_row[f]);
+        }
+    }
+}
+
 /// Predict the cascaded EQ magnitude response in dB for arbitrary band counts.
 ///
-/// Reuses [`SvfParams::compute`] and [`SvfParams::magnitude_response_db`] from
-/// [`crate::dsp::svf`] so offline optimization and live DSP share one source of
-/// truth.
+/// Shares coefficient and magnitude math directly with [`crate::dsp::svf`]
+/// while precomputing `tan(pi * f / fs)` once per frequency and avoiding
+/// `sqrt()` calls across every band.
 #[allow(clippy::too_many_arguments)]
 pub fn predict_eq_response(
     freqs: &[f64],
@@ -222,7 +647,32 @@ pub fn predict_eq_response(
         return Err("legacy EQ centers must be between zero and Nyquist".to_string());
     }
 
-    let mut response_db = vec![0.0_f64; freqs.len()];
+    let n_freqs = freqs.len();
+    let mut response_db = vec![0.0_f64; n_freqs];
+    if n_freqs == 0 || num_bands == 0 {
+        return Ok(response_db);
+    }
+
+    let mut freq_kind = Vec::with_capacity(n_freqs);
+    let mut w_tan = Vec::with_capacity(n_freqs);
+    let mut w2 = Vec::with_capacity(n_freqs);
+    for &f in freqs {
+        if f <= 0.0 {
+            freq_kind.push(1_u8);
+            w_tan.push(0.0);
+            w2.push(0.0);
+        } else if f >= nyquist {
+            freq_kind.push(2_u8);
+            w_tan.push(0.0);
+            w2.push(0.0);
+        } else {
+            let wt = (PI * f / sample_rate).tan();
+            freq_kind.push(0_u8);
+            w_tan.push(wt);
+            w2.push(wt * wt);
+        }
+    }
+
     for band_idx in 0..num_bands {
         if !enabled_flags[band_idx] {
             continue;
@@ -249,9 +699,25 @@ pub fn predict_eq_response(
             } else {
                 (gain_db, q)
             };
-            let params = SvfParams::compute(biquad_type, fc, section_gain, section_q, sample_rate);
-            for (slot, &freq_hz) in response_db.iter_mut().zip(freqs.iter()) {
-                *slot += params.magnitude_response_db(biquad_type, freq_hz, sample_rate);
+            let params =
+                FastSvfParams::compute(biquad_type, fc, section_gain, section_q, sample_rate);
+            for i in 0..n_freqs {
+                let db = if biquad_type == BiquadType::Bypass {
+                    0.0
+                } else {
+                    match freq_kind[i] {
+                        1 => 20.0 * (params.m0 + params.m2).abs().max(1.0e-10).log10(),
+                        2 => 20.0 * params.m0.abs().max(1.0e-10).log10(),
+                        _ => {
+                            20.0 * params
+                                .magnitude_response_pow_fast(w_tan[i], w2[i])
+                                .sqrt()
+                                .max(1.0e-10)
+                                .log10()
+                        }
+                    }
+                };
+                response_db[i] += db;
             }
         }
     }
@@ -706,6 +1172,46 @@ mod tests {
                 [b0, b1, b2, a0, a1, a2].iter().all(|v| v.is_finite()),
                 "non-finite fallback coeffs for {ft:?}"
             );
+        }
+    }
+
+    #[test]
+    fn workspace_full_and_single_band_match_predict_eq_response() {
+        let sr = 48_000.0;
+        let freqs: Vec<f64> = (0..128)
+            .map(|i| {
+                if i == 0 {
+                    0.0
+                } else if i == 127 {
+                    0.5 * sr
+                } else {
+                    20.0 * ((sr * 0.49) / 20.0_f64).powf((i - 1) as f64 / 125.0)
+                }
+            })
+            .collect();
+        let centers = [
+            80.0, 160.0, 320.0, 640.0, 1_280.0, 2_560.0, 5_120.0, 8_000.0, 12_000.0, 16_000.0,
+        ];
+        let gains = [2.5, -3.0, 1.8, -0.5, 0.0, 4.2, -2.1, 1.1, -1.7, 3.3];
+        let qs = [0.75, 1.2, 1.8, 2.5, 1.0, 2.2, 1.4, 3.0, 1.6, 0.8];
+
+        let mut ws = EqResponseWorkspace::new(&freqs, sr, gains.len());
+        let mut out = vec![0.0_f64; freqs.len()];
+        ws.eval_legacy_full_into(&gains, &qs, &centers, &mut out);
+        let expected =
+            predict_eq_response(&freqs, &gains, &qs, &centers, None, None, None, sr).unwrap();
+        for (&a, &b) in out.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1.0e-12, "workspace mismatch: {a} vs {b}");
+        }
+
+        ws.set_baseline_legacy(&gains, &qs, &centers);
+        let mut pert_gains = gains;
+        pert_gains[3] = 3.7;
+        ws.eval_single_band_perturbed(3, pert_gains[3], qs[3], centers[3], &mut out);
+        let expected_pert =
+            predict_eq_response(&freqs, &pert_gains, &qs, &centers, None, None, None, sr).unwrap();
+        for (&a, &b) in out.iter().zip(expected_pert.iter()) {
+            assert!((a - b).abs() < 1.0e-12, "single-band mismatch: {a} vs {b}");
         }
     }
 }

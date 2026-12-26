@@ -280,16 +280,26 @@ fn clamp(value: f64, low: f64, high: f64) -> f64 {
 }
 
 fn median(values: &[f64]) -> f64 {
-    if values.iter().any(|v| v.is_nan()) {
+    if values.is_empty() || values.iter().any(|v| v.is_nan()) {
         return f64::NAN;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        sorted[mid]
+    let mut buf = values.to_vec();
+    let mid = buf.len() / 2;
+    let (_, &mut upper, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
+    if buf.len() % 2 == 1 {
+        upper
     } else {
-        numpy_mean(&sorted[mid - 1..=mid])
+        let lower = buf[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |acc, v| {
+                if v.total_cmp(&acc).is_gt() {
+                    v
+                } else {
+                    acc
+                }
+            });
+        0.5 * (lower + upper)
     }
 }
 
@@ -368,6 +378,47 @@ fn resample_linear(segment: &[f32], rate: i64, target_rate: i64) -> Vec<f64> {
         .collect()
 }
 
+/// Fixed-width sliding-window sum using two stacks (Okasaki queue).
+/// Runs in amortized O(1) per sample with zero subtraction / cancellation drift.
+struct SlidingWindowSum {
+    front: Vec<(f64, f64)>, // (value, running sum from top to bottom)
+    back: Vec<(f64, f64)>,  // (value, running sum from bottom to top)
+}
+
+impl SlidingWindowSum {
+    fn with_capacity(width: usize) -> Self {
+        Self {
+            front: Vec::with_capacity(width),
+            back: Vec::with_capacity(width),
+        }
+    }
+
+    fn push(&mut self, value: f64) {
+        let sum = self.back.last().map_or(value, |&(_, acc)| acc + value);
+        self.back.push((value, sum));
+    }
+
+    fn pop(&mut self) {
+        if self.front.is_empty() {
+            let mut acc = 0.0_f64;
+            while let Some((v, _)) = self.back.pop() {
+                acc = if self.front.is_empty() { v } else { acc + v };
+                self.front.push((v, acc));
+            }
+        }
+        let _ = self.front.pop();
+    }
+
+    fn sum(&self) -> f64 {
+        match (self.front.last(), self.back.last()) {
+            (Some(&(_, f)), Some(&(_, b))) => f + b,
+            (Some(&(_, f)), None) => f,
+            (None, Some(&(_, b))) => b,
+            (None, None) => 0.0,
+        }
+    }
+}
+
 /// Compute a zero-mean rectified envelope smoothed over 2 ms, matching
 /// `np.convolve(np.abs(samples), np.ones(width)/width, mode="same") - mean`.
 pub fn envelope(samples: &[f64], rate: i64) -> Vec<f64> {
@@ -381,16 +432,23 @@ pub fn envelope(samples: &[f64], rate: i64) -> Vec<f64> {
     // Matches numpy.convolve(a, kernel, mode="same") centering.
     let start_offset = (n.min(width) - 1) / 2;
     let mut smooth = Vec::with_capacity(out_len);
+    let mut window = SlidingWindowSum::with_capacity(width);
+    let mut next_push = 0usize;
+    let mut next_pop = 0usize;
     for i in 0..out_len {
         let k = i + start_offset;
-        // Sum over j in 0..width where 0 <= k - j < n.
-        let j_lo = (k + 1).saturating_sub(n);
-        let j_hi = (k + 1).min(width);
-        let mut acc = 0.0_f64;
-        for j in j_lo..j_hi {
-            acc += samples[k - j].abs();
+        // Sum over indices m = k - j in [lo, hi) where 0 <= m < n and 0 <= k - m < width.
+        let lo = (k + 1).saturating_sub(width);
+        let hi = (k + 1).min(n);
+        while next_push < hi {
+            window.push(samples[next_push].abs());
+            next_push += 1;
         }
-        smooth.push(acc * inv_w);
+        while next_pop < lo {
+            window.pop();
+            next_pop += 1;
+        }
+        smooth.push(window.sum() * inv_w);
     }
     let mean = numpy_mean(&smooth);
     for v in &mut smooth {
@@ -399,8 +457,13 @@ pub fn envelope(samples: &[f64], rate: i64) -> Vec<f64> {
     smooth
 }
 
-/// Sliding-window Pearson normalized cross-correlation of `template` over `region`.
-pub fn normalized_xcorr(template: &[f64], region: &[f64]) -> Vec<f64> {
+/// Sliding-window Pearson normalized cross-correlation of `template` over `region`,
+/// reusing `planner` across events.
+pub(crate) fn normalized_xcorr_with_planner(
+    template: &[f64],
+    region: &[f64],
+    planner: &mut RealFftPlanner<f64>,
+) -> Vec<f64> {
     let n = template.len();
     let m = region.len();
     if n == 0 || m <= n {
@@ -413,8 +476,7 @@ pub fn normalized_xcorr(template: &[f64], region: &[f64]) -> Vec<f64> {
     if tpl_energy <= 1e-30 {
         return vec![0.0; out_len];
     }
-    let size = 1_usize << (usize::BITS - (n + m).leading_zeros());
-    let mut planner = RealFftPlanner::<f64>::new();
+    let size = (n + m).saturating_sub(1).next_power_of_two().max(1);
     let r2c = planner.plan_fft_forward(size);
     let c2r = planner.plan_fft_inverse(size);
 
@@ -472,6 +534,12 @@ pub fn normalized_xcorr(template: &[f64], region: &[f64]) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Sliding-window Pearson normalized cross-correlation of `template` over `region`.
+pub fn normalized_xcorr(template: &[f64], region: &[f64]) -> Vec<f64> {
+    let mut planner = RealFftPlanner::<f64>::new();
+    normalized_xcorr_with_planner(template, region, &mut planner)
 }
 
 #[derive(Debug, Clone)]
@@ -589,6 +657,7 @@ pub fn analyze_qpc_streams(
         params.min_level_dbfs,
         params.min_gap_ms,
     );
+    let mut planner = RealFftPlanner::<f64>::new();
     let mut events = Vec::with_capacity(onsets.len());
     for (n, onset) in onsets.into_iter().enumerate() {
         let a0 = onset.saturating_sub(pre_a);
@@ -647,7 +716,7 @@ pub fn analyze_qpc_streams(
             continue;
         }
 
-        let corr = normalized_xcorr(&template, &region);
+        let corr = normalized_xcorr_with_planner(&template, &region, &mut planner);
         if corr.is_empty() || corr.iter().any(|v| !v.is_finite()) {
             ev.reject_reason = Some("correlation failed".to_string());
             events.push(ev);

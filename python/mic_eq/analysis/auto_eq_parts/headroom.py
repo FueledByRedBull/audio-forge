@@ -217,6 +217,7 @@ def apply_headroom_validation(
     fit_context: Mapping[str, Any] | None = None,
     candidate_base_eq_settings: Mapping[str, Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: Any | None = None,
 ) -> dict[str, Any]:
     """Scale Auto-EQ boosts/cuts when offline chain simulation predicts headroom risk."""
     audio = as_f32_array(audio_data)
@@ -247,6 +248,7 @@ def apply_headroom_validation(
         fit_context=fit_context,
         candidate_base_eq_settings=candidate_base_eq_settings,
         cancel_check=cancel_check,
+        cancel_token=cancel_token,
         simulate_override=simulate_override,
     )
 

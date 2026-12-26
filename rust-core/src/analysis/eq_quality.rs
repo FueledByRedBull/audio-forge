@@ -11,7 +11,6 @@ use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 use crate::analysis::eq_response::{
     default_filter_types, parse_filter_type, predict_eq_response, DEFAULT_SAMPLE_RATE,
 };
-use crate::analysis::numpy_sum;
 use crate::analysis::spectral_ops::np_percentile;
 use crate::catch_panic;
 use crate::dsp::eq::EqFilterType;
@@ -134,15 +133,11 @@ pub fn evaluate_eq_quality(
             en.to_vec()
         }
     };
-    let _raw_slopes: Vec<u8> = match slopes_db_per_octave {
-        None => vec![12_u8; size],
-        Some(sl) => {
-            if sl.len() != size {
-                return Err("EQ filter metadata must match the frequency array length".to_string());
-            }
-            sl.to_vec()
+    if let Some(sl) = slopes_db_per_octave {
+        if sl.len() != size {
+            return Err("EQ filter metadata must match the frequency array length".to_string());
         }
-    };
+    }
 
     if size == 0 {
         return Ok(EqQualityMetrics {
@@ -384,37 +379,38 @@ pub fn weighted_target_error(
         None,
         sample_rate,
     )?;
-    let sq_errors: Vec<f64> = (0..freqs.len())
-        .map(|i| {
-            let e = target_db[i] - (measured_db[i] + response[i]);
-            e * e
-        })
-        .collect();
     if freqs.is_empty() {
         return Ok(f64::NAN);
     }
-    let (denom, numer) = match weights {
-        None => (freqs.len() as f64, numpy_sum(&sq_errors)),
+    let mut unwt_sum = 0.0_f64;
+    match weights {
+        None => {
+            for i in 0..freqs.len() {
+                let e = target_db[i] - (measured_db[i] + response[i]);
+                unwt_sum += e * e;
+            }
+            Ok((unwt_sum / freqs.len() as f64).sqrt())
+        }
         Some(w) => {
             if w.len() != freqs.len() {
                 return Err("weights must have the same length as freqs".to_string());
             }
-            let d = numpy_sum(w);
-            if d <= 0.0 {
-                return Ok((numpy_sum(&sq_errors) / freqs.len() as f64).sqrt());
+            let mut denom = 0.0_f64;
+            let mut numer = 0.0_f64;
+            for i in 0..freqs.len() {
+                let e = target_db[i] - (measured_db[i] + response[i]);
+                let sq = e * e;
+                unwt_sum += sq;
+                let wi = w[i];
+                denom += wi;
+                numer += wi * sq;
             }
-            let weighted_sq: Vec<f64> = w
-                .iter()
-                .zip(sq_errors.iter())
-                .map(|(&wi, &ei)| wi * ei)
-                .collect();
-            (d, numpy_sum(&weighted_sq))
+            if denom <= 0.0 {
+                Ok((unwt_sum / freqs.len() as f64).sqrt())
+            } else {
+                Ok((numer / denom).sqrt())
+            }
         }
-    };
-    if denom <= 0.0 {
-        Ok((numpy_sum(&sq_errors) / freqs.len() as f64).sqrt())
-    } else {
-        Ok((numer / denom).sqrt())
     }
 }
 

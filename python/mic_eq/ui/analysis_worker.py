@@ -16,6 +16,7 @@ from ..analysis.auto_eq import analyze_auto_eq
 from ..analysis.cancellation import AnalysisCancelled
 from ..analysis.noise_reference import NoiseReferenceAnalysis
 from ..array_utils import FloatBuffer, as_f32_array
+from ..mic_eq_core import CancelToken
 
 
 logger = logging.getLogger(__name__)
@@ -36,10 +37,12 @@ class CancellableWorker(QThread):
     def __init__(self) -> None:
         super().__init__()
         self._stop_event = threading.Event()
+        self._cancel_token = CancelToken()
 
     def stop(self) -> None:
         """Request cooperative cancellation."""
         self._stop_event.set()
+        self._cancel_token.cancel()
 
     def _should_stop(self) -> bool:
         return self._stop_event.is_set()
@@ -130,7 +133,8 @@ class AnalysisWorker(CancellableWorker):
             ),
             headroom_audio_data=self.headroom_audio_data,
             headroom_chain_settings=self.headroom_chain_settings,
-            cancel_check=self._should_stop,
+            cancel_check=self._cancel_token.is_cancelled,
+            cancel_token=self._cancel_token,
         )
         if self._should_stop():
             return

@@ -189,6 +189,7 @@ def calculate_eq_bands(
     tilt_policy="preserve",
     fit_context: dict[str, object] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: Any | None = None,
     sample_rate: float = SAMPLE_RATE,
 ):
     """Calculate optimal 10-band EQ settings using the native Rust optimizer."""
@@ -214,6 +215,7 @@ def calculate_eq_bands(
             tilt_policy=tilt_policy,
             fit_context=fit_context,
             cancel_check=cancel_check,
+            cancel_token=cancel_token,
             sample_rate=sample_rate,
             hooks=_active_hooks(),
         )

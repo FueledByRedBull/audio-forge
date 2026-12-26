@@ -3,6 +3,7 @@
 //! playback-safe normalization.
 #![allow(clippy::useless_conversion)] // PyO3 proc-macro wrappers trigger false positives.
 
+use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -103,7 +104,18 @@ pub(crate) fn validate_capture(
     if samples.is_empty() {
         return Err("comparison capture is empty".to_string());
     }
-    let max_samples = (sample_rate as f64 * max_seconds) as usize;
+    if !max_seconds.is_finite() || max_seconds <= 0.0 {
+        return Err("max_seconds must be finite and positive".to_string());
+    }
+    let max_samples_f64 = (sample_rate as f64) * max_seconds;
+    if !max_samples_f64.is_finite() || max_samples_f64 < 0.0 {
+        return Err("max_seconds is out of range".to_string());
+    }
+    let max_samples = if max_samples_f64 >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        max_samples_f64 as usize
+    };
     if samples.len() > max_samples {
         return Err(format!(
             "comparison capture is longer than {max_seconds:.0} seconds"
@@ -115,23 +127,33 @@ pub(crate) fn validate_capture(
     Ok(())
 }
 
-/// NumPy linear percentile (matching `np.percentile(values, 35.0)`).
-fn percentile_linear(values: &mut [f64], percentile: f64) -> f64 {
+/// NumPy linear percentile on `f32` magnitudes (O(N) selection, matching
+/// `np.percentile(values, 35.0)`).
+fn percentile_linear_f32(values: &mut [f32], percentile: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(|a, b| a.total_cmp(b));
     if values.len() == 1 {
-        return values[0];
+        return f64::from(values[0]);
     }
     let rank = (percentile / 100.0) * ((values.len() - 1) as f64);
     let lower = rank.floor() as usize;
     let upper = rank.ceil() as usize;
+    let (_, &mut lo_val, right) = values.select_nth_unstable_by(lower, f32::total_cmp);
     if lower == upper {
-        values[lower]
+        f64::from(lo_val)
     } else {
+        let hi_val = right.iter().copied().fold(f32::INFINITY, |acc, v| {
+            if v.total_cmp(&acc).is_lt() {
+                v
+            } else {
+                acc
+            }
+        });
+        let lo = f64::from(lo_val);
+        let hi = f64::from(hi_val);
         let weight = rank - lower as f64;
-        values[lower] + weight * (values[upper] - values[lower])
+        lo + weight * (hi - lo)
     }
 }
 
@@ -139,14 +161,11 @@ pub(crate) fn fallback_speech_mask(audio: &[f32]) -> Vec<bool> {
     if audio.is_empty() {
         return Vec::new();
     }
-    let mut magnitudes: Vec<f64> = audio
-        .iter()
-        .map(|&sample| f64::from(sample).abs())
-        .collect();
-    let threshold = percentile_linear(&mut magnitudes, 35.0).max(1.0e-4);
+    let mut magnitudes: Vec<f32> = audio.iter().map(|&sample| sample.abs()).collect();
+    let threshold = percentile_linear_f32(&mut magnitudes, 35.0).max(1.0e-4);
     let mask: Vec<bool> = audio
         .iter()
-        .map(|&sample| f64::from(sample).abs() >= threshold)
+        .map(|&sample| f64::from(sample.abs()) >= threshold)
         .collect();
     if mask.iter().any(|&active| active) {
         mask
@@ -329,6 +348,13 @@ pub(crate) fn prepare_clips(
 }
 
 fn read_f32_1d(value: &Bound<'_, PyAny>, error_msg: &str) -> PyResult<Vec<f32>> {
+    if let Ok(untyped) = PyUntypedBuffer::get(value) {
+        let ndim = untyped.shape().len();
+        drop(untyped);
+        if ndim != 1 {
+            return Err(PyValueError::new_err(error_msg.to_string()));
+        }
+    }
     let (shape, values) = py_buffer::flattened_f32(value)?;
     if shape.len() != 1 {
         return Err(PyValueError::new_err(error_msg.to_string()));
@@ -337,6 +363,13 @@ fn read_f32_1d(value: &Bound<'_, PyAny>, error_msg: &str) -> PyResult<Vec<f32>> 
 }
 
 fn read_bool_1d(value: &Bound<'_, PyAny>, error_msg: &str) -> PyResult<Vec<bool>> {
+    if let Ok(untyped) = PyUntypedBuffer::get(value) {
+        let ndim = untyped.shape().len();
+        drop(untyped);
+        if ndim != 1 {
+            return Err(PyValueError::new_err(error_msg.to_string()));
+        }
+    }
     let (shape, values) = py_buffer::flattened_bool(value)?;
     if shape.len() != 1 {
         return Err(PyValueError::new_err(error_msg.to_string()));
@@ -414,12 +447,32 @@ pub(crate) fn comparison_common_safety_gain_db(
     playback_peak_db: f64,
 ) -> PyResult<f64> {
     catch_panic(|| {
-        let mut owned: Vec<Vec<f32>> = Vec::new();
+        let safe_peak = linear_from_db(playback_peak_db);
+        let mut peak = 0.0_f64;
+        let mut saw_nan = false;
         for item in clips.try_iter()? {
-            owned.push(read_f32_1d(&item?, "clip must be one-dimensional")?);
+            let clip = read_f32_1d(&item?, "clip must be one-dimensional")?;
+            if saw_nan || clip.is_empty() {
+                continue;
+            }
+            let clip_peak = clip
+                .iter()
+                .fold(0.0_f32, |acc, &sample| acc.max(sample.abs()));
+            let clip_peak_f64 = f64::from(clip_peak);
+            if clip_peak_f64.is_nan() {
+                saw_nan = true;
+            } else if clip_peak_f64 > peak {
+                peak = clip_peak_f64;
+            }
         }
-        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-        Ok(common_safety_gain_db(&refs, playback_peak_db))
+        if saw_nan {
+            return Ok(0.0);
+        }
+        if peak.is_finite() && peak > safe_peak {
+            Ok(20.0 * (safe_peak / peak).log10())
+        } else {
+            Ok(0.0)
+        }
     })
 }
 

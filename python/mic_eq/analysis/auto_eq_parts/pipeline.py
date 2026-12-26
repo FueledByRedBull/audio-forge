@@ -8,6 +8,7 @@ from Python.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from mic_eq.config import TARGET_CURVES
 from ...mic_eq_core import auto_eq_analyze as _native_auto_eq_analyze
@@ -42,6 +43,7 @@ def analyze_auto_eq(
     noise_reference_reasons=None,
     tilt_policy="voice_safe",
     cancel_check: Callable[[], bool] | None = None,
+    cancel_token: Any | None = None,
 ):
     """Complete Auto-EQ analysis pipeline backed by the native Rust core."""
     band_targets = (
@@ -56,6 +58,9 @@ def analyze_auto_eq(
         if _failure_detection_mod.validate_analysis is not _DEFAULT_VALIDATE_ANALYSIS
         else None
     )
+
+    if cancel_token is not None and getattr(cancel_check, "__self__", None) is cancel_token:
+        cancel_check = None
 
     eq_settings, raw_validation = _native_auto_eq_analyze(
         audio_data,
@@ -76,6 +81,7 @@ def analyze_auto_eq(
         noise_reference_reasons=noise_reference_reasons,
         tilt_policy=tilt_policy,
         cancel_check=cancel_check,
+        cancel_token=cancel_token,
         headroom_callback=apply_headroom_validation,
         calculate_eq_bands_hook=eq_hook,
         get_target_curve_hook=target_hook,

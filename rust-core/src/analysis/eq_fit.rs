@@ -217,18 +217,109 @@ fn transpose(a: &[f64], m: usize, n: usize) -> Vec<f64> {
     t
 }
 
-/// Full Householder QR factorization of row-major `m x n` matrix `a`.
+/// Thin Householder QR factorization of row-major `m x n` matrix `a` (`m >= n`).
 ///
-/// Returns `(q, r)` where `q` is row-major `m x m` orthogonal and `r` is
-/// row-major `m x n` upper triangular with `q * r = a`.
-fn householder_qr_full(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut r = a.to_vec();
-    let mut q = vec![0.0; m * m];
+/// Forms only the `m x n` thin `Q` factor by accumulating Householder
+/// reflectors backward from `col = n - 1` down to `0`, avoiding the
+/// `O(m^2 n)` work and `O(m^2)` allocation of full QR.
+fn householder_qr_thin(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
+    debug_assert!(m >= n);
+    let mut r_work = a.to_vec();
+    let mut betas = vec![0.0_f64; n];
+
+    for col in 0..n {
+        let mut norm_x_sq = 0.0;
+        for i in col..m {
+            let val = r_work[i * n + col];
+            norm_x_sq += val * val;
+        }
+        let norm_x = norm_x_sq.sqrt();
+        if norm_x == 0.0 {
+            continue;
+        }
+        let x0 = r_work[col * n + col];
+        let sign = if x0 >= 0.0 { 1.0 } else { -1.0 };
+        let alpha = -sign * norm_x;
+        let v0 = x0 - alpha;
+        let inv_v0 = 1.0 / v0;
+
+        let mut v_norm_sq = 1.0;
+        for i in (col + 1)..m {
+            let scaled = r_work[i * n + col] * inv_v0;
+            r_work[i * n + col] = scaled;
+            v_norm_sq += scaled * scaled;
+        }
+        let beta = 2.0 / v_norm_sq;
+        betas[col] = beta;
+
+        // Apply H = I - beta * v * v^T from the left to R[col..m, col+1..n].
+        for j in (col + 1)..n {
+            let mut s = r_work[col * n + j];
+            for i in (col + 1)..m {
+                s += r_work[i * n + col] * r_work[i * n + j];
+            }
+            let factor = beta * s;
+            r_work[col * n + j] -= factor;
+            for i in (col + 1)..m {
+                r_work[i * n + j] -= factor * r_work[i * n + col];
+            }
+        }
+        r_work[col * n + col] = alpha;
+    }
+
+    let mut r_top = vec![0.0_f64; n * n];
+    for i in 0..n {
+        r_top[i * n + i..i * n + n].copy_from_slice(&r_work[i * n + i..i * n + n]);
+    }
+
+    // Accumulate thin Q (m x n) = H_0 * ... * H_{n-1} * [I_n; 0].
+    let mut q_thin = vec![0.0_f64; m * n];
+    for i in 0..n {
+        q_thin[i * n + i] = 1.0;
+    }
+    for col in (0..n).rev() {
+        let beta = betas[col];
+        if beta == 0.0 {
+            continue;
+        }
+        for j in col..n {
+            let mut s = q_thin[col * n + j];
+            for i in (col + 1)..m {
+                s += r_work[i * n + col] * q_thin[i * n + j];
+            }
+            let factor = beta * s;
+            q_thin[col * n + j] -= factor;
+            for i in (col + 1)..m {
+                q_thin[i * n + j] -= factor * r_work[i * n + col];
+            }
+        }
+    }
+
+    (q_thin, r_top)
+}
+
+/// Full Householder QR factorization into caller-provided scratch buffers.
+///
+/// `q` is resized to `m * m`, `r` to `m * n`, and `v` to at least `m`.
+fn householder_qr_full_into(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    q: &mut Vec<f64>,
+    r: &mut Vec<f64>,
+    v: &mut Vec<f64>,
+) {
+    r.clear();
+    r.extend_from_slice(a);
+    q.clear();
+    q.resize(m * m, 0.0);
     for i in 0..m {
         q[i * m + i] = 1.0;
     }
+    if v.len() < m {
+        v.resize(m, 0.0);
+    }
     let k = m.min(n);
-    let mut v = vec![0.0; m];
 
     for col in 0..k {
         let len = m - col;
@@ -269,7 +360,6 @@ fn householder_qr_full(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
                 r[(col + idx) * n + j] -= factor * v[idx];
             }
         }
-        // Set exact subdiagonal zeros and diagonal entry.
         r[col * n + col] = alpha;
         for i in (col + 1)..m {
             r[i * n + col] = 0.0;
@@ -287,8 +377,6 @@ fn householder_qr_full(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
             }
         }
     }
-
-    (q, r)
 }
 
 /// Complete an orthonormal basis for the columns of `u` (row-major `n x n`)
@@ -376,15 +464,8 @@ pub fn thin_svd(a: &[f64], m: usize, n: usize) -> Result<ThinSvdFactors, String>
         return Ok((u, s, vt));
     }
 
-    // m >= n: Householder QR -> thin Q (m x n), R (n x n).
-    // Note: householder_qr_full produces Q (m x m); we only need columns 0..n.
-    let (q_full, r_full) = householder_qr_full(a, m, n);
-    let mut w = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            w[i * n + j] = r_full[i * n + j];
-        }
-    }
+    // m >= n: thin Householder QR -> Q_thin (m x n), R (n x n).
+    let (q_thin, mut w) = householder_qr_thin(a, m, n);
 
     // One-sided Jacobi on columns of W, accumulating right rotations into V (n x n).
     let mut v = vec![0.0; n * n];
@@ -497,7 +578,7 @@ pub fn thin_svd(a: &[f64], m: usize, n: usize) -> Result<ThinSvdFactors, String>
         for j in 0..n {
             let mut sum = 0.0;
             for p in 0..n {
-                sum += q_full[i * m + p] * u_r_sorted[p * n + j];
+                sum += q_thin[i * n + p] * u_r_sorted[p * n + j];
             }
             u[i * n + j] = sum;
         }
@@ -506,9 +587,9 @@ pub fn thin_svd(a: &[f64], m: usize, n: usize) -> Result<ThinSvdFactors, String>
     Ok((u, s_sorted, vt))
 }
 
-/// Solve `R * x = b` where `R` is upper triangular with row stride `r_stride` and size `k`.
-fn solve_upper_triangular(r: &[f64], r_stride: usize, k: usize, b: &[f64]) -> Vec<f64> {
-    let mut x = vec![0.0; k];
+/// Solve `R * x = b` into caller-provided `x` where `R` is upper triangular
+/// with row stride `r_stride` and size `k`.
+fn solve_upper_triangular_into(r: &[f64], r_stride: usize, k: usize, b: &[f64], x: &mut [f64]) {
     for i in (0..k).rev() {
         let mut s = b[i];
         for j in (i + 1)..k {
@@ -516,12 +597,10 @@ fn solve_upper_triangular(r: &[f64], r_stride: usize, k: usize, b: &[f64]) -> Ve
         }
         x[i] = s / r[i * r_stride + i];
     }
-    x
 }
 
-/// Solve `L * x = b` where `L` is lower triangular row-major `n x n`.
-fn solve_lower_triangular(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
-    let mut x = vec![0.0; n];
+/// Solve `L * x = b` into caller-provided `x` where `L` is lower triangular row-major `n x n`.
+fn solve_lower_triangular_into(l: &[f64], n: usize, b: &[f64], x: &mut [f64]) {
     for i in 0..n {
         let mut s = b[i];
         for j in 0..i {
@@ -529,12 +608,10 @@ fn solve_lower_triangular(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
         }
         x[i] = s / l[i * n + i];
     }
-    x
 }
 
-/// Solve `L^T * x = b` where `L` is lower triangular row-major `n x n`.
-fn solve_lower_transpose(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
-    let mut x = vec![0.0; n];
+/// Solve `L^T * x = b` into caller-provided `x` where `L` is lower triangular row-major `n x n`.
+fn solve_lower_transpose_into(l: &[f64], n: usize, b: &[f64], x: &mut [f64]) {
     for i in (0..n).rev() {
         let mut s = b[i];
         for j in (i + 1)..n {
@@ -542,12 +619,11 @@ fn solve_lower_transpose(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
         }
         x[i] = s / l[i * n + i];
     }
-    x
 }
 
-/// Lower-triangular Cholesky factorization `A = L * L^T` for symmetric positive definite `A`.
-fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut l = vec![0.0; n * n];
+/// Lower-triangular Cholesky factorization `A = L * L^T` into caller-provided `l`.
+fn cholesky_into(a: &[f64], n: usize, l: &mut [f64]) -> bool {
+    l.fill(0.0);
     for i in 0..n {
         for j in 0..=i {
             let mut sum = a[i * n + j];
@@ -556,7 +632,7 @@ fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
             }
             if i == j {
                 if !sum.is_finite() || sum <= 0.0 {
-                    return None;
+                    return false;
                 }
                 l[i * n + j] = sum.sqrt();
             } else {
@@ -564,7 +640,7 @@ fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
             }
         }
     }
-    Some(l)
+    true
 }
 
 // ---------------------------------------------------------------------------------------
@@ -577,12 +653,19 @@ pub fn intersect_trust_region(x: &[f64], s: &[f64], delta: f64) -> Result<(f64, 
         return Err("`s` is zero.".to_string());
     }
     let b = dot(x, s);
-    let c = dot(x, x) - delta * delta;
+    let mut c = dot(x, x) - delta * delta;
     if c > 0.0 {
-        return Err("`x` is not within the trust region.".to_string());
+        if c <= 1e-12 * delta * delta {
+            c = 0.0;
+        } else {
+            return Err("`x` is not within the trust region.".to_string());
+        }
     }
-    let d = (b * b - a * c).sqrt();
+    let d = (b * b - a * c).max(0.0).sqrt();
     let q = -(b + d.copysign(b));
+    if q == 0.0 {
+        return Ok((0.0, 0.0));
+    }
     let t1 = q / a;
     let t2 = c / q;
     if t1 < t2 {
@@ -613,11 +696,17 @@ pub fn solve_lsq_trust_region(
         let mut dsum = 0.0;
         for (&suf_i, &s_i) in suf.iter().zip(s.iter()) {
             let denom = s_i * s_i + alpha;
+            if denom == 0.0 {
+                continue;
+            }
             let ratio = suf_i / denom;
             norm_sq += ratio * ratio;
             dsum += (suf_i * suf_i) / (denom * denom * denom);
         }
         let p_norm = norm_sq.sqrt();
+        if p_norm == 0.0 {
+            return (-delta, 0.0);
+        }
         let phi = p_norm - delta;
         let phi_prime = -dsum / p_norm;
         (phi, phi_prime)
@@ -628,6 +717,10 @@ pub fn solve_lsq_trust_region(
         .zip(uf.iter())
         .map(|(&si, &ufi)| si * ufi)
         .collect();
+
+    if delta == 0.0 || norm2(&suf) == 0.0 {
+        return (vec![0.0; n], 0.0);
+    }
 
     let full_rank = if m >= n && k > 0 {
         let threshold = EPS * m as f64 * s[0];
@@ -651,7 +744,11 @@ pub fn solve_lsq_trust_region(
     let mut alpha_upper_cur = alpha_upper;
     let mut alpha_lower = if full_rank {
         let (phi, phi_prime) = phi_and_derivative(0.0, &suf, s, delta);
-        -phi / phi_prime
+        if phi_prime != 0.0 && phi_prime.is_finite() {
+            -phi / phi_prime
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -672,6 +769,9 @@ pub fn solve_lsq_trust_region(
         if phi < 0.0 {
             alpha_upper_cur = alpha;
         }
+        if phi_prime == 0.0 || !phi_prime.is_finite() {
+            break;
+        }
         let ratio = phi / phi_prime;
         alpha_lower = alpha_lower.max(alpha - ratio);
         alpha -= (phi + delta) * ratio / delta;
@@ -683,16 +783,25 @@ pub fn solve_lsq_trust_region(
     let rhs: Vec<f64> = suf
         .iter()
         .zip(s.iter())
-        .map(|(&sufi, &si)| sufi / (si * si + alpha))
+        .map(|(&sufi, &si)| {
+            let denom = si * si + alpha;
+            if denom == 0.0 {
+                0.0
+            } else {
+                sufi / denom
+            }
+        })
         .collect();
     let mut p = mat_vec(v, n, k, &rhs);
     for pi in &mut p {
         *pi = -*pi;
     }
     let p_norm = norm2(&p);
-    let scale = delta / p_norm;
-    for pi in &mut p {
-        *pi *= scale;
+    if p_norm > 0.0 {
+        let scale = delta / p_norm;
+        for pi in &mut p {
+            *pi *= scale;
+        }
     }
     (p, alpha)
 }
@@ -947,15 +1056,16 @@ fn adjust_scheme_to_bounds_one_sided(x0: &[f64], h: &[f64], lb: &[f64], ub: &[f6
     h_adj
 }
 
-fn two_point_jacobian<E, F>(
-    fun: &mut F,
+fn two_point_jacobian_with_col_eval<E, J>(
+    fun_col: &mut J,
     x0: &[f64],
     f0: &[f64],
     lb: &[f64],
     ub: &[f64],
+    f_eval_buf: &mut Vec<f64>,
 ) -> Result<Vec<f64>, E>
 where
-    F: FnMut(&[f64]) -> Result<Vec<f64>, E>,
+    J: FnMut(usize, &[f64], &mut [f64]) -> Result<(), E>,
 {
     let n = x0.len();
     let m = f0.len();
@@ -972,13 +1082,26 @@ where
     // Return row-major m x n Jacobian.
     let mut jac = vec![0.0; m * n];
     let mut x1 = x0.to_vec();
+    f_eval_buf.resize(m, 0.0);
     for col in 0..n {
-        x1[col] = x0[col] + h[col];
-        let dx = x1[col] - x0[col];
-        let f_eval = fun(&x1)?;
+        let mut x_probe = x0[col] + h[col];
+        let mut dx = x_probe - x0[col];
+        if dx == 0.0 {
+            let alt = x0[col] - h[col];
+            if alt >= lb[col] && alt <= ub[col] && alt != x0[col] {
+                x_probe = alt;
+                dx = x_probe - x0[col];
+            } else {
+                // Leave column zero rather than dividing by 0.0 on 0.5-ULP underflow.
+                continue;
+            }
+        }
+        x1[col] = x_probe;
+        fun_col(col, &x1, f_eval_buf)?;
         x1[col] = x0[col];
+        let inv_dx = 1.0 / dx;
         for row in 0..m {
-            jac[row * n + col] = (f_eval[row] - f0[row]) / dx;
+            jac[row * n + col] = (f_eval_buf[row] - f0[row]) * inv_dx;
         }
     }
     Ok(jac)
@@ -1028,8 +1151,7 @@ fn select_step(
     let mut p_h: Vec<f64> = p_h_in.iter().map(|&phi| phi * p_stride).collect();
     let x_on_bound: Vec<f64> = x.iter().zip(p.iter()).map(|(&xi, &pi)| xi + pi).collect();
 
-    let (_, to_tr) = intersect_trust_region(&p_h, &r_h, delta)
-        .expect("trust region intersection valid for feasible step");
+    let (_, to_tr) = intersect_trust_region(&p_h, &r_h, delta).unwrap_or((0.0, 0.0));
     let (to_bound, _) = step_size_to_bound(&x_on_bound, &r, lb, ub);
 
     let r_stride_max = to_bound.min(to_tr);
@@ -1069,19 +1191,27 @@ fn select_step(
         .zip(ag_h.iter())
         .map(|(&di, &ai)| di * ai)
         .collect();
-    let ag_to_tr = delta / norm2(&ag_h);
-    let (ag_to_bound, _) = step_size_to_bound(x, &ag, lb, ub);
-    let ag_stride_ub = if ag_to_bound < ag_to_tr {
-        theta * ag_to_bound
+    let ag_norm = norm2(&ag_h);
+    let ag_value = if ag_norm == 0.0 {
+        ag_h.fill(0.0);
+        ag.fill(0.0);
+        0.0
     } else {
-        ag_to_tr
+        let ag_to_tr = delta / ag_norm;
+        let (ag_to_bound, _) = step_size_to_bound(x, &ag, lb, ub);
+        let ag_stride_ub = if ag_to_bound < ag_to_tr {
+            theta * ag_to_bound
+        } else {
+            ag_to_tr
+        };
+        let (a, b, _) = build_quadratic_1d(j_h, m, n, g_h, &ag_h, Some(diag_h), None);
+        let (ag_stride, val) = minimize_quadratic_1d(a, b, 0.0, ag_stride_ub, 0.0);
+        for i in 0..n {
+            ag_h[i] *= ag_stride;
+            ag[i] *= ag_stride;
+        }
+        val
     };
-    let (a, b, _) = build_quadratic_1d(j_h, m, n, g_h, &ag_h, Some(diag_h), None);
-    let (ag_stride, ag_value) = minimize_quadratic_1d(a, b, 0.0, ag_stride_ub, 0.0);
-    for i in 0..n {
-        ag_h[i] *= ag_stride;
-        ag[i] *= ag_stride;
-    }
 
     if p_value < r_value && p_value < ag_value {
         (p, p_h, -p_value)
@@ -1125,6 +1255,49 @@ pub fn bounded_least_squares_scaled<E, F>(
 ) -> Result<LeastSquaresResult, FitError<E>>
 where
     F: FnMut(&[f64]) -> Result<Vec<f64>, E>,
+{
+    let fun_ref = std::cell::RefCell::new(&mut fun);
+    bounded_least_squares_with_col_eval(
+        |x| (fun_ref.borrow_mut())(x),
+        |_| {},
+        |_col, x, out| {
+            let vals = (fun_ref.borrow_mut())(x)?;
+            if vals.len() == out.len() {
+                out.copy_from_slice(&vals);
+            }
+            Ok(())
+        },
+        x0,
+        lb,
+        ub,
+        ftol,
+        xtol,
+        gtol,
+        max_nfev,
+        x_scale,
+    )
+}
+
+/// Bounded TRF solver supporting incremental single-column Jacobian evaluation
+/// when only coordinate `col` changed relative to the last `on_accepted(x)` point.
+#[allow(clippy::too_many_arguments)]
+pub fn bounded_least_squares_with_col_eval<E, F, S, J>(
+    mut fun: F,
+    mut on_accepted: S,
+    mut fun_col: J,
+    x0: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    ftol: f64,
+    xtol: f64,
+    gtol: f64,
+    max_nfev: Option<usize>,
+    x_scale: Option<&[f64]>,
+) -> Result<LeastSquaresResult, FitError<E>>
+where
+    F: FnMut(&[f64]) -> Result<Vec<f64>, E>,
+    S: FnMut(&[f64]),
+    J: FnMut(usize, &[f64], &mut [f64]) -> Result<(), E>,
 {
     if let Some(cap) = max_nfev {
         if cap == 0 {
@@ -1195,7 +1368,10 @@ where
             "Residuals are not finite in the initial point.".to_string(),
         ));
     }
-    let j0 = two_point_jacobian(&mut fun, &x0_feas, &f0, lb, ub).map_err(FitError::Callback)?;
+    let mut f_eval_buf = vec![0.0_f64; m];
+    on_accepted(&x0_feas);
+    let j0 = two_point_jacobian_with_col_eval(&mut fun_col, &x0_feas, &f0, lb, ub, &mut f_eval_buf)
+        .map_err(FitError::Callback)?;
 
     let mut x = x0_feas.clone();
     let mut f = f0;
@@ -1292,6 +1468,9 @@ where
 
             let step_h_norm = norm2(&step_h);
             if f_new.iter().any(|val| !val.is_finite()) {
+                if step_h_norm == 0.0 || !step_h_norm.is_finite() {
+                    break;
+                }
                 delta = 0.25 * step_h_norm;
                 continue;
             }
@@ -1320,6 +1499,10 @@ where
                 break;
             }
 
+            if delta_new == 0.0 || !delta_new.is_finite() || !delta.is_finite() {
+                delta = 0.0;
+                break;
+            }
             alpha *= delta / delta_new;
             delta = delta_new;
         }
@@ -1329,9 +1512,13 @@ where
             f = f_new.clone();
             f_true = f.clone();
             cost = cost_new;
-            j_mat = two_point_jacobian(&mut fun, &x, &f, lb, ub).map_err(FitError::Callback)?;
+            on_accepted(&x);
+            j_mat = two_point_jacobian_with_col_eval(&mut fun_col, &x, &f, lb, ub, &mut f_eval_buf)
+                .map_err(FitError::Callback)?;
             njev += 1;
             g = mat_t_vec(&j_mat, m, n, &f);
+        } else if delta == 0.0 {
+            break;
         }
     }
 
@@ -1357,6 +1544,174 @@ where
 // Polytope projection: Goldfarb-Idnani dual active-set method with an identity Hessian.
 // ---------------------------------------------------------------------------------------
 
+/// Reusable scratch buffers for [`project_onto_polytope_with_scratch`].
+#[derive(Default)]
+struct PolytopeScratch {
+    active: Vec<usize>,
+    u: Vec<f64>,
+    np_vec: Vec<f64>,
+    cols: Vec<f64>,
+    q_mat: Vec<f64>,
+    r_mat: Vec<f64>,
+    v_hh: Vec<f64>,
+    d: Vec<f64>,
+    z: Vec<f64>,
+    r: Vec<f64>,
+}
+
+/// Euclidean projection of `a` onto `{x : normals * x <= bounds}` (rows of unit length),
+/// writing the result into `out` and reusing `scratch` buffers across calls.
+#[allow(clippy::too_many_arguments)]
+fn project_onto_polytope_with_scratch(
+    a: &[f64],
+    normals: &[f64],
+    bounds: &[f64],
+    n: usize,
+    count: usize,
+    tol: f64,
+    out: &mut [f64],
+    scratch: &mut PolytopeScratch,
+) -> bool {
+    out.copy_from_slice(a);
+    scratch.active.clear();
+    scratch.u.clear();
+    scratch.np_vec.resize(n, 0.0);
+    scratch.d.resize(n, 0.0);
+    scratch.z.resize(n, 0.0);
+    let max_outer = 50 * (count + n) + 100;
+
+    for _ in 0..max_outer {
+        let mut p: Option<usize> = None;
+        let mut min_slack = f64::INFINITY;
+        for row in 0..count {
+            if scratch.active.contains(&row) {
+                continue;
+            }
+            let slack = bounds[row] - dot(&normals[row * n..(row + 1) * n], out);
+            if slack < min_slack {
+                min_slack = slack;
+                p = Some(row);
+            }
+        }
+        let Some(p) = p else {
+            return true;
+        };
+        if min_slack >= -tol {
+            return true;
+        }
+
+        for i in 0..n {
+            scratch.np_vec[i] = -normals[p * n + i];
+        }
+        let mut u_p = 0.0_f64;
+
+        let mut inner_ok = false;
+        for _ in 0..max_outer {
+            let q = scratch.active.len();
+            if q > n {
+                return false;
+            }
+            if q > 0 {
+                scratch.cols.resize(n * q, 0.0);
+                for (k, &row_idx) in scratch.active.iter().enumerate() {
+                    for i in 0..n {
+                        scratch.cols[i * q + k] = -normals[row_idx * n + i];
+                    }
+                }
+                householder_qr_full_into(
+                    &scratch.cols,
+                    n,
+                    q,
+                    &mut scratch.q_mat,
+                    &mut scratch.r_mat,
+                    &mut scratch.v_hh,
+                );
+            } else {
+                scratch.q_mat.clear();
+                scratch.q_mat.resize(n * n, 0.0);
+                for i in 0..n {
+                    scratch.q_mat[i * n + i] = 1.0;
+                }
+            }
+
+            // d = Q^T * np_vec
+            scratch.d.fill(0.0);
+            for (i, &xi) in scratch.np_vec.iter().enumerate().take(n) {
+                let row = &scratch.q_mat[i * n..(i + 1) * n];
+                for (dj, &rj) in scratch.d.iter_mut().zip(row.iter()).take(n) {
+                    *dj += rj * xi;
+                }
+            }
+            // z = Q[:, q:] @ d[q:]
+            for i in 0..n {
+                let mut sum = 0.0;
+                for j in q..n {
+                    sum += scratch.q_mat[i * n + j] * scratch.d[j];
+                }
+                scratch.z[i] = sum;
+            }
+
+            if q > 0 {
+                let mut min_diag = f64::INFINITY;
+                for k in 0..q {
+                    let av = scratch.r_mat[k * q + k].abs();
+                    if av < min_diag {
+                        min_diag = av;
+                    }
+                }
+                if min_diag < 1e-14 {
+                    return false;
+                }
+                scratch.r.resize(q, 0.0);
+                solve_upper_triangular_into(&scratch.r_mat, q, q, &scratch.d[..q], &mut scratch.r);
+            }
+
+            let s_p = bounds[p] - dot(&normals[p * n..(p + 1) * n], out);
+            let mut t1 = f64::INFINITY;
+            let mut drop_index: Option<usize> = None;
+            for k in 0..q {
+                if scratch.r[k] > 0.0 {
+                    let t = scratch.u[k] / scratch.r[k];
+                    if t < t1 {
+                        t1 = t;
+                        drop_index = Some(k);
+                    }
+                }
+            }
+            let zz = dot(&scratch.z, &scratch.z);
+            let t2 = if zz > 1e-18 { -s_p / zz } else { f64::INFINITY };
+            let t = t1.min(t2);
+            if !t.is_finite() {
+                return false;
+            }
+            if t2.is_finite() {
+                for (oi, &zi) in out.iter_mut().zip(scratch.z.iter()).take(n) {
+                    *oi += t * zi;
+                }
+            }
+            for k in 0..q {
+                scratch.u[k] = (scratch.u[k] - t * scratch.r[k]).max(0.0);
+            }
+            u_p += t;
+
+            if t2 <= t1 {
+                scratch.active.push(p);
+                scratch.u.push(u_p);
+                inner_ok = true;
+                break;
+            }
+            if let Some(idx) = drop_index {
+                scratch.active.remove(idx);
+                scratch.u.remove(idx);
+            }
+        }
+        if !inner_ok || !scratch.active.contains(&p) {
+            return false;
+        }
+    }
+    false
+}
+
 /// Euclidean projection of `a` onto `{x : normals * x <= bounds}` (rows of unit length).
 ///
 /// `normals` is row-major `count x n`. Returns `None` when the polytope is empty
@@ -1369,128 +1724,10 @@ pub fn project_onto_polytope(
     count: usize,
     tol: f64,
 ) -> Option<Vec<f64>> {
-    let mut x = a.to_vec();
-    let mut active: Vec<usize> = Vec::new();
-    let mut u: Vec<f64> = Vec::new();
-    let max_outer = 50 * (count + n) + 100;
-
-    for _ in 0..max_outer {
-        let mut p: Option<usize> = None;
-        let mut min_slack = f64::INFINITY;
-        for row in 0..count {
-            if active.contains(&row) {
-                continue;
-            }
-            let slack = bounds[row] - dot(&normals[row * n..(row + 1) * n], &x);
-            if slack < min_slack {
-                min_slack = slack;
-                p = Some(row);
-            }
-        }
-        let Some(p) = p else {
-            return Some(x);
-        };
-        if min_slack >= -tol {
-            return Some(x);
-        }
-
-        let np_vec: Vec<f64> = normals[p * n..(p + 1) * n].iter().map(|&v| -v).collect();
-        let mut u_p = 0.0_f64;
-
-        let mut inner_ok = false;
-        for _ in 0..max_outer {
-            let q = active.len();
-            if q > n {
-                return None;
-            }
-            let (q_mat, r_mat) = if q > 0 {
-                // columns = -normals[active].T (n x q)
-                let mut cols = vec![0.0; n * q];
-                for (k, &row_idx) in active.iter().enumerate() {
-                    for i in 0..n {
-                        cols[i * q + k] = -normals[row_idx * n + i];
-                    }
-                }
-                householder_qr_full(&cols, n, q)
-            } else {
-                let mut eye = vec![0.0; n * n];
-                for i in 0..n {
-                    eye[i * n + i] = 1.0;
-                }
-                (eye, Vec::new())
-            };
-
-            let d = mat_t_vec(&q_mat, n, n, &np_vec);
-            // z = q_mat[:, q:] @ d[q:]
-            let mut z = vec![0.0; n];
-            for i in 0..n {
-                let mut sum = 0.0;
-                for j in q..n {
-                    sum += q_mat[i * n + j] * d[j];
-                }
-                z[i] = sum;
-            }
-
-            let r = if q > 0 {
-                let mut min_diag = f64::INFINITY;
-                for k in 0..q {
-                    let av = r_mat[k * q + k].abs();
-                    if av < min_diag {
-                        min_diag = av;
-                    }
-                }
-                if min_diag < 1e-14 {
-                    return None;
-                }
-                solve_upper_triangular(&r_mat, q, q, &d[..q])
-            } else {
-                Vec::new()
-            };
-
-            let s_p = bounds[p] - dot(&normals[p * n..(p + 1) * n], &x);
-            let mut t1 = f64::INFINITY;
-            let mut drop_index: Option<usize> = None;
-            for k in 0..q {
-                if r[k] > 0.0 {
-                    let t = u[k] / r[k];
-                    if t < t1 {
-                        t1 = t;
-                        drop_index = Some(k);
-                    }
-                }
-            }
-            let zz = dot(&z, &z);
-            let t2 = if zz > 1e-18 { -s_p / zz } else { f64::INFINITY };
-            let t = t1.min(t2);
-            if !t.is_finite() {
-                return None;
-            }
-            if t2.is_finite() {
-                for i in 0..n {
-                    x[i] += t * z[i];
-                }
-            }
-            for k in 0..q {
-                u[k] = (u[k] - t * r[k]).max(0.0);
-            }
-            u_p += t;
-
-            if t2 <= t1 {
-                active.push(p);
-                u.push(u_p);
-                inner_ok = true;
-                break;
-            }
-            if let Some(idx) = drop_index {
-                active.remove(idx);
-                u.remove(idx);
-            }
-        }
-        if !inner_ok || !active.contains(&p) {
-            return None;
-        }
-    }
-    None
+    let mut out = vec![0.0_f64; n];
+    let mut scratch = PolytopeScratch::default();
+    project_onto_polytope_with_scratch(a, normals, bounds, n, count, tol, &mut out, &mut scratch)
+        .then_some(out)
 }
 
 struct GainLayout {
@@ -1637,45 +1874,44 @@ pub fn project_gains(
     })
 }
 
-fn refine_jacobian<E, F>(
-    residual: &mut F,
+#[allow(clippy::too_many_arguments)]
+fn refine_jacobian_with_col_eval<E, J>(
+    fun_col: &mut J,
     x: &[f64],
     layout: &GainLayout,
     r0: &[f64],
     step: f64,
-) -> Result<Vec<f64>, FitError<E>>
+    jac: &mut [f64],
+    probe: &mut [f64],
+    buf_a: &mut [f64],
+    buf_b: &mut [f64],
+) -> Result<(), FitError<E>>
 where
-    F: FnMut(&[f64]) -> Result<Vec<f64>, E>,
+    J: FnMut(usize, &[f64], &mut [f64]) -> Result<(), E>,
 {
     let m = r0.len();
     let nf = layout.free.len();
-    let mut jac = vec![0.0; m * nf];
-    let mut probe = x.to_vec();
+    jac.fill(0.0);
+    probe.copy_from_slice(x);
 
     for (col, &i) in layout.free.iter().enumerate() {
         let lower_room = x[i] - layout.lower[i];
         let upper_room = layout.upper[i] - x[i];
         let h = step * 1.0_f64.max(x[i].abs());
 
-        let mut eval = |value: f64| -> Result<Vec<f64>, FitError<E>> {
+        let mut eval_into = |value: f64, out: &mut [f64]| -> Result<(), FitError<E>> {
             probe[i] = value;
-            let res = residual(&probe);
+            let res = fun_col(i, probe, out);
             probe[i] = x[i];
-            let out = res.map_err(FitError::Callback)?;
-            if out.len() != m {
-                return Err(FitError::InvalidInput(
-                    "residual length changed between calls".to_string(),
-                ));
-            }
-            Ok(out)
+            res.map_err(FitError::Callback)
         };
 
         if lower_room >= h && upper_room >= h {
-            let plus = eval(x[i] + h)?;
-            let minus = eval(x[i] - h)?;
+            eval_into(x[i] + h, buf_a)?;
+            eval_into(x[i] - h, buf_b)?;
             let inv = 1.0 / (2.0 * h);
             for row in 0..m {
-                jac[row * nf + col] = (plus[row] - minus[row]) * inv;
+                jac[row * nf + col] = (buf_a[row] - buf_b[row]) * inv;
             }
         } else {
             let direction = if upper_room >= lower_room { 1.0 } else { -1.0 };
@@ -1683,15 +1919,15 @@ where
             if h_side <= 0.0 || h_side.is_nan() {
                 continue;
             }
-            let first = eval(x[i] + direction * h_side)?;
-            let second = eval(x[i] + direction * 2.0 * h_side)?;
+            eval_into(x[i] + direction * h_side, buf_a)?;
+            eval_into(x[i] + direction * 2.0 * h_side, buf_b)?;
             let scale = direction / (2.0 * h_side);
             for row in 0..m {
-                jac[row * nf + col] = (-3.0 * r0[row] + 4.0 * first[row] - second[row]) * scale;
+                jac[row * nf + col] = (-3.0 * r0[row] + 4.0 * buf_a[row] - buf_b[row]) * scale;
             }
         }
     }
-    Ok(jac)
+    Ok(())
 }
 
 /// Constrained Gauss-Newton / SQP refinement inside the gain polytope.
@@ -1737,10 +1973,62 @@ pub fn refine_gains_detailed<E, F, C>(
     x_tol: f64,
     max_iter: usize,
     fd_step: f64,
-    mut on_step: C,
+    on_step: C,
 ) -> Result<(Vec<f64>, bool, usize, f64), FitError<E>>
 where
     F: FnMut(&[f64]) -> Result<Vec<f64>, E>,
+    C: FnMut(&[f64]) -> Result<(), E>,
+{
+    let res_ref = std::cell::RefCell::new(&mut residuals);
+    refine_gains_detailed_with_col_eval(
+        |x| (res_ref.borrow_mut())(x),
+        |_| {},
+        |_col, x, out| {
+            let vals = (res_ref.borrow_mut())(x)?;
+            if vals.len() != out.len() {
+                return Err(None);
+            }
+            out.copy_from_slice(&vals);
+            Ok(())
+        },
+        x0,
+        lower,
+        upper,
+        max_diff,
+        x_tol,
+        max_iter,
+        fd_step,
+        on_step,
+    )
+    .map_err(|err| match err {
+        FitError::InvalidInput(msg) => FitError::InvalidInput(msg),
+        FitError::Callback(Some(e)) => FitError::Callback(e),
+        FitError::Callback(None) => {
+            FitError::InvalidInput("residual length changed between calls".to_string())
+        }
+    })
+}
+
+/// Detailed constrained Gauss-Newton / SQP refinement with hoisted scratch
+/// buffers and single-coordinate incremental Jacobian evaluation.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn refine_gains_detailed_with_col_eval<E, F, S, J, C>(
+    mut residuals: F,
+    mut on_accepted: S,
+    mut fun_col: J,
+    x0: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+    max_diff: &[f64],
+    x_tol: f64,
+    max_iter: usize,
+    fd_step: f64,
+    mut on_step: C,
+) -> Result<(Vec<f64>, bool, usize, f64), FitError<Option<E>>>
+where
+    F: FnMut(&[f64]) -> Result<Vec<f64>, E>,
+    S: FnMut(&[f64]),
+    J: FnMut(usize, &[f64], &mut [f64]) -> Result<(), Option<E>>,
     C: FnMut(&[f64]) -> Result<(), E>,
 {
     let layout = GainLayout::new(lower, upper, max_diff).map_err(FitError::InvalidInput)?;
@@ -1751,19 +2039,23 @@ where
         return Ok((x0.to_vec(), false, 0, f64::NAN));
     };
     let start: Vec<f64> = layout.free.iter().map(|&i| x0[i]).collect();
-    let Some(mut free_x) = project_onto_polytope(
+    let mut free_x = vec![0.0_f64; nf];
+    let mut poly_scratch = PolytopeScratch::default();
+    if !project_onto_polytope_with_scratch(
         &start,
         &normals,
         &row_bounds,
         nf,
         count,
         FEASIBILITY_TOLERANCE,
-    ) else {
+        &mut free_x,
+        &mut poly_scratch,
+    ) {
         return Ok((x0.to_vec(), false, 0, f64::NAN));
-    };
+    }
 
     let mut x = layout.expand(&free_x);
-    let mut r = residuals(&x).map_err(FitError::Callback)?;
+    let mut r = residuals(&x).map_err(|e| FitError::Callback(Some(e)))?;
     let mut cost = dot(&r, &r);
     if !cost.is_finite() {
         return Err(FitError::InvalidInput(
@@ -1774,13 +2066,52 @@ where
         return Ok((x, true, 0, cost));
     }
 
+    let m = r.len();
+    let mut jac = vec![0.0_f64; m * nf];
+    let mut probe = vec![0.0_f64; layout.n];
+    let mut buf_a = vec![0.0_f64; m];
+    let mut buf_b = vec![0.0_f64; m];
+    let mut gradient = vec![0.0_f64; nf];
+    let mut neg_grad = vec![0.0_f64; nf];
+    let mut hessian = vec![0.0_f64; nf * nf];
+    let mut h_reg = vec![0.0_f64; nf * nf];
+    let mut chol = vec![0.0_f64; nf * nf];
+    let mut a_buf = vec![0.0_f64; nf];
+    let mut col_buf = vec![0.0_f64; nf];
+    let mut trow = vec![0.0_f64; nf];
+    let mut slacks = vec![0.0_f64; count];
+    let mut y_normals = Vec::with_capacity(count * nf);
+    let mut y_bounds = Vec::with_capacity(count);
+    let mut y_out = vec![0.0_f64; nf];
+    let mut d_step = vec![0.0_f64; nf];
+    let mut trial = vec![0.0_f64; nf];
+
     let ridge_scale = 1e-12_f64;
     for iteration in 1..=max_iter {
-        let jac = refine_jacobian(&mut residuals, &x, &layout, &r, fd_step)?;
-        let m = r.len();
-        let gradient = mat_t_vec(&jac, m, nf, &r);
+        on_accepted(&x);
+        refine_jacobian_with_col_eval(
+            &mut fun_col,
+            &x,
+            &layout,
+            &r,
+            fd_step,
+            &mut jac,
+            &mut probe,
+            &mut buf_a,
+            &mut buf_b,
+        )?;
+        gradient.fill(0.0);
+        for (row, &ri) in r.iter().enumerate().take(m) {
+            let jac_row = &jac[row * nf..(row + 1) * nf];
+            for (gj, &jij) in gradient.iter_mut().zip(jac_row.iter()) {
+                *gj += jij * ri;
+            }
+        }
+        for i in 0..nf {
+            neg_grad[i] = -gradient[i];
+        }
 
-        let mut hessian = vec![0.0; nf * nf];
+        hessian.fill(0.0);
         for i in 0..nf {
             for j in i..nf {
                 let mut sum = 0.0;
@@ -1793,73 +2124,72 @@ where
         }
         let trace: f64 = (0..nf).map(|i| hessian[i * nf + i]).sum();
         let trace_scale = (trace / nf as f64).max(1.0);
-        let slacks: Vec<f64> = (0..count)
-            .map(|row| row_bounds[row] - dot(&normals[row * nf..(row + 1) * nf], &free_x))
-            .collect();
+        for row in 0..count {
+            slacks[row] = row_bounds[row] - dot(&normals[row * nf..(row + 1) * nf], &free_x);
+        }
 
         let mut ridge = ridge_scale * trace_scale;
         let mut accepted: Option<(Vec<f64>, Vec<f64>, f64, f64)> = None;
-        let mut h_reg = vec![0.0; nf * nf];
-        let mut col_buf = vec![0.0; nf];
 
         for _attempt in 0..30 {
             h_reg.copy_from_slice(&hessian);
             for i in 0..nf {
                 h_reg[i * nf + i] += ridge;
             }
-            let Some(chol) = cholesky(&h_reg, nf) else {
+            if !cholesky_into(&h_reg, nf, &mut chol) {
                 ridge = (ridge * 10.0).max(1e-10 * trace_scale);
                 continue;
-            };
+            }
 
-            let neg_grad: Vec<f64> = gradient.iter().map(|&gi| -gi).collect();
-            let a = solve_lower_triangular(&chol, nf, &neg_grad);
+            solve_lower_triangular_into(&chol, nf, &neg_grad, &mut a_buf);
 
-            let mut y_normals: Vec<f64> = Vec::new();
-            let mut y_bounds: Vec<f64> = Vec::new();
+            y_normals.clear();
+            y_bounds.clear();
             let mut y_count = 0usize;
             for row in 0..count {
                 col_buf.copy_from_slice(&normals[row * nf..(row + 1) * nf]);
-                let trow = solve_lower_triangular(&chol, nf, &col_buf);
+                solve_lower_triangular_into(&chol, nf, &col_buf, &mut trow);
                 let length = norm2(&trow);
                 if length > 0.0 {
+                    let inv = 1.0 / length;
                     for &tv in &trow {
-                        y_normals.push(tv / length);
+                        y_normals.push(tv * inv);
                     }
-                    y_bounds.push(slacks[row].max(0.0) / length);
+                    y_bounds.push(slacks[row].max(0.0) * inv);
                     y_count += 1;
                 }
             }
 
-            let Some(y) = project_onto_polytope(
-                &a,
+            if !project_onto_polytope_with_scratch(
+                &a_buf,
                 &y_normals,
                 &y_bounds,
                 nf,
                 y_count,
                 FEASIBILITY_TOLERANCE,
-            ) else {
+                &mut y_out,
+                &mut poly_scratch,
+            ) {
                 return Ok((x, false, iteration, cost));
-            };
-            let d = solve_lower_transpose(&chol, nf, &y);
-            let step_inf = inf_norm(&d);
+            }
+            solve_lower_transpose_into(&chol, nf, &y_out, &mut d_step);
+            let step_inf = inf_norm(&d_step);
             if step_inf < x_tol {
                 return Ok((x, true, iteration, cost));
             }
 
             let mut t = 1.0_f64;
             while t >= 1e-10 {
-                let trial: Vec<f64> = (0..nf)
-                    .map(|k| {
-                        let idx = layout.free[k];
-                        (free_x[k] + t * d[k]).clamp(layout.lower[idx], layout.upper[idx])
-                    })
-                    .collect();
+                for k in 0..nf {
+                    let idx = layout.free[k];
+                    trial[k] =
+                        (free_x[k] + t * d_step[k]).clamp(layout.lower[idx], layout.upper[idx]);
+                }
                 let trial_full = layout.expand(&trial);
-                let trial_r = residuals(&trial_full).map_err(FitError::Callback)?;
+                let trial_r = residuals(&trial_full).map_err(|e| FitError::Callback(Some(e)))?;
                 let trial_cost = dot(&trial_r, &trial_r);
                 if trial_cost.is_finite() && trial_cost < cost {
-                    accepted = Some((trial, trial_r, trial_cost, t * step_inf));
+                    accepted = Some((trial.clone(), trial_r, trial_cost, t * step_inf));
                     break;
                 }
                 t *= 0.5;
@@ -1877,7 +2207,7 @@ where
         r = new_r;
         cost = new_cost;
         x = layout.expand(&free_x);
-        on_step(&x).map_err(FitError::Callback)?;
+        on_step(&x).map_err(|e| FitError::Callback(Some(e)))?;
         if moved < x_tol {
             return Ok((x, true, iteration, cost));
         }
@@ -2437,5 +2767,38 @@ mod tests {
         for i in 0..4 {
             assert!((ref_x[i] - proj[i]).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn trf_guards_handle_tangent_overshoot_and_zero_gradient() {
+        // Tiny positive rounding overshoot (<= 1e-12 * delta^2) clamps to 0.0.
+        let delta = 2.0;
+        let x_tiny = [delta * (1.0 + 1e-13), 0.0];
+        let s = [1.0, 0.0];
+        let (t1, t2) = intersect_trust_region(&x_tiny, &s, delta).expect("tiny overshoot clamped");
+        assert!(t1.is_finite() && t2.is_finite());
+
+        // Exact tangent step (b == 0, c == 0) returns (0.0, 0.0) without NaN.
+        let x_tan = [delta, 0.0];
+        let s_tan = [0.0, 1.0];
+        assert_eq!(
+            intersect_trust_region(&x_tan, &s_tan, delta).unwrap(),
+            (0.0, 0.0)
+        );
+
+        // Zero suf returns zero step and zero alpha.
+        let (p, alpha) = solve_lsq_trust_region(
+            2,
+            2,
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1.0, 0.0, 0.0, 1.0],
+            delta,
+            None,
+            0.01,
+            10,
+        );
+        assert_eq!(p, vec![0.0, 0.0]);
+        assert_eq!(alpha, 0.0);
     }
 }

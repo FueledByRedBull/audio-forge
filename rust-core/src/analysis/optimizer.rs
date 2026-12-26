@@ -6,10 +6,15 @@
 //! [`crate::analysis::spectral_ops`] directly in Rust without Python
 //! round-trips on the normal path.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyTuple};
 
+use crate::analysis::cancel::CancelToken;
 use crate::analysis::dynamic_bands::{
     build_dense_log_grid, center_bounds, estimate_band_snr_db, q_bounds,
     select_dynamic_band_layout, snr_aware_gain_upper_bounds, snr_weight_scale_dense,
@@ -18,10 +23,11 @@ use crate::analysis::dynamic_bands::{
     NUM_EQ_BANDS, SAMPLE_RATE, SNR_MIN_DB, UNKNOWN_EVIDENCE_MAX_BOOST_DB, UNKNOWN_EVIDENCE_Q_MAX,
 };
 use crate::analysis::eq_fit::{
-    bounded_least_squares, project_gains, refine_gains_detailed, FitError, LeastSquaresResult,
+    bounded_least_squares, bounded_least_squares_with_col_eval, project_gains,
+    refine_gains_detailed, refine_gains_detailed_with_col_eval, FitError, LeastSquaresResult,
 };
 use crate::analysis::eq_quality::{evaluate_eq_quality, weighted_target_error, EqQualityMetrics};
-use crate::analysis::eq_response::predict_eq_response;
+use crate::analysis::eq_response::{predict_eq_response, EqResponseWorkspace};
 use crate::analysis::spectral_ops::{
     np_clip_nan, np_interp, np_interp_scalar, np_median, snr_reliability_weight_slice,
 };
@@ -327,8 +333,12 @@ pub fn joint_gain_q_residuals(
     q_prior: &[f64],
     sample_rate: f64,
 ) -> Result<Vec<f64>, String> {
-    if params.len() < 2 * NUM_EQ_BANDS + 1 {
-        return Err("joint residual parameter vector is too short".to_string());
+    if params.len() != 3 * NUM_EQ_BANDS || base_centers_hz.len() != NUM_EQ_BANDS {
+        return Err(format!(
+            "joint residual parameter vector must have length {} matching base_centers_hz ({})",
+            3 * NUM_EQ_BANDS,
+            NUM_EQ_BANDS
+        ));
     }
     let gains = &params[..NUM_EQ_BANDS];
     let qs = &params[NUM_EQ_BANDS..2 * NUM_EQ_BANDS];
@@ -381,7 +391,13 @@ pub fn joint_gain_q_residuals(
         out.push(sqrt_lcoup * excess);
     }
 
-    let log_centers: Vec<f64> = centers_hz.iter().map(|&f| f.log10()).collect();
+    let log_centers: Vec<f64> = centers_hz
+        .iter()
+        .map(|&f| {
+            let safe = if f.is_nan() { f64::NAN } else { f.max(1e-6) };
+            safe.log10()
+        })
+        .collect();
     let mean_log = numpy_mean(&log_centers);
     let centered: Vec<f64> = log_centers.iter().map(|&lc| lc - mean_log).collect();
     let sq: Vec<f64> = centered.iter().map(|&c| c * c).collect();
@@ -398,6 +414,101 @@ pub fn joint_gain_q_residuals(
     out.push(LAMBDA_TILT.sqrt() * tilt_slope);
 
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_joint_gain_q_residuals(
+    gains: &[f64],
+    qs: &[f64],
+    centers_hz: &[f64],
+    measured_dense_db: &[f64],
+    target_dense_db: &[f64],
+    base_centers_hz: &[f64],
+    sqrt_weighted_scale: &[f64],
+    q_prior: &[f64],
+    eq_response: &[f64],
+    out: &mut [f64],
+) {
+    let nf = eq_response.len();
+    for i in 0..nf {
+        let error = target_dense_db[i] - (measured_dense_db[i] + eq_response[i]);
+        out[i] = sqrt_weighted_scale[i] * error;
+    }
+    let mut pos = nf;
+
+    let sqrt_lq = LAMBDA_Q.sqrt();
+    for (&q, &qp) in qs.iter().zip(q_prior.iter()) {
+        out[pos] = sqrt_lq * (q / qp).ln();
+        pos += 1;
+    }
+
+    let sqrt_lg = LAMBDA_G.sqrt();
+    let mut log2_centers = [0.0_f64; NUM_EQ_BANDS];
+    for (i, &f) in centers_hz.iter().enumerate() {
+        log2_centers[i] = if f.is_nan() { f64::NAN } else { f.max(1e-6) }.log2();
+    }
+    let mut spacing = [0.0_f64; NUM_EQ_BANDS - 1];
+    let mut slopes = [0.0_f64; NUM_EQ_BANDS - 1];
+    for i in 0..(NUM_EQ_BANDS - 1) {
+        let d = log2_centers[i + 1] - log2_centers[i];
+        let s = if d.is_nan() { f64::NAN } else { d.max(1e-6) };
+        spacing[i] = s;
+        slopes[i] = (gains[i + 1] - gains[i]) / s;
+    }
+    let mut local_span = [0.0_f64; NUM_EQ_BANDS - 2];
+    let mut total_span = 0.0_f64;
+    for i in 0..(NUM_EQ_BANDS - 2) {
+        let ls = 0.5 * (spacing[i] + spacing[i + 1]);
+        local_span[i] = ls;
+        total_span += ls;
+    }
+    let span_denom = if total_span.is_nan() {
+        f64::NAN
+    } else {
+        total_span.max(1e-6)
+    };
+    for i in 0..(NUM_EQ_BANDS - 2) {
+        let curv = (slopes[i + 1] - slopes[i]) / local_span[i];
+        out[pos] = sqrt_lg * curv * (local_span[i] / span_denom).sqrt();
+        pos += 1;
+    }
+
+    let sqrt_lc = LAMBDA_CENTER.sqrt();
+    for (&fc, &base_fc) in centers_hz.iter().zip(base_centers_hz.iter()) {
+        out[pos] = sqrt_lc * (fc / base_fc).ln();
+        pos += 1;
+    }
+
+    let sqrt_lcoup = LAMBDA_COUPLING.sqrt();
+    for i in 0..(NUM_EQ_BANDS - 1) {
+        let slope_lim = MAX_GAIN_SLOPE_DB_PER_OCTAVE * spacing[i];
+        let lim = if slope_lim.is_nan() {
+            f64::NAN
+        } else {
+            MAX_ADJ_GAIN_DIFF_DB.min(slope_lim)
+        };
+        let excess = ((gains[i + 1] - gains[i]).abs() - lim).max(0.0);
+        out[pos] = sqrt_lcoup * excess;
+        pos += 1;
+    }
+
+    let mut log10_centers = [0.0_f64; NUM_EQ_BANDS];
+    let mut sum_log = 0.0_f64;
+    for (i, &f) in centers_hz.iter().enumerate() {
+        let lc = if f.is_nan() { f64::NAN } else { f.max(1e-6) }.log10();
+        log10_centers[i] = lc;
+        sum_log += lc;
+    }
+    let mean_log = sum_log / NUM_EQ_BANDS as f64;
+    let mut denom = 0.0_f64;
+    let mut dot = 0.0_f64;
+    for i in 0..NUM_EQ_BANDS {
+        let c = log10_centers[i] - mean_log;
+        denom += c * c;
+        dot += c * gains[i];
+    }
+    let tilt_slope = if denom > 0.0 { dot / denom } else { 0.0 };
+    out[pos] = LAMBDA_TILT.sqrt() * tilt_slope;
 }
 
 /// Per-band confidence score combining residual support, coverage, SNR, and repeatability.
@@ -509,6 +620,42 @@ fn constrained_refinement_residuals(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fill_constrained_refinement_residuals(
+    candidate: &[f64],
+    measured_dense_db: &[f64],
+    target_dense_db: &[f64],
+    centers_hz: &[f64],
+    sqrt_weights: &[f64],
+    centered_log_centers: &[f64],
+    denominator: f64,
+    response: &[f64],
+    out: &mut [f64],
+) {
+    let nf = response.len();
+    for i in 0..nf {
+        let error = target_dense_db[i] - (measured_dense_db[i] + response[i]);
+        out[i] = sqrt_weights[i] * error;
+    }
+    let curvature = log_frequency_gain_curvature(candidate, centers_hz);
+    let sqrt_lg = LAMBDA_G.sqrt();
+    let mut pos = nf;
+    for c in curvature {
+        out[pos] = sqrt_lg * c;
+        pos += 1;
+    }
+    let tilt = if denominator > 0.0 {
+        let mut dot = 0.0;
+        for (&c, &g) in centered_log_centers.iter().zip(candidate.iter()) {
+            dot += c * g;
+        }
+        dot / denominator
+    } else {
+        0.0
+    };
+    out[pos] = LAMBDA_TILT.sqrt() * tilt;
+}
+
 /// Re-optimize gains symmetrically inside box and adjacent-slope bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn constrained_gain_refinement<C>(
@@ -521,8 +668,42 @@ pub fn constrained_gain_refinement<C>(
     weights: &[f64],
     gain_lower: Option<&[f64]>,
     gain_upper: Option<&[f64]>,
-    mut check_cancel: C,
+    check_cancel: C,
     sample_rate: f64,
+) -> Result<(Vec<f64>, bool), OptimizerError>
+where
+    C: FnMut() -> Result<(), OptimizerError>,
+{
+    let mut ws = EqResponseWorkspace::new(dense_freqs, sample_rate, gains.len());
+    let mut resp_buf = vec![0.0_f64; dense_freqs.len()];
+    constrained_gain_refinement_with_ws(
+        gains,
+        measured_dense_db,
+        target_dense_db,
+        qs,
+        centers_hz,
+        weights,
+        gain_lower,
+        gain_upper,
+        check_cancel,
+        &mut ws,
+        &mut resp_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn constrained_gain_refinement_with_ws<C>(
+    gains: &[f64],
+    measured_dense_db: &[f64],
+    target_dense_db: &[f64],
+    qs: &[f64],
+    centers_hz: &[f64],
+    weights: &[f64],
+    gain_lower: Option<&[f64]>,
+    gain_upper: Option<&[f64]>,
+    mut check_cancel: C,
+    ws: &mut EqResponseWorkspace,
+    resp_buf: &mut [f64],
 ) -> Result<(Vec<f64>, bool), OptimizerError>
 where
     C: FnMut() -> Result<(), OptimizerError>,
@@ -578,21 +759,55 @@ where
         vec![0.0; gains.len()]
     };
 
-    let result = refine_gains_detailed(
+    let m = ws.freq_len() + gains.len().saturating_sub(2) + 1;
+    let ws_ref = RefCell::new(ws);
+    let resp_ref = RefCell::new(resp_buf);
+    let result = refine_gains_detailed_with_col_eval(
         |candidate| {
-            constrained_refinement_residuals(
+            let mut ws_b = ws_ref.borrow_mut();
+            let mut rb = resp_ref.borrow_mut();
+            ws_b.eval_legacy_full_into(candidate, qs, centers_hz, &mut rb);
+            let mut out = vec![0.0_f64; m];
+            fill_constrained_refinement_residuals(
                 candidate,
-                dense_freqs,
                 measured_dense_db,
                 target_dense_db,
-                qs,
                 centers_hz,
                 &sqrt_weights,
                 &centered_log_centers,
                 denominator,
-                sample_rate,
-            )
-            .map_err(OptimizerError::InvalidInput)
+                &rb,
+                &mut out,
+            );
+            Ok(out)
+        },
+        |accepted| {
+            ws_ref
+                .borrow_mut()
+                .set_baseline_legacy(accepted, qs, centers_hz);
+        },
+        |band_idx, candidate, out| {
+            let ws_b = ws_ref.borrow();
+            let mut rb = resp_ref.borrow_mut();
+            ws_b.eval_single_band_perturbed(
+                band_idx,
+                candidate[band_idx],
+                qs[band_idx],
+                centers_hz[band_idx],
+                &mut rb,
+            );
+            fill_constrained_refinement_residuals(
+                candidate,
+                measured_dense_db,
+                target_dense_db,
+                centers_hz,
+                &sqrt_weights,
+                &centered_log_centers,
+                denominator,
+                &rb,
+                out,
+            );
+            Ok(())
         },
         &projected,
         lower,
@@ -607,7 +822,12 @@ where
     let (refined_x, refined_ok, _iters, _cost) = match result {
         Ok(val) => val,
         Err(FitError::InvalidInput(msg)) => return Err(OptimizerError::InvalidInput(msg)),
-        Err(FitError::Callback(err)) => return Err(err),
+        Err(FitError::Callback(Some(err))) => return Err(err),
+        Err(FitError::Callback(None)) => {
+            return Err(OptimizerError::InvalidInput(
+                "residual length changed between calls".to_string(),
+            ));
+        }
     };
 
     if refined_ok
@@ -675,8 +895,23 @@ pub fn validation_confidence(
     )
 }
 
-/// Gaussian smoothing in log2-frequency space.
+/// Truncated Gaussian smoothing in log2-frequency space.
+///
+/// Uses a precomputed symmetric 1D kernel fast path on uniform log2 grids
+/// (truncated at `|d| <= 8.5 * width`, where `exp(-0.5 * d^2) < f64::EPSILON`)
+/// and a truncated sliding-window fallback for non-uniform grids.
 pub fn smooth_log_frequency_values(freqs: &[f64], values: &[f64], width_octaves: f64) -> Vec<f64> {
+    let n = values.len();
+    if n == 0 || freqs.len() != n {
+        return values.to_vec();
+    }
+    if n == 1 {
+        return values.to_vec();
+    }
+
+    let width = width_octaves.max(1e-3);
+    let cutoff = 8.5 * width;
+    let inv_width = 1.0 / width;
     let log_freqs: Vec<f64> = freqs
         .iter()
         .map(|&f| {
@@ -684,23 +919,94 @@ pub fn smooth_log_frequency_values(freqs: &[f64], values: &[f64], width_octaves:
             safe.log2()
         })
         .collect();
-    let width = width_octaves.max(1e-3);
-    let mut weights = vec![0.0_f64; log_freqs.len()];
-    let mut smoothed = Vec::with_capacity(values.len());
-    for (index, &center) in log_freqs.iter().enumerate() {
-        for (w, &lf) in weights.iter_mut().zip(log_freqs.iter()) {
-            let distance = (lf - center) / width;
-            *w = (-0.5 * distance * distance).exp();
+
+    let all_finite = log_freqs.iter().all(|v| v.is_finite());
+    if all_finite {
+        let step = log_freqs[1] - log_freqs[0];
+        let uniform = step > 0.0
+            && log_freqs
+                .windows(2)
+                .all(|w| ((w[1] - w[0]) - step).abs() <= 1.0e-9 * step.max(1.0));
+        if uniform {
+            let half_radius = ((cutoff / step).ceil() as usize).min(n - 1);
+            let kernel: Vec<f64> = (0..=half_radius)
+                .map(|offset| {
+                    let d = (offset as f64 * step) * inv_width;
+                    (-0.5 * d * d).exp()
+                })
+                .collect();
+            let mut smoothed = Vec::with_capacity(n);
+            for index in 0..n {
+                let lo = index.saturating_sub(half_radius);
+                let hi = (index + half_radius).min(n - 1);
+                let mut weight_sum = 0.0_f64;
+                let mut weighted_sum = 0.0_f64;
+                for j in lo..=hi {
+                    let w = kernel[index.abs_diff(j)];
+                    weight_sum += w;
+                    weighted_sum += w * values[j];
+                }
+                if weight_sum <= 0.0 {
+                    smoothed.push(values[index]);
+                } else {
+                    smoothed.push(weighted_sum / weight_sum);
+                }
+            }
+            return smoothed;
         }
-        let weight_sum = numpy_sum(&weights);
+
+        let monotonic = log_freqs.windows(2).all(|w| w[1] >= w[0]);
+        if monotonic {
+            let mut smoothed = Vec::with_capacity(n);
+            let mut lo = 0usize;
+            let mut hi = 0usize;
+            for (index, &center) in log_freqs.iter().enumerate() {
+                while lo < n && center - log_freqs[lo] > cutoff {
+                    lo += 1;
+                }
+                if hi < lo {
+                    hi = lo;
+                }
+                while hi < n && log_freqs[hi] - center <= cutoff {
+                    hi += 1;
+                }
+                let mut weight_sum = 0.0_f64;
+                let mut weighted_sum = 0.0_f64;
+                for j in lo..hi {
+                    let d = (log_freqs[j] - center) * inv_width;
+                    let w = (-0.5 * d * d).exp();
+                    weight_sum += w;
+                    weighted_sum += w * values[j];
+                }
+                if weight_sum <= 0.0 {
+                    smoothed.push(values[index]);
+                } else {
+                    smoothed.push(weighted_sum / weight_sum);
+                }
+            }
+            return smoothed;
+        }
+    }
+
+    // Fallback for unsorted or NaN-containing frequency grids.
+    let mut smoothed = Vec::with_capacity(n);
+    for (index, &center) in log_freqs.iter().enumerate() {
+        let mut weight_sum = 0.0_f64;
+        let mut weighted_sum = 0.0_f64;
+        for (&lf, &v) in log_freqs.iter().zip(values.iter()) {
+            let diff = lf - center;
+            if diff.abs() > cutoff {
+                continue;
+            }
+            let d = diff * inv_width;
+            let w = (-0.5 * d * d).exp();
+            weight_sum += w;
+            weighted_sum += w * v;
+        }
         if weight_sum <= 0.0 {
             smoothed.push(values[index]);
         } else {
-            let mut dot = 0.0;
-            for (&w, &v) in weights.iter().zip(values.iter()) {
-                dot += w * v;
-            }
-            smoothed.push(dot / weight_sum);
+            smoothed.push(weighted_sum / weight_sum);
         }
     }
     smoothed
@@ -1508,38 +1814,70 @@ where
         })
         .collect();
 
-    // Stage 1: gain-only solve with fixed Q prior.
-    let stage1 = bounded_least_squares(
-        |candidate| {
-            check_cancel()?;
-            gain_only_residuals(
-                candidate,
-                &dense_freqs,
-                &measured_dense_db,
-                &target_dense_db,
-                &base_centers_hz,
-                &q_initial,
-                &weights,
-                req.sample_rate,
-            )
-            .map_err(OptimizerError::InvalidInput)
-        },
-        &gains_initial,
-        &dynamic_gain_lower,
-        &dynamic_gain_upper,
-        1e-6,
-        1e-6,
-        1e-6,
-        Some(120),
-    )
-    .map_err(|err| match err {
-        FitError::InvalidInput(msg) => OptimizerError::InvalidInput(msg),
-        FitError::Callback(cb) => cb,
-    })?;
+    // Stage 1: gain-only solve with fixed Q prior (incremental single-band Jacobian).
+    let mut ws = EqResponseWorkspace::new(&dense_freqs, req.sample_rate, NUM_EQ_BANDS);
+    let mut resp_buf = vec![0.0_f64; dense_freqs.len()];
+    let grid_scale = 256.0 / dense_freqs.len().max(1) as f64;
+    let sqrt_weighted_scale: Vec<f64> = weights.iter().map(|&w| (w * grid_scale).sqrt()).collect();
+
+    let stage1 = {
+        let ws_ref = RefCell::new(&mut ws);
+        let resp_ref = RefCell::new(&mut resp_buf);
+        let cancel_ref = RefCell::new(&mut check_cancel);
+        bounded_least_squares_with_col_eval(
+            |candidate| {
+                (cancel_ref.borrow_mut())()?;
+                let mut ws_b = ws_ref.borrow_mut();
+                let mut rb = resp_ref.borrow_mut();
+                ws_b.eval_legacy_full_into(candidate, &q_initial, &base_centers_hz, &mut rb);
+                let out = (0..dense_freqs.len())
+                    .map(|i| {
+                        let error = target_dense_db[i] - (measured_dense_db[i] + rb[i]);
+                        sqrt_weighted_scale[i] * error
+                    })
+                    .collect();
+                Ok(out)
+            },
+            |accepted| {
+                ws_ref
+                    .borrow_mut()
+                    .set_baseline_legacy(accepted, &q_initial, &base_centers_hz);
+            },
+            |band_idx, candidate, out| {
+                (cancel_ref.borrow_mut())()?;
+                let ws_b = ws_ref.borrow();
+                let mut rb = resp_ref.borrow_mut();
+                ws_b.eval_single_band_perturbed(
+                    band_idx,
+                    candidate[band_idx],
+                    q_initial[band_idx],
+                    base_centers_hz[band_idx],
+                    &mut rb,
+                );
+                for i in 0..dense_freqs.len() {
+                    let error = target_dense_db[i] - (measured_dense_db[i] + rb[i]);
+                    out[i] = sqrt_weighted_scale[i] * error;
+                }
+                Ok(())
+            },
+            &gains_initial,
+            &dynamic_gain_lower,
+            &dynamic_gain_upper,
+            1e-6,
+            1e-6,
+            1e-6,
+            Some(120),
+            None,
+        )
+        .map_err(|err| match err {
+            FitError::InvalidInput(msg) => OptimizerError::InvalidInput(msg),
+            FitError::Callback(cb) => cb,
+        })?
+    };
     check_cancel()?;
     let gains_stage1 = stage1.x;
 
-    // Stage 2: joint gains + Q + bounded center refinement.
+    // Stage 2: joint gains + Q + bounded center refinement (incremental single-band Jacobian).
     let (q_low, role_q_high) = q_bounds(&base_centers_hz);
     let q_high = confidence_q_upper_bounds(
         &role_q_high,
@@ -1571,33 +1909,86 @@ where
     params_upper.extend_from_slice(&q_high);
     params_upper.extend_from_slice(&center_high);
 
-    let stage2 = bounded_least_squares(
-        |candidate| {
-            check_cancel()?;
-            joint_gain_q_residuals(
-                candidate,
-                &dense_freqs,
-                &measured_dense_db,
-                &target_dense_db,
-                &base_centers_hz,
-                &weights,
-                &q_prior,
-                req.sample_rate,
-            )
-            .map_err(OptimizerError::InvalidInput)
-        },
-        &params_initial,
-        &params_lower,
-        &params_upper,
-        1e-4,
-        1e-4,
-        1e-6,
-        Some(180),
-    )
-    .map_err(|err| match err {
-        FitError::InvalidInput(msg) => OptimizerError::InvalidInput(msg),
-        FitError::Callback(cb) => cb,
-    })?;
+    let stage2_m =
+        dense_freqs.len() + NUM_EQ_BANDS + (NUM_EQ_BANDS - 2) + NUM_EQ_BANDS + NUM_EQ_BANDS;
+    let stage2 = {
+        let ws_ref = RefCell::new(&mut ws);
+        let resp_ref = RefCell::new(&mut resp_buf);
+        let cancel_ref = RefCell::new(&mut check_cancel);
+        bounded_least_squares_with_col_eval(
+            |candidate| {
+                (cancel_ref.borrow_mut())()?;
+                let gains = &candidate[..NUM_EQ_BANDS];
+                let qs = &candidate[NUM_EQ_BANDS..2 * NUM_EQ_BANDS];
+                let centers_hz = &candidate[2 * NUM_EQ_BANDS..];
+                let mut ws_b = ws_ref.borrow_mut();
+                let mut rb = resp_ref.borrow_mut();
+                ws_b.eval_legacy_full_into(gains, qs, centers_hz, &mut rb);
+                let mut out = vec![0.0_f64; stage2_m];
+                fill_joint_gain_q_residuals(
+                    gains,
+                    qs,
+                    centers_hz,
+                    &measured_dense_db,
+                    &target_dense_db,
+                    &base_centers_hz,
+                    &sqrt_weighted_scale,
+                    &q_prior,
+                    &rb,
+                    &mut out,
+                );
+                Ok(out)
+            },
+            |accepted| {
+                ws_ref.borrow_mut().set_baseline_legacy(
+                    &accepted[..NUM_EQ_BANDS],
+                    &accepted[NUM_EQ_BANDS..2 * NUM_EQ_BANDS],
+                    &accepted[2 * NUM_EQ_BANDS..],
+                );
+            },
+            |col_idx, candidate, out| {
+                (cancel_ref.borrow_mut())()?;
+                let band_idx = col_idx % NUM_EQ_BANDS;
+                let gains = &candidate[..NUM_EQ_BANDS];
+                let qs = &candidate[NUM_EQ_BANDS..2 * NUM_EQ_BANDS];
+                let centers_hz = &candidate[2 * NUM_EQ_BANDS..];
+                let ws_b = ws_ref.borrow();
+                let mut rb = resp_ref.borrow_mut();
+                ws_b.eval_single_band_perturbed(
+                    band_idx,
+                    gains[band_idx],
+                    qs[band_idx],
+                    centers_hz[band_idx],
+                    &mut rb,
+                );
+                fill_joint_gain_q_residuals(
+                    gains,
+                    qs,
+                    centers_hz,
+                    &measured_dense_db,
+                    &target_dense_db,
+                    &base_centers_hz,
+                    &sqrt_weighted_scale,
+                    &q_prior,
+                    &rb,
+                    out,
+                );
+                Ok(())
+            },
+            &params_initial,
+            &params_lower,
+            &params_upper,
+            1e-4,
+            1e-4,
+            1e-6,
+            Some(180),
+            None,
+        )
+        .map_err(|err| match err {
+            FitError::InvalidInput(msg) => OptimizerError::InvalidInput(msg),
+            FitError::Callback(cb) => cb,
+        })?
+    };
     check_cancel()?;
 
     let mut optimal_gains = stage2.x[..NUM_EQ_BANDS].to_vec();
@@ -1640,9 +2031,8 @@ where
         optimal_gains[i] = np_clip_nan(optimal_gains[i], final_gain_lower[i], final_gain_upper[i]);
     }
 
-    let (refined_gains, mut constraint_solver_success) = constrained_gain_refinement(
+    let (refined_gains, mut constraint_solver_success) = constrained_gain_refinement_with_ws(
         &optimal_gains,
-        &dense_freqs,
         &measured_dense_db,
         &target_dense_db,
         &optimal_qs,
@@ -1651,7 +2041,8 @@ where
         Some(&final_gain_lower),
         Some(&final_gain_upper),
         &mut check_cancel,
-        req.sample_rate,
+        &mut ws,
+        &mut resp_buf,
     )?;
     optimal_gains = refined_gains;
 
@@ -1666,9 +2057,8 @@ where
                 inactive_upper[i] = 0.0;
             }
         }
-        let (re_refined, re_ok) = constrained_gain_refinement(
+        let (re_refined, re_ok) = constrained_gain_refinement_with_ws(
             &optimal_gains,
-            &dense_freqs,
             &measured_dense_db,
             &target_dense_db,
             &optimal_qs,
@@ -1677,7 +2067,8 @@ where
             Some(&inactive_lower),
             Some(&inactive_upper),
             &mut check_cancel,
-            req.sample_rate,
+            &mut ws,
+            &mut resp_buf,
         )?;
         optimal_gains = re_refined;
         constraint_solver_success = constraint_solver_success && re_ok;
@@ -1731,7 +2122,7 @@ where
 // PyO3 conversion helpers & monkeypatch-aware execution path.
 // ---------------------------------------------------------------------------------------
 
-fn optimizer_err_to_py(py: Python<'_>, err: OptimizerError) -> PyErr {
+pub(crate) fn optimizer_err_to_py(py: Python<'_>, err: OptimizerError) -> PyErr {
     match err {
         OptimizerError::InvalidInput(msg) => PyValueError::new_err(msg),
         OptimizerError::Cancelled => match py
@@ -1755,6 +2146,17 @@ pub(crate) fn check_py_cancelled(
         }
     }
     Ok(())
+}
+
+pub(crate) fn check_py_cancelled_with_token(
+    py: Python<'_>,
+    cancel_check: Option<&Bound<'_, PyAny>>,
+    cancel_handle: Option<&Arc<AtomicBool>>,
+) -> PyResult<()> {
+    if cancel_handle.is_some_and(|h| h.load(Ordering::Acquire)) {
+        return Err(optimizer_err_to_py(py, OptimizerError::Cancelled));
+    }
+    check_py_cancelled(py, cancel_check)
 }
 
 fn read_1d_f64_labeled(value: &Bound<'_, PyAny>, label: &str) -> PyResult<Vec<f64>> {
@@ -3455,6 +3857,7 @@ pub(crate) fn auto_eq_validate_and_attenuate_solution<'py>(
     tilt_policy = None,
     fit_context = None,
     cancel_check = None,
+    cancel_token = None,
     sample_rate = None,
     hooks = None,
     headroom_callback = None,
@@ -3482,12 +3885,14 @@ pub(crate) fn auto_eq_calculate_eq_bands<'py>(
     tilt_policy: Option<&Bound<'py, PyAny>>,
     fit_context: Option<&Bound<'py, PyAny>>,
     cancel_check: Option<&Bound<'py, PyAny>>,
+    cancel_token: Option<&CancelToken>,
     sample_rate: Option<&Bound<'py, PyAny>>,
     hooks: Option<&Bound<'py, PyAny>>,
     headroom_callback: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     catch_panic(|| {
-        check_py_cancelled(py, cancel_check)?;
+        let cancel_handle = cancel_token.map(CancelToken::handle);
+        check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())?;
         let sr = match sample_rate {
             Some(val) => {
                 parse_py_float(val, "EQ analysis sample rate must be finite and positive")?
@@ -3641,7 +4046,9 @@ pub(crate) fn auto_eq_calculate_eq_bands<'py>(
             let result = if cancel_check.is_some_and(|c| !c.is_none()) {
                 let mut cancel_err: Option<PyErr> = None;
                 let res = calculate_eq_bands_fit(&req, || {
-                    if let Err(e) = check_py_cancelled(py, cancel_check) {
+                    if let Err(e) =
+                        check_py_cancelled_with_token(py, cancel_check, cancel_handle.as_ref())
+                    {
                         cancel_err = Some(e);
                         return Err(OptimizerError::Cancelled);
                     }
@@ -3657,8 +4064,17 @@ pub(crate) fn auto_eq_calculate_eq_bands<'py>(
                     Err(e) => return Err(optimizer_err_to_py(py, e)),
                 }
             } else {
-                py.detach(|| calculate_eq_bands_fit(&req, || Ok(())))
-                    .map_err(|e| optimizer_err_to_py(py, e))?
+                let handle = cancel_handle.clone();
+                py.detach(|| {
+                    calculate_eq_bands_fit(&req, || {
+                        if handle.as_ref().is_some_and(|h| h.load(Ordering::Acquire)) {
+                            Err(OptimizerError::Cancelled)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                })
+                .map_err(|e| optimizer_err_to_py(py, e))?
             };
             if let Some(fc) = fit_context {
                 if !fc.is_none() {
@@ -3896,5 +4312,41 @@ mod tests {
             .abstention_reasons
             .contains(&"capture quality score is too low".to_string()));
         assert!(res.band_gains.iter().all(|&g| g == 0.0));
+    }
+
+    #[test]
+    fn truncated_gaussian_matches_full_kernel_and_p2_guards() {
+        let freqs = geomspace(20.0, 20_000.0, 256);
+        let values: Vec<f64> = freqs
+            .iter()
+            .map(|&f| (f.log2() * 1.3).sin() * 4.0)
+            .collect();
+        let fast = smooth_log_frequency_values(&freqs, &values, 0.16);
+        let log_freqs: Vec<f64> = freqs.iter().map(|&f| f.max(20.0).log2()).collect();
+        for (i, &c) in log_freqs.iter().enumerate() {
+            let mut ws = 0.0;
+            let mut wv = 0.0;
+            for (&lf, &v) in log_freqs.iter().zip(values.iter()) {
+                let d = (lf - c) / 0.16;
+                let w = (-0.5 * d * d).exp();
+                ws += w;
+                wv += w * v;
+            }
+            assert!((fast[i] - wv / ws).abs() < 1e-12);
+        }
+
+        // joint_gain_q_residuals rejects wrong-length params vector.
+        let err = joint_gain_q_residuals(
+            &[0.0; 25],
+            &freqs,
+            &values,
+            &values,
+            &[100.0; NUM_EQ_BANDS],
+            &vec![1.0; freqs.len()],
+            &[1.0; NUM_EQ_BANDS],
+            SAMPLE_RATE,
+        )
+        .unwrap_err();
+        assert!(err.contains("length"));
     }
 }

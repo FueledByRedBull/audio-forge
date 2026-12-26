@@ -9,9 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyTuple};
 
 use super::numpy_mean;
-use super::spectral_ops::{
-    column_medians, hanning_window, np_clip_nan, rfft_mag_sq_frames, rfftfreq,
-};
+use super::spectral_ops::{cached_r2c_plan, column_medians, hanning_window, np_clip_nan, rfftfreq};
 use crate::catch_panic;
 use crate::py_buffer::{flattened_f64, to_py_f64_array};
 
@@ -145,48 +143,51 @@ pub fn persistent_shape_features(audio: &[f64]) -> Option<[f64; 6]> {
     let n_frames = (audio.len() - SHAPE_FRAME_SIZE) / SHAPE_HOP_SIZE + 1;
     let n_bins = SHAPE_FRAME_SIZE / 2 + 1;
 
-    let mut centered = vec![0.0; n_frames * SHAPE_FRAME_SIZE];
-    for f in 0..n_frames {
-        let start = f * SHAPE_HOP_SIZE;
-        let frame = &audio[start..start + SHAPE_FRAME_SIZE];
-        let mean = numpy_mean(frame);
-        let dst = &mut centered[f * SHAPE_FRAME_SIZE..(f + 1) * SHAPE_FRAME_SIZE];
-        for (d, &s) in dst.iter_mut().zip(frame.iter()) {
-            *d = s - mean;
-        }
-    }
-
     let window = hanning_window(SHAPE_FRAME_SIZE);
-    let power = rfft_mag_sq_frames(&centered, n_frames, SHAPE_FRAME_SIZE, &window);
     let frequencies = rfftfreq(SHAPE_FRAME_SIZE, 1.0 / SHAPE_SAMPLE_RATE as f64);
 
     // Match `np.linspace(4000.0, 11000.0, 4)`.
     let step = (11_000.0 - 4_000.0) / 3.0;
     let edges = [4_000.0, 4_000.0 + step, 4_000.0 + 2.0 * step, 11_000.0];
-
-    let mut values = vec![0.0; n_frames * 3];
-    let mut band_buf = Vec::with_capacity(n_bins);
-    for (band_idx, pair) in edges.windows(2).enumerate() {
-        let low = pair[0];
-        let high = pair[1];
+    let band_bin_masks: [[Vec<usize>; 3]; 3] = std::array::from_fn(|band_idx| {
+        let low = edges[band_idx];
+        let high = edges[band_idx + 1];
         let ratio = high / low;
         let bounds = [(low / ratio, low), (low, high), (high, high * ratio)];
-        let bin_masks: [Vec<usize>; 3] = std::array::from_fn(|b| {
+        std::array::from_fn(|b| {
             let (start, end) = bounds[b];
             frequencies
                 .iter()
                 .enumerate()
                 .filter_map(|(i, &freq)| (freq >= start && freq < end).then_some(i))
                 .collect()
-        });
+        })
+    });
 
-        for f in 0..n_frames {
-            let row = &power[f * n_bins..(f + 1) * n_bins];
+    let plan = cached_r2c_plan(SHAPE_FRAME_SIZE);
+    let mut input = plan.make_input_vec();
+    let mut spectrum = plan.make_output_vec();
+    let mut scratch = plan.make_scratch_vec();
+    let mut band_buf = Vec::with_capacity(n_bins);
+    let mut values = vec![0.0; n_frames * 3];
+
+    for f in 0..n_frames {
+        let start = f * SHAPE_HOP_SIZE;
+        let frame = &audio[start..start + SHAPE_FRAME_SIZE];
+        let mean = numpy_mean(frame);
+        for ((dst, &s), &w) in input.iter_mut().zip(frame.iter()).zip(window.iter()) {
+            *dst = (s - mean) * w;
+        }
+        plan.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
+            .expect("realfft buffers come from plan");
+
+        for band_idx in 0..3 {
             let mut levels = [0.0; 3];
             for b in 0..3 {
                 band_buf.clear();
-                for &bin_idx in &bin_masks[b] {
-                    band_buf.push(row[bin_idx]);
+                for &bin_idx in &band_bin_masks[band_idx][b] {
+                    let c = spectrum[bin_idx];
+                    band_buf.push(c.re * c.re + c.im * c.im);
                 }
                 let mean_power = numpy_mean(&band_buf);
                 if mean_power <= SHAPE_POWER_EPS {

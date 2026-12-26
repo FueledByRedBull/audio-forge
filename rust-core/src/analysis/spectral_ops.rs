@@ -6,13 +6,16 @@
 //! provides common FFT, windowing, percentile, median, interpolation, and VAD
 //! alignment helpers used by both `spectrum` and `noise_reference`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use realfft::num_complex::Complex;
-use realfft::RealFftPlanner;
+use realfft::{RealFftPlanner, RealToComplex};
 
 use super::{numpy_mean, numpy_sum, pairwise_sum};
 use crate::catch_panic;
@@ -82,26 +85,92 @@ pub(crate) fn periodic_hamming_window(size: usize) -> Vec<f64> {
         .collect()
 }
 
+/// Return a cached forward real-FFT plan for `size` (thread-local, lock-free).
+pub(crate) fn cached_r2c_plan(size: usize) -> Arc<dyn RealToComplex<f64>> {
+    const MAX_CACHED_PLANS: usize = 16;
+    type CachedPlanMap = HashMap<usize, Arc<dyn RealToComplex<f64>>>;
+    thread_local! {
+        static PLANNER: RefCell<(RealFftPlanner<f64>, CachedPlanMap)> =
+            RefCell::new((RealFftPlanner::new(), HashMap::new()));
+    }
+    PLANNER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(plan) = guard.1.get(&size) {
+            return Arc::clone(plan);
+        }
+        let plan = guard.0.plan_fft_forward(size);
+        let is_common = matches!(size, 1024 | 1920 | 2048 | 4096 | 8192 | 9600);
+        if is_common || guard.1.len() < MAX_CACHED_PLANS {
+            guard.1.insert(size, Arc::clone(&plan));
+        }
+        plan
+    })
+}
+
+/// In-place median with NaN propagation using O(N) `select_nth_unstable_by`.
+pub(crate) fn median_inplace(buf: &mut [f64]) -> f64 {
+    let n = buf.len();
+    if n == 0 || buf.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
+    let mid = n / 2;
+    let (_, &mut upper, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
+    if n.is_multiple_of(2) {
+        let lower = buf[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |acc, v| {
+                if v.total_cmp(&acc).is_gt() {
+                    v
+                } else {
+                    acc
+                }
+            });
+        0.5 * (lower + upper)
+    } else {
+        upper
+    }
+}
+
 /// `np.percentile` with linear interpolation and NaN propagation.
 pub(crate) fn np_percentile(values: &[f64], percentile: f64) -> f64 {
     np_quantile(values, percentile / 100.0)
 }
 
-/// `np.quantile` with linear interpolation and NaN propagation.
+/// `np.quantile` with linear interpolation and NaN propagation (O(N) selection).
 pub(crate) fn np_quantile(values: &[f64], quantile: f64) -> f64 {
     let n = values.len();
-    if n == 0 || quantile.is_nan() {
+    if n == 0 || quantile.is_nan() || values.iter().any(|v| v.is_nan()) {
         return f64::NAN;
     }
-    if values.iter().any(|v| v.is_nan()) {
-        return f64::NAN;
+    if n == 1 {
+        return values[0];
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable_by(f64::total_cmp);
-    quantile_sorted(&sorted, quantile)
+    let idx = quantile * (n - 1) as f64;
+    let lo = (idx.floor() as isize).clamp(0, (n - 1) as isize) as usize;
+    let hi = (idx.ceil() as isize).clamp(0, (n - 1) as isize) as usize;
+    let mut buf = values.to_vec();
+    let (_, &mut lo_val, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+    if lo == hi {
+        return lo_val;
+    }
+    let hi_val = right.iter().copied().fold(f64::INFINITY, |acc, v| {
+        if v.total_cmp(&acc).is_lt() {
+            v
+        } else {
+            acc
+        }
+    });
+    if lo_val == hi_val {
+        lo_val
+    } else {
+        let frac = idx - lo as f64;
+        lo_val + frac * (hi_val - lo_val)
+    }
 }
 
 /// Linear-interpolation quantile of a non-empty, sorted, NaN-free slice.
+#[allow(dead_code)]
 pub(crate) fn quantile_sorted(sorted: &[f64], quantile: f64) -> f64 {
     let n = sorted.len();
     if n == 1 {
@@ -118,22 +187,18 @@ pub(crate) fn quantile_sorted(sorted: &[f64], quantile: f64) -> f64 {
     }
 }
 
-/// `np.median` with NaN propagation.
+/// `np.median` with NaN propagation (O(N) selection).
 pub(crate) fn np_median(values: &[f64]) -> f64 {
     let n = values.len();
     if n == 0 || values.iter().any(|v| v.is_nan()) {
         return f64::NAN;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable_by(f64::total_cmp);
-    if n.is_multiple_of(2) {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    } else {
-        sorted[n / 2]
-    }
+    let mut buf = values.to_vec();
+    median_inplace(&mut buf)
 }
 
-/// Column-wise median of a row-major `rows x cols` slice.
+/// Column-wise median of a row-major `rows x cols` slice using tiled transpose
+/// for cache locality and in-place O(rows) selection.
 pub(crate) fn column_medians(matrix: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     if cols == 0 {
         return Vec::new();
@@ -141,14 +206,23 @@ pub(crate) fn column_medians(matrix: &[f64], rows: usize, cols: usize) -> Vec<f6
     if rows == 0 {
         return vec![f64::NAN; cols];
     }
-    let mut buf = Vec::with_capacity(rows);
+    const TILE: usize = 32;
+    let tile_cols = cols.min(TILE);
+    let mut tile_buf = vec![0.0_f64; tile_cols * rows];
     let mut out = Vec::with_capacity(cols);
-    for c in 0..cols {
-        buf.clear();
+    let mut c0 = 0usize;
+    while c0 < cols {
+        let width = (cols - c0).min(TILE);
         for r in 0..rows {
-            buf.push(matrix[r * cols + c]);
+            let row = &matrix[r * cols + c0..r * cols + c0 + width];
+            for (k, &v) in row.iter().enumerate() {
+                tile_buf[k * rows + r] = v;
+            }
         }
-        out.push(np_median(&buf));
+        for k in 0..width {
+            out.push(median_inplace(&mut tile_buf[k * rows..(k + 1) * rows]));
+        }
+        c0 += width;
     }
     out
 }
@@ -436,8 +510,7 @@ pub(crate) fn rfft_mag_sq_frames(
         }
         return out;
     }
-    let mut planner = RealFftPlanner::<f64>::new();
-    let plan = planner.plan_fft_forward(frame_size);
+    let plan = cached_r2c_plan(frame_size);
     let mut input = plan.make_input_vec();
     let mut spectrum: Vec<Complex<f64>> = plan.make_output_vec();
     let mut scratch = plan.make_scratch_vec();

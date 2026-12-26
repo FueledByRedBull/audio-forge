@@ -296,7 +296,7 @@ pub struct JointTuningResult {
 #[derive(Clone)]
 struct RenderedSuppressor {
     output_audio: Vec<f32>,
-    dry_audio: Vec<f32>,
+    dry_audio: Arc<Vec<f32>>,
     auto_makeup_activity: Vec<AutoMakeupActivityInput>,
     suppressor_latency_samples: usize,
     gate_chatter_event_count: f64,
@@ -309,6 +309,15 @@ struct RenderCacheKey {
     audio_id: u64,
     probs_id: u64,
     model: String,
+    settings_key: String,
+    vad_available: bool,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct DryCacheKey {
+    capture_name: String,
+    audio_id: u64,
+    probs_id: u64,
     settings_key: String,
     vad_available: bool,
 }
@@ -962,7 +971,7 @@ fn run_native_suppressor(
     })?;
     Ok(RenderedSuppressor {
         output_audio: res.output_audio,
-        dry_audio,
+        dry_audio: Arc::new(dry_audio),
         auto_makeup_activity,
         suppressor_latency_samples: res.suppressor_latency_samples,
         gate_chatter_event_count: res.gate_chatter_event_count as f64,
@@ -1071,7 +1080,9 @@ struct SplitView<'a> {
     speech_probs: &'a [f32],
     noise_vad_available: bool,
     speech_vad_available: bool,
-    speech_evidence_probs: &'a [f32],
+    active: &'a [bool],
+    tails: &'a [bool],
+    speech_in_rms: &'a [f64],
     namespace: &'static str,
     audio_id: u64,
     probs_id: u64,
@@ -1080,6 +1091,7 @@ struct SplitView<'a> {
 #[derive(Default)]
 struct SharedCaches {
     renders: Mutex<HashMap<RenderCacheKey, Arc<RenderSlot>>>,
+    dry_audios: Mutex<HashMap<DryCacheKey, Arc<Vec<f32>>>>,
     joined: Mutex<HashMap<(String, u64, u64), JoinedCapture>>,
 }
 
@@ -1110,6 +1122,13 @@ impl SharedCaches {
         key: RenderCacheKey,
         render_fn: impl FnOnce() -> Result<RenderedSuppressor, String>,
     ) -> Result<RenderedSuppressor, String> {
+        let dry_key = DryCacheKey {
+            capture_name: key.capture_name.clone(),
+            audio_id: key.audio_id,
+            probs_id: key.probs_id,
+            settings_key: key.settings_key.clone(),
+            vad_available: key.vad_available,
+        };
         let slot = {
             let mut map = self.renders.lock().unwrap_or_else(|e| e.into_inner());
             map.entry(key)
@@ -1125,7 +1144,16 @@ impl SharedCaches {
         {
             return Ok(cached);
         }
-        let rendered = render_fn()?;
+        let mut rendered = render_fn()?;
+        // Share identical gate-only dry audio across all noise models.
+        let shared_dry = {
+            let mut dry_map = self.dry_audios.lock().unwrap_or_else(|e| e.into_inner());
+            dry_map
+                .entry(dry_key)
+                .or_insert_with(|| Arc::clone(&rendered.dry_audio))
+                .clone()
+        };
+        rendered.dry_audio = shared_dry;
         *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(rendered.clone());
         Ok(rendered)
     }
@@ -1444,12 +1472,8 @@ where
             spec.threshold_delta,
             spec.release_delta,
         );
-        let active: Vec<bool> = split
-            .speech_evidence_probs
-            .iter()
-            .map(|&p| f64::from(p) >= VAD_SPEECH_EVIDENCE_THRESHOLD)
-            .collect();
-        let tails = tail_mask(&active);
+        let active = split.active;
+        let tails = split.tails;
         let continuous_vad = split.speech_vad_available && split.noise_vad_available;
 
         let joined = caches.get_or_join(split);
@@ -1504,8 +1528,14 @@ where
         }
         let speech_down =
             run_downstream(speech_out, speech_activity).map_err(JointTuningError::Runtime)?;
-        let noise_down =
-            run_downstream(noise_out, noise_activity).map_err(JointTuningError::Runtime)?;
+        let noise_down_runtime_ms =
+            if model_runtime_factor.is_none() || split.namespace == "holdout" {
+                run_downstream(noise_out, noise_activity)
+                    .map_err(JointTuningError::Runtime)?
+                    .candidate_runtime_ms
+            } else {
+                0.0
+            };
         if is_cancelled() {
             return Err(JointTuningError::Cancelled);
         }
@@ -1522,7 +1552,7 @@ where
         };
         let noise_in_rms = rms(settled_noise);
         let noise_out_rms = rms(settled_output);
-        let speech_in_rms = frame_rms(split.speech);
+        let speech_in_rms = split.speech_in_rms;
         let speech_out_rms = frame_rms(speech_out);
         let active_count = active
             .len()
@@ -1546,15 +1576,14 @@ where
         let denom_ms = (1000.0 * (split.noise.len() + split.speech.len()) as f64
             / SIMULATION_RATE as f64)
             .max(1.0);
-        let measured_runtime_factor = (rendered.runtime_ms
-            + speech_down.candidate_runtime_ms
-            + noise_down.candidate_runtime_ms)
-            / denom_ms;
+        let measured_runtime_factor =
+            (rendered.runtime_ms + speech_down.candidate_runtime_ms + noise_down_runtime_ms)
+                / denom_ms;
 
         let metrics = CandidateMetrics {
-            speech_retained_ratio: retained_ratio(&speech_out_rms, &speech_in_rms, &active),
+            speech_retained_ratio: retained_ratio(&speech_out_rms, speech_in_rms, active),
             false_closure_rate,
-            tail_retained_ratio: retained_ratio(&speech_out_rms, &speech_in_rms, &tails),
+            tail_retained_ratio: retained_ratio(&speech_out_rms, speech_in_rms, tails),
             noise_attenuation_db: db(noise_in_rms) - db(noise_out_rms),
             post_speech_noise_db: db(noise_out_rms),
             post_speech_noise_frame_count: (settled_output.len() / FRAME_SAMPLES) as f64,
@@ -1612,6 +1641,12 @@ where
     let training_noise_frames = noise_split / FRAME_SAMPLES;
     let training_speech_frames = speech_split / FRAME_SAMPLES;
     let training_evidence_probs = &speech_evidence_probs[..training_speech_frames];
+    let training_active: Vec<bool> = training_evidence_probs
+        .iter()
+        .map(|&p| f64::from(p) >= VAD_SPEECH_EVIDENCE_THRESHOLD)
+        .collect();
+    let training_tails = tail_mask(&training_active);
+    let training_speech_in_rms = frame_rms(&simulation_speech[..speech_split]);
 
     for candidate_model in &model_order_vec {
         if is_cancelled() {
@@ -1668,7 +1703,9 @@ where
                     speech_probs: &ev.speech_probs[..training_speech_frames],
                     noise_vad_available: ev.noise_vad_available,
                     speech_vad_available: ev.speech_vad_available,
-                    speech_evidence_probs: training_evidence_probs,
+                    active: &training_active,
+                    tails: &training_tails,
+                    speech_in_rms: &training_speech_in_rms,
                     namespace: "training",
                     audio_id: array_id("training", false),
                     probs_id: array_id("training", true)
@@ -1715,7 +1752,9 @@ where
                                                 [..training_speech_frames],
                                             noise_vad_available: ev.noise_vad_available,
                                             speech_vad_available: ev.speech_vad_available,
-                                            speech_evidence_probs: training_evidence_probs,
+                                            active: &training_active,
+                                            tails: &training_tails,
+                                            speech_in_rms: &training_speech_in_rms,
                                             namespace: "training",
                                             audio_id: array_id("training", false),
                                             probs_id: array_id("training", true)
@@ -1740,6 +1779,9 @@ where
                                         let ev_ref = &rest_ev[idx];
                                         let eval_ref = &eval_candidate;
                                         let arr_ref = array_id;
+                                        let active_ref: &[bool] = &training_active;
+                                        let tails_ref: &[bool] = &training_tails;
+                                        let speech_in_rms_ref: &[f64] = &training_speech_in_rms;
                                         scope.spawn(move || match ev_ref {
                                             Err(msg) => Err(JointTuningError::Runtime(msg.clone())),
                                             Ok(ev) => {
@@ -1752,7 +1794,9 @@ where
                                                         [..training_speech_frames],
                                                     noise_vad_available: ev.noise_vad_available,
                                                     speech_vad_available: ev.speech_vad_available,
-                                                    speech_evidence_probs: training_evidence_probs,
+                                                    active: active_ref,
+                                                    tails: tails_ref,
+                                                    speech_in_rms: speech_in_rms_ref,
                                                     namespace: "training",
                                                     audio_id: arr_ref("training", false),
                                                     probs_id: arr_ref("training", true)
@@ -1914,6 +1958,12 @@ where
                 let holdout_noise_frame = noise_split / FRAME_SAMPLES;
                 let holdout_speech_frame = speech_split / FRAME_SAMPLES;
                 let holdout_evidence = &speech_evidence_probs[holdout_speech_frame..];
+                let holdout_active: Vec<bool> = holdout_evidence
+                    .iter()
+                    .map(|&p| f64::from(p) >= VAD_SPEECH_EVIDENCE_THRESHOLD)
+                    .collect();
+                let holdout_tails = tail_mask(&holdout_active);
+                let holdout_speech_in_rms = frame_rms(&simulation_speech[speech_split..]);
                 let sel_spec = CandidateSpec {
                     base_gate: sel_cand.gate.clone(),
                     requested_strength: sel_cand.suppressor_strength,
@@ -1937,7 +1987,9 @@ where
                     speech_probs: &sel_ev.speech_probs[holdout_speech_frame..],
                     noise_vad_available: sel_ev.noise_vad_available,
                     speech_vad_available: sel_ev.speech_vad_available,
-                    speech_evidence_probs: holdout_evidence,
+                    active: &holdout_active,
+                    tails: &holdout_tails,
+                    speech_in_rms: &holdout_speech_in_rms,
                     namespace: "holdout",
                     audio_id: array_id("holdout", false),
                     probs_id: array_id("holdout", true) ^ gain_key_bits(sel_cand.gate.vad_pre_gain),
@@ -1949,7 +2001,9 @@ where
                     speech_probs: &inc_ev.speech_probs[holdout_speech_frame..],
                     noise_vad_available: inc_ev.noise_vad_available,
                     speech_vad_available: inc_ev.speech_vad_available,
-                    speech_evidence_probs: holdout_evidence,
+                    active: &holdout_active,
+                    tails: &holdout_tails,
+                    speech_in_rms: &holdout_speech_in_rms,
                     namespace: "holdout",
                     audio_id: array_id("holdout", false),
                     probs_id: array_id("holdout", true)
@@ -2787,7 +2841,7 @@ pub(crate) fn py_tune_gate_suppression_dynamics(
                     let rt_ms = py_map_f64(&res, "runtime_ms", 0.0).unwrap_or(0.0);
                     Ok(RenderedSuppressor {
                         output_audio: out_vec,
-                        dry_audio: dry_vec,
+                        dry_audio: Arc::new(dry_vec),
                         auto_makeup_activity: act_rows
                             .into_iter()
                             .map(|(a, b, c, d)| AutoMakeupActivityInput {
@@ -3043,7 +3097,7 @@ mod tests {
                 let frames = audio.len().div_ceil(FRAME_SAMPLES);
                 Ok(RenderedSuppressor {
                     output_audio: wet,
-                    dry_audio: audio.to_vec(),
+                    dry_audio: Arc::new(audio.to_vec()),
                     auto_makeup_activity: vec![
                         AutoMakeupActivityInput {
                             vad_probability: 0.8,

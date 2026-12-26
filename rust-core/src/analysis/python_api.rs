@@ -1,5 +1,8 @@
 //! PyO3 bindings for the offline analysis primitives.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use pyo3::buffer::{ElementType, PyUntypedBuffer};
 use pyo3::exceptions::{
     PyIndexError, PyOverflowError, PyRuntimeWarning, PyTypeError, PyValueError,
@@ -67,6 +70,9 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+const MAX_POLY_TAPS: usize = 65_536;
+const MAX_KAISER_CACHE_ENTRIES: usize = 32;
+
 /// Pure-Rust SciPy `resample_poly` default Kaiser-windowed sinc FIR taps
 /// (`beta = 5.0`, `half_length = 10 * max(up, down)`, normalized and scaled by `up`).
 fn kaiser_resample_taps(up: usize, down: usize) -> Vec<f64> {
@@ -96,6 +102,38 @@ fn kaiser_resample_taps(up: usize, down: usize) -> Vec<f64> {
         *tap = (*tap / total) * up_f;
     }
     taps
+}
+
+/// Guard and cache Kaiser resampling taps for reduced rates `(up, down)`.
+fn cached_kaiser_resample_taps(up: usize, down: usize) -> PyResult<Arc<Vec<f64>>> {
+    let count = super::resample_tap_count_checked(up, down)
+        .ok_or_else(|| PyValueError::new_err("resampling filter length overflows platform size"))?;
+    if count > MAX_POLY_TAPS {
+        return Err(PyValueError::new_err(format!(
+            "resampling ratio ({up}/{down}) requires {count} taps, exceeding limit {MAX_POLY_TAPS}"
+        )));
+    }
+    type TapCacheMap = HashMap<(usize, usize), Arc<Vec<f64>>>;
+    static CACHE: OnceLock<Mutex<TapCacheMap>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(up, down))
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let built = Arc::new(kaiser_resample_taps(up, down));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let is_common = matches!(
+        (up, down),
+        (1, 3) | (3, 1) | (160, 147) | (147, 160) | (1, 2) | (2, 1) | (3, 2) | (2, 3)
+    );
+    if is_common || guard.len() < MAX_KAISER_CACHE_ENTRIES {
+        guard.insert((up, down), Arc::clone(&built));
+    }
+    Ok(built)
 }
 
 /// `operator.index(rate)` as a positive integer; the removed Python raised
@@ -153,7 +191,7 @@ pub(crate) fn resample_poly<'py>(
             if values.is_empty() {
                 return py_buffer::to_py_f32_array(py, &[]);
             }
-            let taps = kaiser_resample_taps(up, down);
+            let taps = cached_kaiser_resample_taps(up, down)?;
             let output = py
                 .detach(|| super::resample_poly(&values, up, down, &taps))
                 .map_err(PyValueError::new_err)?;
@@ -169,7 +207,7 @@ pub(crate) fn resample_poly<'py>(
             if values.is_empty() {
                 return py_buffer::to_py_f64_array(py, &[]);
             }
-            let taps = kaiser_resample_taps(up, down);
+            let taps = cached_kaiser_resample_taps(up, down)?;
             let output = py
                 .detach(|| super::resample_poly(&values, up, down, &taps))
                 .map_err(PyValueError::new_err)?;
@@ -334,7 +372,7 @@ pub(crate) fn analyze_offline_vad<'py>(
                     &samples,
                     sample_rate,
                     pre_gain,
-                    |up, down| Ok::<_, PyErr>(kaiser_resample_taps(up, down)),
+                    |up, down| cached_kaiser_resample_taps(up, down).map(|t| (*t).clone()),
                     |prepared, rate| {
                         std::panic::catch_unwind(|| {
                             crate::audio::processor::silero_offline_probabilities(

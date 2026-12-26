@@ -11,12 +11,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping, PyTuple};
 
 use super::spectral_ops::{
-    column_medians, hamming_window as sym_hamming_window, hanning_window,
+    cached_r2c_plan, column_medians, hamming_window as sym_hamming_window, hanning_window,
     interpolate_vad_probabilities, log_freq_quadrature_weights, np_clip_nan, np_interp, np_median,
-    np_percentile, rfft_mag_sq_frames, rfftfreq, weighted_quantile,
-    VAD_NOISE_CONTAMINATION_THRESHOLD,
+    np_percentile, rfftfreq, weighted_quantile, VAD_NOISE_CONTAMINATION_THRESHOLD,
 };
-use super::{numpy_mean, numpy_sum};
+use super::{numpy_mean, numpy_sum, pairwise_sum_centered_sq, pairwise_sum_sq};
 use crate::catch_panic;
 use crate::py_buffer;
 
@@ -126,8 +125,7 @@ pub fn db_rms(audio: &[f64]) -> f64 {
     let power = if audio.is_empty() {
         0.0
     } else {
-        let sq: Vec<f64> = audio.iter().map(|&x| x * x).collect();
-        numpy_mean(&sq)
+        (0.0 + pairwise_sum_sq(audio)) / audio.len() as f64
     };
     10.0 * power.max(1e-18).log10()
 }
@@ -183,38 +181,50 @@ pub fn frame_analysis(
     }
     let frame_starts: Vec<i64> = (0..n_frames).map(|i| (i * hop_size) as i64).collect();
 
-    let mut centered = vec![0.0; n_frames * frame_size];
-    let mut frame_rms_db = Vec::with_capacity(n_frames);
-    let mut sq_buf = Vec::with_capacity(frame_size);
-    for f in 0..n_frames {
-        let start = f * hop_size;
-        let src = &audio[start..start + frame_size];
-        let mean = numpy_mean(src);
-        let dst = &mut centered[f * frame_size..(f + 1) * frame_size];
-        sq_buf.clear();
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            let c = s - mean;
-            *d = c;
-            sq_buf.push(c * c);
-        }
-        let power = numpy_mean(&sq_buf);
-        frame_rms_db.push(10.0 * power.max(1e-18).log10());
-    }
-
     let window = if hamming {
         sym_hamming_window(frame_size)
     } else {
         hanning_window(frame_size)
     };
-    let win_sq: Vec<f64> = window.iter().map(|&w| w * w).collect();
-    let normalization = numpy_sum(&win_sq).max(1e-18);
-
-    let mut spectra_power = rfft_mag_sq_frames(&centered, n_frames, frame_size, &window);
-    for p in &mut spectra_power {
-        *p /= normalization;
-    }
+    let normalization = (0.0 + pairwise_sum_sq(&window)).max(1e-18);
     let frequencies = rfftfreq(frame_size, 1.0 / fs);
     let n_bins = frequencies.len();
+
+    let mut frame_rms_db = Vec::with_capacity(n_frames);
+    let mut spectra_power = vec![0.0; n_frames * n_bins];
+    if frame_size == 1 {
+        let w = window[0];
+        for (f, slot) in spectra_power.iter_mut().enumerate().take(n_frames) {
+            let start = f * hop_size;
+            let src = &audio[start..start + 1];
+            let mean = numpy_mean(src);
+            let c = src[0] - mean;
+            frame_rms_db.push(10.0 * (c * c).max(1e-18).log10());
+            let x = c * w;
+            *slot = (x * x) / normalization;
+        }
+    } else {
+        let plan = cached_r2c_plan(frame_size);
+        let mut input = plan.make_input_vec();
+        let mut spectrum = plan.make_output_vec();
+        let mut scratch = plan.make_scratch_vec();
+        for f in 0..n_frames {
+            let start = f * hop_size;
+            let src = &audio[start..start + frame_size];
+            let mean = numpy_mean(src);
+            let power = (0.0 + pairwise_sum_centered_sq(src, mean)) / frame_size as f64;
+            frame_rms_db.push(10.0 * power.max(1e-18).log10());
+            for ((dst, &s), &w) in input.iter_mut().zip(src.iter()).zip(window.iter()) {
+                *dst = (s - mean) * w;
+            }
+            plan.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
+                .expect("realfft buffers come from plan");
+            let dst = &mut spectra_power[f * n_bins..(f + 1) * n_bins];
+            for (d, c) in dst.iter_mut().zip(spectrum.iter()) {
+                *d = (c.re * c.re + c.im * c.im) / normalization;
+            }
+        }
+    }
     let spectra_db: Vec<f64> = spectra_power
         .iter()
         .map(|&p| 10.0 * p.max(1e-18).log10())

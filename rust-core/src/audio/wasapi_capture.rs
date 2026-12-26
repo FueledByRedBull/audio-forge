@@ -1,10 +1,10 @@
 //! Windows capture stream on a short shared-mode engine period (`IAudioClient3`).
 //!
-//! At 48 kHz, period selection prefers exact divisors of 480 frames (`160` =
-//! 3.33 ms, `240` = 5.0 ms) so RNNoise and DeepFilterNet3 avoid frame-beat
-//! penalties while Bypass/Off saves 5.0-6.7 ms of capture latency. Any endpoint
-//! that offers nothing shorter, fails initialization, or fails before capturing
-//! one second of audio falls back cleanly to cpal.
+//! At 48 kHz, period selection prefers exact divisors of 480 frames (`96` =
+//! 2.0 ms, `120` = 2.5 ms, `160` = 3.33 ms, `240` = 5.0 ms) so RNNoise and
+//! DeepFilterNet3 avoid frame-beat penalties while minimizing capture latency.
+//! Any endpoint that offers nothing shorter, fails initialization, or fails
+//! before capturing one second of audio falls back cleanly to cpal.
 
 use super::bounded::{self, Unanswered};
 use super::input::{InputCapturer, InputDeviceBuffer, InputFailure};
@@ -17,9 +17,9 @@ use super::wasapi_render::{
     MixFormat, ProbeSlot, RunFailure, RunProgress, UnknownVtbl, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
     AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     E_FAIL, E_INVALIDARG, E_POINTER, FLOAT_SUBFORMAT, HNS_PER_SECOND, MAX_SILENT_WAITS,
-    PCM_SUBFORMAT, PROBE_TIMED_OUT, PROBE_TIMEOUT, TARGET_LOW_PERIOD_HNS, WAIT_MS, WAIT_OBJECT_0,
-    WAIT_OBJECT_1, WAIT_TIMEOUT, WAVEFORMATEXTENSIBLE_LEN, WAVEFORMATEX_LEN,
-    WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_PCM,
+    MAX_ZERO_FRAME_WAITS, PCM_SUBFORMAT, PROBE_TIMED_OUT, PROBE_TIMEOUT, TARGET_LOW_PERIOD_HNS,
+    WAIT_MS, WAIT_OBJECT_0, WAIT_OBJECT_1, WAIT_TIMEOUT, WAVEFORMATEXTENSIBLE_LEN,
+    WAVEFORMATEX_LEN, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_PCM,
 };
 use cpal::SampleFormat;
 use std::ffi::c_void;
@@ -37,8 +37,8 @@ const IID_AUDIO_CAPTURE_CLIENT: Guid = Guid(
     [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
 );
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
-/// Exact divisors of the 480-sample suppressor frame at 48 kHz (3.33 ms, 2.5 ms, 2.0 ms, 5.0 ms).
-const PREFERRED_48K_CAPTURE_PERIODS: [u32; 4] = [160, 120, 96, 240];
+/// Exact divisors of the 480-sample suppressor frame at 48 kHz (2.0 ms, 2.5 ms, 3.33 ms, 5.0 ms).
+const PREFERRED_48K_CAPTURE_PERIODS: [u32; 4] = [96, 120, 160, 240];
 /// Floor for requested exclusive capture period (2.0 ms in 100 ns units).
 const MIN_EXCLUSIVE_PERIOD_HNS: i64 = 20_000;
 const LOW_PERIOD_CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -168,9 +168,10 @@ struct CaptureClientVtbl {
 }
 
 /// Choose the shared-mode capture period. At 48 kHz, prefer exact divisors of
-/// 480 (`160` or `240` frames) when offered by the driver's fundamental period
-/// so neural suppressors avoid frame-beat penalties. Only fall back to another
-/// shorter period when no divisor of 480 is offered.
+/// 480 in `[96, 120, 160, 240]` (lowest latency first) when offered by the
+/// driver's fundamental period so neural suppressors avoid frame-beat
+/// penalties. Only fall back to another shorter period when no divisor of 480
+/// is offered.
 pub(super) fn select_capture_period_frames(
     periods: EnginePeriods,
     sample_rate: u32,
@@ -277,6 +278,8 @@ fn read_standard_capture_buffer(
     fixed_frames: Option<u32>,
 ) -> Result<InputDeviceBuffer, Hresult> {
     let _apartment = Apartment::enter()?;
+    // Declared before `audio` so the COM client releases before the event handle closes.
+    let audio_event = Event::new()?;
     let audio = RenderClient::activate(endpoint_id)?;
     let (mut frames, mut default_period, mut minimum_period) = (0_u32, 0_i64, 0_i64);
     // SAFETY: The client is live, the format outlives the call, and out pointers are valid.
@@ -290,6 +293,10 @@ fn read_standard_capture_buffer(
             0,
             format.as_ptr(),
             null(),
+        ))?;
+        check((audio.vtbl().set_event_handle)(
+            audio.raw(),
+            audio_event.raw(),
         ))?;
         check((audio.vtbl().get_buffer_size)(audio.raw(), &mut frames))?;
         check((audio.vtbl().get_device_period)(
@@ -490,6 +497,9 @@ impl CaptureClient {
             // the driver's aligned frame count.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             check(unsafe { (audio.vtbl().get_buffer_size)(audio.raw(), &mut aligned_frames) })?;
+            if aligned_frames == 0 {
+                return Err(E_FAIL);
+            }
             effective_period_hns = aligned_buffer_hns(aligned_frames, sample_rate);
             audio = RenderClient::activate(endpoint_id)?;
             // SAFETY: Fresh client initialized once with aligned duration and period.
@@ -588,42 +598,64 @@ impl CaptureClient {
                     &mut device_pos,
                     &mut qpc_pos,
                 ))?;
+                let mut slice_err: Option<Hresult> = None;
                 if frames > 0 {
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data.is_null() {
                         capturer.capture_silence(frames as usize);
-                    } else if matches!(self.format, ExclusiveFormat::F32) {
-                        let samples = frames as usize * self.channels;
-                        capturer.capture(std::slice::from_raw_parts(data.cast::<f32>(), samples));
-                    } else {
-                        let sample_bytes = self.format.bytes_per_sample();
-                        let total_samples = frames as usize * self.channels;
-                        let total_bytes = total_samples * sample_bytes;
-                        let raw = std::slice::from_raw_parts(data.cast::<u8>(), total_bytes);
-                        let scratch_frames = (self.convert_scratch.len() / self.channels).max(1);
-                        let chunk_samples = scratch_frames * self.channels;
-                        let mut sample_offset = 0_usize;
-                        while sample_offset < total_samples {
-                            let remaining = total_samples - sample_offset;
-                            let batch_samples = remaining.min(chunk_samples);
-                            let byte_start = sample_offset * sample_bytes;
-                            let byte_end = byte_start + batch_samples * sample_bytes;
-                            let converted = convert_pcm_bytes_to_f32(
-                                &raw[byte_start..byte_end],
-                                self.format,
-                                &mut self.convert_scratch[..batch_samples],
-                            );
-                            if converted > 0 {
-                                capturer.capture(&self.convert_scratch[..converted]);
+                        captured_frames = captured_frames.saturating_add(frames);
+                    } else if let Some(total_samples) = (frames as usize).checked_mul(self.channels)
+                    {
+                        if matches!(self.format, ExclusiveFormat::F32) {
+                            if !(data as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                                slice_err = Some(E_FAIL);
+                            } else {
+                                capturer.capture(std::slice::from_raw_parts(
+                                    data.cast::<f32>(),
+                                    total_samples,
+                                ));
+                                captured_frames = captured_frames.saturating_add(frames);
                             }
-                            sample_offset += batch_samples;
+                        } else {
+                            let sample_bytes = self.format.bytes_per_sample();
+                            if let Some(total_bytes) = total_samples.checked_mul(sample_bytes) {
+                                let raw =
+                                    std::slice::from_raw_parts(data.cast::<u8>(), total_bytes);
+                                let scratch_frames =
+                                    (self.convert_scratch.len() / self.channels).max(1);
+                                let chunk_samples = scratch_frames * self.channels;
+                                let mut sample_offset = 0_usize;
+                                while sample_offset < total_samples {
+                                    let remaining = total_samples - sample_offset;
+                                    let batch_samples = remaining.min(chunk_samples);
+                                    let byte_start = sample_offset * sample_bytes;
+                                    let byte_end = byte_start + batch_samples * sample_bytes;
+                                    let converted = convert_pcm_bytes_to_f32(
+                                        &raw[byte_start..byte_end],
+                                        self.format,
+                                        &mut self.convert_scratch[..batch_samples],
+                                    );
+                                    if converted > 0 {
+                                        capturer.capture(&self.convert_scratch[..converted]);
+                                    }
+                                    sample_offset += batch_samples;
+                                }
+                                captured_frames = captured_frames.saturating_add(frames);
+                            } else {
+                                slice_err = Some(E_INVALIDARG);
+                            }
                         }
+                    } else {
+                        slice_err = Some(E_INVALIDARG);
                     }
-                    captured_frames = captured_frames.saturating_add(frames);
                 }
-                check((self.capture.vtbl().release_buffer)(
+                let release_res = check((self.capture.vtbl().release_buffer)(
                     self.capture.raw(),
                     frames,
-                ))?;
+                ));
+                if let Some(err) = slice_err {
+                    return Err(err);
+                }
+                release_res?;
             }
         }
     }
@@ -651,19 +683,28 @@ impl CaptureClient {
         })?;
         let waits = [stop.raw(), self.audio_event.raw()];
         let mut silent_waits = 0;
+        let mut zero_frame_waits = 0;
         let mut progress = RunProgress::new(self.sample_rate);
         let result = loop {
             // SAFETY: Both handles stay open for the wait.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             match unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, WAIT_MS) } {
                 WAIT_OBJECT_0 => break Ok(()),
-                WAIT_OBJECT_1 => {
-                    silent_waits = 0;
-                    match self.drain(capturer) {
-                        Ok(frames) => progress.filled(frames),
-                        Err(hresult) => break Err(hresult),
+                WAIT_OBJECT_1 => match self.drain(capturer) {
+                    Ok(frames) => {
+                        if frames > 0 {
+                            silent_waits = 0;
+                            zero_frame_waits = 0;
+                            progress.filled(frames);
+                        } else {
+                            zero_frame_waits += 1;
+                            if zero_frame_waits >= MAX_ZERO_FRAME_WAITS {
+                                break Err(E_FAIL);
+                            }
+                        }
                     }
-                }
+                    Err(hresult) => break Err(hresult),
+                },
                 WAIT_TIMEOUT => {
                     let mut padding = 0_u32;
                     // SAFETY: The client is live and `padding` is valid.
@@ -1021,7 +1062,17 @@ mod tests {
 
     #[test]
     fn capture_period_prefers_480_divisors_at_48khz() {
-        // Fine fundamental (e.g. VB-Cable) picks 160 (exact 480/3 = 3.33 ms).
+        // Fine fundamental offering min=96 picks 96 (exact 480/5 = 2.0 ms).
+        assert_eq!(
+            select_capture_period_frames(periods(480, 1, 96, 480), 48_000),
+            Some(96)
+        );
+        // Min 100 skips 96 and picks 120 (exact 480/4 = 2.5 ms).
+        assert_eq!(
+            select_capture_period_frames(periods(480, 1, 100, 480), 48_000),
+            Some(120)
+        );
+        // Fine fundamental with min 128 (e.g. VB-Cable non-RAW) skips 96/120 and picks 160 (exact 480/3 = 3.33 ms).
         assert_eq!(
             select_capture_period_frames(periods(480, 1, 128, 480), 48_000),
             Some(160)
@@ -1041,7 +1092,7 @@ mod tests {
             select_capture_period_frames(periods(480, 96, 96, 480), 48_000),
             Some(96)
         );
-        // Min 200 skips 160/120/96 and picks 240.
+        // Min 200 skips 96/120/160 and picks 240.
         assert_eq!(
             select_capture_period_frames(periods(480, 1, 200, 480), 48_000),
             Some(240)

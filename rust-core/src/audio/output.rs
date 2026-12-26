@@ -10,7 +10,7 @@ use cpal::{
     BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedStreamConfig,
 };
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::buffer::AudioConsumer;
@@ -264,34 +264,39 @@ impl RawModeOutcome {
     }
 }
 
-/// Lock-free atomic storage for a [`RawModeOutcome`].
+/// Lock-free atomic storage for a [`RawModeOutcome`], packed into a single
+/// `AtomicU64` so readers never observe a torn `(status, hresult)` pair.
 pub(crate) struct AtomicRawMode {
-    status: AtomicU8,
-    has_hresult: AtomicBool,
-    hresult: AtomicI32,
+    packed: AtomicU64,
 }
 
 impl AtomicRawMode {
+    #[inline]
+    const fn pack(outcome: RawModeOutcome) -> u64 {
+        let (has_hr, hr_bits) = match outcome.hresult {
+            Some(hr) => (1_u64 << 32, (hr as u32) as u64),
+            None => (0_u64, 0_u64),
+        };
+        let status = (outcome.status as u8 as u64) << 40;
+        status | has_hr | hr_bits
+    }
+
+    #[inline]
+    fn unpack(bits: u64) -> RawModeOutcome {
+        let status = RawModeStatus::from_u8(((bits >> 40) & 0xFF) as u8);
+        let has_hr = ((bits >> 32) & 1) != 0;
+        let hresult = has_hr.then_some((bits & 0xFFFF_FFFF) as u32 as i32);
+        RawModeOutcome { status, hresult }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
-            status: AtomicU8::new(RawModeStatus::NotRequested as u8),
-            has_hresult: AtomicBool::new(false),
-            hresult: AtomicI32::new(0),
+            packed: AtomicU64::new(Self::pack(RawModeOutcome::not_requested())),
         }
     }
 
     pub(crate) fn store(&self, outcome: RawModeOutcome) {
-        match outcome.hresult {
-            Some(hr) => {
-                self.hresult.store(hr, Ordering::Relaxed);
-                self.has_hresult.store(true, Ordering::Release);
-            }
-            None => {
-                self.has_hresult.store(false, Ordering::Release);
-                self.hresult.store(0, Ordering::Relaxed);
-            }
-        }
-        self.status.store(outcome.status as u8, Ordering::Release);
+        self.packed.store(Self::pack(outcome), Ordering::Release);
     }
 
     pub(crate) fn reset(&self) {
@@ -299,20 +304,16 @@ impl AtomicRawMode {
     }
 
     pub(crate) fn status(&self) -> RawModeStatus {
-        RawModeStatus::from_u8(self.status.load(Ordering::Acquire))
+        Self::unpack(self.packed.load(Ordering::Acquire)).status
     }
 
     pub(crate) fn hresult(&self) -> Option<i32> {
-        self.has_hresult
-            .load(Ordering::Acquire)
-            .then(|| self.hresult.load(Ordering::Relaxed))
+        Self::unpack(self.packed.load(Ordering::Acquire)).hresult
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn load(&self) -> RawModeOutcome {
-        let status = self.status();
-        let hresult = self.hresult();
-        RawModeOutcome { status, hresult }
+        Self::unpack(self.packed.load(Ordering::Acquire))
     }
 }
 

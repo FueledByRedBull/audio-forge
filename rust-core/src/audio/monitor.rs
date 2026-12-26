@@ -19,9 +19,9 @@ use super::output::{AudioOutput, OutputStreamSetup};
 const MONITOR_MAX_BACKLOG_MS: usize = 40;
 const MONITOR_TARGET_BACKLOG_MS: usize = 10;
 #[cfg(windows)]
-const MONITOR_LOW_PERIOD_MAX_BACKLOG_MS: usize = 32;
+const MONITOR_LOW_PERIOD_MAX_BACKLOG_MS: usize = 24;
 #[cfg(windows)]
-const MONITOR_LOW_PERIOD_TARGET_BACKLOG_MS: usize = 8;
+const MONITOR_LOW_PERIOD_TARGET_BACKLOG_MS: usize = 4;
 /// Gentle fractional rate trim ceiling (+/-0.25%, <4 cents) to absorb USB
 /// crystal clock skew continuously without clicks or hard drops.
 const MONITOR_MAX_DRIFT_RATIO: f64 = 0.0025;
@@ -150,6 +150,14 @@ pub(crate) struct MonitorRenderer {
     current_gain: f32,
     last_output: f32,
     scratch: Vec<f32>,
+    scratch_pos: usize,
+    scratch_len: usize,
+    last_frames: usize,
+    cached_ema_alpha: f64,
+    mute_fade_len: usize,
+    mute_fade_pos: usize,
+    mute_fade_start: f32,
+    mute_fading: bool,
     gain_bits: Arc<AtomicU32>,
     recording_active: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
@@ -193,6 +201,14 @@ impl MonitorRenderer {
             current_gain: 0.0,
             last_output: 0.0,
             scratch: vec![0.0; MONITOR_SCRATCH_CAPACITY],
+            scratch_pos: 0,
+            scratch_len: 0,
+            last_frames: 0,
+            cached_ema_alpha: 0.0,
+            mute_fade_len: (((u64::from(dst) * 3) + 1000) / 2000).max(1) as usize,
+            mute_fade_pos: 0,
+            mute_fade_start: 0.0,
+            mute_fading: false,
             gain_bits,
             recording_active,
             output_muted,
@@ -215,6 +231,8 @@ impl MonitorRenderer {
         self.history_filled = 0;
         self.drift_error_ema = 0.0;
         self.drift_integral_ratio = 0.0;
+        self.scratch_pos = 0;
+        self.scratch_len = 0;
     }
 
     #[inline]
@@ -243,13 +261,21 @@ impl MonitorRenderer {
     }
 
     #[inline]
-    fn pop_one(consumer: &mut AudioConsumer) -> Option<f32> {
-        let mut buf = [0.0_f32; 1];
-        if consumer.read(&mut buf) == 1 {
-            Some(buf[0])
-        } else {
-            None
+    fn next_sample(&mut self) -> Option<f32> {
+        if self.scratch_pos >= self.scratch_len {
+            let consumer = self.consumer.consumer_mut()?;
+            let read = consumer.read(&mut self.scratch);
+            if read == 0 {
+                self.scratch_pos = 0;
+                self.scratch_len = 0;
+                return None;
+            }
+            self.scratch_pos = 0;
+            self.scratch_len = read;
         }
+        let sample = self.scratch[self.scratch_pos];
+        self.scratch_pos += 1;
+        Some(sample)
     }
 
     fn drain_consumer(&mut self, max_samples: usize) {
@@ -307,26 +333,70 @@ impl MonitorRenderer {
             if avail > 0 {
                 self.drain_consumer(avail);
             }
+            if !self.mute_fading && self.last_output.abs() > 1.0e-5 {
+                self.mute_fading = true;
+                self.mute_fade_pos = 0;
+                self.mute_fade_start = self.last_output;
+            }
             self.reset_resampler_state();
             self.current_gain = 0.0;
             self.last_output = 0.0;
             let silence = Self::convert_sample::<T>(0.0);
-            for slot in data.iter_mut() {
-                *slot = silence;
+            if self.mute_fading {
+                let fade_len = self.mute_fade_len.max(1);
+                for frame in 0..frames {
+                    let sample = if self.mute_fade_pos < fade_len {
+                        let t = (self.mute_fade_pos + 1) as f32 / fade_len as f32;
+                        self.mute_fade_pos += 1;
+                        self.mute_fade_start * (1.0 - t)
+                    } else {
+                        0.0
+                    };
+                    let converted = Self::convert_sample::<T>(sample);
+                    let base = frame * num_channels;
+                    for ch in 0..num_channels {
+                        data[base + ch] = converted;
+                    }
+                }
+                if self.mute_fade_pos >= fade_len {
+                    self.mute_fading = false;
+                    self.mute_fade_pos = 0;
+                    self.mute_fade_start = 0.0;
+                }
+            } else {
+                for slot in data.iter_mut() {
+                    *slot = silence;
+                }
             }
             return;
         }
+        self.mute_fading = false;
+        self.mute_fade_pos = 0;
+        self.mute_fade_start = 0.0;
 
         let max_backlog = (self.source_sample_rate as usize * self.max_backlog_ms) / 1000;
         let target_backlog = (self.source_sample_rate as usize * self.target_backlog_ms) / 1000;
+        let buffered = self.scratch_len.saturating_sub(self.scratch_pos);
         let mut avail = self
             .consumer
             .consumer_mut()
-            .map_or(0, |consumer| consumer.len());
+            .map_or(0, |consumer| consumer.len())
+            .saturating_add(buffered);
         if avail > max_backlog.max(target_backlog + 1) {
-            self.drain_consumer(avail - target_backlog);
+            let mut to_drop = avail - target_backlog;
+            if to_drop >= buffered {
+                to_drop -= buffered;
+                self.drain_consumer(to_drop);
+                self.reset_resampler_state();
+            } else {
+                self.scratch_pos += to_drop;
+                self.phase = 0.0;
+                self.history = [0.0; 4];
+                self.history_filled = 0;
+                self.drift_error_ema = 0.0;
+                self.drift_integral_ratio = 0.0;
+            }
             avail = target_backlog;
-            self.reset_resampler_state();
             // Smoothly ramp back in over ~4 ms so an emergency trim never clicks.
             self.current_gain = 0.0;
         }
@@ -335,8 +405,12 @@ impl MonitorRenderer {
         // sustained crystal clock skew with zero steady-state lag while staying
         // bounded to +/-0.25% (<4 cents).
         let dt_s = frames as f64 / f64::from(self.target_sample_rate);
+        if frames != self.last_frames {
+            self.last_frames = frames;
+            self.cached_ema_alpha = 1.0 - (-(dt_s * 1000.0) / MONITOR_DRIFT_EMA_TAU_MS).exp();
+        }
+        let ema_alpha = self.cached_ema_alpha;
         let raw_error_samples = avail as f64 - target_backlog as f64;
-        let ema_alpha = 1.0 - (-(dt_s * 1000.0) / MONITOR_DRIFT_EMA_TAU_MS).exp();
         self.drift_error_ema += ema_alpha * (raw_error_samples - self.drift_error_ema);
         let error_sec = self.drift_error_ema / f64::from(self.source_sample_rate);
         let raw_p = MONITOR_PI_KP * error_sec;
@@ -366,8 +440,7 @@ impl MonitorRenderer {
             let mut produced = None;
             if self.consumer.consumer_mut().is_some() {
                 while self.history_filled < 4 {
-                    let popped = self.consumer.consumer_mut().and_then(Self::pop_one);
-                    if let Some(first) = popped {
+                    if let Some(first) = self.next_sample() {
                         self.push_history(first);
                     } else {
                         break;
@@ -375,8 +448,7 @@ impl MonitorRenderer {
                 }
                 if self.history_filled > 0 {
                     while self.phase >= 1.0 {
-                        let popped = self.consumer.consumer_mut().and_then(Self::pop_one);
-                        if let Some(next) = popped {
+                        if let Some(next) = self.next_sample() {
                             self.push_history(next);
                             self.phase -= 1.0;
                         } else {
@@ -680,7 +752,9 @@ mod tests {
         h.producer.write(&vec![0.9_f32; 1024]);
         let mut muted_out = vec![1.0_f32; 512];
         h.renderer.render(&mut muted_out);
-        assert!(muted_out.iter().all(|&s| s == 0.0));
+        let fade_len = h.renderer.mute_fade_len;
+        assert!(muted_out[0].abs() <= out[511].abs() + 1e-6);
+        assert!(muted_out[fade_len..].iter().all(|&s| s == 0.0));
         assert_eq!(h.renderer.consumer.consumer_mut().unwrap().len(), 0);
 
         h.muted.store(false, Ordering::Relaxed);
@@ -769,6 +843,31 @@ mod tests {
         assert_eq!(code.load(Ordering::Relaxed), MONITOR_ERR_DEVICE_UNAVAILABLE);
         assert!(!enabled.load(Ordering::Relaxed));
         assert!(failed.load(Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn monitor_low_period_backlog_targets_4ms_and_trims_above_24ms() {
+        assert_eq!(MONITOR_LOW_PERIOD_TARGET_BACKLOG_MS, 4);
+        assert_eq!(MONITOR_LOW_PERIOD_MAX_BACKLOG_MS, 24);
+        assert_eq!((48_000 * MONITOR_LOW_PERIOD_TARGET_BACKLOG_MS) / 1000, 192);
+        assert_eq!((48_000 * MONITOR_LOW_PERIOD_MAX_BACKLOG_MS) / 1000, 1152);
+
+        let mut h = make_renderer(48_000, 48_000, 1, 1.0);
+        h.renderer.set_backlog_window_ms(
+            MONITOR_LOW_PERIOD_TARGET_BACKLOG_MS,
+            MONITOR_LOW_PERIOD_MAX_BACKLOG_MS,
+        );
+        // Push 40 ms (1920 samples) > 24 ms max backlog (1152) and render 96 samples (2 ms).
+        h.producer.write(&vec![0.5_f32; 1920]);
+        let mut out = vec![0.0_f32; 96];
+        h.renderer.render(&mut out);
+        let remaining = h.renderer.consumer.consumer_mut().unwrap().len()
+            + h.renderer
+                .scratch_len
+                .saturating_sub(h.renderer.scratch_pos);
+        // Trimmed back to 4 ms target (192 samples) minus ~96 rendered.
+        assert!(remaining <= 192, "remaining={remaining}");
     }
 
     #[test]

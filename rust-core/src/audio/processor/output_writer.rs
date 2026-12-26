@@ -8,10 +8,13 @@ use super::{
 };
 use super::{
     OUTPUT_DRIFT_EMA_TAU_MS, OUTPUT_DRIFT_MAX_INTEGRAL_RATIO, OUTPUT_DRIFT_NORMAL_MAX_RATIO_ADJUST,
-    OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS, OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS,
-    OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS, OUTPUT_LOW_PERIOD_TARGET_HIGH_MS,
-    OUTPUT_LOW_PERIOD_TARGET_LOW_MS, OUTPUT_SHORT_CALLBACK_MAX_MS, OUTPUT_SHORT_HARD_BACKLOG_MS,
-    OUTPUT_SHORT_TARGET_HIGH_MS, OUTPUT_SHORT_TARGET_LOW_MS,
+    OUTPUT_LINUX_LOW_QUANTUM_CALLBACK_MAX_MS, OUTPUT_LINUX_LOW_QUANTUM_DEEPFILTER_TARGET_TENTH_MS,
+    OUTPUT_LINUX_LOW_QUANTUM_HARD_BACKLOG_MS, OUTPUT_LINUX_LOW_QUANTUM_TARGET_HIGH_MS,
+    OUTPUT_LINUX_LOW_QUANTUM_TARGET_LOW_MS, OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS,
+    OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS, OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS,
+    OUTPUT_LOW_PERIOD_TARGET_HIGH_MS, OUTPUT_LOW_PERIOD_TARGET_LOW_MS,
+    OUTPUT_SHORT_CALLBACK_MAX_MS, OUTPUT_SHORT_HARD_BACKLOG_MS, OUTPUT_SHORT_TARGET_HIGH_MS,
+    OUTPUT_SHORT_TARGET_LOW_MS,
 };
 
 /// Critically damped PI gains ($\zeta = 1/\sqrt{2}$, $\omega_n = 1.5\text{ rad/s}$).
@@ -121,41 +124,60 @@ impl QueueTier {
 /// Lower queue targets for a stream whose callbacks are short.
 #[derive(Clone, Copy)]
 pub(super) struct ShortCallbackQueue {
-    pub(super) standard: QueueTier,
+    pub(super) standard: Option<QueueTier>,
     pub(super) low_period: QueueTier,
     pub(super) low_period_deepfilter_target_samples: usize,
 }
 
-/// The short queue is enabled on Windows whenever callback periods are short.
-/// With `RESAMPLER_CHUNK_SIZE = 128` (2.67 ms at 48 kHz), the low-period tier
-/// remains enabled even when resampling is active.
+/// On Windows, both the 10..12 ms standard tier and the low-period tier are
+/// active (even with resampling, thanks to `RESAMPLER_CHUNK_SIZE = 128`).
+/// On Linux PipeWire, only the low-quantum tier (<= 4 ms, covering 128 and 160
+/// frame quantums at 48 kHz) is enabled; larger quantums fall through to the
+/// proven 15 ms qualified tier.
 pub(super) fn short_queue_for(
     is_windows: bool,
     _input_resampled: bool,
     _output_resampled: bool,
     output_sample_rate: u32,
 ) -> Option<ShortCallbackQueue> {
-    is_windows.then(|| ShortCallbackQueue {
-        standard: QueueTier::at(
-            output_sample_rate,
-            OUTPUT_SHORT_CALLBACK_MAX_MS,
-            OUTPUT_SHORT_TARGET_LOW_MS,
-            OUTPUT_SHORT_TARGET_HIGH_MS,
-            OUTPUT_SHORT_HARD_BACKLOG_MS,
-        ),
-        low_period: QueueTier::at(
-            output_sample_rate,
-            OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS,
-            OUTPUT_LOW_PERIOD_TARGET_LOW_MS,
-            OUTPUT_LOW_PERIOD_TARGET_HIGH_MS,
-            OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS,
-        ),
-        low_period_deepfilter_target_samples: (((u64::from(output_sample_rate))
-            * u64::from(OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS)
-            + 5_000)
-            / 10_000)
-            .max(1) as usize,
-    })
+    let tenths_to_samples = |tenths: u32| -> usize {
+        (((u64::from(output_sample_rate)) * u64::from(tenths) + 5_000) / 10_000).max(1) as usize
+    };
+    if is_windows {
+        Some(ShortCallbackQueue {
+            standard: Some(QueueTier::at(
+                output_sample_rate,
+                OUTPUT_SHORT_CALLBACK_MAX_MS,
+                OUTPUT_SHORT_TARGET_LOW_MS,
+                OUTPUT_SHORT_TARGET_HIGH_MS,
+                OUTPUT_SHORT_HARD_BACKLOG_MS,
+            )),
+            low_period: QueueTier::at(
+                output_sample_rate,
+                OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS,
+                OUTPUT_LOW_PERIOD_TARGET_LOW_MS,
+                OUTPUT_LOW_PERIOD_TARGET_HIGH_MS,
+                OUTPUT_LOW_PERIOD_HARD_BACKLOG_MS,
+            ),
+            low_period_deepfilter_target_samples: tenths_to_samples(
+                OUTPUT_LOW_PERIOD_DEEPFILTER_TARGET_TENTH_MS,
+            ),
+        })
+    } else {
+        Some(ShortCallbackQueue {
+            standard: None,
+            low_period: QueueTier::at(
+                output_sample_rate,
+                OUTPUT_LINUX_LOW_QUANTUM_CALLBACK_MAX_MS,
+                OUTPUT_LINUX_LOW_QUANTUM_TARGET_LOW_MS,
+                OUTPUT_LINUX_LOW_QUANTUM_TARGET_HIGH_MS,
+                OUTPUT_LINUX_LOW_QUANTUM_HARD_BACKLOG_MS,
+            ),
+            low_period_deepfilter_target_samples: tenths_to_samples(
+                OUTPUT_LINUX_LOW_QUANTUM_DEEPFILTER_TARGET_TENTH_MS,
+            ),
+        })
+    }
 }
 
 /// The targets for the callbacks seen so far: the qualified ones until the
@@ -201,8 +223,8 @@ pub(super) fn active_queue_limits_for_mode(
                 target_center_samples,
                 ..short.low_period
             })
-        } else if fits(&short.standard) {
-            Some(short.standard)
+        } else if short.standard.as_ref().is_some_and(fits) {
+            short.standard
         } else {
             None
         }

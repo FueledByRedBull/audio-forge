@@ -434,11 +434,11 @@ fn test_short_queue_applies_only_while_callbacks_are_short() {
         max_emergency_catchup_ratio: 1.02,
     };
     let short = ShortCallbackQueue {
-        standard: QueueTier {
+        standard: Some(QueueTier {
             max_callback_frames: duration_samples(48_000, OUTPUT_SHORT_CALLBACK_MAX_MS),
             target_center_samples: duration_samples(48_000, 11),
             hard_backlog_samples: duration_samples(48_000, OUTPUT_SHORT_HARD_BACKLOG_MS),
-        },
+        }),
         low_period: QueueTier {
             max_callback_frames: duration_samples(48_000, OUTPUT_LOW_PERIOD_CALLBACK_MAX_MS),
             target_center_samples: duration_samples(48_000, 5),
@@ -446,6 +446,7 @@ fn test_short_queue_applies_only_while_callbacks_are_short() {
         },
         low_period_deepfilter_target_samples: 312,
     };
+    let standard = short.standard.unwrap();
     let center = |short, sustained| {
         active_queue_limits(qualified, short, sustained, false).output_target_center_samples
     };
@@ -467,14 +468,8 @@ fn test_short_queue_applies_only_while_callbacks_are_short() {
     );
     assert_eq!(center(None, 480), qualified.output_target_center_samples);
     // A 10 ms callback gets the short queue, up to the limit and not past it.
-    assert_eq!(
-        center(Some(short), 480),
-        short.standard.target_center_samples
-    );
-    assert_eq!(
-        center(Some(short), 576),
-        short.standard.target_center_samples
-    );
+    assert_eq!(center(Some(short), 480), standard.target_center_samples);
+    assert_eq!(center(Some(short), 576), standard.target_center_samples);
     assert_eq!(
         center(Some(short), 577),
         qualified.output_target_center_samples
@@ -482,7 +477,7 @@ fn test_short_queue_applies_only_while_callbacks_are_short() {
     let limits = active_queue_limits(qualified, Some(short), 480, false);
     assert_eq!(
         limits.output_hard_backlog_samples,
-        short.standard.hard_backlog_samples
+        standard.hard_backlog_samples
     );
     assert_eq!(limits.max_catchup_ratio, qualified.max_catchup_ratio);
     // A short engine period gets the smaller queue, up to its limit and not past it.
@@ -494,10 +489,7 @@ fn test_short_queue_applies_only_while_callbacks_are_short() {
         center(Some(short), 288),
         short.low_period.target_center_samples
     );
-    assert_eq!(
-        center(Some(short), 289),
-        short.standard.target_center_samples
-    );
+    assert_eq!(center(Some(short), 289), standard.target_center_samples);
     assert_eq!(
         active_queue_limits(qualified, Some(short), 128, false).output_hard_backlog_samples,
         short.low_period.hard_backlog_samples
@@ -537,29 +529,71 @@ fn test_short_queue_degraded_scheduling_keeps_qualified_limits() {
 }
 
 #[test]
-fn test_short_queue_for_needs_windows_and_allows_low_period_with_resampler() {
-    assert!(short_queue_for(false, false, false, 48_000).is_none());
+fn test_short_queue_for_windows_and_linux_low_quantum_tiers() {
+    let linux_short = short_queue_for(false, false, false, 48_000).unwrap();
+    assert!(linux_short.standard.is_none());
+    assert_eq!(
+        linux_short.low_period.max_callback_frames,
+        duration_samples(48_000, OUTPUT_LINUX_LOW_QUANTUM_CALLBACK_MAX_MS)
+    );
+    assert_eq!(
+        linux_short.low_period.target_center_samples,
+        duration_samples(48_000, OUTPUT_LINUX_LOW_QUANTUM_TARGET_LOW_MS)
+    );
+    assert!(
+        linux_short.low_period_deepfilter_target_samples
+            > linux_short.low_period.target_center_samples
+    );
+    let linux_qualified = OutputWriteLimits {
+        output_target_center_samples: duration_samples(48_000, 15),
+        output_hard_backlog_samples: duration_samples(48_000, 35),
+        output_cycle_reserve_samples: None,
+        discontinuity_fade_samples: 288,
+        max_catchup_ratio: 1.01,
+        max_emergency_catchup_ratio: 1.02,
+    };
+    // 128-frame (2.67 ms) PipeWire quantum uses the 6.0 ms / 7.5 ms low-quantum tier.
+    assert_eq!(
+        active_queue_limits_for_mode(linux_qualified, Some(linux_short), 128, false, false)
+            .output_target_center_samples,
+        linux_short.low_period.target_center_samples
+    );
+    assert_eq!(
+        active_queue_limits_for_mode(linux_qualified, Some(linux_short), 128, false, true)
+            .output_target_center_samples,
+        linux_short.low_period_deepfilter_target_samples
+    );
+    // Larger PipeWire quanta (256/480/512/1024) stay on the proven 15 ms qualified tier.
+    for quantum in [256, 480, 512, 1024] {
+        assert_eq!(
+            active_queue_limits_for_mode(linux_qualified, Some(linux_short), quantum, false, false)
+                .output_target_center_samples,
+            linux_qualified.output_target_center_samples
+        );
+    }
+
     // With 128-sample resampler chunks (2.67 ms at 48 kHz), resampled Windows
     // streams keep both the standard short-callback tier and the low-period tier.
     for (in_rs, out_rs) in [(true, false), (false, true), (true, true)] {
         let short = short_queue_for(true, in_rs, out_rs, 48_000).unwrap();
-        assert!(short.standard.max_callback_frames > 0);
+        assert!(short.standard.unwrap().max_callback_frames > 0);
         assert!(short.low_period.max_callback_frames > 0);
     }
     for sample_rate in [44_100, 48_000, 96_000] {
         let short = short_queue_for(true, false, false, sample_rate).unwrap();
+        let standard = short.standard.unwrap();
         assert_eq!(
-            short.standard.max_callback_frames,
+            standard.max_callback_frames,
             duration_samples(sample_rate, OUTPUT_SHORT_CALLBACK_MAX_MS)
         );
         assert_eq!(
-            short.standard.target_center_samples,
+            standard.target_center_samples,
             (duration_samples(sample_rate, OUTPUT_SHORT_TARGET_LOW_MS)
                 + duration_samples(sample_rate, OUTPUT_SHORT_TARGET_HIGH_MS))
             .div_ceil(2)
         );
         assert_eq!(
-            short.standard.hard_backlog_samples,
+            standard.hard_backlog_samples,
             duration_samples(sample_rate, OUTPUT_SHORT_HARD_BACKLOG_MS)
         );
     }
@@ -570,11 +604,12 @@ fn test_short_queue_center_leaves_a_reserve_after_one_callback() {
     // Standard 10 ms CPAL callbacks need at least 1 ms reserve above one full callback.
     for sample_rate in [44_100, 48_000, 96_000] {
         let short = short_queue_for(true, false, false, sample_rate).unwrap();
-        let center = short.standard.target_center_samples;
+        let standard = short.standard.unwrap();
+        let center = standard.target_center_samples;
         assert_eq!(center, duration_samples(sample_rate, 11));
         assert!(center - duration_samples(sample_rate, 10) >= duration_samples(sample_rate, 1));
         assert!(
-            short.standard.hard_backlog_samples
+            standard.hard_backlog_samples
                 > duration_samples(sample_rate, OUTPUT_SHORT_TARGET_HIGH_MS)
         );
     }
@@ -582,8 +617,9 @@ fn test_short_queue_center_leaves_a_reserve_after_one_callback() {
 
 #[test]
 fn test_low_period_center_leaves_a_reserve_after_one_raw_callback() {
-    // Tightened low-period target to 4.0 ms (Off/RNNoise) and 5.5 ms (DeepFilter),
-    // leaving 2.0 ms reserve over the 96-frame (2.0 ms) VB-Cable RAW period.
+    // Keep low-period target at 4.0 ms (Off/RNNoise) and 5.5 ms (DeepFilter),
+    // leaving 2.0 ms reserve over a 96-frame (2.0 ms) WASAPI RAW callback and
+    // covering a 192-frame (4.0 ms) double-period render callback.
     const RESERVE_AFTER_96_FRAME_RAW_CALLBACK_MS: u32 = 2;
     for sample_rate in [44_100, 48_000, 96_000] {
         let short = short_queue_for(true, false, false, sample_rate).unwrap();

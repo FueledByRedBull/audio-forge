@@ -213,12 +213,11 @@ impl OfflineDspBlockProcessor {
 
         output.clear();
         let count = input.len().min(output.capacity());
-        if !output.set_len_zeroed(count) {
+        if output.extend_from_slice(&input[..count]) < count {
             return stats;
         }
-
-        output.as_mut_slice().copy_from_slice(&input[..count]);
         let block = output.as_mut_slice();
+        sanitize_non_finite_inplace(block);
 
         let deesser_active = self.deesser.is_active();
         let compressor_active = self.compressor.is_active();
@@ -276,7 +275,13 @@ impl OfflineDspBlockProcessor {
             stats.limiter_peak_gain_reduction_db =
                 self.limiter.peak_gain_reduction_and_reset() as f32;
         }
-        sanitize_non_finite_inplace(block);
+        if sanitize_non_finite_inplace(block) {
+            self.deesser.reset();
+            self.correction_eq.reset();
+            self.tone_eq.reset();
+            self.compressor.reset_detector_state();
+            self.warmth.reset();
+        }
         let output_ceiling = if self.output_protection_enabled {
             10.0_f32.powf(self.limiter.ceiling_db() as f32 / 20.0)
         } else {

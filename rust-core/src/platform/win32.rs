@@ -213,6 +213,7 @@ unsafe extern "system" {
     ) -> Bool;
     fn GetSysColor(n_index: i32) -> u32;
     fn SendMessageW(h_wnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn DestroyIcon(h_icon: Hicon) -> Bool;
 }
 
 #[link(name = "shell32")]
@@ -427,11 +428,19 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn to_wide(value: &str) -> Vec<u16> {
-    OsStr::new(value)
+const MAX_WIDE_LEN: usize = 32_768;
+
+fn to_wide(value: &str) -> io::Result<Vec<u16>> {
+    if value.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "string contains interior NUL byte",
+        ));
+    }
+    Ok(OsStr::new(value)
         .encode_wide()
         .chain(std::iter::once(0))
-        .collect()
+        .collect())
 }
 
 fn from_wide_ptr(ptr: *const u16) -> String {
@@ -440,9 +449,10 @@ fn from_wide_ptr(ptr: *const u16) -> String {
     }
     let mut len = 0_usize;
     // SAFETY: Caller passes a NUL-terminated UTF-16 string from a Win32 API.
+    // Cap scan length to guard against malformed unterminated buffers.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
-        while *ptr.add(len) != 0 {
+        while len < MAX_WIDE_LEN && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
@@ -609,7 +619,7 @@ fn create_shell_link() -> io::Result<ComPtr> {
 /// Returns `(raw_target, arguments, description)`. Missing files return
 /// `ErrorKind::NotFound`.
 pub(crate) fn read_shortcut(path: &str) -> io::Result<(String, String, String)> {
-    let wide_path = to_wide(path);
+    let wide_path = to_wide(path)?;
     // SAFETY: NUL-terminated path passed to Win32 attribute query.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let attrs = unsafe { GetFileAttributesW(wide_path.as_ptr()) };
@@ -652,6 +662,11 @@ pub(crate) fn read_shortcut(path: &str) -> io::Result<(String, String, String)> 
     if hr < 0 {
         return Err(hresult_error(hr, "IShellLinkW::GetPath"));
     }
+    if hr == 1 {
+        return Err(io::Error::other(
+            "IShellLinkW::GetPath returned S_FALSE (empty or truncated path)",
+        ));
+    }
 
     let mut args_buf = vec![0_u16; 2048];
     // SAFETY: Buffer capacity passed as i32.
@@ -660,6 +675,11 @@ pub(crate) fn read_shortcut(path: &str) -> io::Result<(String, String, String)> 
         unsafe { (link_vtbl.get_arguments)(link.0, args_buf.as_mut_ptr(), args_buf.len() as i32) };
     if hr < 0 {
         return Err(hresult_error(hr, "IShellLinkW::GetArguments"));
+    }
+    if hr == 1 {
+        return Err(io::Error::other(
+            "IShellLinkW::GetArguments returned S_FALSE (truncated arguments)",
+        ));
     }
 
     let mut desc_buf = vec![0_u16; 1024];
@@ -670,6 +690,11 @@ pub(crate) fn read_shortcut(path: &str) -> io::Result<(String, String, String)> 
     };
     if hr < 0 {
         return Err(hresult_error(hr, "IShellLinkW::GetDescription"));
+    }
+    if hr == 1 {
+        return Err(io::Error::other(
+            "IShellLinkW::GetDescription returned S_FALSE (truncated description)",
+        ));
     }
 
     Ok((
@@ -698,10 +723,10 @@ pub(crate) fn write_shortcut(
     let link = create_shell_link()?;
     let link_vtbl = link.vtbl::<IShellLinkWVtbl>();
 
-    let wide_target = to_wide(target);
-    let wide_args = to_wide(arguments);
-    let wide_desc = to_wide(description);
-    let wide_dir = to_wide(working_directory);
+    let wide_target = to_wide(target)?;
+    let wide_args = to_wide(arguments)?;
+    let wide_desc = to_wide(description)?;
+    let wide_dir = to_wide(working_directory)?;
 
     // SAFETY: All strings are NUL-terminated UTF-16 buffers outliving the calls.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -737,7 +762,7 @@ pub(crate) fn write_shortcut(
     for _ in 0..64 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".audioforge-{pid}-{seq}.tmp.lnk"));
-        let wide = to_wide(&candidate.to_string_lossy());
+        let wide = to_wide(&candidate.to_string_lossy())?;
         // SAFETY: CREATE_NEW fails if another process already owns the name.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let handle = unsafe {
@@ -763,7 +788,7 @@ pub(crate) fn write_shortcut(
         ));
     };
     drop(handle);
-    let _cleanup = TempFileGuard(temp_wide.clone());
+    let mut cleanup = TempFileGuard(temp_wide.clone());
 
     let persist = link.query_interface(&IID_IPERSIST_FILE)?;
     let persist_vtbl = persist.vtbl::<IPersistFileVtbl>();
@@ -774,19 +799,20 @@ pub(crate) fn write_shortcut(
         return Err(hresult_error(hr, "IPersistFile::Save"));
     }
 
-    let wide_dest = to_wide(path);
+    let wide_dest = to_wide(path)?;
     // MoveFileW refuses to overwrite an existing destination file.
     // SAFETY: Both paths are NUL-terminated UTF-16 strings.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if unsafe { MoveFileW(temp_wide.as_ptr(), wide_dest.as_ptr()) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    cleanup.0.clear();
     Ok(())
 }
 
 /// Set the process-wide Windows AppUserModelID for taskbar grouping.
 pub(crate) fn set_app_user_model_id(app_id: &str) -> io::Result<()> {
-    let wide = to_wide(app_id);
+    let wide = to_wide(app_id)?;
     // SAFETY: NUL-terminated UTF-16 app ID string.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
@@ -799,7 +825,7 @@ pub(crate) fn set_app_user_model_id(app_id: &str) -> io::Result<()> {
 /// Extract `(hicon_large, hicon_small)` from an executable/icon resource as
 /// full pointer-width integers so handles above 32 bits never overflow.
 pub(crate) fn extract_icons(path: &str, index: i32) -> Option<(usize, usize)> {
-    let wide = to_wide(path);
+    let wide = to_wide(path).ok()?;
     let mut large: Hicon = null_mut();
     let mut small: Hicon = null_mut();
     // SAFETY: Valid UTF-16 path and output icon slots.
@@ -809,6 +835,16 @@ pub(crate) fn extract_icons(path: &str, index: i32) -> Option<(usize, usize)> {
         return None;
     }
     Some((large as usize, small as usize))
+}
+
+/// Destroy a Win32 `HICON` handle returned by `extract_icons`.
+pub fn destroy_icon(hicon: usize) -> bool {
+    if hicon == 0 {
+        return false;
+    }
+    // SAFETY: Caller passes an owned HICON handle returned by ExtractIconExW.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { DestroyIcon(hicon as Hicon) != 0 }
 }
 
 /// Send `WM_SETICON` using pointer-width `HWND`, `WPARAM`, and `LPARAM` types
@@ -839,18 +875,18 @@ pub(crate) fn set_taskbar_properties(
     let vtbl = store.vtbl::<IPropertyStoreVtbl>();
 
     let entries = [
-        (&PKEY_APP_USER_MODEL_ID, to_wide(app_id)),
+        (&PKEY_APP_USER_MODEL_ID, to_wide(app_id)?),
         (
             &PKEY_APP_USER_MODEL_RELAUNCH_COMMAND,
-            to_wide(relaunch_command),
+            to_wide(relaunch_command)?,
         ),
         (
             &PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME_RESOURCE,
-            to_wide(display_name),
+            to_wide(display_name)?,
         ),
         (
             &PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE,
-            to_wide(icon_resource),
+            to_wide(icon_resource)?,
         ),
     ];
 
@@ -908,8 +944,8 @@ pub(crate) fn reduced_motion() -> Option<bool> {
 /// Returns `Some(true)` when transparency is enabled, `Some(false)` when `0`,
 /// or `None` when the key/value is absent or unreadable.
 pub(crate) fn transparency_enabled() -> Option<bool> {
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let value_name = to_wide("EnableTransparency");
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").ok()?;
+    let value_name = to_wide("EnableTransparency").ok()?;
     let mut hkey_raw: Hkey = null_mut();
     // SAFETY: Standard HKCU read-only registry query; closed by OwnedRegKey.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

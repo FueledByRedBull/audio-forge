@@ -138,7 +138,9 @@ impl AudioProcessor {
         move |model, realtime| {
             let strength = Arc::clone(&self.shared.suppressor.strength);
             let engine = if realtime {
-                new_realtime_noise_suppression_engine(model, strength)
+                let mut rt_engine = new_realtime_noise_suppression_engine(model, strength);
+                rt_engine.set_done_wake(Arc::clone(&self.shared.dsp.wake_signal));
+                rt_engine
             } else {
                 new_noise_suppression_engine(model, strength)
             };

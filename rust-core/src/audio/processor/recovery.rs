@@ -302,6 +302,9 @@ impl AudioProcessor {
         // One lock hold for the stop and the start, so no other caller can start or
         // stop in between.
         let mut streams = self.lock_streams();
+        if !self.shared.stream.restart_requested.load(Ordering::Acquire) {
+            return None;
+        }
         // A stop or a suppression that came first while this waited for the lock
         // stands: the restart would reopen devices the caller just let go.
         if self.shared.stream.stop_epoch.load(Ordering::Acquire) != stop_epoch

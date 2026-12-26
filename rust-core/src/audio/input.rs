@@ -11,7 +11,7 @@ use cpal::{
     SupportedStreamConfig,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 use super::buffer::AudioProducer;
@@ -21,6 +21,7 @@ use super::output::RawModeOutcome;
 #[cfg(windows)]
 use super::rt::store_rt_error;
 use super::rt::RtErrorCode;
+use super::wake_signal::WakeSignal;
 #[cfg(windows)]
 use super::wasapi_capture::{probe_standard_capture_buffer, CaptureOpened, LowPeriodCaptureStream};
 use super::{
@@ -37,9 +38,11 @@ const PHASE_SAFE_MAX_DELAY_SAMPLES: i32 = 8;
 const PHASE_SAFE_MAX_DELAY_CAPACITY: usize = 32;
 const PHASE_SAFE_MIN_CORRELATION: f32 = 0.35;
 const PHASE_SAFE_MIN_IMPROVEMENT: f32 = 0.04;
-/// Sized for `PHASE_SAFE_MAX_DELAY_CAPACITY + PHASE_SAFE_INTERPOLATION_LATENCY + 4`.
-const PHASE_SAFE_HISTORY_SAMPLES: usize = 40;
+/// Power-of-two ring capacity (covers `PHASE_SAFE_MAX_DELAY_CAPACITY + PHASE_SAFE_INTERPOLATION_LATENCY + 4`).
+const PHASE_SAFE_HISTORY_SAMPLES: usize = 64;
+const PHASE_SAFE_HISTORY_MASK: usize = PHASE_SAFE_HISTORY_SAMPLES - 1;
 const PHASE_SAFE_INTERPOLATION_LATENCY: f32 = 2.0;
+const PHASE_SAFE_CORR_CACHE_FRAMES: usize = 512;
 
 /// Maximum fractional-delay search window (~167 us) scaled by device sample rate
 /// within fixed compile-time capacity.
@@ -116,6 +119,7 @@ struct PhaseAlignmentCandidate {
 struct PhaseSafeMonoState {
     left_history: [f32; PHASE_SAFE_HISTORY_SAMPLES],
     right_history: [f32; PHASE_SAFE_HISTORY_SAMPLES],
+    head: usize,
     filled: usize,
     max_delay_samples: i32,
     transition_samples: usize,
@@ -138,6 +142,7 @@ impl PhaseSafeMonoState {
         Self {
             left_history: [0.0; PHASE_SAFE_HISTORY_SAMPLES],
             right_history: [0.0; PHASE_SAFE_HISTORY_SAMPLES],
+            head: 0,
             filled: 0,
             max_delay_samples: phase_safe_max_delay_samples(sample_rate),
             transition_samples: phase_safe_transition_samples(sample_rate),
@@ -153,18 +158,16 @@ impl PhaseSafeMonoState {
     fn reset_alignment(&mut self) {
         self.left_history.fill(0.0);
         self.right_history.fill(0.0);
+        self.head = 0;
         self.filled = 0;
         self.last_candidate = None;
     }
 
     #[inline]
     fn push(&mut self, left: f32, right: f32) {
-        self.left_history
-            .copy_within(..PHASE_SAFE_HISTORY_SAMPLES - 1, 1);
-        self.right_history
-            .copy_within(..PHASE_SAFE_HISTORY_SAMPLES - 1, 1);
-        self.left_history[0] = left;
-        self.right_history[0] = right;
+        self.head = self.head.wrapping_sub(1) & PHASE_SAFE_HISTORY_MASK;
+        self.left_history[self.head] = left;
+        self.right_history[self.head] = right;
         self.filled = (self.filled + 1).min(PHASE_SAFE_HISTORY_SAMPLES);
     }
 
@@ -201,14 +204,25 @@ impl PhaseSafeMonoState {
 
     #[inline]
     /// Evaluate the four-point Lagrange/Farrow polynomial at a fractional delay.
+    #[cfg(test)]
     fn lagrange_sample(history: &[f32; PHASE_SAFE_HISTORY_SAMPLES], delay: f32) -> f32 {
+        Self::lagrange_sample_ring(history, 0, delay)
+    }
+
+    #[inline]
+    /// Evaluate the four-point Lagrange/Farrow polynomial on a power-of-two ring.
+    fn lagrange_sample_ring(
+        history: &[f32; PHASE_SAFE_HISTORY_SAMPLES],
+        head: usize,
+        delay: f32,
+    ) -> f32 {
         let delay = delay.clamp(2.0, (PHASE_SAFE_HISTORY_SAMPLES - 3) as f32);
         let upper_delay = delay.ceil() as usize;
         let t = upper_delay as f32 - delay;
-        let x0 = history[upper_delay + 1];
-        let x1 = history[upper_delay];
-        let x2 = history[upper_delay - 1];
-        let x3 = history[upper_delay - 2];
+        let x0 = history[(head + upper_delay + 1) & PHASE_SAFE_HISTORY_MASK];
+        let x1 = history[(head + upper_delay) & PHASE_SAFE_HISTORY_MASK];
+        let x2 = history[(head + upper_delay - 1) & PHASE_SAFE_HISTORY_MASK];
+        let x3 = history[(head + upper_delay - 2) & PHASE_SAFE_HISTORY_MASK];
         let l0 = -t * (t - 1.0) * (t - 2.0) / 6.0;
         let l1 = (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0;
         let l2 = -(t + 1.0) * t * (t - 2.0) / 2.0;
@@ -375,6 +389,9 @@ pub(crate) struct InputCapturer {
     phase_estimated_delay_samples: Arc<AtomicU32>,
     phase_polarity_flipped: Arc<AtomicBool>,
     last_callback_time_us: Arc<AtomicU64>,
+    wake_signal: Option<Arc<WakeSignal>>,
+    wake_slot: Arc<OnceLock<Arc<WakeSignal>>>,
+    wake_enabled: Arc<AtomicBool>,
 }
 
 impl InputCapturer {
@@ -398,7 +415,17 @@ impl InputCapturer {
             phase_estimated_delay_samples: options.phase_estimated_delay_samples,
             phase_polarity_flipped: options.phase_polarity_flipped,
             last_callback_time_us,
+            wake_signal: None,
+            wake_slot: Arc::new(OnceLock::new()),
+            wake_enabled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_wake_signal(mut self, wake: Option<Arc<WakeSignal>>) -> Self {
+        self.wake_enabled.store(wake.is_some(), Ordering::Release);
+        self.wake_signal = wake;
+        self
     }
 
     pub(crate) fn capture<T>(&mut self, data: &[T])
@@ -426,7 +453,12 @@ impl InputCapturer {
                 {
                     *dst = AudioInput::normalize_input_sample(src);
                 }
-                self.producer.write(&self.mono_scratch[..chunk_len]);
+                let written = self.producer.write(&self.mono_scratch[..chunk_len]);
+                if written > 0 && self.wake_enabled.load(Ordering::Relaxed) {
+                    if let Some(wake) = self.wake_signal.as_ref().or_else(|| self.wake_slot.get()) {
+                        wake.notify();
+                    }
+                }
                 sample_idx += chunk_len;
             }
         } else {
@@ -462,7 +494,12 @@ impl InputCapturer {
                         self.phase_warning_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                self.producer.write(&self.mono_scratch[..written_frames]);
+                let written = self.producer.write(&self.mono_scratch[..written_frames]);
+                if written > 0 && self.wake_enabled.load(Ordering::Relaxed) {
+                    if let Some(wake) = self.wake_signal.as_ref().or_else(|| self.wake_slot.get()) {
+                        wake.notify();
+                    }
+                }
                 frame_idx += chunk_frames;
             }
         }
@@ -478,7 +515,12 @@ impl InputCapturer {
         while remaining > 0 {
             let chunk = remaining.min(scratch_cap);
             self.mono_scratch[..chunk].fill(0.0);
-            self.producer.write(&self.mono_scratch[..chunk]);
+            let written = self.producer.write(&self.mono_scratch[..chunk]);
+            if written > 0 && self.wake_enabled.load(Ordering::Relaxed) {
+                if let Some(wake) = self.wake_signal.as_ref().or_else(|| self.wake_slot.get()) {
+                    wake.notify();
+                }
+            }
             remaining -= chunk;
         }
     }
@@ -509,6 +551,9 @@ pub struct AudioInput {
     raw_mode_outcome: RawModeOutcome,
     exclusive_active: bool,
     exclusive_failure_code: u32,
+    wake_signal: Option<Arc<WakeSignal>>,
+    wake_slot: Arc<OnceLock<Arc<WakeSignal>>>,
+    wake_enabled: Arc<AtomicBool>,
 }
 
 impl AudioInput {
@@ -772,6 +817,55 @@ impl AudioInput {
         }
     }
 
+    fn delayed_correlation_from_normalized(
+        left_norm: &[f32],
+        right_norm: &[f32],
+        frame_count: usize,
+        delay: i32,
+        polarity: f32,
+    ) -> Option<f32> {
+        let start = if delay < 0 { (-delay) as usize } else { 0 };
+        let end = if delay > 0 {
+            frame_count.saturating_sub(delay as usize)
+        } else {
+            frame_count
+        };
+        if end.saturating_sub(start) < 3 {
+            return None;
+        }
+
+        let count = end - start;
+        let mut sum_l = 0.0_f32;
+        let mut sum_r = 0.0_f32;
+        for (left_idx, &left) in left_norm.iter().enumerate().take(end).skip(start) {
+            let right_idx = (left_idx as i32 + delay) as usize;
+            let right = right_norm[right_idx] * polarity;
+            sum_l += left;
+            sum_r += right;
+        }
+        let mean_l = sum_l / count as f32;
+        let mean_r = sum_r / count as f32;
+
+        let mut sum_lr = 0.0_f32;
+        let mut sum_l2 = 0.0_f32;
+        let mut sum_r2 = 0.0_f32;
+        for (left_idx, &raw_left) in left_norm.iter().enumerate().take(end).skip(start) {
+            let right_idx = (left_idx as i32 + delay) as usize;
+            let left = raw_left - mean_l;
+            let right = right_norm[right_idx] * polarity - mean_r;
+            sum_lr += left * right;
+            sum_l2 += left * left;
+            sum_r2 += right * right;
+        }
+
+        let denom = (sum_l2 * sum_r2).sqrt();
+        if denom <= f32::EPSILON {
+            None
+        } else {
+            Some((sum_lr / denom).clamp(-1.0, 1.0))
+        }
+    }
+
     fn best_phase_alignment<T>(
         interleaved: &[T],
         frame_count: usize,
@@ -794,9 +888,31 @@ impl AudioInput {
         let mut best_corr = f32::NEG_INFINITY;
         let mut correlations = [None; PHASE_SAFE_MAX_DELAY_CAPACITY * 2 + 1];
 
-        for delay in -max_delay..=max_delay {
-            let index = (delay + max_delay) as usize;
-            correlations[index] = Self::delayed_correlation(interleaved, frame_count, delay, 1.0);
+        if frame_count <= PHASE_SAFE_CORR_CACHE_FRAMES {
+            // Pre-normalize L/R once to avoid repeating sample conversions across delays,
+            // while keeping per-slice mean subtraction for bit-exact parity.
+            let mut left_norm = [0.0_f32; PHASE_SAFE_CORR_CACHE_FRAMES];
+            let mut right_norm = [0.0_f32; PHASE_SAFE_CORR_CACHE_FRAMES];
+            for idx in 0..frame_count {
+                left_norm[idx] = Self::normalize_input_sample(interleaved[idx * 2]);
+                right_norm[idx] = Self::normalize_input_sample(interleaved[idx * 2 + 1]);
+            }
+            for delay in -max_delay..=max_delay {
+                let index = (delay + max_delay) as usize;
+                correlations[index] = Self::delayed_correlation_from_normalized(
+                    &left_norm[..frame_count],
+                    &right_norm[..frame_count],
+                    frame_count,
+                    delay,
+                    1.0,
+                );
+            }
+        } else {
+            for delay in -max_delay..=max_delay {
+                let index = (delay + max_delay) as usize;
+                correlations[index] =
+                    Self::delayed_correlation(interleaved, frame_count, delay, 1.0);
+            }
         }
 
         for polarity in [1.0_f32, -1.0_f32] {
@@ -969,23 +1085,27 @@ impl AudioInput {
 
             let (aligned_left, aligned_right) = if candidate.delay_samples >= 0.0 {
                 (
-                    PhaseSafeMonoState::lagrange_sample(
+                    PhaseSafeMonoState::lagrange_sample_ring(
                         &state.left_history,
+                        state.head,
                         PHASE_SAFE_INTERPOLATION_LATENCY + candidate.delay_samples,
                     ),
-                    PhaseSafeMonoState::lagrange_sample(
+                    PhaseSafeMonoState::lagrange_sample_ring(
                         &state.right_history,
+                        state.head,
                         PHASE_SAFE_INTERPOLATION_LATENCY,
                     ),
                 )
             } else {
                 (
-                    PhaseSafeMonoState::lagrange_sample(
+                    PhaseSafeMonoState::lagrange_sample_ring(
                         &state.left_history,
+                        state.head,
                         PHASE_SAFE_INTERPOLATION_LATENCY,
                     ),
-                    PhaseSafeMonoState::lagrange_sample(
+                    PhaseSafeMonoState::lagrange_sample_ring(
                         &state.right_history,
+                        state.head,
                         PHASE_SAFE_INTERPOLATION_LATENCY - candidate.delay_samples,
                     ),
                 )
@@ -1148,6 +1268,8 @@ impl AudioInput {
         device_buffer: InputDeviceBuffer,
         raw_mode_outcome: RawModeOutcome,
         exclusive_failure_code: u32,
+        wake_slot: Arc<OnceLock<Arc<WakeSignal>>>,
+        wake_enabled: Arc<AtomicBool>,
     ) -> Result<Self, AudioError>
     where
         T: SizedSample,
@@ -1178,6 +1300,9 @@ impl AudioInput {
             raw_mode_outcome,
             exclusive_active: false,
             exclusive_failure_code,
+            wake_signal: None,
+            wake_slot,
+            wake_enabled,
         })
     }
 
@@ -1245,6 +1370,8 @@ impl AudioInput {
             last_callback_time_us,
             options,
         );
+        let wake_slot = Arc::clone(&capturer.wake_slot);
+        let wake_enabled = Arc::clone(&capturer.wake_enabled);
 
         #[cfg(not(windows))]
         let _ = exclusive_requested;
@@ -1284,6 +1411,9 @@ impl AudioInput {
                                 raw_mode_outcome,
                                 exclusive_active,
                                 exclusive_failure_code: 0,
+                                wake_signal: None,
+                                wake_slot,
+                                wake_enabled,
                             });
                         }
                         CaptureOpened::Declined {
@@ -1320,6 +1450,9 @@ impl AudioInput {
                             raw_mode_outcome,
                             exclusive_active: false,
                             exclusive_failure_code,
+                            wake_signal: None,
+                            wake_slot,
+                            wake_enabled,
                         });
                     }
                     CaptureOpened::Declined {
@@ -1365,9 +1498,37 @@ impl AudioInput {
                 device_buffer,
                 raw_mode_outcome,
                 exclusive_failure_code,
+                wake_slot,
+                wake_enabled,
             ),
             _ => Err(AudioError::UnsupportedSampleFormat(sample_format.to_string()))
         )
+    }
+
+    /// Attach (or disable with `None`) the lock-free wakeup signal notified by
+    /// the capture callback whenever samples are written to the input ring.
+    ///
+    /// The shared slot binds once per opened stream with zero locks and zero
+    /// allocations on the realtime callback; passing `None` disables wakeups.
+    pub(crate) fn set_wake_signal(&mut self, wake: Option<Arc<WakeSignal>>) {
+        match wake {
+            Some(wake) => {
+                if self.wake_slot.set(Arc::clone(&wake)).is_ok()
+                    || self
+                        .wake_slot
+                        .get()
+                        .is_some_and(|bound| Arc::ptr_eq(bound, &wake))
+                {
+                    self.wake_signal = Some(wake);
+                }
+                self.wake_enabled
+                    .store(self.wake_signal.is_some(), Ordering::Release);
+            }
+            None => {
+                self.wake_signal = None;
+                self.wake_enabled.store(false, Ordering::Release);
+            }
+        }
     }
 
     /// Start capturing audio
@@ -1539,7 +1700,7 @@ mod tests {
         assert_eq!(parse_fixed_buffer_frames(Some("128")), Some(128));
         assert_eq!(parse_fixed_buffer_frames(Some("9000")), None);
 
-        let expected = cfg!(target_os = "linux").then_some(480);
+        let expected = cfg!(target_os = "linux").then_some(128);
         assert_eq!(DEFAULT_FIXED_BUFFER_FRAMES, expected);
         assert_eq!(requested_fixed_buffer_frames(None), expected);
         assert_eq!(requested_fixed_buffer_frames(Some("256")), Some(256));
@@ -1996,6 +2157,7 @@ mod tests {
                 let mut reference = state.clone();
                 reference.left_history.fill(0.0);
                 reference.right_history.fill(0.0);
+                reference.head = 0;
                 reference.filled = 0;
                 reference.last_candidate = None;
                 let mut expected = [0.0; 128];

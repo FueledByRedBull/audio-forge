@@ -150,7 +150,7 @@ fn validate_counter(name: &str, value: &Bound<'_, PyAny>) -> PyResult<i64> {
 }
 
 /// Five-second sliding window tracking which stream event counters recently increased.
-#[pyclass(name = "RecentStreamHealth", skip_from_py_object)]
+#[pyclass(name = "RecentStreamHealth")]
 #[derive(Debug, Default, Clone)]
 pub struct RecentStreamHealth {
     counts: HashMap<String, i64>,
@@ -933,6 +933,32 @@ fn snap_opt_hresult(snapshot: &Bound<'_, PyAny>, key: &str) -> PyResult<Option<u
     Ok(None)
 }
 
+const RESAMPLER_LATENCY_TIP: &str =
+    "\nTip: setting audio devices to 48 kHz avoids ~3 ms of resampling delay per side.";
+
+fn append_latency_details(
+    latency_tip: &mut String,
+    lat_comp: f64,
+    in_dev_lat: Option<f64>,
+    input_resampler_active: bool,
+    output_resampler_active: bool,
+) {
+    if let Some(in_dev_lat) = in_dev_lat {
+        if in_dev_lat.is_finite() {
+            if lat_comp > 0.0 {
+                latency_tip.push_str(&format!(
+                    "\n\nInput device latency: {in_dev_lat:.1} ms (included in calibrated route)."
+                ));
+            } else {
+                latency_tip.push_str(&format!("\n\nInput device latency: {in_dev_lat:.1} ms."));
+            }
+        }
+    }
+    if input_resampler_active || output_resampler_active {
+        latency_tip.push_str(RESAMPLER_LATENCY_TIP);
+    }
+}
+
 fn format_raw_mode_note(label: &str, status: &str, hresult: Option<u32>) -> Option<String> {
     let hr_suffix = hresult
         .map(|code| format!(" (HRESULT 0x{code:08X})"))
@@ -1080,11 +1106,16 @@ pub fn runtime_health<'py>(
             });
             ("at least", "\u{2265} ")
         };
-        if let Some(in_dev_lat) = snap_opt_f64(snapshot, "input_device_latency_ms")? {
-            if in_dev_lat.is_finite() {
-                latency_tip.push_str(&format!("\n\nInput device latency: {in_dev_lat:.1} ms."));
-            }
-        }
+        let input_resampler_active = snap_bool(snapshot, "input_resampler_active")?;
+        let output_resampler_active = snap_bool(snapshot, "output_resampler_active")?;
+        let in_dev_lat = snap_opt_f64(snapshot, "input_device_latency_ms")?;
+        append_latency_details(
+            &mut latency_tip,
+            lat_comp,
+            in_dev_lat,
+            input_resampler_active,
+            output_resampler_active,
+        );
         let ex_active = snap_bool(snapshot, "input_exclusive_mode_active")?;
         if ex_active {
             latency_tip.push_str("\nExclusive capture active.");
@@ -1501,10 +1532,10 @@ pub fn runtime_health<'py>(
         if noise_error.as_deref().is_some_and(|e| !e.is_empty()) {
             backend_bits.push("reported an error".to_string());
         }
-        if snap_bool(snapshot, "input_resampler_active")? {
+        if input_resampler_active {
             backend_bits.push("resampling input".to_string());
         }
-        if snap_bool(snapshot, "output_resampler_active")? {
+        if output_resampler_active {
             backend_bits.push("resampling output".to_string());
         }
         chips.set_item(
@@ -1781,6 +1812,33 @@ mod tests {
                 Some((-2_147_467_262_i32) as u32)
             ),
             Some("Output RAW mode: interface unavailable (HRESULT 0x80004002).".to_string())
+        );
+    }
+
+    #[test]
+    fn latency_details_clarify_calibrated_input_and_resampling_tip() {
+        let mut uncalibrated = String::from("Base");
+        append_latency_details(&mut uncalibrated, 0.0, Some(9.4), false, false);
+        assert_eq!(uncalibrated, "Base\n\nInput device latency: 9.4 ms.");
+
+        let mut calibrated = String::from("Base");
+        append_latency_details(&mut calibrated, 24.0, Some(9.4), false, false);
+        assert_eq!(
+            calibrated,
+            "Base\n\nInput device latency: 9.4 ms (included in calibrated route)."
+        );
+
+        let mut resampled_in = String::from("Base");
+        append_latency_details(&mut resampled_in, 0.0, None, true, false);
+        assert_eq!(resampled_in, format!("Base{RESAMPLER_LATENCY_TIP}"));
+
+        let mut resampled_out = String::from("Base");
+        append_latency_details(&mut resampled_out, 24.0, Some(8.0), false, true);
+        assert_eq!(
+            resampled_out,
+            format!(
+                "Base\n\nInput device latency: 8.0 ms (included in calibrated route).{RESAMPLER_LATENCY_TIP}"
+            )
         );
     }
 }

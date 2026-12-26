@@ -82,12 +82,12 @@ const CPAL_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
 pub(crate) const HNS_PER_SECOND: i64 = 10_000_000;
 /// Target shared-mode engine period for VB-Audio endpoints (~2.67 ms = 128 frames @ 48 kHz).
 pub(super) const TARGET_LOW_PERIOD_HNS: i64 = 26_667;
-/// Target shared-mode engine period for general hardware endpoints (~3.33 ms = 160 frames @ 48 kHz).
-const TARGET_GENERAL_LOW_PERIOD_HNS: i64 = 33_334;
+/// Target shared-mode engine period for general hardware endpoints (~2.67 ms = 128 frames @ 48 kHz).
+const TARGET_GENERAL_LOW_PERIOD_HNS: i64 = 26_667;
 /// Exact divisors of 480 at 48 kHz preferred for VB-Audio when offered below the 128-frame target.
 const PREFERRED_48K_VBAUDIO_RAW_PERIODS: [u32; 2] = [96, 120];
-/// Exact divisors of 480 at 48 kHz preferred for general hardware endpoints (stability first).
-const PREFERRED_48K_GENERAL_RENDER_PERIODS: [u32; 4] = [160, 120, 240, 96];
+/// Exact divisors of 480 at 48 kHz preferred for general hardware endpoints (lowest latency first).
+const PREFERRED_48K_GENERAL_RENDER_PERIODS: [u32; 4] = [96, 120, 160, 240];
 pub(crate) const WAIT_OBJECT_0: u32 = 0;
 pub(crate) const WAIT_OBJECT_1: u32 = 1;
 pub(crate) const WAIT_TIMEOUT: u32 = 258;
@@ -95,6 +95,10 @@ pub(super) const WAIT_MS: u32 = 500;
 /// Waits with no event before the stream counts as dead: 2 s, under the watchdog's
 /// limit, and the watchdog does not run during a recording.
 pub(super) const MAX_SILENT_WAITS: u32 = 4;
+/// Consecutive `WAIT_OBJECT_1` wakeups yielding 0 frames before treating a driver as wedged.
+pub(super) const MAX_ZERO_FRAME_WAITS: u32 = 256;
+/// Maximum plausible `WAVEFORMATEX::cbSize` extra bytes before rejecting malformed metadata.
+const MAX_MIX_FORMAT_EXTRA_BYTES: u16 = 64;
 pub(crate) const E_FAIL: Hresult = 0x8000_4005_u32 as Hresult;
 pub(crate) const E_NOINTERFACE: Hresult = 0x8000_4002_u32 as Hresult;
 pub(crate) const E_POINTER: Hresult = 0x8000_4003_u32 as Hresult;
@@ -342,9 +346,9 @@ pub(super) fn hns_to_us(hns: i64) -> u32 {
 }
 
 /// Preferred target period in frames for `device_name` at `sample_rate`.
-/// VB-Audio virtual cables target ~2.67 ms (128 frames @ 48 kHz) when RAW is
-/// unavailable; general hardware endpoints target ~3.33 ms (160 frames @ 48 kHz,
-/// an exact divisor of 480) rounded up to the driver's fundamental period.
+/// VB-Audio virtual cables and general hardware endpoints both target ~2.67 ms
+/// (128 frames @ 48 kHz) rounded up to the driver's fundamental period when a
+/// preferred exact divisor of 480 is not selected.
 pub(super) fn target_low_period_frames(device_name: &str, sample_rate: u32) -> u32 {
     let target_hns = if device_name.contains("VB-Audio") {
         TARGET_LOW_PERIOD_HNS
@@ -358,8 +362,8 @@ pub(super) fn target_low_period_frames(device_name: &str, sample_rate: u32) -> u
 /// At 48 kHz:
 /// - VB-Audio endpoints prefer RAW exact divisors of 480 below 128 (`[96, 120]`),
 ///   otherwise fall back to `short_period_frames(periods, 128)` (so `min=128` picks `128`).
-/// - General hardware endpoints prefer exact divisors of 480 in `[160, 120, 240, 96]`
-///   for stability, else `short_period_frames(periods, target_low_period_frames(...))`.
+/// - General hardware endpoints prefer exact divisors of 480 in `[96, 120, 160, 240]`
+///   (lowest latency first), else `short_period_frames(periods, target_low_period_frames(...))`.
 pub(super) fn select_render_period_frames(
     periods: EnginePeriods,
     device_name: &str,
@@ -547,10 +551,16 @@ impl MixFormat {
 
     pub(super) fn bytes(&self) -> &[u8] {
         // SAFETY: A mix format is a WAVEFORMATEX followed by its cbSize extra bytes.
+        // Reject implausible cbSize values so malformed driver data cannot read out of bounds.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             let extra = u16::from_le_bytes([*self.as_ptr().add(16), *self.as_ptr().add(17)]);
-            std::slice::from_raw_parts(self.as_ptr(), WAVEFORMATEX_LEN + usize::from(extra))
+            let safe_extra = if extra > MAX_MIX_FORMAT_EXTRA_BYTES {
+                0
+            } else {
+                usize::from(extra)
+            };
+            std::slice::from_raw_parts(self.as_ptr(), WAVEFORMATEX_LEN + safe_extra)
         }
     }
 }
@@ -782,9 +792,17 @@ impl Client {
                 &mut data,
             ))?;
             if data.is_null() {
+                let _ = (self.render.vtbl().release_buffer)(self.render.raw(), 0, 0);
                 return Err(E_POINTER);
             }
-            let samples = room as usize * self.channels;
+            let Some(samples) = (room as usize).checked_mul(self.channels) else {
+                let _ = (self.render.vtbl().release_buffer)(self.render.raw(), 0, 0);
+                return Err(E_INVALIDARG);
+            };
+            if !(data as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                let _ = (self.render.vtbl().release_buffer)(self.render.raw(), 0, 0);
+                return Err(E_FAIL);
+            }
             target.render_f32(std::slice::from_raw_parts_mut(data.cast::<f32>(), samples));
             check((self.render.vtbl().release_buffer)(
                 self.render.raw(),
@@ -818,19 +836,28 @@ impl Client {
         })?;
         let waits = [stop.raw(), self.audio_event.raw()];
         let mut silent_waits = 0;
+        let mut zero_frame_waits = 0;
         let mut progress = RunProgress::new(self.sample_rate);
         let result = loop {
             // SAFETY: Both handles stay open for the wait.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             match unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, WAIT_MS) } {
                 WAIT_OBJECT_0 => break Ok(()),
-                WAIT_OBJECT_1 => {
-                    silent_waits = 0;
-                    match self.fill(target) {
-                        Ok(frames) => progress.filled(frames),
-                        Err(hresult) => break Err(hresult),
+                WAIT_OBJECT_1 => match self.fill(target) {
+                    Ok(frames) => {
+                        if frames > 0 {
+                            silent_waits = 0;
+                            zero_frame_waits = 0;
+                            progress.filled(frames);
+                        } else {
+                            zero_frame_waits += 1;
+                            if zero_frame_waits >= MAX_ZERO_FRAME_WAITS {
+                                break Err(E_FAIL);
+                            }
+                        }
                     }
-                }
+                    Err(hresult) => break Err(hresult),
+                },
                 WAIT_TIMEOUT => {
                     // A removed device may just stop signalling; asking finds out.
                     let mut padding = 0;
@@ -1000,6 +1027,8 @@ fn read_standard_buffer(
     fixed_frames: Option<u32>,
 ) -> Result<OutputDeviceBuffer, Hresult> {
     let _apartment = Apartment::enter()?;
+    // Declared before `audio` so the COM client releases before the event handle closes.
+    let audio_event = Event::new()?;
     let audio = Client::activate(endpoint_id)?;
     let (mut frames, mut default_period, mut minimum_period) = (0, 0, 0);
     // SAFETY: The client is live, the format outlives the call, which copies it,
@@ -1014,6 +1043,10 @@ fn read_standard_buffer(
             0,
             format.as_ptr(),
             null(),
+        ))?;
+        check((audio.vtbl().set_event_handle)(
+            audio.raw(),
+            audio_event.raw(),
         ))?;
         check((audio.vtbl().get_buffer_size)(audio.raw(), &mut frames))?;
         check((audio.vtbl().get_device_period)(
@@ -1208,7 +1241,14 @@ impl LowPeriodStream {
         renderer: OutputRenderer,
         failure: OutputFailure,
     ) -> Opened {
-        Self::open_with_raw_mode(
+        static OPEN_WITH_LOCK: Mutex<()> = Mutex::new(());
+        static OPEN_WITH_OUTSTANDING: AtomicBool = AtomicBool::new(false);
+        let _guard = OPEN_WITH_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::open_with_guard(
+            &OPEN_WITH_OUTSTANDING,
+            LOW_PERIOD_OPEN_TIMEOUT,
             endpoint_id,
             open_client,
             Arc::new(AtomicRawMode::new()),
@@ -1694,7 +1734,7 @@ mod tests {
         );
         assert_eq!(
             target_low_period_frames("Speakers (High Definition Audio)", 48_000),
-            160
+            128
         );
         assert_eq!(
             target_low_period_frames("CABLE Input (VB-Audio Virtual Cable)", 44_100),
@@ -1735,16 +1775,34 @@ mod tests {
             ),
             Some(128)
         );
-        // General hardware prefers 160 for stability even when 96 is offered.
+        // General hardware prefers 96 (2.00 ms) when offered, matching VB-Audio.
         assert_eq!(
             select_render_period_frames(
                 periods(480, 1, 96, 480),
                 "Speakers (Realtek Audio)",
                 48_000
             ),
+            Some(96)
+        );
+        // General hardware falls back to 120 when min is above 96.
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 1, 100, 480),
+                "Speakers (Realtek Audio)",
+                48_000
+            ),
+            Some(120)
+        );
+        // General hardware falls back to 160 when min is above 120.
+        assert_eq!(
+            select_render_period_frames(
+                periods(480, 1, 128, 480),
+                "Speakers (Realtek Audio)",
+                48_000
+            ),
             Some(160)
         );
-        // General hardware skips 160 if fundamental is 120 and picks 120.
+        // General hardware skips 96 if fundamental is 120 and picks 120.
         assert_eq!(
             select_render_period_frames(
                 periods(480, 120, 120, 480),

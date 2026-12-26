@@ -146,8 +146,8 @@ for realtime priority, the way PipeWire's own threads get it. If RTKit isn't
 running or says no, AudioForge keeps working at normal priority, and DeepFilterNet
 may then drop audio on a busy system.
 
-**Latency.** AudioForge asks PipeWire for a 480-sample (`10 ms`) quantum while it runs,
-matching the native 48 kHz processing frame cadence instead of PipeWire's 1024-sample default.
+**Latency.** AudioForge asks PipeWire for a 128-sample (`2.67 ms`) quantum while it runs,
+matching the 48 kHz resampler chunk size instead of PipeWire's 1024-sample default.
 From a PipeWire microphone node to an app recording AudioForge Mic, earlier 512-sample runs measured
 about 52 ms in Bypass and 67 ms with RNNoise. `AUDIOFORGE_FIXED_INPUT_BUFFER_FRAMES`
 and `AUDIOFORGE_FIXED_OUTPUT_BUFFER_FRAMES` change the request: with RNNoise, 256
@@ -372,11 +372,10 @@ includes engine and noise-suppression delay (about 15 ms for DeepFilterNet LL
 and 35 ms for standard DeepFilterNet) and, on Windows, the output device's
 buffer. Until you measure your route it reads as a lower bound; with a measured
 route it adds that route in place of the device buffer. End-to-end latency
-still depends on your devices, driver, buffer sizes, and routing. On Windows,
-low-period shared streams request WASAPI RAW mode and a shorter audio engine
-period when the device offers one (down to 2 ms on VB-CABLE, with automatic
-fallback on other endpoints), and that shared period applies to every app using
-that device.
+still depends on your devices, driver, buffer sizes, and routing. On Windows, low-period shared streams (including the Listen to myself headphone
+monitor) request WASAPI RAW mode and a shorter audio engine period when the
+device offers one (down to 2 ms on VB-CABLE, with automatic fallback on other
+endpoints), and that shared period applies to every app using that device.
 
 ## Help and Contributing
 
@@ -446,7 +445,7 @@ git clone https://github.com/FueledByRedBull/audio-forge.git
 cd audio-forge
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --require-hashes -r requirements/dev.txt
+python -m pip install --require-hashes -r requirements/runtime.txt -r requirements/dev.txt
 python python/tools/fetch_release_assets.py
 maturin develop --release
 AUDIOFORGE_ENABLE_DEEPFILTER=1 python -m mic_eq

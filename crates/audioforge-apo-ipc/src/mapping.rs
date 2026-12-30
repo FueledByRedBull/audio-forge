@@ -4,9 +4,9 @@
 //! Windows with an explicit SDDL (`STATE_SDDL`) so `audiodg.exe` (`LOCAL SERVICE`)
 //! and the interactive user share state without `SeCreateGlobalPrivilege`.
 
-#[cfg(windows)]
-use crate::abi::STATE_SDDL;
 use crate::abi::{ApoParams, ApoTelemetry, SharedApoState};
+#[cfg(windows)]
+use crate::abi::{STATE_DIR_SDDL, STATE_SDDL};
 use crate::heartbeat::{current_boot_id_hash, current_tick_ms, is_apo_alive};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -31,8 +31,8 @@ pub fn default_state_path() -> PathBuf {
     }
 }
 
-/// Explicitly apply [`crate::abi::STATE_SDDL`] to `path` (and its parent directory when it is
-/// `%ProgramData%\AudioForge`).
+/// Explicitly apply [`crate::abi::STATE_SDDL`] to `path` and [`crate::abi::STATE_DIR_SDDL`]
+/// to its parent directory when it is `%ProgramData%\AudioForge`.
 ///
 /// On Windows, `ERROR_ACCESS_DENIED` from `SetNamedSecurityInfoW` is treated as non-fatal
 /// (for example when a non-elevated user opens an already-admin-secured `state.bin`).
@@ -40,8 +40,9 @@ pub fn default_state_path() -> PathBuf {
 pub fn ensure_state_sddl(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let sd = imp::build_security_descriptor(STATE_SDDL)?;
-        imp::apply_state_sddl(path, &sd)
+        let file_sd = imp::build_security_descriptor(STATE_SDDL)?;
+        let dir_sd = imp::build_security_descriptor(STATE_DIR_SDDL)?;
+        imp::apply_state_sddl(path, &file_sd, &dir_sd)
     }
     #[cfg(not(windows))]
     {
@@ -288,7 +289,7 @@ mod imp {
         Ok(OwnedSecurityDescriptor(sd))
     }
 
-    fn extract_dacl(sd: &OwnedSecurityDescriptor) -> Result<*mut c_void, String> {
+    fn extract_dacl(sd: &OwnedSecurityDescriptor, label: &str) -> Result<*mut c_void, String> {
         let mut dacl_present: Bool = 0;
         let mut dacl: *mut c_void = null_mut();
         let mut dacl_defaulted: Bool = 0;
@@ -305,7 +306,7 @@ mod imp {
             ));
         }
         if dacl_present == 0 || dacl.is_null() {
-            return Err("STATE_SDDL did not yield a present DACL".to_owned());
+            return Err(format!("{label} did not yield a present DACL"));
         }
         Ok(dacl)
     }
@@ -353,15 +354,20 @@ mod imp {
 
     pub(super) fn apply_state_sddl(
         path: &Path,
-        sd: &OwnedSecurityDescriptor,
+        file_sd: &OwnedSecurityDescriptor,
+        dir_sd: &OwnedSecurityDescriptor,
     ) -> Result<(), String> {
-        let dacl = extract_dacl(sd)?;
+        let file_dacl = extract_dacl(file_sd, "STATE_SDDL")?;
+        let dir_dacl = extract_dacl(dir_sd, "STATE_DIR_SDDL")?;
+        // Apply `STATE_SDDL` (IU/LS GRGW) to `state.bin` first, then lock down
+        // `%ProgramData%\AudioForge` to `STATE_DIR_SDDL` (IU/LS GRGX only).
+        apply_dacl_to_path(path, file_dacl)?;
         if let Some(parent) = path.parent() {
             if is_programdata_audioforge_dir(parent) && parent.is_dir() {
-                apply_dacl_to_path(parent, dacl)?;
+                apply_dacl_to_path(parent, dir_dacl)?;
             }
         }
-        apply_dacl_to_path(path, dacl)
+        Ok(())
     }
 
     fn ensure_parent_dir(parent: &Path, sa: Option<&SecurityAttributes>) -> Result<(), String> {
@@ -380,13 +386,26 @@ mod imp {
         let sa_ptr = sa.map_or(null(), |attrs| attrs as *const SecurityAttributes);
         for dir in ancestors.into_iter().rev() {
             let wide = to_wide_os(dir.as_os_str())?;
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             // SAFETY: Valid NUL-terminated path and optional security descriptor pointer.
             let ok = unsafe { CreateDirectoryW(wide.as_ptr(), sa_ptr) };
             if ok == 0 {
                 let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
-                    return Err(format!("CreateDirectoryW({}) failed: {err}", dir.display()));
+                if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+                    continue;
                 }
+                if sa.is_some() && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    // SAFETY: Valid NUL-terminated path; retry with default ACL when a
+                    // standard user cannot apply an admin-only directory security descriptor.
+                    let retry_ok = unsafe { CreateDirectoryW(wide.as_ptr(), null()) };
+                    if retry_ok != 0
+                        || io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS)
+                    {
+                        continue;
+                    }
+                }
+                return Err(format!("CreateDirectoryW({}) failed: {err}", dir.display()));
             }
         }
         Ok(())
@@ -404,37 +423,49 @@ mod imp {
 
     impl MappingHandle {
         pub(super) fn state(&self) -> &SharedApoState {
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             // SAFETY: `ptr` is non-null, properly aligned, and mapped for `size_of::<SharedApoState>()`.
             unsafe { &*self.ptr }
         }
 
         pub(super) fn open(path: &Path, apply_programdata_sddl: bool) -> Result<Self, String> {
-            let sd_holder = if apply_programdata_sddl {
+            let file_sd_holder = if apply_programdata_sddl {
                 Some(build_security_descriptor(STATE_SDDL)?)
             } else {
                 None
             };
-            let sa = sd_holder.as_ref().map(|sd| SecurityAttributes {
+            let dir_sd_holder = if apply_programdata_sddl {
+                Some(build_security_descriptor(STATE_DIR_SDDL)?)
+            } else {
+                None
+            };
+            let file_sa = file_sd_holder.as_ref().map(|sd| SecurityAttributes {
                 n_length: size_of::<SecurityAttributes>() as u32,
                 lp_security_descriptor: sd.0,
                 b_inherit_handle: 0,
             });
-            let sa_ptr = sa
+            let file_sa_ptr = file_sa
                 .as_ref()
                 .map_or(null(), |attrs| attrs as *const SecurityAttributes);
 
             if let Some(parent) = path.parent() {
-                ensure_parent_dir(parent, sa.as_ref())?;
+                // Create the parent directory with default inherited ACL first so a
+                // non-elevated creator can still create `state.bin`, and never grant
+                // `STATE_SDDL` (IU/LS GRGW) to the directory. `apply_state_sddl`
+                // restricts `%ProgramData%\AudioForge` to `STATE_DIR_SDDL` right after
+                // `state.bin` is created/opened.
+                ensure_parent_dir(parent, None)?;
             }
 
             let wide_path = to_wide_os(path.as_os_str())?;
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             // SAFETY: Valid NUL-terminated path and optional security descriptor pointer.
             let raw_file = unsafe {
                 CreateFileW(
                     wide_path.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    sa_ptr,
+                    file_sa_ptr,
                     OPEN_ALWAYS,
                     FILE_ATTRIBUTE_NORMAL,
                     null_mut(),
@@ -449,10 +480,12 @@ mod imp {
             }
             let file = OwnedHandle(raw_file);
 
-            if let Some(sd) = sd_holder.as_ref() {
-                // `CreateFileW(..., OPEN_ALWAYS, sa_ptr)` ignores `sa_ptr` for existing files;
-                // explicitly repair the DACL on `%ProgramData%\AudioForge` and `state.bin`.
-                apply_state_sddl(path, sd)?;
+            if let (Some(file_sd), Some(dir_sd)) = (file_sd_holder.as_ref(), dir_sd_holder.as_ref())
+            {
+                // `CreateFileW(..., OPEN_ALWAYS, file_sa_ptr)` ignores `file_sa_ptr` for existing
+                // files; explicitly apply `STATE_SDDL` to `state.bin` and `STATE_DIR_SDDL` to
+                // `%ProgramData%\AudioForge` after `state.bin` exists.
+                apply_state_sddl(path, file_sd, dir_sd)?;
             }
 
             let required_size = size_of::<SharedApoState>() as i64;
@@ -485,9 +518,11 @@ mod imp {
             }
 
             let size_low = size_of::<SharedApoState>() as u32;
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             // SAFETY: Unnamed file-backed mapping requires no `Global\` privilege.
-            let raw_mapping =
-                unsafe { CreateFileMappingW(file.0, sa_ptr, PAGE_READWRITE, 0, size_low, null()) };
+            let raw_mapping = unsafe {
+                CreateFileMappingW(file.0, file_sa_ptr, PAGE_READWRITE, 0, size_low, null())
+            };
             if raw_mapping.is_null() {
                 return Err(format!(
                     "CreateFileMappingW({}) failed: {}",
@@ -710,8 +745,9 @@ impl MappedApoState {
     /// Open or create a file-backed `SharedApoState`.
     ///
     /// On Windows, when `apply_programdata_sddl` is `true`, applies [`crate::abi::STATE_SDDL`]
-    /// to any newly created parent directory, file, and mapping section, and explicitly repairs
-    /// the DACL on existing `state.bin` (and `%ProgramData%\AudioForge`).
+    /// to `state.bin` and its mapping section, and applies [`crate::abi::STATE_DIR_SDDL`]
+    /// (read+traverse only for `LOCAL SERVICE` / Interactive Users) to `%ProgramData%\AudioForge`
+    /// after creating/opening `state.bin`.
     pub fn open_or_create(path: &Path, apply_programdata_sddl: bool) -> Result<Self, String> {
         let handle = imp::MappingHandle::open(path, apply_programdata_sddl)?;
         #[cfg(windows)]
@@ -803,24 +839,41 @@ impl MappedApoState {
         result
     }
 
-    /// Read [`ApoParams`] with bounded, spin-free seqlock retries.
+    /// Read [`ApoParams`] along with its exact validated even seqlock sequence number.
     #[inline]
-    pub fn try_read_params(&self) -> Option<ApoParams> {
+    pub fn try_read_params_with_seq(&self) -> Option<(u64, ApoParams)> {
         #[cfg(not(windows))]
         if let Backing::Mapped(handle) = &self.backing {
             handle.reload_from_disk();
         }
-        self.state().try_read_params()
+        self.state().try_read_params_with_seq()
+    }
+
+    /// Read [`ApoParams`] with bounded, spin-free seqlock retries.
+    #[inline]
+    pub fn try_read_params(&self) -> Option<ApoParams> {
+        self.try_read_params_with_seq().map(|(_, p)| p)
+    }
+
+    /// Attempt a wait-free write of [`ApoTelemetry`] via `telemetry_seq`.
+    ///
+    /// Returns `false` immediately if another realtime APO instance owns the publish slot.
+    #[inline]
+    pub fn try_write_telemetry(&self, telemetry: &ApoTelemetry) -> bool {
+        let wrote = self.state().try_write_telemetry(telemetry);
+        #[cfg(not(windows))]
+        if wrote {
+            if let Backing::Mapped(handle) = &self.backing {
+                handle.flush_to_disk();
+            }
+        }
+        wrote
     }
 
     /// Write a complete [`ApoTelemetry`] snapshot via wait-free seqlock.
     #[inline]
     pub fn write_telemetry(&self, telemetry: &ApoTelemetry) {
-        self.state().write_telemetry(telemetry);
-        #[cfg(not(windows))]
-        if let Backing::Mapped(handle) = &self.backing {
-            handle.flush_to_disk();
-        }
+        let _ = self.try_write_telemetry(telemetry);
     }
 
     /// Read [`ApoTelemetry`] with bounded, spin-free seqlock retries.

@@ -12,6 +12,132 @@ pub struct TrayHostOptions {
     pub transport_mode: String,
     pub state: Arc<MappedApoState>,
     pub hotkey: GlobalHotkeyConfig,
+    pub lock_mutes: bool,
+}
+
+/// Apply a Windows session lock transition to `state`.
+///
+/// Only records `lock_engaged_mute = true` when locking transitioned the mic
+/// from unmuted to muted, so unlocking never unmutes a previously muted mic.
+fn apply_session_lock(state: &MappedApoState, lock_engaged_mute: &mut bool) -> bool {
+    let newly_muted = state.update_params(|p| {
+        let was_muted = p.output_muted != 0;
+        p.output_muted = 1;
+        !was_muted
+    });
+    if !*lock_engaged_mute {
+        *lock_engaged_mute = newly_muted;
+    }
+    newly_muted
+}
+
+/// Apply a Windows session unlock transition to `state`.
+///
+/// Unmutes only when the matching session lock had engaged mute.
+fn apply_session_unlock(state: &MappedApoState, lock_engaged_mute: &mut bool) -> bool {
+    if !*lock_engaged_mute {
+        return false;
+    }
+    *lock_engaged_mute = false;
+    state.update_params(|p| {
+        p.output_muted = 0;
+    });
+    true
+}
+
+/// Classify a raw response returned by the open UI window pipe for `set-preset`.
+fn classify_ui_pipe_response(response: &str) -> Result<(), String> {
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return Err("UI pipe returned an empty response".to_owned());
+    }
+    if trimmed == "ok" {
+        return Ok(());
+    }
+    if let Some(err) = trimmed.strip_prefix("error:") {
+        let reason = err.trim();
+        return Err(if reason.is_empty() {
+            "UI pipe returned an error".to_owned()
+        } else {
+            reason.to_owned()
+        });
+    }
+    if trimmed.starts_with('{') {
+        let compact: String = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if compact.contains(r#""ok":true"#) {
+            return Ok(());
+        }
+        if compact.contains(r#""ok":false"#) {
+            if let Some(reason) = extract_json_error_field(trimmed) {
+                return Err(reason);
+            }
+            return Err("UI pipe rejected set-preset".to_owned());
+        }
+    }
+    Err(format!("unexpected UI pipe response: {trimmed}"))
+}
+
+fn extract_json_error_field(json: &str) -> Option<String> {
+    let marker = r#""error""#;
+    let idx = json.find(marker)?;
+    let after_key = json[idx + marker.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let trimmed = out.trim();
+                return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+enum ForwardOutcome {
+    Accepted,
+    Rejected(String),
+    TransportError(String),
+}
+
+fn resolve_set_preset_outcome(
+    child_running: bool,
+    forward: impl FnOnce() -> ForwardOutcome,
+    spawn_fallback: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let transport_err = if child_running {
+        match forward() {
+            ForwardOutcome::Accepted => return Ok(()),
+            ForwardOutcome::Rejected(reason) => return Err(reason),
+            ForwardOutcome::TransportError(err) => Some(err),
+        }
+    } else {
+        None
+    };
+
+    match spawn_fallback() {
+        Ok(()) => Ok(()),
+        Err(spawn_err) => match transport_err {
+            Some(pipe_err) => Err(format!(
+                "UI pipe failed ({pipe_err}); fallback launch failed: {spawn_err}"
+            )),
+            None => Err(format!("fallback launch failed: {spawn_err}")),
+        },
+    }
 }
 
 /// Resolve `AudioForge.exe` from a configured path and the tray binary location.
@@ -154,7 +280,12 @@ mod imp {
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
     const WM_APP: u32 = 0x8000;
+
+    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+    const WTS_SESSION_LOCK: usize = 0x7;
+    const WTS_SESSION_UNLOCK: usize = 0x8;
 
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_PIPE_ACTIVATE: u32 = WM_APP + 2;
@@ -195,11 +326,17 @@ mod imp {
     const IDM_QUIT: usize = 1004;
 
     const UI_PIPE_TIMEOUT_MS: u32 = 400;
+    const PRESET_REPLY_TIMEOUT_MS: u64 = 2_500;
     const UI_QUIT_WAIT_MS: u32 = 1_500;
     const UI_CLOSE_FALLBACK_WAIT_MS: u32 = 500;
     const WAIT_OBJECT_0: u32 = 0;
 
     const CLASS_NAME: &str = "AudioForgeTrayHostWindow";
+
+    struct PendingPresetUpdate {
+        preset: String,
+        reply: SyncSender<Result<String, String>>,
+    }
 
     struct PendingHotkeyUpdate {
         config: GlobalHotkeyConfig,
@@ -300,6 +437,12 @@ mod imp {
             phicon_small: *mut Hicon,
             n_icons: u32,
         ) -> u32;
+    }
+
+    #[link(name = "wtsapi32")]
+    unsafe extern "system" {
+        fn WTSRegisterSessionNotification(hwnd: Hwnd, dw_flags: u32) -> Bool;
+        fn WTSUnRegisterSessionNotification(hwnd: Hwnd) -> Bool;
     }
 
     fn set_userdata(hwnd: Hwnd, value: isize) {
@@ -480,7 +623,10 @@ mod imp {
         ui_child: Option<Child>,
         ui_running: Arc<AtomicBool>,
         hotkey: GlobalMuteHotkey,
-        pending_preset: Arc<Mutex<Option<String>>>,
+        lock_mutes: bool,
+        lock_engaged_mute: bool,
+        wts_registered: bool,
+        pending_preset: Arc<Mutex<Option<PendingPresetUpdate>>>,
         pending_hotkey: Arc<Mutex<Option<PendingHotkeyUpdate>>>,
         last_preset: Option<String>,
     }
@@ -607,34 +753,83 @@ mod imp {
             self.ui_running.store(false, Ordering::Release);
         }
 
+        fn unregister_wts(&mut self) {
+            if self.wts_registered && !self.hwnd.is_null() {
+                // SAFETY: Matches the successful `WTSRegisterSessionNotification` call in `run`.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
+                self.wts_registered = false;
+            }
+        }
+
+        fn handle_session_lock(&mut self) {
+            apply_session_lock(&self.state, &mut self.lock_engaged_mute);
+            self.update_tray_if_changed();
+        }
+
+        fn handle_session_unlock(&mut self) {
+            apply_session_unlock(&self.state, &mut self.lock_engaged_mute);
+            self.update_tray_if_changed();
+        }
+
         fn handle_set_preset(&mut self) {
-            let preset = self
+            let update = self
                 .pending_preset
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take());
-            let Some(preset_name) = preset else {
+            let Some(req) = update else {
                 return;
             };
-            self.last_preset = Some(preset_name.clone());
-            if self.is_child_running() {
-                let payload = format_set_preset_payload(&preset_name);
-                let forwarded = current_user_ui_window_pipe_name()
-                    .and_then(|pipe| send_pipe_command_to(&pipe, &payload, UI_PIPE_TIMEOUT_MS));
-                if forwarded.is_ok() {
-                    if let Some(child) = self.ui_child.as_ref() {
-                        focus_process_window(child.id());
+            let preset_name = req.preset;
+            let child_running = self.is_child_running();
+            let ui_exe = self.ui_exe.clone();
+            let mut spawned_child: Option<Child> = None;
+            let mut forwarded_ok = false;
+
+            let result = resolve_set_preset_outcome(
+                child_running,
+                || {
+                    let payload = format_set_preset_payload(&preset_name);
+                    let pipe_reply = current_user_ui_window_pipe_name()
+                        .and_then(|pipe| send_pipe_command_to(&pipe, &payload, UI_PIPE_TIMEOUT_MS));
+                    match pipe_reply {
+                        Ok(reply) => match classify_ui_pipe_response(&reply) {
+                            Ok(()) => {
+                                forwarded_ok = true;
+                                ForwardOutcome::Accepted
+                            }
+                            Err(reason) => ForwardOutcome::Rejected(reason),
+                        },
+                        Err(err) => ForwardOutcome::TransportError(err),
                     }
-                    return;
+                },
+                || {
+                    let child = Command::new(&ui_exe)
+                        .args(["--ui-window", "--apply-preset", &preset_name])
+                        .spawn()
+                        .map_err(|err| format!("failed to launch {}: {err}", ui_exe.display()))?;
+                    spawned_child = Some(child);
+                    Ok(())
+                },
+            );
+
+            let response = match result {
+                Ok(()) => {
+                    self.last_preset = Some(preset_name.clone());
+                    if forwarded_ok {
+                        if let Some(child) = self.ui_child.as_ref() {
+                            focus_process_window(child.id());
+                        }
+                    } else if let Some(child) = spawned_child {
+                        self.ui_child = Some(child);
+                        self.ui_running.store(true, Ordering::Release);
+                    }
+                    Ok(preset_name)
                 }
-            }
-            if let Ok(child) = Command::new(&self.ui_exe)
-                .args(["--ui-window", "--apply-preset", &preset_name])
-                .spawn()
-            {
-                self.ui_child = Some(child);
-                self.ui_running.store(true, Ordering::Release);
-            }
+                Err(err) => Err(err),
+            };
+            let _ = req.reply.send(response);
         }
 
         fn handle_set_hotkey(&mut self) {
@@ -731,6 +926,7 @@ mod imp {
 
     impl Drop for TrayContext {
         fn drop(&mut self) {
+            self.unregister_wts();
             self.hotkey.unregister();
             self.remove_icon();
             if self.owns_icon && !self.icon.is_null() {
@@ -778,6 +974,14 @@ mod imp {
                     }
                     0
                 }
+                WM_WTSSESSION_CHANGE if ctx.lock_mutes => {
+                    match w_param {
+                        WTS_SESSION_LOCK => ctx.handle_session_lock(),
+                        WTS_SESSION_UNLOCK => ctx.handle_session_unlock(),
+                        _ => {}
+                    }
+                    0
+                }
                 WM_TRAYICON => {
                     let event = (l_param as usize & 0xFFFF) as u32;
                     match event {
@@ -821,6 +1025,7 @@ mod imp {
                 WM_ENDSESSION => {
                     if w_param != 0 {
                         ctx.hwnd_atomic.store(0, Ordering::Release);
+                        ctx.unregister_wts();
                         ctx.hotkey.unregister();
                         KillTimer(hwnd, TIMER_ID);
                         KillTimer(hwnd, HOLD_TIMER_ID);
@@ -831,6 +1036,7 @@ mod imp {
                 }
                 WM_DESTROY => {
                     ctx.hwnd_atomic.store(0, Ordering::Release);
+                    ctx.unregister_wts();
                     ctx.hotkey.unregister();
                     KillTimer(hwnd, TIMER_ID);
                     KillTimer(hwnd, HOLD_TIMER_ID);
@@ -864,6 +1070,7 @@ mod imp {
     struct WindowGuard {
         hwnd: Hwnd,
         hwnd_atomic: Arc<AtomicUsize>,
+        wts_registered: bool,
         ctx: Option<Box<TrayContext>>,
     }
 
@@ -871,13 +1078,20 @@ mod imp {
         fn drop(&mut self) {
             self.hwnd_atomic.store(0, Ordering::Release);
             if !self.hwnd.is_null() {
-                // SAFETY: Check handle validity before tearing down shell icon, hotkey,
-                // timers, `GWLP_USERDATA`, and the window itself.
+                // SAFETY: Check handle validity before tearing down WTS notification,
+                // shell icon, hotkey, timers, `GWLP_USERDATA`, and the window itself.
                 // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 if unsafe { IsWindow(self.hwnd) } != 0 {
                     if let Some(ctx) = self.ctx.as_mut() {
+                        ctx.unregister_wts();
+                        self.wts_registered = false;
                         ctx.hotkey.unregister();
                         ctx.remove_icon();
+                    } else if self.wts_registered {
+                        // SAFETY: Matches the successful `WTSRegisterSessionNotification` call in `run`.
+                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                        unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
+                        self.wts_registered = false;
                     }
                     // SAFETY: Stop timers owned by this window before clearing `GWLP_USERDATA`.
                     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -978,6 +1192,23 @@ mod imp {
             }
         }
 
+        let wts_registered = if options.lock_mutes {
+            // SAFETY: Valid hidden top-level window handle owned by this thread.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
+            if ok == 0 {
+                eprintln!(
+                    "audioforge-tray: WTSRegisterSessionNotification failed: {}",
+                    io::Error::last_os_error()
+                );
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
         let mut ctx = Box::new(TrayContext {
             hwnd,
             hwnd_atomic: Arc::clone(&hwnd_atomic),
@@ -992,6 +1223,9 @@ mod imp {
             ui_child: None,
             ui_running: Arc::clone(&ui_running),
             hotkey,
+            lock_mutes: options.lock_mutes,
+            lock_engaged_mute: false,
+            wts_registered,
             pending_preset: Arc::clone(&pending_preset),
             pending_hotkey: Arc::clone(&pending_hotkey),
             last_preset: None,
@@ -1000,10 +1234,11 @@ mod imp {
 
         // Guard owns `hwnd` and `ctx` before starting `PipeServer` so startup
         // failures cleanly tear down timers, `GWLP_USERDATA`, tray icon, hotkey,
-        // and `hwnd` before `class_guard` unregisters the window class.
+        // WTS registration, and `hwnd` before `class_guard` unregisters the class.
         let mut window_guard = WindowGuard {
             hwnd,
             hwnd_atomic: Arc::clone(&hwnd_atomic),
+            wts_registered,
             ctx: Some(ctx),
         };
         let ctx_ptr: *mut TrayContext = window_guard
@@ -1057,14 +1292,38 @@ mod imp {
                     format!(r#"{{"ok":true,"cmd":"toggle-aec","aec_enabled":{aec_enabled}}}"#)
                 }
                 IpcCommand::SetPreset(preset) => {
+                    if pipe_hwnd.load(Ordering::Acquire) == 0 {
+                        return r#"{"ok":false,"cmd":"set-preset","error":"tray host is shutting down"}"#
+                            .to_owned();
+                    }
+                    let (tx, rx) = mpsc::sync_channel(1);
                     if let Ok(mut slot) = pipe_preset.lock() {
-                        *slot = Some(preset.clone());
+                        *slot = Some(PendingPresetUpdate {
+                            preset: preset.clone(),
+                            reply: tx,
+                        });
                     }
                     post(WM_PIPE_SET_PRESET);
-                    let mut resp = String::from(r#"{"ok":true,"cmd":"set-preset","preset":"#);
-                    write_json_string(&mut resp, &preset);
-                    resp.push('}');
-                    resp
+                    match rx.recv_timeout(Duration::from_millis(PRESET_REPLY_TIMEOUT_MS)) {
+                        Ok(Ok(applied_preset)) => {
+                            let mut resp =
+                                String::from(r#"{"ok":true,"cmd":"set-preset","preset":"#);
+                            write_json_string(&mut resp, &applied_preset);
+                            resp.push('}');
+                            resp
+                        }
+                        Ok(Err(err)) => {
+                            let mut resp =
+                                String::from(r#"{"ok":false,"cmd":"set-preset","error":"#);
+                            write_json_string(&mut resp, &err);
+                            resp.push('}');
+                            resp
+                        }
+                        Err(_) => {
+                            r#"{"ok":false,"cmd":"set-preset","error":"set-preset timed out"}"#
+                                .to_owned()
+                        }
+                    }
                 }
                 IpcCommand::SetHotkey {
                     shortcut,
@@ -1260,5 +1519,125 @@ mod tests {
             resolve_ui_exe(Path::new(""), None),
             PathBuf::from("AudioForge.exe")
         );
+    }
+
+    #[test]
+    fn session_lock_and_unlock_unmutes_only_when_lock_engaged_mute() {
+        let state = MappedApoState::new_in_memory();
+        let mut lock_engaged_mute = false;
+
+        // Unmuted -> lock mutes -> unlock unmutes.
+        assert!(apply_session_lock(&state, &mut lock_engaged_mute));
+        assert!(lock_engaged_mute);
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        // Repeated lock keeps ownership.
+        assert!(!apply_session_lock(&state, &mut lock_engaged_mute));
+        assert!(lock_engaged_mute);
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        assert!(apply_session_unlock(&state, &mut lock_engaged_mute));
+        assert!(!lock_engaged_mute);
+        assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+
+        // Already muted -> lock keeps muted -> unlock stays muted.
+        state.update_params(|p| p.output_muted = 1);
+        assert!(!apply_session_lock(&state, &mut lock_engaged_mute));
+        assert!(!lock_engaged_mute);
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        assert!(!apply_session_unlock(&state, &mut lock_engaged_mute));
+        assert!(!lock_engaged_mute);
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+    }
+
+    #[test]
+    fn classify_ui_pipe_response_handles_json_and_plain_replies() {
+        assert!(classify_ui_pipe_response("ok").is_ok());
+        assert!(classify_ui_pipe_response(
+            r#"{"ok": true, "command": "set-preset", "preset_id": "Studio"}"#
+        )
+        .is_ok());
+        assert_eq!(
+            classify_ui_pipe_response(r#"{"ok": false, "error": "missing preset_id"}"#),
+            Err("missing preset_id".to_owned())
+        );
+        assert_eq!(
+            classify_ui_pipe_response(r#"{"ok":false,"preset_id":"Bad"}"#),
+            Err("UI pipe rejected set-preset".to_owned())
+        );
+        assert_eq!(
+            classify_ui_pipe_response("error: preset not found"),
+            Err("preset not found".to_owned())
+        );
+        assert!(classify_ui_pipe_response("   ").is_err());
+        assert!(classify_ui_pipe_response("unexpected").is_err());
+    }
+
+    #[test]
+    fn resolve_set_preset_outcome_propagates_errors_honestly() {
+        // UI pipe accepts preset -> no fallback spawn.
+        let mut spawned = false;
+        let ok = resolve_set_preset_outcome(
+            true,
+            || ForwardOutcome::Accepted,
+            || {
+                spawned = true;
+                Ok(())
+            },
+        );
+        assert_eq!(ok, Ok(()));
+        assert!(!spawned);
+
+        // UI pipe explicitly rejects preset -> error returned, no duplicate spawn.
+        let mut spawned = false;
+        let err = resolve_set_preset_outcome(
+            true,
+            || ForwardOutcome::Rejected("missing preset_id".to_owned()),
+            || {
+                spawned = true;
+                Ok(())
+            },
+        );
+        assert_eq!(err, Err("missing preset_id".to_owned()));
+        assert!(!spawned);
+
+        // UI pipe fails + fallback spawn succeeds -> Ok.
+        let ok = resolve_set_preset_outcome(
+            true,
+            || ForwardOutcome::TransportError("pipe busy".to_owned()),
+            || Ok(()),
+        );
+        assert_eq!(ok, Ok(()));
+
+        // UI pipe fails + fallback spawn fails -> Err with both reasons.
+        let err = resolve_set_preset_outcome(
+            true,
+            || ForwardOutcome::TransportError("pipe busy".to_owned()),
+            || Err("file not found".to_owned()),
+        )
+        .unwrap_err();
+        assert!(err.contains("pipe busy"), "missing pipe error: {err}");
+        assert!(err.contains("file not found"), "missing spawn error: {err}");
+
+        // No child running + fallback spawn fails -> Err with spawn reason.
+        let err = resolve_set_preset_outcome(
+            false,
+            || unreachable!("forward should not run when child is stopped"),
+            || Err("permission denied".to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("permission denied"),
+            "missing spawn error: {err}"
+        );
+
+        // No child running + fallback spawn succeeds -> Ok.
+        let ok = resolve_set_preset_outcome(
+            false,
+            || unreachable!("forward should not run when child is stopped"),
+            || Ok(()),
+        );
+        assert_eq!(ok, Ok(()));
     }
 }

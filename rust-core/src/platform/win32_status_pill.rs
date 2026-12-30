@@ -376,7 +376,7 @@ mod win32_impl {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::{self, JoinHandle};
@@ -977,8 +977,14 @@ mod win32_impl {
         shared: Arc<Mutex<SharedPillState>>,
         ready_tx: mpsc::SyncSender<usize>,
         done_tx: mpsc::SyncSender<()>,
+        startup_cancelled: Arc<AtomicBool>,
+        created_hwnd: Arc<AtomicUsize>,
     ) {
         let _done_signal = DoneSignal(done_tx);
+        if startup_cancelled.load(Ordering::Acquire) {
+            let _ = ready_tx.try_send(0);
+            return;
+        }
         // SAFETY: Retrieves current module handle and PID for unique class registration.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let (hinstance, pid) = unsafe { (GetModuleHandleW(null()), GetCurrentProcessId()) };
@@ -1039,7 +1045,25 @@ mod win32_impl {
             hinstance,
         };
 
+        if startup_cancelled.load(Ordering::Acquire) {
+            let _ = ready_tx.try_send(0);
+            drop(owned_window);
+            return;
+        }
+
+        created_hwnd.store(owned_window.hwnd as usize, Ordering::SeqCst);
+        if startup_cancelled.load(Ordering::SeqCst) {
+            let _ = ready_tx.try_send(0);
+            drop(owned_window);
+            return;
+        }
+
         let _ = ready_tx.try_send(owned_window.hwnd as usize);
+
+        if startup_cancelled.load(Ordering::Acquire) {
+            drop(owned_window);
+            return;
+        }
 
         // Initial paint in case state became visible before WM_APP_UPDATE arrived.
         if let Some(state) = take_dirty_state(&shared) {
@@ -1106,10 +1130,16 @@ mod win32_impl {
         if should_spawn {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<usize>(1);
             let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let startup_cancelled = Arc::new(AtomicBool::new(false));
+            let created_hwnd = Arc::new(AtomicUsize::new(0));
             let shared_clone = Arc::clone(shared);
+            let cancelled_clone = Arc::clone(&startup_cancelled);
+            let hwnd_clone = Arc::clone(&created_hwnd);
             let spawned = thread::Builder::new()
                 .name("audioforge-status-pill".to_string())
-                .spawn(move || run_message_loop(shared_clone, ready_tx, done_tx));
+                .spawn(move || {
+                    run_message_loop(shared_clone, ready_tx, done_tx, cancelled_clone, hwnd_clone)
+                });
             if let Ok(join) = spawned {
                 match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
                     Ok(hwnd) if hwnd != 0 => {
@@ -1120,8 +1150,16 @@ mod win32_impl {
                         });
                     }
                     _ => {
-                        let _ = done_rx.recv_timeout(SHUTDOWN_TIMEOUT);
-                        let _ = join.join();
+                        startup_cancelled.store(true, Ordering::SeqCst);
+                        let late_hwnd = created_hwnd.load(Ordering::SeqCst);
+                        if late_hwnd != 0 {
+                            // SAFETY: Posts close to a pill HWND created right around startup timeout.
+                            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                            unsafe { PostMessageW(late_hwnd as Hwnd, WM_APP_CLOSE, 0, 0) };
+                        }
+                        if done_rx.recv_timeout(SHUTDOWN_TIMEOUT).is_ok() {
+                            let _ = join.join();
+                        }
                     }
                 }
             }
@@ -1137,6 +1175,17 @@ mod win32_impl {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_message_loop_for_test(
+        shared: Arc<Mutex<SharedPillState>>,
+        ready_tx: mpsc::SyncSender<usize>,
+        done_tx: mpsc::SyncSender<()>,
+        startup_cancelled: Arc<AtomicBool>,
+        created_hwnd: Arc<AtomicUsize>,
+    ) {
+        run_message_loop(shared, ready_tx, done_tx, startup_cancelled, created_hwnd);
     }
 
     pub(super) fn close(
@@ -1278,5 +1327,40 @@ mod tests {
         let mask = vec![255, 255, 255, 0];
         composite_text_mask(&mut dst, &mask, (0xF0, 0xF3, 0xF7));
         assert_eq!(dst, vec![0xF7, 0xF3, 0xF0, 255]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_cancelled_aborts_before_creating_window() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let shared = Arc::new(Mutex::new(SharedPillState::new()));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<usize>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let startup_cancelled = Arc::new(AtomicBool::new(true));
+        let created_hwnd = Arc::new(AtomicUsize::new(0));
+
+        let handle = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            let cancelled = Arc::clone(&startup_cancelled);
+            let hwnd = Arc::clone(&created_hwnd);
+            move || {
+                win32_impl::run_message_loop_for_test(shared, ready_tx, done_tx, cancelled, hwnd)
+            }
+        });
+
+        assert_eq!(
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            0,
+            "cancelled startup must report hwnd 0"
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "cancelled startup must exit promptly"
+        );
+        assert_eq!(created_hwnd.load(Ordering::Acquire), 0);
+        handle.join().expect("worker thread exited cleanly");
     }
 }

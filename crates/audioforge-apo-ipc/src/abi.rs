@@ -18,11 +18,21 @@ pub const STATE_MAGIC: [u8; 4] = *b"AFAP";
 /// Current shared-memory ABI version.
 pub const STATE_ABI_VERSION: u32 = 1;
 
+/// AudioForge APO major version matching the shipped product version.
+pub const APO_VERSION_MAJOR: u32 = 1;
+
+/// AudioForge APO minor version matching the shipped product version.
+pub const APO_VERSION_MINOR: u32 = 30;
+
 /// Number of parametric EQ bands in both the correction and tone layers.
 pub const EQ_BANDS: usize = 10;
 
-/// Windows SDDL granting SYSTEM/Admins full control and LOCAL SERVICE / Interactive Users R/W.
+/// Windows SDDL for `state.bin`: SYSTEM/Admins full control and LOCAL SERVICE / Interactive Users R/W.
 pub const STATE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;LS)(A;;GRGW;;;IU)";
+
+/// Windows SDDL for `%ProgramData%\AudioForge`: SYSTEM/Admins full control and
+/// LOCAL SERVICE / Interactive Users read+traverse only (no directory write/create/delete).
+pub const STATE_DIR_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;LS)(A;;GRGX;;;IU)";
 
 /// Maximum permitted age of `telemetry.apo_heartbeat_ms` before the APO is treated as inactive.
 pub const APO_HEARTBEAT_TIMEOUT_MS: u64 = 2_000;
@@ -595,7 +605,7 @@ fn end_writer(seq: &AtomicU64, odd_seq: u64) {
     seq.store(odd_seq.wrapping_add(1), Ordering::Release);
 }
 
-/// Wait-free, spin-free (bounded retries) seqlock read.
+/// Wait-free, spin-free (bounded retries) seqlock read returning `(even_seq, snapshot)`.
 ///
 /// # Safety
 /// `cell` must contain an 8-byte-aligned POD `T` whose bit patterns are all valid.
@@ -603,7 +613,7 @@ fn end_writer(seq: &AtomicU64, odd_seq: u64) {
 unsafe fn try_read_seqlock<T: Copy, const WORDS: usize>(
     seq: &AtomicU64,
     cell: &UnsafeCell<T>,
-) -> Option<T> {
+) -> Option<(u64, T)> {
     let mut attempt = 0;
     while attempt < MAX_SEQLOCK_READ_RETRIES {
         let seq1 = seq.load(Ordering::Acquire);
@@ -612,7 +622,7 @@ unsafe fn try_read_seqlock<T: Copy, const WORDS: usize>(
             fence(Ordering::Acquire);
             let seq2 = seq.load(Ordering::Relaxed);
             if seq1 == seq2 {
-                return Some(snapshot);
+                return Some((seq1, snapshot));
             }
         }
         attempt += 1;
@@ -716,13 +726,22 @@ impl SharedApoState {
         result
     }
 
+    /// Attempt a spin-free, zero-allocation read of [`ApoParams`] along with its exact
+    /// validated even sequence number (max 4 retries).
+    ///
+    /// Returns `None` if a writer remained active across all retries.
+    #[inline]
+    pub fn try_read_params_with_seq(&self) -> Option<(u64, ApoParams)> {
+        // SAFETY: `ApoParams` is an aligned POD struct of plain ints and floats.
+        unsafe { try_read_seqlock::<ApoParams, PARAMS_WORDS>(&self.params_seq, &self.params) }
+    }
+
     /// Attempt a spin-free, zero-allocation read of [`ApoParams`] (max 4 retries).
     ///
     /// Returns `None` if a writer remained active across all retries.
     #[inline]
     pub fn try_read_params(&self) -> Option<ApoParams> {
-        // SAFETY: `ApoParams` is an aligned POD struct of plain ints and floats.
-        unsafe { try_read_seqlock::<ApoParams, PARAMS_WORDS>(&self.params_seq, &self.params) }
+        self.try_read_params_with_seq().map(|(_, p)| p)
     }
 
     /// Atomically flip `params.output_muted` under the `params_seq` seqlock.
@@ -736,22 +755,42 @@ impl SharedApoState {
         }))
     }
 
-    /// Write a complete [`ApoTelemetry`] snapshot via the `telemetry_seq` seqlock.
+    /// Attempt a wait-free, non-spinning write of [`ApoTelemetry`] via the `telemetry_seq` seqlock.
     ///
-    /// Designed for single-writer realtime use inside `audiodg.exe`: zero locks,
-    /// zero CAS loops, zero allocations, and zero syscalls.
+    /// Safe for multiple concurrent realtime APO instances inside `audiodg.exe`: zero spin loops,
+    /// zero locks, zero allocations, and zero syscalls. Returns `false` immediately if another
+    /// instance currently holds the publish slot.
     #[inline]
-    pub fn write_telemetry(&self, telemetry: &ApoTelemetry) {
-        let seq = self.telemetry_seq.load(Ordering::Relaxed);
-        let odd = (seq & !1).wrapping_add(1);
-        self.telemetry_seq.store(odd, Ordering::Relaxed);
-        fence(Ordering::Release);
-        // SAFETY: `telemetry` is 8-byte aligned inside `SharedApoState`, `odd` is
-        // published with a release fence before atomic `u64` word stores.
+    pub fn try_write_telemetry(&self, telemetry: &ApoTelemetry) -> bool {
+        let seq = self.telemetry_seq.load(Ordering::Acquire);
+        if seq & 1 != 0 {
+            return false;
+        }
+        let odd = seq.wrapping_add(1);
+        if self
+            .telemetry_seq
+            .compare_exchange(seq, odd, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // SAFETY: `telemetry` is 8-byte aligned inside `SharedApoState`, `odd` was
+        // claimed exclusively via `compare_exchange(..., AcqRel, ...)`, and
+        // `store_words` writes atomic `u64` words.
         unsafe {
             store_words::<ApoTelemetry, TELEMETRY_WORDS>(self.telemetry.get(), telemetry);
         }
         end_writer(&self.telemetry_seq, odd);
+        true
+    }
+
+    /// Write a complete [`ApoTelemetry`] snapshot via the wait-free `telemetry_seq` seqlock.
+    ///
+    /// Delegates to [`Self::try_write_telemetry`]; drops the snapshot if another realtime
+    /// APO instance currently owns the publish slot.
+    #[inline]
+    pub fn write_telemetry(&self, telemetry: &ApoTelemetry) {
+        let _ = self.try_write_telemetry(telemetry);
     }
 
     /// Attempt a spin-free, zero-allocation read of [`ApoTelemetry`] (max 4 retries).
@@ -762,6 +801,7 @@ impl SharedApoState {
         // SAFETY: `ApoTelemetry` is an aligned POD struct of plain ints and floats.
         unsafe {
             try_read_seqlock::<ApoTelemetry, TELEMETRY_WORDS>(&self.telemetry_seq, &self.telemetry)
+                .map(|(_, t)| t)
         }
     }
 }

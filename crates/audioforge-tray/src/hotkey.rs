@@ -185,6 +185,7 @@ mod imp {
         vk: u32,
         registered: bool,
         hold_active: bool,
+        hold_engaged_mute: bool,
     }
 
     impl GlobalMuteHotkey {
@@ -198,6 +199,7 @@ mod imp {
                 vk: 0,
                 registered: false,
                 hold_active: false,
+                hold_engaged_mute: false,
             }
         }
 
@@ -252,13 +254,54 @@ mod imp {
                 // SAFETY: Stops the hold-release timer bound to this thread's window.
                 // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { KillTimer(self.hwnd, self.hold_timer_id) };
-                self.hold_active = false;
             }
+            self.hold_active = false;
+            self.hold_engaged_mute = false;
             if self.registered && !self.hwnd.is_null() {
                 // SAFETY: Releases the hotkey previously registered with `HOTKEY_ID_MUTE`.
                 // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { UnregisterHotKey(self.hwnd, HOTKEY_ID_MUTE) };
                 self.registered = false;
+            }
+        }
+
+        /// Handle a Hold-mode press (including OS key-repeat events).
+        ///
+        /// Only takes ownership of unmuting on release when the initial press
+        /// transitioned the microphone from unmuted to muted.
+        pub fn handle_hold_press(&mut self, state: &MappedApoState) -> Option<bool> {
+            if !self.hold_active {
+                let newly_muted = state.update_params(|p| {
+                    let was_muted = p.output_muted != 0;
+                    p.output_muted = 1;
+                    !was_muted
+                });
+                self.hold_engaged_mute = newly_muted;
+                self.hold_active = true;
+            } else {
+                let _ = set_output_muted(state, true);
+            }
+            Some(true)
+        }
+
+        /// Handle a Hold-mode release, unmuting only if this hold engaged mute.
+        pub fn handle_hold_release(&mut self, state: &MappedApoState) -> Option<bool> {
+            if !self.hold_active {
+                self.hold_engaged_mute = false;
+                return None;
+            }
+            let should_unmute = self.hold_engaged_mute;
+            self.hold_active = false;
+            self.hold_engaged_mute = false;
+            if !self.hwnd.is_null() {
+                // SAFETY: Stops the hold-release timer now that the key is released.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { KillTimer(self.hwnd, self.hold_timer_id) };
+            }
+            if should_unmute {
+                set_output_muted(state, false)
+            } else {
+                Some(true)
             }
         }
 
@@ -270,8 +313,7 @@ mod imp {
             match self.config.mode {
                 HotkeyMode::Toggle => state.toggle_output_muted(),
                 HotkeyMode::Hold => {
-                    let muted = set_output_muted(state, true);
-                    self.hold_active = true;
+                    let muted = self.handle_hold_press(state);
                     if !self.hwnd.is_null() {
                         // SAFETY: Starts a 40 ms timer only while the hold key is pressed.
                         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -300,13 +342,7 @@ mod imp {
             if key_down {
                 return None;
             }
-            self.hold_active = false;
-            if !self.hwnd.is_null() {
-                // SAFETY: Stops the hold-release timer now that the key is released.
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { KillTimer(self.hwnd, self.hold_timer_id) };
-            }
-            set_output_muted(state, false)
+            self.handle_hold_release(state)
         }
     }
 
@@ -320,12 +356,14 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+    use crate::set_output_muted;
 
     /// Non-Windows no-op stub mirroring the Win32 `GlobalMuteHotkey` API.
     pub struct GlobalMuteHotkey {
         config: GlobalHotkeyConfig,
         registered: bool,
         hold_active: bool,
+        hold_engaged_mute: bool,
     }
 
     impl GlobalMuteHotkey {
@@ -334,6 +372,7 @@ mod imp {
                 config: GlobalHotkeyConfig::default(),
                 registered: false,
                 hold_active: false,
+                hold_engaged_mute: false,
             }
         }
 
@@ -364,6 +403,37 @@ mod imp {
         pub fn unregister(&mut self) {
             self.registered = false;
             self.hold_active = false;
+            self.hold_engaged_mute = false;
+        }
+
+        pub fn handle_hold_press(&mut self, state: &MappedApoState) -> Option<bool> {
+            if !self.hold_active {
+                let newly_muted = state.update_params(|p| {
+                    let was_muted = p.output_muted != 0;
+                    p.output_muted = 1;
+                    !was_muted
+                });
+                self.hold_engaged_mute = newly_muted;
+                self.hold_active = true;
+            } else {
+                let _ = set_output_muted(state, true);
+            }
+            Some(true)
+        }
+
+        pub fn handle_hold_release(&mut self, state: &MappedApoState) -> Option<bool> {
+            if !self.hold_active {
+                self.hold_engaged_mute = false;
+                return None;
+            }
+            let should_unmute = self.hold_engaged_mute;
+            self.hold_active = false;
+            self.hold_engaged_mute = false;
+            if should_unmute {
+                set_output_muted(state, false)
+            } else {
+                Some(true)
+            }
         }
 
         pub fn handle_wm_hotkey(&mut self, _state: &MappedApoState) -> Option<bool> {
@@ -424,5 +494,79 @@ mod tests {
         assert_eq!("toggle".parse::<HotkeyMode>().unwrap(), HotkeyMode::Toggle);
         assert_eq!("HOLD".parse::<HotkeyMode>().unwrap(), HotkeyMode::Hold);
         assert!("double-tap".parse::<HotkeyMode>().is_err());
+    }
+
+    #[test]
+    fn hold_press_and_release_unmutes_when_initially_unmuted() {
+        let state = MappedApoState::new_in_memory();
+        let mut hotkey = GlobalMuteHotkey::new(0, 0);
+
+        assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        assert!(hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        assert_eq!(hotkey.handle_hold_release(&state), Some(false));
+        assert!(!hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+    }
+
+    #[test]
+    fn hold_press_and_release_keeps_mic_muted_when_already_muted() {
+        let state = MappedApoState::new_in_memory();
+        state.update_params(|p| p.output_muted = 1);
+        let mut hotkey = GlobalMuteHotkey::new(0, 0);
+
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        assert!(hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        assert_eq!(hotkey.handle_hold_release(&state), Some(true));
+        assert!(!hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+    }
+
+    #[test]
+    fn hold_key_repeat_preserves_ownership_and_unmutes_on_release() {
+        let state = MappedApoState::new_in_memory();
+        let mut hotkey = GlobalMuteHotkey::new(0, 0);
+
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        assert!(hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        assert_eq!(hotkey.handle_hold_release(&state), Some(false));
+        assert!(!hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+    }
+
+    #[test]
+    fn hold_key_repeat_keeps_mic_muted_when_already_muted() {
+        let state = MappedApoState::new_in_memory();
+        state.update_params(|p| p.output_muted = 1);
+        let mut hotkey = GlobalMuteHotkey::new(0, 0);
+
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        assert!(hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        assert_eq!(hotkey.handle_hold_release(&state), Some(true));
+        assert!(!hotkey.is_hold_active());
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+    }
+
+    #[test]
+    fn hold_unregister_clears_ownership_and_release_is_noop() {
+        let state = MappedApoState::new_in_memory();
+        let mut hotkey = GlobalMuteHotkey::new(0, 0);
+
+        assert_eq!(hotkey.handle_hold_press(&state), Some(true));
+        hotkey.unregister();
+        assert!(!hotkey.is_hold_active());
+        assert_eq!(hotkey.handle_hold_release(&state), None);
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
     }
 }

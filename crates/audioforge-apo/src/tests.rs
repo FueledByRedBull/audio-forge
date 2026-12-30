@@ -423,6 +423,14 @@ fn capture_apo_gates_aec_interfaces_strictly_to_mfx_clsid() {
     assert!(!reg_props.is_null());
     unsafe {
         assert_eq!((*reg_props).clsid, AUDIOFORGE_AEC_MFX_APO_CLSID);
+        assert_eq!(
+            (*reg_props).u32_major_version,
+            audioforge_apo_ipc::abi::APO_VERSION_MAJOR
+        );
+        assert_eq!(
+            (*reg_props).u32_minor_version,
+            audioforge_apo_ipc::abi::APO_VERSION_MINOR
+        );
         assert_eq!((*reg_props).u32_num_apo_interfaces, 9);
         assert_eq!((*reg_props).flags, APO_FLAG_DEFAULT_INPLACE);
         com_task_free(reg_props.cast());
@@ -519,6 +527,67 @@ fn engine_normal_bypass_mute_panic_latch_and_reset_epoch() {
         APO_STATUS_ACTIVE
     );
     assert_eq!(shared.try_read_telemetry().unwrap().fault_count, 1);
+}
+
+#[test]
+fn muted_faulted_apo_outputs_zeros_and_unmute_restores_passthrough_until_reset_epoch() {
+    let shared = Arc::new(MappedApoState::new_in_memory());
+    let neural = Arc::new(NeuralSharedState::new());
+    let aux_ring = Arc::new(AuxRenderRing::default());
+    let mut engine = ApoEngine::new(true, neural, aux_ring, Some(Arc::clone(&shared)));
+    engine.lock_for_process(48_000, 1, 480);
+
+    let input: Vec<f32> = (0..480).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+    let mut output = vec![0.5_f32; 480];
+
+    // Trip the fault latch via injected panic while unmuted.
+    let mut params = ApoParams::default();
+    shared.write_params(&params);
+    engine.set_inject_panic_for_test(true);
+    engine.process_block(&input, &mut output, 480);
+    engine.set_inject_panic_for_test(false);
+    assert_eq!(output, input);
+    assert_eq!(
+        shared.try_read_telemetry().unwrap().apo_status,
+        APO_STATUS_FAULT_PASSTHROUGH
+    );
+
+    // Muting a faulted APO MUST output exact zeros and report zero output peak/rms.
+    params.output_muted = 1;
+    shared.write_params(&params);
+    engine.process_block(&input, &mut output, 480);
+    assert!(output.iter().all(|&s| s == 0.0));
+    let muted_fault_tel = shared.try_read_telemetry().unwrap();
+    assert_eq!(muted_fault_tel.apo_status, APO_STATUS_FAULT_PASSTHROUGH);
+    assert_eq!(muted_fault_tel.output_peak, 0.0);
+    assert_eq!(muted_fault_tel.output_rms, 0.0);
+
+    // Unmuting while still faulted restores bit-exact passthrough until reset_epoch advances.
+    params.output_muted = 0;
+    shared.write_params(&params);
+    engine.process_block(&input, &mut output, 480);
+    assert_eq!(output, input);
+    assert_eq!(
+        shared.try_read_telemetry().unwrap().apo_status,
+        APO_STATUS_FAULT_PASSTHROUGH
+    );
+
+    // Advancing reset_epoch clears the fault latch cleanly.
+    params.reset_epoch = params.reset_epoch.wrapping_add(1);
+    shared.write_params(&params);
+    engine.process_block(&input, &mut output, 480);
+    assert_eq!(
+        shared.try_read_telemetry().unwrap().apo_status,
+        APO_STATUS_ACTIVE
+    );
+
+    // Panic while muted must also emit exact zeros (never leak mic audio).
+    params.output_muted = 1;
+    shared.write_params(&params);
+    engine.set_inject_panic_for_test(true);
+    output.fill(0.5);
+    engine.process_block(&input, &mut output, 480);
+    assert!(output.iter().all(|&s| s == 0.0));
 }
 
 #[test]

@@ -29,6 +29,34 @@ use std::time::Duration;
 /// the background Silero VAD worker thread (~341 ms at 48 kHz).
 pub const VAD_RING_CAPACITY: usize = 16_384;
 
+/// Wait-free single-owner RAII lease guard backed by an [`AtomicBool`].
+/// Prevents aliasing/data-race UB across safe `&VadAudioRing` callers with
+/// zero locking and zero heap allocation.
+struct AtomicLeaseGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> AtomicLeaseGuard<'a> {
+    #[inline]
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(Self { flag })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AtomicLeaseGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Lock-free single-producer / single-consumer ring buffer for mono `f32` audio
 /// sent from `APOProcess` to the background VAD worker thread.
 pub struct VadAudioRing {
@@ -36,11 +64,14 @@ pub struct VadAudioRing {
     mask: usize,
     write_idx: AtomicUsize,
     read_idx: AtomicUsize,
+    producer_busy: AtomicBool,
+    consumer_busy: AtomicBool,
 }
 
-// SAFETY: Single producer (`push_slice`) and single consumer (`pop_into`)
-// synchronize slot ownership exclusively through Acquire/Release atomics on
-// `write_idx` and `read_idx`.
+// SAFETY: Active producer (`push_slice`) and active consumer (`pop_into`)
+// synchronize slot ownership through Acquire/Release atomics on `write_idx`
+// and `read_idx`, while `producer_busy` / `consumer_busy` enforce exclusive
+// single-producer and single-consumer access across safe `&VadAudioRing` calls.
 unsafe impl Send for VadAudioRing {}
 unsafe impl Sync for VadAudioRing {}
 
@@ -63,12 +94,17 @@ impl VadAudioRing {
             mask: cap - 1,
             write_idx: AtomicUsize::new(0),
             read_idx: AtomicUsize::new(0),
+            producer_busy: AtomicBool::new(false),
+            consumer_busy: AtomicBool::new(false),
         }
     }
 
     /// Push as many samples as fit without blocking or allocating.
     #[inline]
     pub fn push_slice(&self, samples: &[f32]) -> usize {
+        let Some(_producer_lease) = AtomicLeaseGuard::try_acquire(&self.producer_busy) else {
+            return 0;
+        };
         let write = self.write_idx.load(Ordering::Relaxed);
         let read = self.read_idx.load(Ordering::Acquire);
         let used = write.wrapping_sub(read);
@@ -91,6 +127,9 @@ impl VadAudioRing {
     /// Pop up to `out.len()` samples on the consumer thread.
     #[inline]
     pub fn pop_into(&self, out: &mut [f32]) -> usize {
+        let Some(_consumer_lease) = AtomicLeaseGuard::try_acquire(&self.consumer_busy) else {
+            return 0;
+        };
         let read = self.read_idx.load(Ordering::Relaxed);
         let write = self.write_idx.load(Ordering::Acquire);
         let avail = write.wrapping_sub(read);
@@ -600,5 +639,25 @@ mod remediation_tests {
 
         shared.set_sample_rate(96_000);
         assert_eq!(shared.sample_rate(), 96_000);
+    }
+
+    #[test]
+    fn vad_audio_ring_skips_when_lease_already_held() {
+        let ring = VadAudioRing::new(128);
+        let samples = [0.5_f32; 16];
+        let mut out = [0.0_f32; 16];
+
+        ring.producer_busy.store(true, Ordering::Release);
+        assert_eq!(ring.push_slice(&samples), 0);
+        ring.producer_busy.store(false, Ordering::Release);
+
+        assert_eq!(ring.push_slice(&samples), 16);
+
+        ring.consumer_busy.store(true, Ordering::Release);
+        assert_eq!(ring.pop_into(&mut out), 0);
+        ring.consumer_busy.store(false, Ordering::Release);
+
+        assert_eq!(ring.pop_into(&mut out), 16);
+        assert_eq!(out, samples);
     }
 }

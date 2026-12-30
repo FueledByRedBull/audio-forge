@@ -368,11 +368,30 @@ pub fn install_with_canary_fallback(
             match install_endpoint_apo(store, &mut attempt_journal, journal_path, &install_opts) {
                 Ok(outcome) => outcome,
                 Err(err) => {
+                    let error_msg = if attempt_journal != base_journal {
+                        match rollback_attempt(
+                            store,
+                            &base_journal,
+                            &attempt_journal,
+                            journal_path,
+                            &endpoint_id,
+                        ) {
+                            Ok(()) => {
+                                any_rolled_back = true;
+                                format!("install failed (rolled back partial writes): {err}")
+                            }
+                            Err(rb_err) => {
+                                format!("install failed: {err}; rollback also failed: {rb_err}")
+                            }
+                        }
+                    } else {
+                        format!("install failed: {err}")
+                    };
                     attempts.push(CanaryAttempt {
                         slot,
                         install_clsid: None,
                         outcome: None,
-                        error: Some(format!("install failed: {err}")),
+                        error: Some(error_msg),
                     });
                     continue;
                 }
@@ -1792,6 +1811,104 @@ mod tests {
             .read_value(&other_fx, ApoSlot::Efx.composite_value_name())
             .unwrap()
             .is_some());
+        let _ = fs::remove_file(&journal_path);
+    }
+
+    #[test]
+    fn install_with_canary_rolls_back_partial_install_error_before_next_slot() {
+        struct FailModesOnceStore {
+            inner: MockRegistryStore,
+            failed_once: bool,
+        }
+
+        impl RegistryStore for FailModesOnceStore {
+            fn read_value(
+                &self,
+                key_path: &str,
+                value_name: &str,
+            ) -> std::io::Result<Option<RegValue>> {
+                self.inner.read_value(key_path, value_name)
+            }
+            fn write_value(
+                &mut self,
+                key_path: &str,
+                value_name: &str,
+                value: &RegValue,
+            ) -> std::io::Result<()> {
+                if !self.failed_once
+                    && value_name.eq_ignore_ascii_case(ApoSlot::Efx.processing_modes_value_name())
+                {
+                    self.failed_once = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated mid-install write failure",
+                    ));
+                }
+                self.inner.write_value(key_path, value_name, value)
+            }
+            fn delete_value(&mut self, key_path: &str, value_name: &str) -> std::io::Result<bool> {
+                self.inner.delete_value(key_path, value_name)
+            }
+            fn list_subkeys(&self, key_path: &str) -> std::io::Result<Vec<String>> {
+                self.inner.list_subkeys(key_path)
+            }
+            fn key_exists(&self, key_path: &str) -> std::io::Result<bool> {
+                self.inner.key_exists(key_path)
+            }
+            fn delete_empty_key(&mut self, key_path: &str) -> std::io::Result<bool> {
+                self.inner.delete_empty_key(key_path)
+            }
+        }
+
+        let mut store = FailModesOnceStore {
+            inner: seeded_store(),
+            failed_once: false,
+        };
+        let mut journal = RollbackJournal::new();
+        let journal_path = temp_journal_path("partial-install-err");
+        let probe = ScriptedProbe::new(vec![Ok(make_outcome(true, APO_SLOT_MFX, 5, "MFX ok"))]);
+
+        let res = install_with_canary_fallback(
+            &mut store,
+            &mut journal,
+            &journal_path,
+            &CanaryInstallOptions {
+                endpoint_id: TEST_EP.to_string(),
+                slot_request: SlotRequest::Auto,
+                want_aec: false,
+                disable_raw: false,
+                dll_path: None,
+                register_com: false,
+                canary_config: CanaryConfig::default(),
+            },
+            &probe,
+            &NoopServiceRestarter,
+        )
+        .unwrap();
+
+        assert!(store.failed_once);
+        assert!(!res.rolled_back);
+        assert_eq!(res.installed_slot, Some(ApoSlot::Mfx));
+        assert_eq!(res.attempts.len(), 2);
+        assert!(res.attempts[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("rolled back partial writes")));
+
+        // Partial EFX composite write must have been rolled back and vendor EFX restored.
+        let fx = endpoint_fx_properties_key(TEST_EP).unwrap();
+        assert_eq!(
+            store
+                .read_value(&fx, ApoSlot::Efx.composite_value_name())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .read_value(&fx, PKEY_FX_ENDPOINT_EFFECT_CLSID)
+                .unwrap(),
+            Some(RegValue::Sz(VENDOR_EFX.to_string()))
+        );
         let _ = fs::remove_file(&journal_path);
     }
 }

@@ -20,6 +20,7 @@ fn print_usage() {
          \x20 --transport <mode>            direct_apo (default) or virtual_cable\n\
          \x20 --hotkey <shortcut>           Register global mute hotkey (e.g. Ctrl+Alt+M)\n\
          \x20 --hotkey-mode <mode>          toggle (default) or hold\n\
+         \x20 --lock-mutes                  Mute microphone while Windows session is locked\n\
          \n\
          Client options (send one command to the running tray host and exit):\n\
          \x20 --mute                        Set output_muted = 1\n\
@@ -79,6 +80,7 @@ fn run() -> Result<ExitCode, String> {
         transport_mode: config.transport_mode,
         state,
         hotkey,
+        lock_mutes: config.lock_mutes,
     })?;
     Ok(ExitCode::SUCCESS)
 }

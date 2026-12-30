@@ -107,6 +107,7 @@ pub struct TrayConfig {
     pub transport_mode: String,
     pub hotkey: Option<String>,
     pub hotkey_mode: HotkeyMode,
+    pub lock_mutes: bool,
     pub cli_command: Option<CliCommand>,
 }
 
@@ -125,6 +126,7 @@ impl Default for TrayConfig {
             transport_mode: "direct_apo".to_owned(),
             hotkey: None,
             hotkey_mode: HotkeyMode::Toggle,
+            lock_mutes: false,
             cli_command: None,
         }
     }
@@ -197,6 +199,7 @@ where
                     .ok_or_else(|| "missing value for --hotkey-mode".to_owned())?;
                 cfg.hotkey_mode = value.parse::<HotkeyMode>()?;
             }
+            "--lock-mutes" => cfg.lock_mutes = true,
             "--mute" => set_cli_command(&mut cfg.cli_command, CliCommand::Mute)?,
             "--unmute" => set_cli_command(&mut cfg.cli_command, CliCommand::Unmute)?,
             "--toggle-mute" => set_cli_command(&mut cfg.cli_command, CliCommand::ToggleMute)?,
@@ -503,6 +506,9 @@ mod tests {
 
     #[test]
     fn parses_cli_flags_daemon_and_client_commands() {
+        let default_cfg = parse_args(std::iter::empty::<String>()).expect("default parse_args");
+        assert!(!default_cfg.lock_mutes);
+
         let cfg = parse_args([
             "--smoke-test",
             "--ui-exe",
@@ -517,6 +523,7 @@ mod tests {
             "Ctrl+Alt+M",
             "--hotkey-mode",
             "hold",
+            "--lock-mutes",
         ])
         .expect("parse_args");
         assert!(cfg.smoke_test);
@@ -526,6 +533,7 @@ mod tests {
         assert_eq!(cfg.transport_mode, "virtual_cable");
         assert_eq!(cfg.hotkey.as_deref(), Some("Ctrl+Alt+M"));
         assert_eq!(cfg.hotkey_mode, HotkeyMode::Hold);
+        assert!(cfg.lock_mutes);
         assert_eq!(cfg.cli_command, None);
 
         assert_eq!(

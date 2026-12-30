@@ -9,7 +9,7 @@ use crate::engine::{ApoEngine, AuxRenderRing};
 use crate::neural_loader::{NeuralLoader, NeuralSharedState};
 use crate::safety::{catch_abi_panic, MxcsrGuard};
 use crate::DLL_LOCK_COUNT;
-use audioforge_apo_ipc::abi::{APO_SLOT_EFX, APO_SLOT_MFX};
+use audioforge_apo_ipc::abi::{APO_SLOT_EFX, APO_SLOT_MFX, APO_VERSION_MAJOR, APO_VERSION_MINOR};
 use audioforge_apo_ipc::mapping::{default_state_path, MappedApoState};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -608,6 +608,8 @@ pub struct ApoObject {
     locked: AtomicBool,
     latency_hns: AtomicI64,
     channels: AtomicU32,
+    in_max_frames: AtomicU32,
+    out_max_frames: AtomicU32,
     is_bypassed: AtomicBool,
     reset_pending: AtomicBool,
     active_slot: AtomicU8,
@@ -690,6 +692,8 @@ impl ApoObject {
             locked: AtomicBool::new(false),
             latency_hns: AtomicI64::new(initial_latency),
             channels: AtomicU32::new(initial_channels),
+            in_max_frames: AtomicU32::new(0),
+            out_max_frames: AtomicU32::new(0),
             is_bypassed: AtomicBool::new(initial_bypassed),
             reset_pending: AtomicBool::new(false),
             active_slot: AtomicU8::new(initial_slot),
@@ -1115,8 +1119,8 @@ unsafe extern "system" fn apo_get_registration_properties(
         };
         write_wide_fixed(&mut (*props).sz_friendly_name, friendly);
         write_wide_fixed(&mut (*props).sz_copyright_info, "Copyright (c) AudioForge");
-        (*props).u32_major_version = 1;
-        (*props).u32_minor_version = 30;
+        (*props).u32_major_version = APO_VERSION_MAJOR;
+        (*props).u32_minor_version = APO_VERSION_MINOR;
         (*props).u32_min_input_connections = 1;
         (*props).u32_max_input_connections = 1;
         (*props).u32_min_output_connections = 1;
@@ -1268,10 +1272,16 @@ unsafe extern "system" fn apo_rt_process(
             None
         };
 
+        let in_max = (*obj).in_max_frames.load(Ordering::Acquire) as usize;
+        let out_max = (*obj).out_max_frames.load(Ordering::Acquire) as usize;
         let frames = (*in_prop).u32_valid_frame_count as usize;
-        let clamped = frames.min(core.engine.max_frames());
+        let clamped = frames
+            .min(in_max)
+            .min(out_max)
+            .min(core.engine.max_frames());
+        let out_clear_frames = frames.min(out_max);
         let channels = (*obj).channels.load(Ordering::Acquire).max(1) as usize;
-        let out_total = frames.saturating_mul(channels);
+        let out_total = out_clear_frames.saturating_mul(channels);
         let clamped_total = clamped.saturating_mul(channels);
         let out_buf_ptr = (*out_prop).p_buffer as *mut f32;
         if out_buf_ptr.is_null() || out_total == 0 {
@@ -1279,6 +1289,9 @@ unsafe extern "system" fn apo_rt_process(
             (*out_prop).u32_buffer_flags = (*in_prop).u32_buffer_flags;
             return;
         }
+        // SAFETY: `out_clear_frames <= out_max`, bounded by the output capacity
+        // committed in `LockForProcess`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let out_slice = core::slice::from_raw_parts_mut(out_buf_ptr, out_total);
         let flags = (*in_prop).u32_buffer_flags;
         if flags == BUFFER_SILENT || (*in_prop).p_buffer == 0 {
@@ -1300,6 +1313,9 @@ unsafe extern "system" fn apo_rt_process(
                     );
                 }
             } else if clamped_total > 0 {
+                // SAFETY: `clamped <= in_max`, bounded by the input capacity
+                // committed in `LockForProcess`.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 let in_slice =
                     core::slice::from_raw_parts((*in_prop).p_buffer as *const f32, clamped_total);
                 core.engine.process_block_with_qpc(
@@ -1315,7 +1331,7 @@ unsafe extern "system" fn apo_rt_process(
             (*out_prop).u32_buffer_flags = BUFFER_INVALID;
             return;
         }
-        if frames > clamped {
+        if out_clear_frames > clamped {
             out_slice[clamped_total..out_total].fill(0.0);
         }
         (*obj)
@@ -1378,24 +1394,28 @@ unsafe extern "system" fn apo_lock_for_process(
         if !is_supported_float_format(&in_fmt) {
             return APOERR_FORMAT_NOT_SUPPORTED;
         }
-        if let Some(out_fmt) = read_uncompressed_format((*out_desc).p_format) {
-            if out_fmt.dw_samples_per_frame != in_fmt.dw_samples_per_frame
-                || (out_fmt.f_frames_per_second - in_fmt.f_frames_per_second).abs() > 0.5
-            {
-                return APOERR_FORMAT_NOT_SUPPORTED;
-            }
+        let Some(out_fmt) = read_uncompressed_format((*out_desc).p_format) else {
+            return APOERR_FORMAT_NOT_SUPPORTED;
+        };
+        if !is_supported_float_format(&out_fmt)
+            || out_fmt.dw_samples_per_frame != in_fmt.dw_samples_per_frame
+            || (out_fmt.f_frames_per_second - in_fmt.f_frames_per_second).abs() > 0.5
+        {
+            return APOERR_FORMAT_NOT_SUPPORTED;
         }
         let sample_rate = in_fmt.f_frames_per_second.round() as u32;
         let channels = in_fmt.dw_samples_per_frame;
-        let max_frames = (*in_desc)
-            .u32_max_frame_count
-            .max((*out_desc).u32_max_frame_count) as usize;
-        if max_frames == 0 {
+        let in_max = (*in_desc).u32_max_frame_count;
+        let out_max = (*out_desc).u32_max_frame_count;
+        if in_max == 0 || out_max == 0 {
             return E_INVALIDARG;
         }
+        let max_frames = in_max.min(out_max) as usize;
         core.engine
             .lock_for_process(sample_rate, channels, max_frames);
         core.neural_loader.start(Some(sample_rate));
+        (*obj).in_max_frames.store(in_max, Ordering::Release);
+        (*obj).out_max_frames.store(out_max, Ordering::Release);
         (*obj).channels.store(channels, Ordering::Release);
         (*obj)
             .latency_hns
@@ -1424,6 +1444,8 @@ unsafe extern "system" fn apo_unlock_for_process(this: *mut c_void) -> HRESULT {
         (*obj)
             .latency_hns
             .store(core.engine.latency_hns(), Ordering::Release);
+        (*obj).in_max_frames.store(0, Ordering::Release);
+        (*obj).out_max_frames.store(0, Ordering::Release);
         (*obj).reset_pending.store(false, Ordering::Release);
         (*obj).locked.store(false, Ordering::Release);
         S_OK
@@ -2123,12 +2145,13 @@ mod remediation_tests {
             (rt_vtbl.apo_process)(rt_ptr, 1, in_props.as_mut_ptr(), 1, out_props.as_mut_ptr());
         }
 
-        // `reset_pending` consumed by `apo_rt_process`, output clamped to `max_frames`, tail zeroed.
+        // `reset_pending` consumed by `apo_rt_process`, output clamped to `out_max`,
+        // and memory past `out_max` is never written out-of-bounds.
         assert!(!unsafe { (*owner).reset_pending.load(Ordering::Acquire) });
         assert_eq!(out_prop.u32_valid_frame_count, max_frames);
         assert_eq!(out_prop.u32_buffer_flags, BUFFER_VALID);
-        let tail = &out_buf[max_frames as usize * channels..];
-        assert!(tail.iter().all(|&s| s == 0.0));
+        let beyond_out_max = &out_buf[max_frames as usize * channels..];
+        assert!(beyond_out_max.iter().all(|&s| s == 9.0));
 
         // Channel count & latency queries read atomics cleanly.
         let mut ch_count = 0_u32;
@@ -2290,5 +2313,298 @@ mod remediation_tests {
             )
         };
         assert_eq!(detected, APO_SLOT_MFX);
+    }
+
+    static FAILING_FMT_VTBL: IAudioMediaTypeVtbl = IAudioMediaTypeVtbl {
+        query_interface: mock_fmt_qi,
+        add_ref: mock_fmt_add_ref,
+        release: mock_fmt_release,
+        is_compressed_format: mock_fmt_compressed,
+        is_equal: mock_fmt_equal,
+        get_audio_format: mock_fmt_audio_format,
+        get_uncompressed_audio_format: failing_fmt_uncompressed,
+    };
+
+    unsafe extern "system" fn failing_fmt_uncompressed(
+        _this: *mut IAudioMediaType,
+        _out: *mut UncompressedAudioFormat,
+    ) -> HRESULT {
+        E_FAIL
+    }
+
+    fn make_float_fmt(sample_rate: f32, channels: u32) -> MockFmt {
+        MockFmt {
+            lp_vtbl: &MOCK_FMT_VTBL,
+            format: UncompressedAudioFormat {
+                guid_format_type: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                dw_samples_per_frame: channels,
+                dw_bytes_per_sample_container: 4,
+                dw_valid_bits_per_sample: 32,
+                f_frames_per_second: sample_rate,
+                dw_channel_mask: if channels == 2 { 0x3 } else { 0x4 },
+            },
+        }
+    }
+
+    #[test]
+    fn lock_for_process_rejects_bad_output_format_and_zero_capacity() {
+        let _guard = crate::tests::COM_LOCK_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut unk_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            create_apo_instance_for_test(false, None, null_mut(), &IID_IUNKNOWN, &mut unk_ptr),
+            S_OK
+        );
+        let unk = unk_ptr.cast::<IUnknown>();
+        let mut cfg_ptr: *mut c_void = null_mut();
+        // SAFETY: `unk` is a valid non-null `IUnknown` returned by `create_apo_instance_for_test`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let cfg_vtbl = unsafe {
+            assert_eq!(
+                ((*(*unk).lp_vtbl).query_interface)(
+                    unk,
+                    &IID_IAUDIO_PROCESSING_OBJECT_CONFIGURATION,
+                    &mut cfg_ptr
+                ),
+                S_OK
+            );
+            &*(*cfg_ptr.cast::<*const IAudioProcessingObjectConfigurationVtbl>())
+        };
+
+        let mut in_fmt = make_float_fmt(48_000.0, 2);
+        let mut failing_out_fmt = MockFmt {
+            lp_vtbl: &FAILING_FMT_VTBL,
+            format: in_fmt.format,
+        };
+        let mut int16_out_fmt = MockFmt {
+            lp_vtbl: &MOCK_FMT_VTBL,
+            format: UncompressedAudioFormat {
+                guid_format_type: Guid::new(1, 0, 0x10, [0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]),
+                dw_samples_per_frame: 2,
+                dw_bytes_per_sample_container: 2,
+                dw_valid_bits_per_sample: 16,
+                f_frames_per_second: 48_000.0,
+                dw_channel_mask: 0x3,
+            },
+        };
+        let mut wrong_ch_fmt = make_float_fmt(48_000.0, 1);
+        let mut wrong_sr_fmt = make_float_fmt(44_100.0, 2);
+        let mut good_out_fmt = make_float_fmt(48_000.0, 2);
+
+        let mut in_buf = vec![0.0_f32; 256];
+        let mut out_buf = vec![0.0_f32; 256];
+
+        let mut lock_with = |in_max: u32, out_max: u32, out_fmt: *mut IAudioMediaType| -> HRESULT {
+            let mut in_desc = ApoConnectionDescriptor {
+                buffer_type: 0,
+                p_buffer: in_buf.as_mut_ptr() as usize,
+                u32_max_frame_count: in_max,
+                p_format: (&mut in_fmt as *mut MockFmt).cast::<IAudioMediaType>(),
+                u32_signature: APO_CONNECTION_DESCRIPTOR_SIGNATURE,
+            };
+            let mut out_desc = ApoConnectionDescriptor {
+                buffer_type: 0,
+                p_buffer: out_buf.as_mut_ptr() as usize,
+                u32_max_frame_count: out_max,
+                p_format: out_fmt,
+                u32_signature: APO_CONNECTION_DESCRIPTOR_SIGNATURE,
+            };
+            let mut in_descs = [&mut in_desc as *mut ApoConnectionDescriptor];
+            let mut out_descs = [&mut out_desc as *mut ApoConnectionDescriptor];
+            // SAFETY: Valid descriptors referencing stack buffers for this call.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                (cfg_vtbl.lock_for_process)(
+                    cfg_ptr,
+                    1,
+                    in_descs.as_mut_ptr(),
+                    1,
+                    out_descs.as_mut_ptr(),
+                )
+            }
+        };
+
+        assert_eq!(lock_with(128, 128, null_mut()), APOERR_FORMAT_NOT_SUPPORTED);
+        assert_eq!(
+            lock_with(
+                128,
+                128,
+                (&mut failing_out_fmt as *mut MockFmt).cast::<IAudioMediaType>()
+            ),
+            APOERR_FORMAT_NOT_SUPPORTED
+        );
+        assert_eq!(
+            lock_with(
+                128,
+                128,
+                (&mut int16_out_fmt as *mut MockFmt).cast::<IAudioMediaType>()
+            ),
+            APOERR_FORMAT_NOT_SUPPORTED
+        );
+        assert_eq!(
+            lock_with(
+                128,
+                128,
+                (&mut wrong_ch_fmt as *mut MockFmt).cast::<IAudioMediaType>()
+            ),
+            APOERR_FORMAT_NOT_SUPPORTED
+        );
+        assert_eq!(
+            lock_with(
+                128,
+                128,
+                (&mut wrong_sr_fmt as *mut MockFmt).cast::<IAudioMediaType>()
+            ),
+            APOERR_FORMAT_NOT_SUPPORTED
+        );
+        let good_out_ptr = (&mut good_out_fmt as *mut MockFmt).cast::<IAudioMediaType>();
+        assert_eq!(lock_with(0, 128, good_out_ptr), E_INVALIDARG);
+        assert_eq!(lock_with(128, 0, good_out_ptr), E_INVALIDARG);
+
+        // SAFETY: Releases the two live COM references acquired in this test.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            (cfg_vtbl.release)(cfg_ptr);
+            ((*(*unk).lp_vtbl).release)(unk);
+        }
+    }
+
+    #[test]
+    fn apo_process_clamps_safely_when_out_max_less_than_in_max_and_vice_versa() {
+        let _guard = crate::tests::COM_LOCK_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut unk_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            create_apo_instance_for_test(false, None, null_mut(), &IID_IUNKNOWN, &mut unk_ptr),
+            S_OK
+        );
+        let unk = unk_ptr.cast::<IUnknown>();
+        let mut cfg_ptr: *mut c_void = null_mut();
+        let mut rt_ptr: *mut c_void = null_mut();
+        // SAFETY: `unk` is a valid non-null `IUnknown` returned by `create_apo_instance_for_test`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let (cfg_vtbl, rt_vtbl) = unsafe {
+            assert_eq!(
+                ((*(*unk).lp_vtbl).query_interface)(
+                    unk,
+                    &IID_IAUDIO_PROCESSING_OBJECT_CONFIGURATION,
+                    &mut cfg_ptr
+                ),
+                S_OK
+            );
+            assert_eq!(
+                ((*(*unk).lp_vtbl).query_interface)(
+                    unk,
+                    &IID_IAUDIO_PROCESSING_OBJECT_RT,
+                    &mut rt_ptr
+                ),
+                S_OK
+            );
+            (
+                &*(*cfg_ptr.cast::<*const IAudioProcessingObjectConfigurationVtbl>()),
+                &*(*rt_ptr.cast::<*const IAudioProcessingObjectRTVtbl>()),
+            )
+        };
+        let mut fmt = make_float_fmt(48_000.0, 2);
+        let fmt_ptr = (&mut fmt as *mut MockFmt).cast::<IAudioMediaType>();
+        let channels = 2_usize;
+
+        // Case 1: out_max (128) < in_max (256), valid_frames = 256.
+        let mut in_buf = vec![0.25_f32; 256 * channels];
+        let mut out_buf = vec![9.0_f32; 256 * channels];
+        let mut in_desc = ApoConnectionDescriptor {
+            buffer_type: 0,
+            p_buffer: in_buf.as_mut_ptr() as usize,
+            u32_max_frame_count: 256,
+            p_format: fmt_ptr,
+            u32_signature: APO_CONNECTION_DESCRIPTOR_SIGNATURE,
+        };
+        let mut out_desc = ApoConnectionDescriptor {
+            buffer_type: 0,
+            p_buffer: out_buf.as_mut_ptr() as usize,
+            u32_max_frame_count: 128,
+            p_format: fmt_ptr,
+            u32_signature: APO_CONNECTION_DESCRIPTOR_SIGNATURE,
+        };
+        let mut in_descs = [&mut in_desc as *mut ApoConnectionDescriptor];
+        let mut out_descs = [&mut out_desc as *mut ApoConnectionDescriptor];
+        let mut in_prop = ApoConnectionProperty {
+            p_buffer: in_buf.as_mut_ptr() as usize,
+            u32_valid_frame_count: 256,
+            u32_buffer_flags: BUFFER_VALID,
+            u32_signature: APO_CONNECTION_PROPERTY_SIGNATURE,
+        };
+        let mut out_prop = ApoConnectionProperty {
+            p_buffer: out_buf.as_mut_ptr() as usize,
+            u32_valid_frame_count: 0,
+            u32_buffer_flags: BUFFER_INVALID,
+            u32_signature: APO_CONNECTION_PROPERTY_SIGNATURE,
+        };
+        let mut in_props = [&mut in_prop as *mut ApoConnectionProperty];
+        let mut out_props = [&mut out_prop as *mut ApoConnectionProperty];
+        // SAFETY: All descriptors, properties, and COM interface pointers remain
+        // valid and exclusively accessed on this test thread.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            assert_eq!(
+                (cfg_vtbl.lock_for_process)(
+                    cfg_ptr,
+                    1,
+                    in_descs.as_mut_ptr(),
+                    1,
+                    out_descs.as_mut_ptr(),
+                ),
+                S_OK
+            );
+            let owner = owner_from_slot::<IAudioProcessingObjectRTVtbl>(rt_ptr);
+            assert_eq!((*(*owner).core.get()).engine.max_frames(), 128);
+            (rt_vtbl.apo_process)(rt_ptr, 1, in_props.as_mut_ptr(), 1, out_props.as_mut_ptr());
+            assert_eq!((cfg_vtbl.unlock_for_process)(cfg_ptr), S_OK);
+        }
+        assert_eq!(out_prop.u32_valid_frame_count, 128);
+        assert_eq!(out_prop.u32_buffer_flags, BUFFER_VALID);
+        assert!(out_buf[128 * channels..].iter().all(|&s| s == 9.0));
+
+        // Case 2: in_max (64) < out_max (128), valid_frames = 256.
+        out_buf.fill(9.0);
+        in_desc.u32_max_frame_count = 64;
+        out_desc.u32_max_frame_count = 128;
+        let mut in_descs = [&mut in_desc as *mut ApoConnectionDescriptor];
+        let mut out_descs = [&mut out_desc as *mut ApoConnectionDescriptor];
+        // SAFETY: All descriptors, properties, and COM interface pointers remain
+        // valid and exclusively accessed on this test thread.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            assert_eq!(
+                (cfg_vtbl.lock_for_process)(
+                    cfg_ptr,
+                    1,
+                    in_descs.as_mut_ptr(),
+                    1,
+                    out_descs.as_mut_ptr(),
+                ),
+                S_OK
+            );
+            let owner = owner_from_slot::<IAudioProcessingObjectRTVtbl>(rt_ptr);
+            assert_eq!((*(*owner).core.get()).engine.max_frames(), 64);
+            (rt_vtbl.apo_process)(rt_ptr, 1, in_props.as_mut_ptr(), 1, out_props.as_mut_ptr());
+            assert_eq!((cfg_vtbl.unlock_for_process)(cfg_ptr), S_OK);
+        }
+        assert_eq!(out_prop.u32_valid_frame_count, 64);
+        assert_eq!(out_prop.u32_buffer_flags, BUFFER_VALID);
+        assert!(out_buf[64 * channels..128 * channels]
+            .iter()
+            .all(|&s| s == 0.0));
+        assert!(out_buf[128 * channels..].iter().all(|&s| s == 9.0));
+
+        // SAFETY: Releases the three live COM references acquired in this test.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            (rt_vtbl.release)(rt_ptr);
+            (cfg_vtbl.release)(cfg_ptr);
+            ((*(*unk).lp_vtbl).release)(unk);
+        }
     }
 }

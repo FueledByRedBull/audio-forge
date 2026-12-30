@@ -369,7 +369,14 @@ impl AudioProcessor {
         }
 
         if self.shared.aec.enabled.load(Ordering::Acquire) {
-            let _ = self.reconfigure_aec_loopback_locked(streams, true);
+            if let Err(err) = self.reconfigure_aec_loopback_locked(streams, true) {
+                self.shared.aec.active.store(false, Ordering::Relaxed);
+                let message = format!("Failed to start AEC loopback capture: {err}");
+                eprintln!("{message}");
+                if let Ok(mut state) = self.shared.stream.recovery_state.lock() {
+                    state.last_error = Some(message);
+                }
+            }
         }
 
         Ok(format!(

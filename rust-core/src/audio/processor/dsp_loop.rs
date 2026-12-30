@@ -687,6 +687,8 @@ struct Pipeline {
     vg_dry_ring: Box<FixedAudioRing<f32, RT_VG_DRY_CAPACITY>>,
     vg_dry_scratch: FixedAudioBuffer<f32, RT_SUPPRESSOR_OUTPUT_CAPACITY>,
     vg_dry_seeded_latency: usize,
+    #[cfg(feature = "vad")]
+    vg_speech_prob: f32,
     recording: AudioProducer,
     input_spectrum: AudioProducer,
     gate: NoiseGate,
@@ -1042,6 +1044,8 @@ impl DspLoop {
             vg_dry_ring: Box::new(FixedAudioRing::new()),
             vg_dry_scratch: FixedAudioBuffer::new(),
             vg_dry_seeded_latency: 0,
+            #[cfg(feature = "vad")]
+            vg_speech_prob: 0.0,
             recording,
             input_spectrum,
             gate,
@@ -1875,7 +1879,10 @@ impl Pipeline {
         let vad_needed = (shared.gate.enabled.load(Ordering::Acquire)
             && self.gate.gate_mode() != crate::dsp::GateMode::ThresholdOnly)
             || (shared.compressor.enabled.load(Ordering::Acquire)
-                && self.chain.compressor.auto_makeup_enabled());
+                && self.chain.compressor.auto_makeup_enabled())
+            || ((shared.suppressor.enabled.load(Ordering::Acquire)
+                || self.suppressor.engine.is_handing_over())
+                && self.vg_control.speech_protection_enabled);
         #[cfg(feature = "vad")]
         shared
             .vad
@@ -1937,6 +1944,18 @@ impl Pipeline {
             .vad
             .available
             .store(vad_worker_available, Ordering::Relaxed);
+        #[cfg(feature = "vad")]
+        let vad_latest_prob = if vad_worker_available {
+            vad_snapshot
+                .map(|snapshot| snapshot.probability)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        #[cfg(feature = "vad")]
+        {
+            self.vg_speech_prob = vad_latest_prob;
+        }
         let gate_controls = &mut self.gate_controls.as_mut_capacity_slice()[..buffer.len()];
         gate_controls.fill(GateControl::BYPASS);
         if shared.gate.enabled.load(Ordering::Acquire) {
@@ -2049,6 +2068,8 @@ impl Pipeline {
             if voice_hold_enabled && shared.gate.enabled.load(Ordering::Relaxed) {
                 let speech_active = gate_controls.iter().any(|c| c.open);
                 self.suppressor.engine.set_speech_active_hint(speech_active);
+            } else {
+                self.suppressor.engine.clear_speech_active_hint();
             }
             let accepted = self
                 .suppressor
@@ -2259,7 +2280,11 @@ impl Pipeline {
                         .pop_into(self.vg_dry_scratch.as_mut_slice());
                     #[cfg(feature = "vad")]
                     let speech_conf = if shared.vad.available.load(Ordering::Relaxed) {
-                        f32::from_bits(shared.vad.meter_probability.load(Ordering::Relaxed))
+                        if shared.gate.enabled.load(Ordering::Relaxed) {
+                            f32::from_bits(shared.vad.meter_probability.load(Ordering::Relaxed))
+                        } else {
+                            self.vg_speech_prob
+                        }
                     } else {
                         0.0
                     };

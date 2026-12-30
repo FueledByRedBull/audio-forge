@@ -222,6 +222,9 @@ pub trait NoiseSuppressor: Send {
     /// Wait-free speech activity hint for Voice Hold (DeepFilterNet worker).
     fn set_speech_active_hint(&self, _active: bool) {}
 
+    /// Clear any external speech activity hint so Voice Hold falls back to energy detection.
+    fn clear_speech_active_hint(&self) {}
+
     /// Enable or disable the adaptive CPU model ladder (DeepFilterNet worker).
     fn set_adaptive_ladder_enabled(&self, _enabled: bool) {}
 

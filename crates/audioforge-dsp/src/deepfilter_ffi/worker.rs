@@ -516,6 +516,13 @@ impl InferenceWorker {
     }
 
     #[allow(dead_code)]
+    pub(super) fn clear_speech_active_hint(&self) {
+        self.shared
+            .speech_active_hint
+            .store(SPEECH_HINT_UNSET, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
     pub(super) fn set_adaptive_ladder_enabled(&self, enabled: bool) {
         self.shared
             .adaptive_ladder_enabled
@@ -769,6 +776,11 @@ impl WorkerLink {
     #[allow(dead_code)]
     pub(super) fn set_speech_active_hint(&self, active: bool) {
         self.worker.set_speech_active_hint(active);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn clear_speech_active_hint(&self) {
+        self.worker.clear_speech_active_hint();
     }
 
     #[allow(dead_code)]
@@ -1389,5 +1401,67 @@ fn serve(
         shared.failure.store(failure.code(), Ordering::Release);
         shared.notify_done();
         return;
+    }
+}
+
+#[cfg(test)]
+mod speech_hint_tests {
+    use super::*;
+
+    #[test]
+    fn clear_speech_active_hint_resets_to_unset() {
+        let shared = Arc::new(WorkerShared::default());
+        let (input, _worker_input) = AudioRingBuffer::new(DEEPFILTER_FRAME_SIZE).split();
+        let (_worker_output, output) = AudioRingBuffer::new(DEEPFILTER_FRAME_SIZE).split();
+        let worker = InferenceWorker {
+            shared: Arc::clone(&shared),
+            input,
+            output,
+        };
+
+        assert_eq!(
+            decode_speech_hint(shared.speech_active_hint.load(Ordering::Relaxed)),
+            None
+        );
+
+        worker.set_speech_active_hint(true);
+        assert_eq!(
+            shared.speech_active_hint.load(Ordering::Relaxed),
+            SPEECH_HINT_TRUE
+        );
+        assert_eq!(
+            decode_speech_hint(shared.speech_active_hint.load(Ordering::Relaxed)),
+            Some(true)
+        );
+
+        worker.clear_speech_active_hint();
+        assert_eq!(
+            shared.speech_active_hint.load(Ordering::Relaxed),
+            SPEECH_HINT_UNSET
+        );
+        assert_eq!(
+            decode_speech_hint(shared.speech_active_hint.load(Ordering::Relaxed)),
+            None
+        );
+
+        worker.set_speech_active_hint(false);
+        assert_eq!(
+            shared.speech_active_hint.load(Ordering::Relaxed),
+            SPEECH_HINT_FALSE
+        );
+        assert_eq!(
+            decode_speech_hint(shared.speech_active_hint.load(Ordering::Relaxed)),
+            Some(false)
+        );
+
+        worker.clear_speech_active_hint();
+        assert_eq!(
+            shared.speech_active_hint.load(Ordering::Relaxed),
+            SPEECH_HINT_UNSET
+        );
+        assert_eq!(
+            decode_speech_hint(shared.speech_active_hint.load(Ordering::Relaxed)),
+            None
+        );
     }
 }

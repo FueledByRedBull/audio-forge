@@ -18,7 +18,7 @@ use crate::clsid::{
     IID_IAUDIO_SYSTEM_EFFECTS3, PKEY_DEVICES_AUDIO_DEVICE_RAW_PROCESSING_SUPPORTED,
     REQUIRED_STREAMING_MODES,
 };
-use crate::journal::{EndpointRecord, RegValue, RollbackJournal};
+use crate::journal::{EndpointRecord, JournalEntry, RegValue, RollbackJournal};
 use crate::raw_policy::{
     is_raw_processing_enabled, raw_header_matches, set_raw_processing_enabled,
 };
@@ -958,12 +958,12 @@ fn com_entries_for_clsid(
         (
             apo_key.clone(),
             "MajorVersion".to_string(),
-            RegValue::Dword(1),
+            RegValue::Dword(audioforge_apo_ipc::abi::APO_VERSION_MAJOR),
         ),
         (
             apo_key.clone(),
             "MinorVersion".to_string(),
-            RegValue::Dword(30),
+            RegValue::Dword(audioforge_apo_ipc::abi::APO_VERSION_MINOR),
         ),
         (
             apo_key.clone(),
@@ -1256,7 +1256,14 @@ pub fn install_endpoint_apo(
     // across slots (e.g. EFX -> MFX) so stale registrations are never left behind.
     if let Some(ref prev) = prev_endpoint {
         if prev.slot != probe.selected {
-            let _ = remove_af_from_slot(store, journal, &endpoint_id, &fx_key, prev.slot)?;
+            let _ = remove_af_from_slot(
+                store,
+                journal,
+                &journal.installed_clsids,
+                &endpoint_id,
+                &fx_key,
+                prev.slot,
+            )?;
         }
     }
 
@@ -1330,6 +1337,104 @@ pub fn install_endpoint_apo(
     })
 }
 
+fn normalize_strict_guid(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.len() != 38 || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(format!("expected braced GUID, got '{value}'"));
+    }
+    normalize_guid(trimmed)
+}
+
+/// Strictly validate that a journal entry targets only allowlisted AudioForge
+/// HKLM locations:
+/// - An MMDevice capture endpoint `FxProperties` key (validated GUID),
+/// - An MMDevice capture endpoint `Properties` key solely for
+///   `PKEY_Devices_AudioDevice_RawProcessingSupported`, or
+/// - AudioForge's own two CLSIDs under `SOFTWARE\Classes\CLSID\{CLSID}` /
+///   `...\InprocServer32` or
+///   `SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID}`.
+pub fn validate_restorable_journal_entry(entry: &JournalEntry) -> Result<(), String> {
+    let raw = entry.key_path.as_str();
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('/')
+        || raw.starts_with('\\')
+        || raw.ends_with('\\')
+    {
+        return Err(format!("invalid journal registry key path '{raw}'"));
+    }
+
+    let segs: Vec<&str> = raw.split('\\').collect();
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return Err(format!(
+            "journal registry key path contains invalid segment '{raw}'"
+        ));
+    }
+
+    // (a) SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{GUID}\FxProperties
+    //     (or ...\Properties strictly for RawProcessingSupported).
+    if segs.len() == 9
+        && segs[0].eq_ignore_ascii_case("SOFTWARE")
+        && segs[1].eq_ignore_ascii_case("Microsoft")
+        && segs[2].eq_ignore_ascii_case("Windows")
+        && segs[3].eq_ignore_ascii_case("CurrentVersion")
+        && segs[4].eq_ignore_ascii_case("MMDevices")
+        && segs[5].eq_ignore_ascii_case("Audio")
+        && segs[6].eq_ignore_ascii_case("Capture")
+        && normalize_strict_guid(segs[7]).is_ok()
+    {
+        if segs[8].eq_ignore_ascii_case("FxProperties") {
+            return Ok(());
+        }
+        if segs[8].eq_ignore_ascii_case("Properties")
+            && entry
+                .value_name
+                .eq_ignore_ascii_case(PKEY_DEVICES_AUDIO_DEVICE_RAW_PROCESSING_SUPPORTED)
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "disallowed endpoint property path/value '{raw}' ('{}')",
+            entry.value_name
+        ));
+    }
+
+    // (b) AudioForge's own two CLSIDs under CLASSES_CLSID_ROOT or CLASSES_APO_ROOT.
+    if segs.len() == 4
+        && segs[0].eq_ignore_ascii_case("SOFTWARE")
+        && segs[1].eq_ignore_ascii_case("Classes")
+        && segs[2].eq_ignore_ascii_case("CLSID")
+        && normalize_strict_guid(segs[3]).is_ok()
+        && is_audioforge_clsid(segs[3])
+    {
+        return Ok(());
+    }
+
+    if segs.len() == 5
+        && segs[0].eq_ignore_ascii_case("SOFTWARE")
+        && segs[1].eq_ignore_ascii_case("Classes")
+        && segs[2].eq_ignore_ascii_case("CLSID")
+        && normalize_strict_guid(segs[3]).is_ok()
+        && is_audioforge_clsid(segs[3])
+        && segs[4].eq_ignore_ascii_case("InprocServer32")
+    {
+        return Ok(());
+    }
+
+    if segs.len() == 5
+        && segs[0].eq_ignore_ascii_case("SOFTWARE")
+        && segs[1].eq_ignore_ascii_case("Classes")
+        && segs[2].eq_ignore_ascii_case("AudioEngine")
+        && segs[3].eq_ignore_ascii_case("AudioProcessingObjects")
+        && normalize_strict_guid(segs[4]).is_ok()
+        && is_audioforge_clsid(segs[4])
+    {
+        return Ok(());
+    }
+
+    Err(format!("disallowed journal registry key path '{raw}'"))
+}
+
 fn is_tracked_af_clsid(clsid: &str, all_af_clsids: &[String]) -> bool {
     is_audioforge_clsid(clsid)
         || all_af_clsids
@@ -1346,6 +1451,7 @@ struct SlotRemovalStats {
 fn remove_af_from_slot(
     store: &mut dyn RegistryStore,
     journal: &RollbackJournal,
+    tracked_af_clsids: &[String],
     endpoint_id: &str,
     fx_key: &str,
     slot: ApoSlot,
@@ -1380,7 +1486,7 @@ fn remove_af_from_slot(
         Some(RegValue::MultiSz(items)) => {
             let mut remaining = Vec::new();
             for item in items {
-                if is_tracked_af_clsid(&item, &journal.installed_clsids) {
+                if is_tracked_af_clsid(&item, tracked_af_clsids) {
                     stats.clsids_removed += 1;
                 } else {
                     push_unique_ci(&mut remaining, &item);
@@ -1392,11 +1498,20 @@ fn remove_af_from_slot(
                     .delete_value(fx_key, composite_name)
                     .map_err(|e| format!("failed to delete {composite_name}: {e}"))?;
                 if let Some(RegValue::Sz(orig_vendor)) = prior_single {
-                    if !is_tracked_af_clsid(orig_vendor, &journal.installed_clsids) {
-                        store
-                            .write_value(fx_key, single_name, &RegValue::Sz(orig_vendor.clone()))
-                            .map_err(|e| format!("failed to restore {single_name}: {e}"))?;
-                        restored_single = true;
+                    if !is_tracked_af_clsid(orig_vendor, tracked_af_clsids) {
+                        match normalize_strict_guid(orig_vendor) {
+                            Ok(valid_guid) => {
+                                store
+                                    .write_value(fx_key, single_name, &RegValue::Sz(valid_guid))
+                                    .map_err(|e| format!("failed to restore {single_name}: {e}"))?;
+                                restored_single = true;
+                            }
+                            Err(_) => {
+                                stats.notes.push(format!(
+                                    "skipped restoring malformed {single_name} GUID '{orig_vendor}' on {endpoint_id}"
+                                ));
+                            }
+                        }
                     }
                 }
             } else if remaining.len() == 1
@@ -1407,14 +1522,23 @@ fn remove_af_from_slot(
                 )
             {
                 // Clean demotion back to the exact original vendor REG_SZ.
-                let orig_vendor = remaining[0].clone();
-                store
-                    .write_value(fx_key, single_name, &RegValue::Sz(orig_vendor))
-                    .map_err(|e| format!("failed to demote {single_name}: {e}"))?;
-                store
-                    .delete_value(fx_key, composite_name)
-                    .map_err(|e| format!("failed to delete {composite_name}: {e}"))?;
-                restored_single = true;
+                match normalize_strict_guid(&remaining[0]) {
+                    Ok(orig_vendor) => {
+                        store
+                            .write_value(fx_key, single_name, &RegValue::Sz(orig_vendor))
+                            .map_err(|e| format!("failed to demote {single_name}: {e}"))?;
+                        store
+                            .delete_value(fx_key, composite_name)
+                            .map_err(|e| format!("failed to delete {composite_name}: {e}"))?;
+                        restored_single = true;
+                    }
+                    Err(_) => {
+                        stats.notes.push(format!(
+                            "skipped demoting malformed {single_name} GUID '{}' on {endpoint_id}",
+                            remaining[0]
+                        ));
+                    }
+                }
             } else {
                 // Third-party or additional vendor CLSIDs exist: keep composite intact!
                 others_remain = true;
@@ -1438,7 +1562,7 @@ fn remove_af_from_slot(
                 .read_value(fx_key, single_name)
                 .map_err(|e| format!("failed to read {single_name}: {e}"))?
             {
-                if is_tracked_af_clsid(&cur_single, &journal.installed_clsids) {
+                if is_tracked_af_clsid(&cur_single, tracked_af_clsids) {
                     store
                         .delete_value(fx_key, single_name)
                         .map_err(|e| format!("failed to delete {single_name}: {e}"))?;
@@ -1453,9 +1577,44 @@ fn remove_af_from_slot(
     // Only restore/remove processing modes when no other APOs remain on the slot.
     if !others_remain && !restored_single {
         if let Some(prior_m) = prior_modes {
-            store
-                .write_value(fx_key, modes_name, prior_m)
-                .map_err(|e| format!("failed to restore {modes_name}: {e}"))?;
+            match prior_m {
+                RegValue::MultiSz(items) => {
+                    let mut valid_modes = Vec::with_capacity(items.len());
+                    for item in items {
+                        match normalize_strict_guid(item) {
+                            Ok(guid) => push_unique_ci(&mut valid_modes, &guid),
+                            Err(_) => stats.notes.push(format!(
+                                "skipped malformed mode GUID '{item}' in {modes_name} on {endpoint_id}"
+                            )),
+                        }
+                    }
+                    if valid_modes.is_empty() {
+                        store
+                            .delete_value(fx_key, modes_name)
+                            .map_err(|e| format!("failed to delete {modes_name}: {e}"))?;
+                    } else {
+                        store
+                            .write_value(fx_key, modes_name, &RegValue::MultiSz(valid_modes))
+                            .map_err(|e| format!("failed to restore {modes_name}: {e}"))?;
+                    }
+                }
+                RegValue::Sz(item) => match normalize_strict_guid(item) {
+                    Ok(guid) => {
+                        store
+                            .write_value(fx_key, modes_name, &RegValue::Sz(guid))
+                            .map_err(|e| format!("failed to restore {modes_name}: {e}"))?;
+                    }
+                    Err(_) => stats.notes.push(format!(
+                        "skipped malformed mode GUID '{item}' in {modes_name} on {endpoint_id}"
+                    )),
+                },
+                other => {
+                    stats.notes.push(format!(
+                        "skipped unexpected prior {modes_name} type {} on {endpoint_id}",
+                        other.type_name()
+                    ));
+                }
+            }
         } else if journal.find_prior(fx_key, modes_name).is_some() {
             store
                 .delete_value(fx_key, modes_name)
@@ -1477,6 +1636,25 @@ pub fn uninstall_all_from_journal(
     store: &mut dyn RegistryStore,
     journal: &RollbackJournal,
 ) -> Result<UninstallReport, String> {
+    // Validate every journal entry before touching HKLM.
+    for entry in &journal.entries {
+        validate_restorable_journal_entry(entry)?;
+    }
+
+    // Only trust AudioForge's own two CLSIDs during uninstall cleanup.
+    let mut allowed_clsids = Vec::new();
+    for clsid in &journal.installed_clsids {
+        if let Ok(normalized) = normalize_strict_guid(clsid) {
+            if is_audioforge_clsid(&normalized)
+                && !allowed_clsids
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+            {
+                allowed_clsids.push(normalized);
+            }
+        }
+    }
+
     let mut report = UninstallReport::default();
 
     for ep in &journal.endpoints {
@@ -1484,7 +1662,14 @@ pub fn uninstall_all_from_journal(
         let fx_key = endpoint_fx_properties_key(&ep.endpoint_id)?;
         let props_key = endpoint_properties_key(&ep.endpoint_id)?;
 
-        let stats = remove_af_from_slot(store, journal, &ep.endpoint_id, &fx_key, ep.slot)?;
+        let stats = remove_af_from_slot(
+            store,
+            journal,
+            &allowed_clsids,
+            &ep.endpoint_id,
+            &fx_key,
+            ep.slot,
+        )?;
         report.clsids_removed += stats.clsids_removed;
         report
             .preserved_third_party
@@ -1528,13 +1713,9 @@ pub fn uninstall_all_from_journal(
     }
 
     // Clean up AudioForge COM / AudioProcessingObjects registration keys.
-    for clsid in &journal.installed_clsids {
-        let Ok(normalized) = normalize_guid(clsid) else {
-            continue;
-        };
-        if !is_audioforge_clsid(&normalized) {
-            continue;
-        }
+    // Only AudioForge's own two CLSIDs are permitted, and values are ALWAYS
+    // deleted rather than restoring arbitrary InprocServer32 paths from JSON.
+    for normalized in &allowed_clsids {
         let clsid_key = format!(r"{CLASSES_CLSID_ROOT}\{normalized}");
         let inproc_key = format!(r"{clsid_key}\InprocServer32");
         let apo_key = format!(r"{CLASSES_APO_ROOT}\{normalized}");
@@ -1546,20 +1727,11 @@ pub fn uninstall_all_from_journal(
             if !in_our_com {
                 continue;
             }
-            match &entry.prior {
-                Some(prior_val) => {
-                    store
-                        .write_value(&entry.key_path, &entry.value_name, prior_val)
-                        .map_err(|e| format!("failed to restore COM value: {e}"))?;
-                }
-                None => {
-                    if store
-                        .delete_value(&entry.key_path, &entry.value_name)
-                        .map_err(|e| format!("failed to delete COM value: {e}"))?
-                    {
-                        report.com_keys_cleaned += 1;
-                    }
-                }
+            if store
+                .delete_value(&entry.key_path, &entry.value_name)
+                .map_err(|e| format!("failed to delete COM value: {e}"))?
+            {
+                report.com_keys_cleaned += 1;
             }
         }
 
@@ -2299,14 +2471,173 @@ mod tests {
     }
 
     #[test]
-    fn com_registration_uses_minor_version_30() {
+    fn com_registration_uses_shared_ipc_version_constants() {
         let entries = com_entries_for_clsid(CANONICAL_APO_DLL, AUDIOFORGE_CAPTURE_APO_CLSID, false);
         let apo_key = format!(r"{CLASSES_APO_ROOT}\{AUDIOFORGE_CAPTURE_APO_CLSID}");
+        let major = entries
+            .iter()
+            .find(|(k, n, _)| k == &apo_key && n == "MajorVersion")
+            .map(|(_, _, v)| v);
         let minor = entries
             .iter()
             .find(|(k, n, _)| k == &apo_key && n == "MinorVersion")
             .map(|(_, _, v)| v);
-        assert_eq!(minor, Some(&RegValue::Dword(30)));
+        assert_eq!(
+            major,
+            Some(&RegValue::Dword(audioforge_apo_ipc::abi::APO_VERSION_MAJOR))
+        );
+        assert_eq!(
+            minor,
+            Some(&RegValue::Dword(audioforge_apo_ipc::abi::APO_VERSION_MINOR))
+        );
+    }
+
+    #[test]
+    fn validate_restorable_journal_entry_enforces_strict_allowlist() {
+        let fx_entry = JournalEntry {
+            key_path: endpoint_fx_properties_key(EP1).unwrap(),
+            value_name: ApoSlot::Efx.composite_value_name().to_string(),
+            prior: None,
+        };
+        assert!(validate_restorable_journal_entry(&fx_entry).is_ok());
+
+        let raw_props_entry = JournalEntry {
+            key_path: endpoint_properties_key(EP1).unwrap(),
+            value_name: PKEY_DEVICES_AUDIO_DEVICE_RAW_PROCESSING_SUPPORTED.to_string(),
+            prior: None,
+        };
+        assert!(validate_restorable_journal_entry(&raw_props_entry).is_ok());
+
+        let other_props_entry = JournalEntry {
+            key_path: endpoint_properties_key(EP1).unwrap(),
+            value_name: "ArbitraryProp".to_string(),
+            prior: None,
+        };
+        assert!(validate_restorable_journal_entry(&other_props_entry).is_err());
+
+        for af_clsid in [AUDIOFORGE_CAPTURE_APO_CLSID, AUDIOFORGE_AEC_MFX_APO_CLSID] {
+            for ok_path in [
+                format!(r"{CLASSES_CLSID_ROOT}\{af_clsid}"),
+                format!(r"{CLASSES_CLSID_ROOT}\{af_clsid}\InprocServer32"),
+                format!(r"{CLASSES_APO_ROOT}\{af_clsid}"),
+            ] {
+                let entry = JournalEntry {
+                    key_path: ok_path,
+                    value_name: String::new(),
+                    prior: None,
+                };
+                assert!(validate_restorable_journal_entry(&entry).is_ok());
+            }
+        }
+
+        for bad_path in [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            format!(r"{CLASSES_CLSID_ROOT}\{THIRD_PARTY_CLSID}"),
+            format!(r"{CLASSES_CLSID_ROOT}\{THIRD_PARTY_CLSID}\InprocServer32"),
+            format!(r"{CLASSES_APO_ROOT}\{THIRD_PARTY_CLSID}"),
+            format!(r"{CLASSES_CLSID_ROOT}\{AUDIOFORGE_CAPTURE_APO_CLSID}\..\{THIRD_PARTY_CLSID}"),
+            format!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{{0.0.1.00000000}}.{EP1}\FxProperties"
+            ),
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\not-a-guid\FxProperties".to_string(),
+            format!(r"\{CLASSES_CLSID_ROOT}\{AUDIOFORGE_CAPTURE_APO_CLSID}"),
+            "SOFTWARE/Classes/CLSID/{6C197249-50BC-455B-8911-61A2138AAF52}".to_string(),
+        ] {
+            let entry = JournalEntry {
+                key_path: bad_path.clone(),
+                value_name: "Evil".to_string(),
+                prior: Some(RegValue::Sz("payload".to_string())),
+            };
+            assert!(
+                validate_restorable_journal_entry(&entry).is_err(),
+                "expected rejection for '{bad_path}'"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_rejects_forged_hklm_entries_and_never_restores_arbitrary_inproc_server() {
+        let mut store = MockRegistryStore::new();
+        let run_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        store
+            .write_value(run_key, "Legit", &RegValue::Sz("keep.exe".to_string()))
+            .unwrap();
+
+        let mut forged = RollbackJournal::new();
+        forged.add_installed_clsid(AUDIOFORGE_CAPTURE_APO_CLSID);
+        forged.entries.push(JournalEntry {
+            key_path: run_key.to_string(),
+            value_name: "Evil".to_string(),
+            prior: Some(RegValue::Sz(r"C:\evil.exe".to_string())),
+        });
+        assert!(uninstall_all_from_journal(&mut store, &forged).is_err());
+        assert_eq!(store.read_value(run_key, "Evil").unwrap(), None);
+        assert_eq!(
+            store.read_value(run_key, "Legit").unwrap(),
+            Some(RegValue::Sz("keep.exe".to_string()))
+        );
+
+        // Even for AudioForge's own CLSID, uninstall must DELETE InprocServer32
+        // instead of restoring an arbitrary DLL path from JSON.
+        let inproc_key =
+            format!(r"{CLASSES_CLSID_ROOT}\{AUDIOFORGE_CAPTURE_APO_CLSID}\InprocServer32");
+        store
+            .write_value(
+                &inproc_key,
+                "",
+                &RegValue::Sz(CANONICAL_APO_DLL.to_string()),
+            )
+            .unwrap();
+        let mut com_forged = RollbackJournal::new();
+        com_forged.add_installed_clsid(AUDIOFORGE_CAPTURE_APO_CLSID);
+        com_forged.entries.push(JournalEntry {
+            key_path: inproc_key.clone(),
+            value_name: String::new(),
+            prior: Some(RegValue::Sz(r"C:\Users\attacker\evil.dll".to_string())),
+        });
+        let report = uninstall_all_from_journal(&mut store, &com_forged).unwrap();
+        assert_eq!(report.com_keys_cleaned, 1);
+        assert_eq!(store.read_value(&inproc_key, "").unwrap(), None);
+        assert!(!store.key_exists(&inproc_key).unwrap());
+    }
+
+    #[test]
+    fn uninstall_skips_malformed_guid_when_restoring_fx_properties() {
+        let mut store = MockRegistryStore::new();
+        let fx = endpoint_fx_properties_key(EP1).unwrap();
+        store
+            .write_value(
+                &fx,
+                ApoSlot::Efx.composite_value_name(),
+                &RegValue::MultiSz(vec![AUDIOFORGE_CAPTURE_APO_CLSID.to_string()]),
+            )
+            .unwrap();
+
+        let mut journal = RollbackJournal::new();
+        journal.add_installed_clsid(AUDIOFORGE_CAPTURE_APO_CLSID);
+        journal.upsert_endpoint(EndpointRecord {
+            endpoint_id: EP1.to_string(),
+            slot: ApoSlot::Efx,
+            installed_clsid: AUDIOFORGE_CAPTURE_APO_CLSID.to_string(),
+            aec_enabled: false,
+            raw_disabled: false,
+        });
+        journal.record_prior_once(
+            &fx,
+            ApoSlot::Efx.single_value_name(),
+            Some(RegValue::Sz("not-a-valid-guid".to_string())),
+        );
+        let report = uninstall_all_from_journal(&mut store, &journal).unwrap();
+        assert_eq!(
+            store
+                .read_value(&fx, ApoSlot::Efx.single_value_name())
+                .unwrap(),
+            None
+        );
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("malformed") && n.contains("not-a-valid-guid")));
     }
 
     #[test]

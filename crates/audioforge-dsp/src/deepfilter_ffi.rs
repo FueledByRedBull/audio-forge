@@ -1250,6 +1250,13 @@ impl DeepFilterProcessor {
         }
     }
 
+    /// Clear any external speech activity hint so Voice Hold falls back to energy detection.
+    pub fn clear_speech_active_hint(&self) {
+        if let Some(link) = self.link.as_ref() {
+            link.clear_speech_active_hint();
+        }
+    }
+
     /// Enable or disable the worker-side adaptive CPU model ladder.
     pub fn set_adaptive_ladder_enabled(&self, enabled: bool) {
         if let Some(link) = self.link.as_ref() {
@@ -1384,6 +1391,10 @@ impl NoiseSuppressor for DeepFilterProcessor {
 
     fn set_speech_active_hint(&self, active: bool) {
         DeepFilterProcessor::set_speech_active_hint(self, active);
+    }
+
+    fn clear_speech_active_hint(&self) {
+        DeepFilterProcessor::clear_speech_active_hint(self);
     }
 
     fn set_adaptive_ladder_enabled(&self, enabled: bool) {

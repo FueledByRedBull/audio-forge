@@ -7,8 +7,8 @@ pub mod mapping;
 pub use abi::{
     default_eq_bands, ApoEqBand, ApoParams, ApoTelemetry, SharedApoState, APO_HEARTBEAT_TIMEOUT_MS,
     APO_SLOT_EFX, APO_SLOT_MFX, APO_SLOT_NONE, APO_SLOT_SFX, APO_STATUS_ACTIVE, APO_STATUS_BYPASS,
-    APO_STATUS_FAULT_PASSTHROUGH, APO_STATUS_UNLOADED, EQ_BANDS, MAX_SEQLOCK_READ_RETRIES,
-    STATE_ABI_VERSION, STATE_MAGIC, STATE_SDDL,
+    APO_STATUS_FAULT_PASSTHROUGH, APO_STATUS_UNLOADED, APO_VERSION_MAJOR, APO_VERSION_MINOR,
+    EQ_BANDS, MAX_SEQLOCK_READ_RETRIES, STATE_ABI_VERSION, STATE_DIR_SDDL, STATE_MAGIC, STATE_SDDL,
 };
 pub use heartbeat::{
     compute_boot_id_hash, current_boot_id_hash, current_tick_ms, is_apo_alive,
@@ -322,5 +322,176 @@ mod tests {
         assert_eq!(reader.toggle_output_muted(), Some(true));
         drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apo_version_and_sddl_constants_match_contract() {
+        assert_eq!(APO_VERSION_MAJOR, 1);
+        assert_eq!(APO_VERSION_MINOR, 30);
+
+        assert_ne!(STATE_DIR_SDDL, STATE_SDDL);
+        assert!(STATE_DIR_SDDL.contains("(A;;GA;;;SY)"));
+        assert!(STATE_DIR_SDDL.contains("(A;;GA;;;BA)"));
+        assert!(STATE_DIR_SDDL.contains("(A;;GRGX;;;LS)"));
+        assert!(STATE_DIR_SDDL.contains("(A;;GRGX;;;IU)"));
+        assert!(!STATE_DIR_SDDL.contains("GRGW"));
+
+        assert!(STATE_SDDL.contains("(A;;GA;;;SY)"));
+        assert!(STATE_SDDL.contains("(A;;GA;;;BA)"));
+        assert!(STATE_SDDL.contains("(A;;GRGW;;;LS)"));
+        assert!(STATE_SDDL.contains("(A;;GRGW;;;IU)"));
+    }
+
+    #[test]
+    fn try_read_params_with_seq_returns_exact_even_sequence() {
+        let state = MappedApoState::new_in_memory();
+        let (seq0, p0) = state
+            .try_read_params_with_seq()
+            .expect("initial params with seq");
+        assert_eq!(seq0, 0);
+        assert_eq!(seq0 & 1, 0);
+        assert_eq!(Some(p0), state.try_read_params());
+
+        let updated = ApoParams {
+            reset_epoch: 7,
+            ..Default::default()
+        };
+        state.write_params(&updated);
+        let (seq1, p1) = state
+            .try_read_params_with_seq()
+            .expect("params after write_params");
+        assert_eq!(seq1, 2);
+        assert_eq!(seq1 & 1, 0);
+        assert_eq!(p1.reset_epoch, 7);
+        assert_eq!(state.state().params_seq.load(Ordering::Acquire), seq1);
+        assert_eq!(Some(p1), state.try_read_params());
+
+        state.update_params(|p| {
+            p.reset_epoch = 19;
+        });
+        let (seq2, p2) = state
+            .try_read_params_with_seq()
+            .expect("params after update_params");
+        assert_eq!(seq2, 4);
+        assert_eq!(seq2 & 1, 0);
+        assert_eq!(p2.reset_epoch, 19);
+        assert_eq!(state.state().params_seq.load(Ordering::Acquire), seq2);
+
+        // An odd sequence indicates an in-flight write: reader returns None.
+        state.state().params_seq.store(5, Ordering::Release);
+        assert!(state.try_read_params_with_seq().is_none());
+        assert!(state.try_read_params().is_none());
+        state.state().params_seq.store(6, Ordering::Release);
+        let (seq3, p3) = state
+            .try_read_params_with_seq()
+            .expect("params after even restore");
+        assert_eq!(seq3, 6);
+        assert_eq!(p3.reset_epoch, 19);
+    }
+
+    #[test]
+    fn try_write_telemetry_rejects_odd_seq_wait_free() {
+        let state = MappedApoState::new_in_memory();
+        state.state().telemetry_seq.store(3, Ordering::Release);
+        let tel = ApoTelemetry {
+            processed_blocks: 99,
+            ..Default::default()
+        };
+        assert!(!state.try_write_telemetry(&tel));
+        assert_eq!(state.state().telemetry_seq.load(Ordering::Acquire), 3);
+        assert!(state.try_read_telemetry().is_none());
+
+        state.state().telemetry_seq.store(4, Ordering::Release);
+        assert!(state.try_write_telemetry(&tel));
+        assert_eq!(state.state().telemetry_seq.load(Ordering::Acquire), 6);
+        assert_eq!(state.try_read_telemetry().unwrap().processed_blocks, 99);
+    }
+
+    #[test]
+    fn concurrent_try_write_telemetry_four_writers_never_tear() {
+        const WRITERS: usize = 4;
+        const READERS: usize = 2;
+        const ITERS: u64 = 2_000;
+
+        let state = Arc::new(MappedApoState::new_in_memory());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut reader_handles = Vec::with_capacity(READERS);
+        for _ in 0..READERS {
+            let rs = Arc::clone(&state);
+            let rd = Arc::clone(&done);
+            reader_handles.push(thread::spawn(move || {
+                let mut observed = 0_u64;
+                while !rd.load(Ordering::Acquire) {
+                    if let Some(t) = rs.try_read_telemetry() {
+                        if t.processed_blocks > 0 {
+                            let tag = t.processed_blocks;
+                            assert_eq!(t.fault_count, tag.wrapping_mul(7));
+                            assert_eq!(t.non_finite_count, tag ^ 0xA5A5_5A5A_1234_5678);
+                            assert_eq!(t.dsp_time_us, tag.wrapping_add(13));
+                            assert_eq!(t.df_voice_hold_restores, tag.wrapping_mul(3));
+                            assert_eq!(t.df_adaptive_stepdowns, tag.wrapping_mul(5));
+                            assert_eq!(t.boot_id_hash, t.apo_heartbeat_ms.wrapping_mul(11));
+                            observed += 1;
+                        }
+                    }
+                }
+                observed
+            }));
+        }
+
+        let mut writer_handles = Vec::with_capacity(WRITERS);
+        for wid in 1_u64..=(WRITERS as u64) {
+            let ws = Arc::clone(&state);
+            writer_handles.push(thread::spawn(move || {
+                let mut wins = 0_u64;
+                for i in 1_u64..=ITERS {
+                    let tag = (wid << 40) | i;
+                    let tel = ApoTelemetry {
+                        apo_heartbeat_ms: i,
+                        boot_id_hash: i.wrapping_mul(11),
+                        processed_blocks: tag,
+                        fault_count: tag.wrapping_mul(7),
+                        non_finite_count: tag ^ 0xA5A5_5A5A_1234_5678,
+                        dsp_time_us: tag.wrapping_add(13),
+                        df_voice_hold_restores: tag.wrapping_mul(3),
+                        df_adaptive_stepdowns: tag.wrapping_mul(5),
+                        ..Default::default()
+                    };
+                    if ws.try_write_telemetry(&tel) {
+                        wins += 1;
+                    }
+                }
+                wins
+            }));
+        }
+
+        let mut total_wins = 0_u64;
+        for h in writer_handles {
+            total_wins += h.join().expect("writer thread panicked");
+        }
+        done.store(true, Ordering::Release);
+
+        for h in reader_handles {
+            let _ = h.join().expect("reader thread panicked");
+        }
+
+        assert!(total_wins > 0);
+        let final_seq = state.state().telemetry_seq.load(Ordering::Acquire);
+        assert_eq!(final_seq & 1, 0, "final telemetry_seq must be even");
+        assert_eq!(final_seq, total_wins * 2);
+
+        let final_tel = state.try_read_telemetry().expect("final telemetry");
+        let tag = final_tel.processed_blocks;
+        assert!(tag > 0);
+        assert_eq!(final_tel.fault_count, tag.wrapping_mul(7));
+        assert_eq!(final_tel.non_finite_count, tag ^ 0xA5A5_5A5A_1234_5678);
+        assert_eq!(final_tel.dsp_time_us, tag.wrapping_add(13));
+        assert_eq!(final_tel.df_voice_hold_restores, tag.wrapping_mul(3));
+        assert_eq!(final_tel.df_adaptive_stepdowns, tag.wrapping_mul(5));
+        assert_eq!(
+            final_tel.boot_id_hash,
+            final_tel.apo_heartbeat_ms.wrapping_mul(11)
+        );
     }
 }

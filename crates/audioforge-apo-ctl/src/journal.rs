@@ -1,4 +1,4 @@
-//! Write-ahead JSON rollback journal (`%ProgramData%\AudioForge\apo-rollback.json`)
+//! Write-ahead JSON rollback journal (`%ProgramData%\AudioForge\admin\apo-rollback.json`)
 //! with zero-dependency base64 and deterministic JSON codecs plus atomic writes.
 
 use std::collections::BTreeMap;
@@ -14,14 +14,22 @@ use crate::clsid::{normalize_guid, ApoSlot};
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 
 /// Relative journal path beneath `%ProgramData%`.
-pub const DEFAULT_JOURNAL_REL_PATH: &str = r"AudioForge\apo-rollback.json";
+pub const DEFAULT_JOURNAL_REL_PATH: &str = r"AudioForge\admin\apo-rollback.json";
+
+/// Protected SDDL applied to `%ProgramData%\AudioForge\admin` and the default
+/// rollback journal: `SYSTEM` and `Built-in Administrators` only, inheritance
+/// disabled (`P`), with zero write or read access for standard/interactive users.
+pub const ADMIN_DIR_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Maximum nesting depth allowed by the JSON parser.
 const MAX_JSON_DEPTH: usize = 32;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Return the default journal path (`%ProgramData%\AudioForge\apo-rollback.json`).
+/// Return the default journal path (`%ProgramData%\AudioForge\admin\apo-rollback.json`).
 pub fn default_journal_path() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .filter(|v| !v.is_empty())
@@ -33,7 +41,76 @@ pub fn default_journal_path() -> PathBuf {
                 PathBuf::from("/var/lib")
             }
         });
-    base.join("AudioForge").join("apo-rollback.json")
+    base.join("AudioForge")
+        .join("admin")
+        .join("apo-rollback.json")
+}
+
+fn normalize_path_for_compare(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_default_journal_path(path: &Path) -> bool {
+    normalize_path_for_compare(path) == normalize_path_for_compare(&default_journal_path())
+}
+
+fn inspect_no_reparse(path: &Path, label: &str) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink for {label} '{}'", path.display()),
+                ));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing reparse point for {label} '{}'", path.display()),
+                    ));
+                }
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Reject symlinks and Windows reparse points on `path` and its existing parent
+/// directory chain. When `path` is the default journal path, explicitly checks
+/// `%ProgramData%\AudioForge`, `%ProgramData%\AudioForge\admin`, and the file.
+fn reject_reparse_point_chain(path: &Path) -> io::Result<()> {
+    if is_default_journal_path(path) {
+        if let Some(admin_dir) = path.parent() {
+            if let Some(af_dir) = admin_dir.parent() {
+                let _ = inspect_no_reparse(af_dir, "AudioForge ProgramData directory")?;
+            }
+            let _ = inspect_no_reparse(admin_dir, "admin journal directory")?;
+        }
+        let _ = inspect_no_reparse(path, "rollback journal file")?;
+        return Ok(());
+    }
+
+    // For non-default paths, walk existing non-root ancestors plus the target file.
+    for (idx, ancestor) in path.ancestors().enumerate() {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            break;
+        }
+        let label = if idx == 0 {
+            "rollback journal file"
+        } else {
+            "journal parent directory"
+        };
+        let _ = inspect_no_reparse(ancestor, label)?;
+    }
+    Ok(())
 }
 
 /// Supported Windows registry value types stored in the rollback journal.
@@ -276,7 +353,34 @@ impl RollbackJournal {
     }
 
     /// Load a rollback journal from disk. Returns `Ok(None)` when missing.
+    ///
+    /// Rejects symlinks and Windows reparse points on the file and parent
+    /// directory chain. On Windows, when loading the default journal path,
+    /// also verifies that both `%ProgramData%\AudioForge\admin` and the file
+    /// are owned by `SYSTEM` or `Built-in Administrators`.
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
+        reject_reparse_point_chain(path)?;
+
+        let file_meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !file_meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("rollback journal path '{}' is not a file", path.display()),
+            ));
+        }
+
+        #[cfg(windows)]
+        if is_default_journal_path(path) {
+            if let Some(parent) = path.parent() {
+                win32_security::verify_admin_or_system_owner(parent, "admin journal directory")?;
+            }
+            win32_security::verify_admin_or_system_owner(path, "rollback journal file")?;
+        }
+
         match fs::read_to_string(path) {
             Ok(text) => Self::from_json(&text)
                 .map(Some)
@@ -288,13 +392,29 @@ impl RollbackJournal {
 
     /// Atomically persist the journal (`write temp -> flush -> sync -> replace`)
     /// before any registry mutation occurs.
+    ///
+    /// Rejects symlinks and Windows reparse points on the file and parent
+    /// directory chain. On Windows, when writing to the default journal path,
+    /// creates `%ProgramData%\AudioForge\admin` and enforces [`ADMIN_DIR_SDDL`].
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
         let parent = path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "journal path has no parent")
         })?;
-        if !parent.as_os_str().is_empty() {
+        reject_reparse_point_chain(path)?;
+
+        let is_default = is_default_journal_path(path);
+        #[cfg(windows)]
+        if is_default {
+            win32_security::ensure_admin_dir_with_sddl(parent, ADMIN_DIR_SDDL)?;
+            reject_reparse_point_chain(path)?;
+        }
+        #[cfg(not(windows))]
+        let _ = is_default;
+
+        if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)?;
         }
+        reject_reparse_point_chain(path)?;
 
         let file_name = path
             .file_name()
@@ -337,6 +457,11 @@ impl RollbackJournal {
 
         replace_file_atomic(&temp_path, path)?;
         cleanup.0 = None;
+
+        #[cfg(windows)]
+        if is_default {
+            win32_security::apply_protected_sddl(path, ADMIN_DIR_SDDL)?;
+        }
         Ok(())
     }
 }
@@ -391,6 +516,238 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+mod win32_security {
+    use std::ffi::{c_void, OsStr};
+    use std::fs;
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+    const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *const SecurityAttributes,
+        ) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            lpb_dacl_present: *mut i32,
+            p_dacl: *mut *mut c_void,
+            lpb_dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            p_object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+        fn GetNamedSecurityInfoW(
+            p_object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn IsWellKnownSid(p_sid: *mut c_void, well_known_sid_type: i32) -> i32;
+    }
+
+    struct OwnedSecurityDescriptor(*mut c_void);
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Buffer allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW
+                // or GetNamedSecurityInfoW.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn to_wide_os(value: &OsStr) -> io::Result<Vec<u16>> {
+        let wide: Vec<u16> = value.encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL character",
+            ));
+        }
+        let mut out = Vec::with_capacity(wide.len() + 1);
+        out.extend_from_slice(&wide);
+        out.push(0);
+        Ok(out)
+    }
+
+    fn build_security_descriptor(sddl: &str) -> io::Result<OwnedSecurityDescriptor> {
+        let wide = to_wide_os(OsStr::new(sddl))?;
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sd` is a valid output slot.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedSecurityDescriptor(sd))
+    }
+
+    pub(super) fn apply_protected_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+        let sd = build_security_descriptor(sddl)?;
+        let mut dacl_present = 0_i32;
+        let mut dacl: *mut c_void = null_mut();
+        let mut dacl_defaulted = 0_i32;
+        // SAFETY: `sd.0` is a live security descriptor allocated above.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if dacl_present == 0 || dacl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ADMIN_DIR_SDDL did not yield a present DACL",
+            ));
+        }
+
+        let mut wide = to_wide_os(path.as_os_str())?;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `dacl` lives inside `sd`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_admin_dir_with_sddl(admin_dir: &Path, sddl: &str) -> io::Result<()> {
+        if let Some(af_dir) = admin_dir.parent() {
+            if !af_dir.as_os_str().is_empty() && !af_dir.exists() {
+                fs::create_dir_all(af_dir)?;
+            }
+        }
+        if !admin_dir.exists() {
+            let sd = build_security_descriptor(sddl)?;
+            let sa = SecurityAttributes {
+                n_length: size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: sd.0,
+                b_inherit_handle: 0,
+            };
+            let wide = to_wide_os(admin_dir.as_os_str())?;
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` references live `sd`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+                    return Err(err);
+                }
+            }
+        }
+        apply_protected_sddl(admin_dir, sddl)
+    }
+
+    pub(super) fn verify_admin_or_system_owner(path: &Path, label: &str) -> io::Result<()> {
+        let mut wide = to_wide_os(path.as_os_str())?;
+        let mut owner_sid: *mut c_void = null_mut();
+        let mut sd_raw: *mut c_void = null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16; output pointers reference stack slots.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd_raw,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _sd = OwnedSecurityDescriptor(sd_raw);
+        if owner_sid.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("missing owner SID for {label} '{}'", path.display()),
+            ));
+        }
+        // SAFETY: `owner_sid` points inside the live security descriptor `_sd`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let is_system = unsafe { IsWellKnownSid(owner_sid, WIN_LOCAL_SYSTEM_SID) } != 0;
+        // SAFETY: `owner_sid` points inside the live security descriptor `_sd`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let is_admin = unsafe { IsWellKnownSid(owner_sid, WIN_BUILTIN_ADMINISTRATORS_SID) } != 0;
+        if !is_system && !is_admin {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing untrusted {label} '{}': owner must be SYSTEM or Administrators",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
@@ -1071,6 +1428,17 @@ mod tests {
         assert_eq!(entries.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_journal_path_uses_admin_subdirectory() {
+        let path = default_journal_path();
+        let norm = normalize_path_for_compare(&path);
+        assert!(
+            norm.ends_with(&DEFAULT_JOURNAL_REL_PATH.to_ascii_lowercase()),
+            "expected '{norm}' to end with '{DEFAULT_JOURNAL_REL_PATH}'"
+        );
+        assert_eq!(ADMIN_DIR_SDDL, "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)");
     }
 
     #[test]

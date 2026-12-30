@@ -535,9 +535,11 @@ fn cmd_uninstall() -> Result<(), String> {
             println!("nothing to uninstall (journal not present)");
             return Ok(());
         };
+        // Remove scheduled repair/reconcile tasks BEFORE uninstalling so a
+        // logon/periodic trigger cannot race uninstall and re-add CLSIDs.
+        let task_result = remove_scheduled_tasks();
         let mut store = open_live_store();
         let report = uninstall_all_from_journal(&mut store, &journal)?;
-        let task_result = remove_scheduled_tasks();
         if let Err(err) = std::fs::remove_file(&journal_path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!(

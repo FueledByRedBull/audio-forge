@@ -108,6 +108,34 @@ impl AuxProducerState {
     }
 }
 
+/// Wait-free single-owner RAII lease guard backed by an [`AtomicBool`].
+/// Prevents aliasing/data-race UB across safe `&AuxRenderRing` callers with
+/// zero locking and zero heap allocation.
+struct AtomicLeaseGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> AtomicLeaseGuard<'a> {
+    #[inline]
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(Self { flag })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AtomicLeaseGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Lock-free single-producer (`AcceptInput`) / single-consumer (`APOProcess`)
 /// ring buffer storing mono 48 kHz render reference samples and QPC timestamps.
 pub struct AuxRenderRing {
@@ -115,6 +143,8 @@ pub struct AuxRenderRing {
     mask: usize,
     write_idx: AtomicUsize,
     read_idx: AtomicUsize,
+    producer_busy: AtomicBool,
+    consumer_busy: AtomicBool,
     aux_active: AtomicBool,
     aux_input_id: AtomicU32,
     aux_sample_rate: AtomicU32,
@@ -124,10 +154,11 @@ pub struct AuxRenderRing {
     producer: UnsafeCell<AuxProducerState>,
 }
 
-// SAFETY: `data` slots are transferred between the sole producer (`AcceptInput`)
-// and sole consumer (`APOProcess`) via Acquire/Release indices. `producer` is
-// accessed exclusively by the serialized `AcceptInput` stream callback (and
-// reset only while `aux_active` is false or during non-RT reconfiguration).
+// SAFETY: `data` slots are transferred between the active producer (`AcceptInput`)
+// and active consumer (`APOProcess`) via Acquire/Release indices, while
+// `producer_busy` / `consumer_busy` enforce exclusive single-producer and
+// single-consumer access even across concurrent safe `&AuxRenderRing` callers.
+// `producer` is only accessed while holding `producer_busy`.
 unsafe impl Send for AuxRenderRing {}
 unsafe impl Sync for AuxRenderRing {}
 
@@ -149,6 +180,8 @@ impl AuxRenderRing {
             mask: cap - 1,
             write_idx: AtomicUsize::new(0),
             read_idx: AtomicUsize::new(0),
+            producer_busy: AtomicBool::new(false),
+            consumer_busy: AtomicBool::new(false),
             aux_active: AtomicBool::new(false),
             aux_input_id: AtomicU32::new(0),
             aux_sample_rate: AtomicU32::new(AEC3_SAMPLE_RATE),
@@ -162,6 +195,19 @@ impl AuxRenderRing {
     /// Configure the auxiliary render stream metadata (non-RT `AddAuxiliaryInput`).
     pub fn configure(&self, input_id: u32, sample_rate: u32, channels: u32) {
         self.aux_active.store(false, Ordering::Release);
+        // Wait for any in-flight producer/consumer lease to finish (non-RT only).
+        let _producer_lease = loop {
+            if let Some(guard) = AtomicLeaseGuard::try_acquire(&self.producer_busy) {
+                break guard;
+            }
+            core::hint::spin_loop();
+        };
+        let _consumer_lease = loop {
+            if let Some(guard) = AtomicLeaseGuard::try_acquire(&self.consumer_busy) {
+                break guard;
+            }
+            core::hint::spin_loop();
+        };
         self.aux_input_id.store(input_id, Ordering::Release);
         self.aux_sample_rate
             .store(sample_rate.max(1), Ordering::Release);
@@ -169,7 +215,9 @@ impl AuxRenderRing {
         self.last_qpc_time.store(0, Ordering::Release);
         self.read_idx.store(0, Ordering::Release);
         self.write_idx.store(0, Ordering::Release);
-        // SAFETY: Called during non-RT `AddAuxiliaryInput` before `aux_active` is true.
+        // SAFETY: Both `producer_busy` and `consumer_busy` leases are held
+        // exclusively by this thread during non-RT reconfiguration.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             (*self.producer.get()).reset();
         }
@@ -249,6 +297,9 @@ impl AuxRenderRing {
         silent: bool,
         qpc_time: Option<u64>,
     ) {
+        let Some(_producer_lease) = AtomicLeaseGuard::try_acquire(&self.producer_busy) else {
+            return;
+        };
         if !self.aux_active.load(Ordering::Acquire)
             || input_id != self.aux_input_id.load(Ordering::Acquire)
             || valid_frames == 0
@@ -335,6 +386,9 @@ impl AuxRenderRing {
     /// are queued.
     #[inline]
     pub fn pop_exact(&self, out: &mut [f32]) -> bool {
+        let Some(_consumer_lease) = AtomicLeaseGuard::try_acquire(&self.consumer_busy) else {
+            return false;
+        };
         let read = self.read_idx.load(Ordering::Relaxed);
         let write = self.write_idx.load(Ordering::Acquire);
         let avail = write.wrapping_sub(read);
@@ -793,10 +847,10 @@ impl ApoEngine {
         self.last_params_seq = u64::MAX;
         self.has_applied_params = false;
         if let Some(shared) = self.shared_state.as_ref() {
-            if let Some(initial) = shared.try_read_params() {
+            if let Some((seq, initial)) = shared.try_read_params_with_seq() {
                 self.params = initial;
                 self.fault_latch.sync_reset_epoch(initial.reset_epoch);
-                self.last_params_seq = shared.state().params_seq.load(Ordering::Acquire);
+                self.last_params_seq = seq;
                 self.has_applied_params = true;
             }
         }
@@ -862,11 +916,10 @@ impl ApoEngine {
         if (seq & 1) != 0 || (self.has_applied_params && seq == self.last_params_seq) {
             return;
         }
-        let Some(next) = shared.try_read_params() else {
+        let Some((read_seq, next)) = shared.try_read_params_with_seq() else {
             return;
         };
-        let after_seq = shared.state().params_seq.load(Ordering::Acquire);
-        self.last_params_seq = if (after_seq & 1) == 0 { after_seq } else { seq };
+        self.last_params_seq = read_seq;
         self.has_applied_params = true;
         if self.fault_latch.observe_reset_epoch(next.reset_epoch) {
             self.reset();
@@ -914,11 +967,10 @@ impl ApoEngine {
         self.gate.set_vad_threshold(p.gate_vad_threshold);
         self.gate.set_hold_time(p.gate_vad_hold_ms);
         self.gate.set_margin(p.gate_margin_db);
-        self.neural.set_vad_params(
-            p.gate_enabled != 0 && gate_mode != GateMode::ThresholdOnly,
-            p.gate_vad_threshold,
-            p.gate_vad_pre_gain,
-        );
+        let vad_needed = (p.gate_enabled != 0 && gate_mode != GateMode::ThresholdOnly)
+            || p.vg_speech_protection_enabled != 0;
+        self.neural
+            .set_vad_params(vad_needed, p.gate_vad_threshold, p.gate_vad_pre_gain);
 
         // 4. Noise suppressor selection (never allocates; falls back gracefully).
         self.refresh_active_suppressor();
@@ -1193,6 +1245,23 @@ impl ApoEngine {
 
         let (input_peak, input_rms) = measure_peak_rms(&self.input_backup.as_slice()[..total]);
 
+        // Muted output always overrides fault latch and bypass: emit exact silence
+        // while keeping heartbeat and fault status honest.
+        if self.params.output_muted != 0 {
+            output[..total].fill(0.0);
+            let status = if self.fault_latch.is_latched() {
+                APO_STATUS_FAULT_PASSTHROUGH
+            } else {
+                APO_STATUS_ACTIVE
+            };
+            self.processed_blocks = self.processed_blocks.saturating_add(1);
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            self.publish_telemetry(
+                status, input_peak, input_rms, 0.0, 0.0, -120.0, 0.0, elapsed_us,
+            );
+            return;
+        }
+
         // If previously faulted, hold passthrough until reset_epoch or LockForProcess.
         if self.fault_latch.is_latched() {
             self.input_backup.restore_to(&mut output[..total]);
@@ -1204,24 +1273,6 @@ impl ApoEngine {
                 input_rms,
                 input_peak,
                 input_rms,
-                -120.0,
-                0.0,
-                elapsed_us,
-            );
-            return;
-        }
-
-        // Muted output: emit exact silence while keeping heartbeat alive.
-        if self.params.output_muted != 0 {
-            output[..total].fill(0.0);
-            self.processed_blocks = self.processed_blocks.saturating_add(1);
-            let elapsed_us = start.elapsed().as_micros() as u64;
-            self.publish_telemetry(
-                APO_STATUS_ACTIVE,
-                input_peak,
-                input_rms,
-                0.0,
-                0.0,
                 -120.0,
                 0.0,
                 elapsed_us,
@@ -1264,15 +1315,21 @@ impl ApoEngine {
 
         if !ok {
             self.fault_latch.trip();
-            self.input_backup.restore_to(&mut output[..total]);
+            let (out_peak, out_rms) = if self.params.output_muted != 0 {
+                output[..total].fill(0.0);
+                (0.0, 0.0)
+            } else {
+                self.input_backup.restore_to(&mut output[..total]);
+                (input_peak, input_rms)
+            };
             self.processed_blocks = self.processed_blocks.saturating_add(1);
             let elapsed_us = start.elapsed().as_micros() as u64;
             self.publish_telemetry(
                 APO_STATUS_FAULT_PASSTHROUGH,
                 input_peak,
                 input_rms,
-                input_peak,
-                input_rms,
+                out_peak,
+                out_rms,
                 -120.0,
                 0.0,
                 elapsed_us,
@@ -1424,8 +1481,14 @@ impl ApoEngine {
             self.last_aec_erle_db = 0.0;
         }
 
-        // Feed background Silero VAD worker without blocking or allocating.
-        let _ = self.neural.vad_ring.push_slice(&self.mono_work[..frames]);
+        // Feed background Silero VAD worker only when VAD-gated mode or
+        // VoiceGuard speech protection requires speech probability.
+        let gate_uses_vad = self.params.gate_enabled != 0
+            && GateMode::from_u8(self.params.gate_mode).unwrap_or(GateMode::ThresholdOnly)
+                != GateMode::ThresholdOnly;
+        if gate_uses_vad || self.params.vg_speech_protection_enabled != 0 {
+            let _ = self.neural.vad_ring.push_slice(&self.mono_work[..frames]);
+        }
 
         // Stage 3: Noise Gate (+ cached atomic VAD probability).
         let vad_prob = self.neural.vad_probability();
@@ -1618,7 +1681,11 @@ impl ApoEngine {
             }
             ActiveSuppressor::DeepFilterLl => {
                 if let Some(df) = self.df_ll.as_mut() {
-                    df.set_speech_active_hint(self.gate.is_open());
+                    if self.params.df_voice_hold_enabled != 0 && self.params.gate_enabled != 0 {
+                        df.set_speech_active_hint(self.gate.is_open());
+                    } else {
+                        df.clear_speech_active_hint();
+                    }
                     df.push_samples(work);
                     df.process_frames();
                     df.pop_samples_into(scratch)
@@ -1628,7 +1695,11 @@ impl ApoEngine {
             }
             ActiveSuppressor::DeepFilterStd => {
                 if let Some(df) = self.df_std.as_mut() {
-                    df.set_speech_active_hint(self.gate.is_open());
+                    if self.params.df_voice_hold_enabled != 0 && self.params.gate_enabled != 0 {
+                        df.set_speech_active_hint(self.gate.is_open());
+                    } else {
+                        df.clear_speech_active_hint();
+                    }
                     df.push_samples(work);
                     df.process_frames();
                     df.pop_samples_into(scratch)
@@ -1950,5 +2021,199 @@ mod remediation_tests {
         engine.process_block_with_qpc(&capture, &mut out, 480, Some(1_500_000));
         assert!(engine.aec_using_qpc_delay);
         assert!(engine.last_aec_delay_ms_for_test() >= 0.0);
+    }
+
+    #[test]
+    fn sync_params_with_seq_never_misses_update_across_seq_advance() {
+        let (mut engine, shared, _aux) = make_engine(false);
+        let initial = ApoParams {
+            gate_enabled: 0,
+            suppressor_enabled: 0,
+            eq_enabled: 0,
+            comp_enabled: 0,
+            limiter_enabled: 0,
+            ..ApoParams::default()
+        };
+        shared.write_params(&initial);
+        engine.lock_for_process(48_000, 1, 64);
+        let initial_seq = shared.state().params_seq.load(Ordering::Acquire);
+        assert_eq!(engine.last_params_seq, initial_seq);
+        assert_eq!(engine.params.output_muted, 0);
+
+        // Simulate an in-flight writer (odd seq): sync must leave snapshot and seq untouched.
+        shared
+            .state()
+            .params_seq
+            .store(initial_seq.wrapping_add(1), Ordering::Release);
+        engine.sync_params_wait_free();
+        assert_eq!(engine.last_params_seq, initial_seq);
+        assert_eq!(engine.params.output_muted, 0);
+
+        // Writer completes with new payload and even seq: sync MUST apply it
+        // and store the exact matching sequence number.
+        let updated = ApoParams {
+            output_muted: 1,
+            ..initial
+        };
+        shared.write_params(&updated);
+        let updated_seq = shared.state().params_seq.load(Ordering::Acquire);
+        assert_ne!(updated_seq, initial_seq);
+        engine.sync_params_wait_free();
+        assert_eq!(engine.last_params_seq, updated_seq);
+        assert_eq!(engine.params.output_muted, 1);
+    }
+
+    #[test]
+    fn aux_render_ring_skips_when_producer_or_consumer_lease_is_held() {
+        let ring = AuxRenderRing::new(1024);
+        ring.configure(3, 48_000, 1);
+        let samples = [0.25_f32; 64];
+
+        // While producer_busy is held, concurrent push_interleaved skips safely.
+        ring.producer_busy.store(true, Ordering::Release);
+        ring.push_interleaved(3, &samples, samples.len(), false, None);
+        assert_eq!(ring.available(), 0);
+        ring.producer_busy.store(false, Ordering::Release);
+
+        // Uncontended push succeeds.
+        ring.push_interleaved(3, &samples, samples.len(), false, None);
+        assert_eq!(ring.available(), 64);
+
+        // While consumer_busy is held, concurrent pop_exact returns false safely.
+        let mut out = [0.0_f32; 64];
+        ring.consumer_busy.store(true, Ordering::Release);
+        assert!(!ring.pop_exact(&mut out));
+        assert_eq!(ring.available(), 64);
+        ring.consumer_busy.store(false, Ordering::Release);
+
+        // Uncontended pop drains the exact queued samples.
+        assert!(ring.pop_exact(&mut out));
+        assert_eq!(ring.available(), 0);
+        assert_eq!(out, samples);
+    }
+
+    #[test]
+    fn rnnoise_framing_128_240_256_480_zero_primes_and_stays_finite() {
+        let params = ApoParams {
+            gate_enabled: 0,
+            eq_enabled: 0,
+            comp_enabled: 0,
+            limiter_enabled: 0,
+            deesser_enabled: 0,
+            warmth_enabled: 0,
+            suppressor_enabled: 1,
+            suppressor_model: 0, // RNNoise (480-sample framing)
+            ..ApoParams::default()
+        };
+        for block_size in [128_usize, 240, 256, 480] {
+            let (mut engine, shared, _aux) = make_engine(false);
+            shared.write_params(&params);
+            engine.lock_for_process(48_000, 1, block_size);
+
+            let input = vec![0.4_f32; block_size];
+            let mut output = vec![9.0_f32; block_size];
+            let mut rn_pushed = 0_usize;
+            let mut rn_avail = 0_usize;
+
+            for block in 0..12 {
+                engine.process_block(&input, &mut output, block_size);
+                assert!(
+                    output.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                    "RNNoise block_size={block_size} block={block} produced non-finite/unbounded output"
+                );
+                rn_pushed += block_size;
+                while rn_pushed >= audioforge_dsp::RNNOISE_FRAME_SIZE {
+                    rn_pushed -= audioforge_dsp::RNNOISE_FRAME_SIZE;
+                    rn_avail += audioforge_dsp::RNNOISE_FRAME_SIZE;
+                }
+                let popped = rn_avail.min(block_size);
+                rn_avail -= popped;
+                let missing = block_size - popped;
+                if missing > 0 {
+                    assert!(
+                        output[..missing].iter().all(|&s| s == 0.0),
+                        "RNNoise block_size={block_size} block={block} leaked dry audio in missing prefix [..{missing}]: {:?}",
+                        &output[..missing.min(8)]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aec3_framing_128_240_256_480_zero_primes_and_stays_finite() {
+        let params = ApoParams {
+            aec_enabled: 1,
+            gate_enabled: 0,
+            suppressor_enabled: 0,
+            eq_enabled: 0,
+            comp_enabled: 0,
+            limiter_enabled: 0,
+            deesser_enabled: 0,
+            warmth_enabled: 0,
+            ..ApoParams::default()
+        };
+        for block_size in [128_usize, 240, 256, 480] {
+            let (mut engine, shared, aux_ring) = make_engine(true);
+            shared.write_params(&params);
+            engine.lock_for_process(48_000, 1, block_size);
+            aux_ring.configure(1, 48_000, 1);
+
+            let input = vec![0.35_f32; block_size];
+            let render = vec![0.2_f32; block_size];
+            let mut output = vec![9.0_f32; block_size];
+
+            for block in 0..12 {
+                aux_ring.push_interleaved(1, &render, block_size, false, None);
+                engine.process_block(&input, &mut output, block_size);
+                assert!(
+                    output.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                    "AEC3 block_size={block_size} block={block} produced non-finite/unbounded output"
+                );
+                if block == 0 && block_size != AEC3_FRAME_SIZE {
+                    assert!(
+                        output.iter().all(|&s| s == 0.0),
+                        "AEC3 block_size={block_size} priming block must be exact silence, got {:?}",
+                        &output[..8.min(block_size)]
+                    );
+                }
+            }
+            if block_size == AEC3_FRAME_SIZE {
+                assert!(
+                    !engine.aec_general_primed,
+                    "480-frame AEC3 should stay on zero-latency fast path"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn voice_guard_speech_protection_drives_vad_ring_push() {
+        let (mut engine, shared, _aux) = make_engine(false);
+        let mut params = ApoParams {
+            gate_enabled: 0,
+            suppressor_enabled: 0,
+            eq_enabled: 0,
+            comp_enabled: 0,
+            limiter_enabled: 0,
+            vg_speech_protection_enabled: 0,
+            ..ApoParams::default()
+        };
+        shared.write_params(&params);
+        engine.lock_for_process(48_000, 1, 64);
+
+        let input = vec![0.2_f32; 64];
+        let mut out = vec![0.0_f32; 64];
+        let mut drained = [0.0_f32; 128];
+
+        // With both gate VAD and VoiceGuard speech protection off, nothing is pushed.
+        engine.process_block(&input, &mut out, 64);
+        assert_eq!(engine.neural.vad_ring.pop_into(&mut drained), 0);
+
+        // Enabling VoiceGuard speech protection alone MUST feed the VAD ring.
+        params.vg_speech_protection_enabled = 1;
+        shared.write_params(&params);
+        engine.process_block(&input, &mut out, 64);
+        assert_eq!(engine.neural.vad_ring.pop_into(&mut drained), 64);
     }
 }

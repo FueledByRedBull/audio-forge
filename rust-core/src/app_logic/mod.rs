@@ -4,7 +4,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyModule};
 
 pub mod auto_eq_explanation;
+pub mod circuit_breaker;
 pub mod config_history;
+pub mod debug_trace;
 pub mod device_selection;
 pub mod health;
 pub mod level_check;
@@ -176,6 +178,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     auto_eq_explanation::register(m)?;
     rate_limiter::register(m)?;
     processing_state::register(m)?;
+    circuit_breaker::register(m)?;
+    debug_trace::register(m)?;
     Ok(())
 }
 
@@ -198,7 +202,7 @@ mod tests {
 
     #[test]
     fn every_app_logic_pyfunction_and_method_runs_under_catch_panic() {
-        let sources: [(&str, &str); 8] = [
+        let sources: [(&str, &str); 10] = [
             ("health.rs", include_str!("health.rs")),
             ("config_history.rs", include_str!("config_history.rs")),
             ("level_check.rs", include_str!("level_check.rs")),
@@ -210,6 +214,8 @@ mod tests {
             ),
             ("rate_limiter.rs", include_str!("rate_limiter.rs")),
             ("processing_state.rs", include_str!("processing_state.rs")),
+            ("circuit_breaker.rs", include_str!("circuit_breaker.rs")),
+            ("debug_trace.rs", include_str!("debug_trace.rs")),
         ];
         let mut checked = 0usize;
         for (name, src) in sources {

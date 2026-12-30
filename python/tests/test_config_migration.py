@@ -19,6 +19,7 @@ from mic_eq.config_parts import shared as shared_module
 
 Preset = config.Preset
 AppConfig = config.AppConfig
+AppPresetRule = config.AppPresetRule
 LatencyCalibrationProfile = config.LatencyCalibrationProfile
 DeviceIdentity = config.DeviceIdentity
 DevicePresetBinding = config.DevicePresetBinding
@@ -206,7 +207,7 @@ def test_a_schema_2_config_without_the_quit_prompt_key_asks_and_then_saves_it():
     assert loaded.confirm_quit_when_live is True and loaded.close_to_tray is True
     loaded.confirm_quit_when_live = False
     saved = loaded.to_dict()
-    assert saved["schema_version"] == config.CONFIG_SCHEMA_VERSION == 4
+    assert saved["schema_version"] == config.CONFIG_SCHEMA_VERSION == 5
     assert AppConfig.from_dict(saved).confirm_quit_when_live is False
     assert AppConfig.from_dict({"confirm_quit_when_live": "no"}).confirm_quit_when_live is True
 
@@ -273,6 +274,17 @@ def test_a_1_25_0_config_upgrades_to_schema_3_on_the_next_save(
     assert set(stored) == set(AppConfig().to_dict()) - {
         "input_exclusive_mode", "monitor_device_identity", "monitor_volume",
         "check_for_updates_enabled", "last_update_check_utc",
+        "processing_transport", "apo_endpoint_id", "apo_disable_raw_bypass",
+        "aec_enabled", "aec_suppression_mode", "aec_fixed_delay_ms",
+        "aec_reference_device", "df_voice_hold_enabled",
+        "df_adaptive_ladder_enabled", "vg_click_ducking_enabled",
+        "vg_pop_guard_enabled", "vg_speech_protection_enabled",
+        "vg_click_max_attenuation_db", "vg_pop_max_hpf_hz",
+        "vg_max_speech_attenuation_db", "mic_volume_lock_enabled",
+        "mic_volume_lock_percent", "app_preset_rules",
+        "app_preset_restore_on_exit", "game_mode_pause_ui",
+        "status_pill_enabled", "status_pill_corner",
+        "power_release_on_lock", "auto_mute_on_screen_lock",
     }
     filepath = tmp_path / "config.json"
     source = json.dumps(stored, indent=2)
@@ -295,7 +307,7 @@ def test_a_1_25_0_config_upgrades_to_schema_3_on_the_next_save(
     assert loaded.last_update_check_utc == ""
 
     assert app_config_module.save_config(loaded) is True
-    assert json.loads(filepath.read_text(encoding="utf-8"))["schema_version"] == 4
+    assert json.loads(filepath.read_text(encoding="utf-8"))["schema_version"] == 5
     assert app_config_module.load_config() == loaded
 
 
@@ -326,7 +338,7 @@ def test_a_schema_3_config_keeps_the_monitor_and_update_check_settings(
     written = json.loads(filepath.read_text(encoding="utf-8"))
     loaded = app_config_module.load_config()
 
-    assert written["schema_version"] == 4
+    assert written["schema_version"] == 5
     assert loaded.load_warning is None
     assert loaded == original
     assert loaded.check_for_updates_enabled is False
@@ -338,7 +350,7 @@ def test_a_schema_3_config_migrates_input_exclusive_mode_default_and_round_trips
     assert old.input_exclusive_mode is False
     old.input_exclusive_mode = True
     saved = old.to_dict()
-    assert saved["schema_version"] == 4
+    assert saved["schema_version"] == 5
     assert saved["input_exclusive_mode"] is True
     assert AppConfig.from_dict(saved).input_exclusive_mode is True
     assert AppConfig.from_dict({"schema_version": 4, "input_exclusive_mode": "yes"}).input_exclusive_mode is False
@@ -1245,3 +1257,196 @@ def test_base_release_range_is_the_one_in_the_validation_table():
         data["compressor"]["base_release_ms"] = outside
         with pytest.raises(config.PresetValidationError, match="base_release_ms"):
             Preset.from_dict(data)
+
+
+def test_v4_config_migrates_to_v5_with_safe_defaults(tmp_path, monkeypatch):
+    filepath = tmp_path / "config.json"
+    v4_payload = {
+        "schema_version": 4,
+        "last_preset": "builtin:voice",
+        "input_exclusive_mode": True,
+        "monitor_volume": 0.45,
+        "check_for_updates_enabled": False,
+    }
+    filepath.write_text(json.dumps(v4_payload), encoding="utf-8")
+    monkeypatch.setattr(app_config_module, "get_config_file", lambda: filepath)
+
+    loaded = app_config_module.load_config()
+    assert loaded.load_warning is None and loaded.save_blocked_reason is None
+    assert loaded.last_preset == "builtin:voice"
+    assert loaded.input_exclusive_mode is True
+    assert loaded.monitor_volume == 0.45
+    assert loaded.check_for_updates_enabled is False
+
+    assert loaded.processing_transport == "virtual_cable"
+    assert loaded.apo_endpoint_id == ""
+    assert loaded.apo_disable_raw_bypass is False
+    assert loaded.aec_enabled is False
+    assert loaded.aec_suppression_mode == "moderate"
+    assert loaded.aec_fixed_delay_ms == 0.0
+    assert loaded.aec_reference_device == ""
+    assert loaded.df_voice_hold_enabled is False
+    assert loaded.df_adaptive_ladder_enabled is False
+    assert loaded.vg_click_ducking_enabled is False
+    assert loaded.vg_pop_guard_enabled is False
+    assert loaded.vg_speech_protection_enabled is False
+    assert loaded.vg_click_max_attenuation_db == 12.0
+    assert loaded.vg_pop_max_hpf_hz == 150.0
+    assert loaded.vg_max_speech_attenuation_db == 15.0
+    assert loaded.mic_volume_lock_enabled is False
+    assert loaded.mic_volume_lock_percent == 80.0
+    assert loaded.app_preset_rules == []
+    assert loaded.app_preset_restore_on_exit is True
+    assert loaded.game_mode_pause_ui is True
+    assert loaded.status_pill_enabled is False
+    assert loaded.status_pill_corner == "top_right"
+    assert loaded.power_release_on_lock is True
+    assert loaded.auto_mute_on_screen_lock is False
+
+    assert app_config_module.save_config(loaded) is True
+    saved = json.loads(filepath.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == 5
+    assert app_config_module.load_config() == loaded
+
+
+def test_v5_fields_round_trip():
+    cfg = AppConfig(
+        processing_transport="direct_apo",
+        apo_endpoint_id="{0.0.1.00000000}.{apo-1}",
+        apo_disable_raw_bypass=True,
+        aec_enabled=True,
+        aec_suppression_mode="aggressive",
+        aec_fixed_delay_ms=125.5,
+        aec_reference_device="Headphones (USB)",
+        df_voice_hold_enabled=True,
+        df_adaptive_ladder_enabled=True,
+        vg_click_ducking_enabled=True,
+        vg_pop_guard_enabled=True,
+        vg_speech_protection_enabled=True,
+        vg_click_max_attenuation_db=9.5,
+        vg_pop_max_hpf_hz=180.0,
+        vg_max_speech_attenuation_db=21.0,
+        mic_volume_lock_enabled=True,
+        mic_volume_lock_percent=72.5,
+        app_preset_rules=[
+            AppPresetRule("discord.exe", "builtin:voice", priority=10, enabled=True),
+            AppPresetRule("obs64.exe", "custom:Stream", priority=-5, enabled=False),
+        ],
+        app_preset_restore_on_exit=False,
+        game_mode_pause_ui=False,
+        status_pill_enabled=True,
+        status_pill_corner="bottom_left",
+        power_release_on_lock=False,
+        auto_mute_on_screen_lock=True,
+    )
+    raw = cfg.to_dict()
+    assert raw["schema_version"] == 5
+    assert AppConfig.from_dict(raw) == cfg
+
+
+def test_v5_enum_string_and_float_clamping_and_fallbacks():
+    restored = AppConfig.from_dict(
+        {
+            "schema_version": 5,
+            "processing_transport": "invalid",
+            "apo_endpoint_id": "x" * 513,
+            "aec_suppression_mode": "extreme",
+            "aec_fixed_delay_ms": 9999.0,
+            "aec_reference_device": "  dev\0bad  ",
+            "vg_click_max_attenuation_db": -3.0,
+            "vg_pop_max_hpf_hz": float("nan"),
+            "vg_max_speech_attenuation_db": float("inf"),
+            "mic_volume_lock_percent": 0.0,
+            "status_pill_corner": "middle",
+            "app_preset_restore_on_exit": "no",
+            "game_mode_pause_ui": 0,
+            "power_release_on_lock": "false",
+            "auto_mute_on_screen_lock": "true",
+        }
+    )
+    assert restored.processing_transport == "virtual_cable"
+    assert restored.apo_endpoint_id == ""
+    assert restored.aec_suppression_mode == "moderate"
+    assert restored.aec_fixed_delay_ms == 500.0
+    assert restored.aec_reference_device == ""
+    assert restored.vg_click_max_attenuation_db == 0.0
+    assert restored.vg_pop_max_hpf_hz == 150.0
+    assert restored.vg_max_speech_attenuation_db == 15.0
+    assert restored.mic_volume_lock_percent == 1.0
+    assert restored.status_pill_corner == "top_right"
+    assert restored.app_preset_restore_on_exit is True
+    assert restored.game_mode_pause_ui is True
+    assert restored.power_release_on_lock is True
+    assert restored.auto_mute_on_screen_lock is False
+
+    clamped_high = AppConfig.from_dict(
+        {
+            "schema_version": 5,
+            "apo_endpoint_id": "  ep-42  ",
+            "aec_reference_device": "  Speakers  ",
+            "aec_fixed_delay_ms": -5.0,
+            "vg_click_max_attenuation_db": 40.0,
+            "vg_pop_max_hpf_hz": 500.0,
+            "vg_max_speech_attenuation_db": 1.0,
+            "mic_volume_lock_percent": 150.0,
+        }
+    )
+    assert clamped_high.apo_endpoint_id == "ep-42"
+    assert clamped_high.aec_reference_device == "Speakers"
+    assert clamped_high.aec_fixed_delay_ms == 0.0
+    assert clamped_high.vg_click_max_attenuation_db == 18.0
+    assert clamped_high.vg_pop_max_hpf_hz == 220.0
+    assert clamped_high.vg_max_speech_attenuation_db == 3.0
+    assert clamped_high.mic_volume_lock_percent == 100.0
+
+
+def test_app_preset_rule_validation_dedup_and_cap():
+    assert AppPresetRule.from_value("bad") is None
+    assert AppPresetRule.from_value({"process_name": "C:\\a\\b.exe", "preset_id": "x"}) is None
+    assert AppPresetRule.from_value({"process_name": "a/b.exe", "preset_id": "x"}) is None
+    assert AppPresetRule.from_value({"process_name": "bad\0.exe", "preset_id": "x"}) is None
+    assert AppPresetRule.from_value({"process_name": "   ", "preset_id": "x"}) is None
+    assert AppPresetRule.from_value({"process_name": "a" * 129, "preset_id": "x"}) is None
+    assert AppPresetRule.from_value({"process_name": "ok.exe", "preset_id": "   "}) is None
+    assert AppPresetRule.from_value({"process_name": "ok.exe", "preset_id": "p" * 257}) is None
+    assert AppPresetRule.from_value(
+        {"process_name": "  Discord.EXE ", "preset_id": " builtin:voice ", "priority": True, "enabled": "no"}
+    ) == AppPresetRule("discord.exe", "builtin:voice", priority=0, enabled=True)
+    assert AppPresetRule.from_value(
+        {"process_name": "discord.exe", "preset_id": "Plain Name", "priority": 10**400}
+    ) == AppPresetRule("discord.exe", "Plain Name", priority=1000, enabled=True)
+    assert AppPresetRule.from_value(
+        {"process_name": "discord.exe", "preset_id": "Plain Name", "priority": -(10**400)}
+    ) == AppPresetRule("discord.exe", "Plain Name", priority=-1000, enabled=True)
+
+    raw_rules = [
+        {"process_name": "  Discord.EXE ", "preset_id": "builtin:voice", "priority": 5000, "enabled": False},
+        {"process_name": "discord.exe", "preset_id": "builtin:voice", "priority": -1, "enabled": True},
+        {"process_name": "bad/path.exe", "preset_id": "builtin:voice"},
+        {"process_name": "ok.exe", "preset_id": ""},
+        *[
+            {"process_name": f"app{i}.exe", "preset_id": "custom:Stream", "priority": -5000}
+            for i in range(80)
+        ],
+    ]
+    restored = AppConfig.from_dict({"schema_version": 5, "app_preset_rules": raw_rules})
+    assert len(restored.app_preset_rules) == 64
+    assert restored.app_preset_rules[0] == AppPresetRule(
+        "discord.exe", "builtin:voice", priority=1000, enabled=False
+    )
+    assert restored.app_preset_rules[1] == AppPresetRule(
+        "app0.exe", "custom:Stream", priority=-1000, enabled=True
+    )
+
+
+def test_v5_constants_reexported_from_config():
+    assert config.CONFIG_SCHEMA_VERSION == 5
+    assert config.PROCESSING_TRANSPORTS == ("virtual_cable", "direct_apo")
+    assert config.AEC_SUPPRESSION_MODES == ("conservative", "moderate", "aggressive")
+    assert config.STATUS_PILL_CORNERS == (
+        "top_left",
+        "top_right",
+        "bottom_left",
+        "bottom_right",
+    )
+    assert config.AppPresetRule is app_config_module.AppPresetRule

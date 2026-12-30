@@ -8,6 +8,7 @@ Qt single-instance activation channel.
 from __future__ import annotations
 
 import getpass
+import json
 import logging
 import os
 import shlex
@@ -15,9 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import (
     Property, QAbstractNativeEventFilter, QCoreApplication, QLockFile, QObject, Qt, QTimer, Signal, Slot,
@@ -62,9 +63,58 @@ def _user_scope() -> str:
 
 _USER_SCOPE = _user_scope()
 SINGLE_INSTANCE_SERVER = f"AudioForge.SingleInstance.v1.{_USER_SCOPE}"
-# A launch with this argument mutes or unmutes the running instance and exits.
+# A launch with one of these arguments controls the running host and exits.
+MUTE_ARGUMENT = "--mute"
+MUTE_COMMAND = "mute"
+UNMUTE_ARGUMENT = "--unmute"
+UNMUTE_COMMAND = "unmute"
 TOGGLE_MUTE_ARGUMENT = "--toggle-mute"
 TOGGLE_MUTE_COMMAND = "toggle-mute"
+TOGGLE_AEC_ARGUMENT = "--toggle-aec"
+TOGGLE_AEC_COMMAND = "toggle-aec"
+PRESET_ARGUMENT = "--preset"
+SET_PRESET_COMMAND = "set-preset"
+STATUS_JSON_ARGUMENT = "--status-json"
+STATUS_COMMAND = "status"
+TRAY_HOST_ARGUMENT = "--tray-host"
+UI_WINDOW_ARGUMENT = "--ui-window"
+MAX_IPC_COMMAND_BYTES = 4096
+MAX_IPC_RESPONSE_BYTES = 16384
+
+
+def parse_cli_control_command(argv: Sequence[str]) -> tuple[str, dict[str, Any]] | None:
+    """Return ``(command, payload)`` for a headless CLI control flag, or ``None``.
+
+    Recognizes ``--mute``, ``--unmute``, ``--toggle-mute``, ``--toggle-aec``,
+    ``--preset <name>`` / ``--preset=<name>``, and ``--status-json``.
+    """
+
+    count = len(argv)
+    index = 0
+    while index < count:
+        arg = argv[index]
+        if arg == "--":
+            break
+        if arg == MUTE_ARGUMENT:
+            return MUTE_COMMAND, {}
+        if arg == UNMUTE_ARGUMENT:
+            return UNMUTE_COMMAND, {}
+        if arg == TOGGLE_MUTE_ARGUMENT:
+            return TOGGLE_MUTE_COMMAND, {}
+        if arg == TOGGLE_AEC_ARGUMENT:
+            return TOGGLE_AEC_COMMAND, {}
+        if arg == STATUS_JSON_ARGUMENT:
+            return STATUS_COMMAND, {}
+        if arg == PRESET_ARGUMENT:
+            name = argv[index + 1].strip() if index + 1 < count else ""
+            if name.startswith("--"):
+                name = ""
+            return SET_PRESET_COMMAND, {"preset": name}
+        if arg.startswith(f"{PRESET_ARGUMENT}="):
+            name = arg[len(PRESET_ARGUMENT) + 1 :].strip()
+            return SET_PRESET_COMMAND, {"preset": name}
+        index += 1
+    return None
 # Set in the environment of a copy started after the renderer failed.
 RENDERER_RELAUNCH_ENV = "AUDIOFORGE_RENDERER_RELAUNCH"
 MOD_ALT = 0x0001
@@ -598,6 +648,9 @@ class SingleInstanceCoordinator:
         self._lock_file: QLockFile | None = None
         self._activation_callback: Callable[[], None] | None = None
         self._command_callbacks: dict[str, Callable[[], None]] = {}
+        self._json_command_callbacks: dict[
+            str, Callable[[dict[str, Any]], dict[str, Any] | None]
+        ] = {}
         self._pending_activation = False
         self.last_error: str | None = None
         self._closed = False
@@ -643,6 +696,75 @@ class SingleInstanceCoordinator:
         """Run ``callback`` when a later launch sends ``command`` (see ``send_command``)."""
 
         self._command_callbacks[command] = callback
+
+    def set_json_command_callback(
+        self,
+        command: str,
+        callback: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> None:
+        """Handle a structured JSON command and optionally return a JSON reply dict."""
+
+        self._json_command_callbacks[command] = callback
+
+    def send_json_command(
+        self,
+        payload: Mapping[str, Any],
+        timeout_ms: int = 1500,
+    ) -> dict[str, Any] | None:
+        """Send a newline-terminated JSON command and wait for a JSON reply line."""
+
+        effective_timeout_ms = max(100, int(timeout_ms))
+        connect_timeout_ms = min(500, effective_timeout_ms)
+        socket = QLocalSocket()
+        socket.connectToServer(self.server_name)
+        if not socket.waitForConnected(connect_timeout_ms):
+            socket.abort()
+            socket.close()
+            self.last_error = "AudioForge is not running"
+            return None
+
+        try:
+            wire = json.dumps(dict(payload), separators=(",", ":")).encode("utf-8") + b"\n"
+            written = socket.write(wire)
+            deadline = time.monotonic() + (effective_timeout_ms / 1000.0)
+            while socket.bytesToWrite() > 0 and time.monotonic() < deadline:
+                socket.waitForBytesWritten(50)
+            if written != len(wire) or socket.bytesToWrite() > 0:
+                self.last_error = "the running AudioForge did not accept the command"
+                return None
+
+            response = bytearray()
+            while b"\n" not in response and len(response) < MAX_IPC_RESPONSE_BYTES:
+                remaining_ms = int((deadline - time.monotonic()) * 1000.0)
+                if remaining_ms <= 0:
+                    break
+                if socket.bytesAvailable() > 0:
+                    response.extend(bytes(socket.readAll().data()))
+                    continue
+                if not socket.waitForReadyRead(min(remaining_ms, 100)):
+                    if socket.bytesAvailable() > 0:
+                        response.extend(bytes(socket.readAll().data()))
+                        continue
+                    if socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+                        break
+            if not response:
+                self.last_error = "the running AudioForge did not respond"
+                return None
+            first_line = bytes(response).split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+            decoded = json.loads(first_line)
+            if not isinstance(decoded, dict):
+                self.last_error = "the running AudioForge returned an invalid response"
+                return None
+            return decoded
+        except (OSError, TypeError, ValueError) as error:
+            self.last_error = f"failed to exchange command with AudioForge: {error}"
+            return None
+        finally:
+            if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+                socket.disconnectFromServer()
+                if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+                    socket.waitForDisconnected(200)
+            socket.close()
 
     def send_command(self, command: str) -> bool:
         """Hand ``command`` to the running instance; False if none answered.
@@ -728,17 +850,10 @@ class SingleInstanceCoordinator:
             # A launch that sends nothing asks for activation; one that sends a
             # line asks for that command. The client closes either way.
             received = bytearray()
+            handled = [False]
             finished = [False]
 
-            def read(socket=socket, received=received) -> None:
-                received.extend(bytes(socket.readAll().data()))
-                del received[64:]
-
-            def finish(socket=socket, received=received, finished=finished) -> None:
-                if finished[0]:
-                    return
-                finished[0] = True
-                read(socket)
+            def cleanup_socket(socket=socket) -> None:
                 try:
                     socket.readyRead.disconnect(read)
                 except (RuntimeError, TypeError):
@@ -749,27 +864,147 @@ class SingleInstanceCoordinator:
                     pass
                 socket.close()
                 socket.deleteLater()
-                self._on_client_finished(bytes(received))
+
+            def read(socket=socket, received=received) -> None:
+                received.extend(bytes(socket.readAll().data()))
+                del received[MAX_IPC_COMMAND_BYTES:]
+                if not handled[0] and b"\n" in received:
+                    handled[0] = True
+                    self._handle_ipc_line(bytes(received).split(b"\n", 1)[0], socket)
+
+            def finish(socket=socket, received=received, finished=finished) -> None:
+                if finished[0]:
+                    return
+                finished[0] = True
+                if not handled[0]:
+                    received.extend(bytes(socket.readAll().data()))
+                    del received[MAX_IPC_COMMAND_BYTES:]
+                    handled[0] = True
+                    self._on_client_finished(bytes(received), socket=socket)
+                cleanup_socket(socket)
 
             socket.readyRead.connect(read)
             socket.disconnected.connect(finish)
+            if socket.bytesAvailable() > 0:
+                read(socket)
             if socket.state() != QLocalSocket.LocalSocketState.ConnectedState:
                 finish()
 
-    def _on_client_finished(self, received: bytes) -> None:
-        command = received.split(b"\n", 1)[0].decode("ascii", "replace").strip()
-        if command:
-            callback = self._command_callbacks.get(command)
-            if callback is None:
-                logger.warning("Ignored unknown command from another launch: %r", command)
-            else:
-                QTimer.singleShot(0, callback)
+    def _write_json_reply(self, socket: QLocalSocket | None, reply: Mapping[str, Any]) -> None:
+        if socket is None:
             return
+        if socket.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            return
+        try:
+            wire = json.dumps(dict(reply), separators=(",", ":")).encode("utf-8") + b"\n"
+            socket.write(wire)
+            socket.flush()
+            socket.disconnectFromServer()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            logger.debug("Could not write IPC reply to client", exc_info=True)
+
+    def _handle_ipc_line(self, raw_line: bytes, socket: QLocalSocket | None) -> None:
+        text = raw_line.decode("utf-8", "replace").strip()
+        if not text:
+            self._dispatch_activation()
+            return
+        if text.startswith("{"):
+            self._dispatch_json_command(text, socket)
+            return
+        if text.startswith(f"{SET_PRESET_COMMAND} "):
+            preset_name = text[len(SET_PRESET_COMMAND) + 1 :].strip()
+            self._dispatch_parsed_command(
+                SET_PRESET_COMMAND,
+                {"cmd": SET_PRESET_COMMAND, "preset": preset_name},
+                socket,
+                reply_json=False,
+            )
+            return
+        self._dispatch_parsed_command(
+            text,
+            {"cmd": text},
+            socket,
+            reply_json=(text == STATUS_COMMAND),
+        )
+
+    def _dispatch_json_command(self, text: str, socket: QLocalSocket | None) -> None:
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            logger.warning("Ignored malformed JSON command from another launch: %r", text)
+            self._write_json_reply(socket, {"ok": False, "error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._write_json_reply(socket, {"ok": False, "error": "invalid_json"})
+            return
+        raw_cmd = payload.get("cmd")
+        command = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+        if not command:
+            self._write_json_reply(socket, {"ok": False, "error": "missing_command"})
+            return
+        if command == "activate":
+            self._dispatch_activation()
+            self._write_json_reply(socket, {"ok": True})
+            return
+        if command == SET_PRESET_COMMAND:
+            preset_value = payload.get("preset")
+            if not (isinstance(preset_value, str) and preset_value.strip()):
+                name_value = payload.get("name")
+                if isinstance(name_value, str) and name_value.strip():
+                    payload = {**payload, "preset": name_value.strip()}
+        self._dispatch_parsed_command(command, payload, socket, reply_json=True)
+
+    def _dispatch_parsed_command(
+        self,
+        command: str,
+        payload: dict[str, Any],
+        socket: QLocalSocket | None,
+        *,
+        reply_json: bool,
+    ) -> None:
+        json_callback = self._json_command_callbacks.get(command)
+        if json_callback is not None:
+            try:
+                result = json_callback(payload)
+            except Exception as error:
+                logger.exception("IPC command %r failed", command)
+                if reply_json:
+                    self._write_json_reply(socket, {"ok": False, "error": str(error)})
+                return
+            if reply_json:
+                if isinstance(result, dict):
+                    reply = dict(result)
+                    reply.setdefault("ok", True)
+                    self._write_json_reply(socket, reply)
+                else:
+                    self._write_json_reply(socket, {"ok": True})
+            return
+
+        callback = self._command_callbacks.get(command)
+        if callback is None:
+            logger.warning("Ignored unknown command from another launch: %r", command)
+            if reply_json:
+                self._write_json_reply(socket, {"ok": False, "error": "unknown_command"})
+            return
+        QTimer.singleShot(0, callback)
+        if reply_json:
+            self._write_json_reply(socket, {"ok": True})
+
+    def _dispatch_activation(self) -> None:
         activation = self._activation_callback
         if activation is None:
             self._pending_activation = True
         else:
             QTimer.singleShot(0, activation)
+
+    def _on_client_finished(
+        self, received: bytes, *, socket: QLocalSocket | None = None
+    ) -> None:
+        first_line = received.split(b"\n", 1)[0]
+        if first_line.strip():
+            self._handle_ipc_line(first_line, socket)
+            return
+        self._dispatch_activation()
 
 
 def relaunch_with_software_rendering(
@@ -812,10 +1047,25 @@ def relaunch_with_software_rendering(
 
 __all__ = [
     "GlobalMuteHotkey",
+    "MUTE_ARGUMENT",
+    "MUTE_COMMAND",
     "MuteHotkeyField",
+    "PRESET_ARGUMENT",
+    "SET_PRESET_COMMAND",
+    "STATUS_COMMAND",
+    "STATUS_JSON_ARGUMENT",
     "SingleInstanceCoordinator",
+    "TOGGLE_AEC_ARGUMENT",
+    "TOGGLE_AEC_COMMAND",
+    "TOGGLE_MUTE_ARGUMENT",
+    "TOGGLE_MUTE_COMMAND",
+    "TRAY_HOST_ARGUMENT",
+    "UI_WINDOW_ARGUMENT",
+    "UNMUTE_ARGUMENT",
+    "UNMUTE_COMMAND",
     "activate_window",
     "build_tray_tooltip",
+    "parse_cli_control_command",
     "parse_global_hotkey",
     "relaunch_with_software_rendering",
     "shortcut_from_key",

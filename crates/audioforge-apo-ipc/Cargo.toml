@@ -1,0 +1,11 @@
+[package]
+name = "audioforge-apo-ipc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Zero-dependency shared-memory IPC ABI for AudioForge Windows APO, tray host, and UI"
+license = "MIT"
+
+[lib]
+name = "audioforge_apo_ipc"
+crate-type = ["rlib"]

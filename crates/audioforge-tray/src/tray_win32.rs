@@ -1,0 +1,792 @@
+//! Minimal native Win32 hidden message window and `Shell_NotifyIconW` tray host.
+
+use audioforge_apo_ipc::MappedApoState;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Configuration required to run the resident tray host message loop.
+pub struct TrayHostOptions {
+    pub pipe_name: String,
+    pub ui_exe: PathBuf,
+    pub transport_mode: String,
+    pub state: Arc<MappedApoState>,
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::pipe_server::{CommandHandler, PipeServer};
+    use crate::protocol::{derive_tray_view, format_status_response, IpcCommand, TrayView};
+    use audioforge_apo_ipc::{
+        current_boot_id_hash, current_tick_ms, is_apo_alive, APO_HEARTBEAT_TIMEOUT_MS,
+        APO_STATUS_FAULT_PASSTHROUGH,
+    };
+    use core::ffi::c_void;
+    use core::mem::{size_of, zeroed};
+    use core::ptr::{null, null_mut};
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type Bool = i32;
+    type Hwnd = *mut c_void;
+    type Hicon = *mut c_void;
+    type Hmenu = *mut c_void;
+    type Hmodule = *mut c_void;
+    type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct WinMsg {
+        hwnd: Hwnd,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+    }
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: WndProc,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hmodule,
+        h_icon: Hicon,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: Hicon,
+    }
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        h_wnd: Hwnd,
+        u_id: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        h_icon: Hicon,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: Guid,
+        h_balloon_icon: Hicon,
+    }
+
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
+    const WM_NULL: u32 = 0x0000;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_APP: u32 = 0x8000;
+
+    const WM_TRAYICON: u32 = WM_APP + 1;
+    const WM_PIPE_ACTIVATE: u32 = WM_APP + 2;
+    const WM_PIPE_QUIT: u32 = WM_APP + 3;
+    const WM_PIPE_TOGGLE_MUTE: u32 = WM_APP + 4;
+    const WM_PIPE_WINDOW_CLOSING: u32 = WM_APP + 5;
+
+    const GWLP_USERDATA: i32 = -21;
+    const TIMER_ID: usize = 1;
+    const POLL_INTERVAL_MS: u32 = 500;
+    const TRAY_ICON_ID: u32 = 1;
+
+    const NIF_MESSAGE: u32 = 0x0000_0001;
+    const NIF_ICON: u32 = 0x0000_0002;
+    const NIF_TIP: u32 = 0x0000_0004;
+    const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
+    const NIM_DELETE: u32 = 0x0000_0002;
+
+    const MF_STRING: u32 = 0x0000;
+    const MF_CHECKED: u32 = 0x0008;
+    const MF_SEPARATOR: u32 = 0x0800;
+
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const TPM_BOTTOMALIGN: u32 = 0x0020;
+    const TPM_NONOTIFY: u32 = 0x0080;
+    const TPM_RETURNCMD: u32 = 0x0100;
+
+    const SW_RESTORE: i32 = 9;
+    const IDI_APPLICATION: *const u16 = 32_512 as *const u16;
+
+    const IDM_OPEN: usize = 1001;
+    const IDM_MUTE: usize = 1002;
+    const IDM_BYPASS: usize = 1003;
+    const IDM_QUIT: usize = 1004;
+
+    const CLASS_NAME: &str = "AudioForgeTrayHostWindow";
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> Hmodule;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassExW(lp_wnd_class: *const WndClassExW) -> u16;
+        fn UnregisterClassW(lp_class_name: *const u16, h_instance: Hmodule) -> Bool;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: Hwnd,
+            h_menu: Hmenu,
+            h_instance: Hmodule,
+            lp_param: *mut c_void,
+        ) -> Hwnd;
+        fn DestroyWindow(h_wnd: Hwnd) -> Bool;
+        fn DefWindowProcW(h_wnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn GetMessageW(
+            lp_msg: *mut WinMsg,
+            h_wnd: Hwnd,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> Bool;
+        fn TranslateMessage(lp_msg: *const WinMsg) -> Bool;
+        fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
+        fn PostMessageW(h_wnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> Bool;
+        fn PostQuitMessage(n_exit_code: i32);
+        fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
+        fn SetTimer(
+            h_wnd: Hwnd,
+            n_id_event: usize,
+            u_elapse: u32,
+            lp_timer_func: *const c_void,
+        ) -> usize;
+        fn KillTimer(h_wnd: Hwnd, u_id_event: usize) -> Bool;
+        fn LoadIconW(h_instance: Hmodule, lp_icon_name: *const u16) -> Hicon;
+        fn DestroyIcon(h_icon: Hicon) -> Bool;
+        fn CreatePopupMenu() -> Hmenu;
+        fn AppendMenuW(
+            h_menu: Hmenu,
+            u_flags: u32,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> Bool;
+        fn TrackPopupMenu(
+            h_menu: Hmenu,
+            u_flags: u32,
+            x: i32,
+            y: i32,
+            n_reserved: i32,
+            h_wnd: Hwnd,
+            prc_rect: *const c_void,
+        ) -> Bool;
+        fn DestroyMenu(h_menu: Hmenu) -> Bool;
+        fn GetCursorPos(lp_point: *mut Point) -> Bool;
+        fn SetForegroundWindow(h_wnd: Hwnd) -> Bool;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> Bool,
+            l_param: isize,
+        ) -> Bool;
+        fn GetWindowThreadProcessId(h_wnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(h_wnd: Hwnd) -> Bool;
+        fn IsIconic(h_wnd: Hwnd) -> Bool;
+        fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> Bool;
+        #[cfg(target_pointer_width = "64")]
+        fn SetWindowLongPtrW(h_wnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn GetWindowLongPtrW(h_wnd: Hwnd, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn SetWindowLongW(h_wnd: Hwnd, n_index: i32, dw_new_long: i32) -> i32;
+        #[cfg(target_pointer_width = "32")]
+        fn GetWindowLongW(h_wnd: Hwnd, n_index: i32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> Bool;
+        fn ExtractIconExW(
+            lpsz_file: *const u16,
+            n_icon_index: i32,
+            phicon_large: *mut Hicon,
+            phicon_small: *mut Hicon,
+            n_icons: u32,
+        ) -> u32;
+    }
+
+    fn set_userdata(hwnd: Hwnd, value: isize) {
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: Valid window handle created by this thread.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, value);
+        }
+        #[cfg(target_pointer_width = "32")]
+        // SAFETY: Valid window handle created by this thread.
+        unsafe {
+            SetWindowLongW(hwnd, GWLP_USERDATA, value as i32);
+        }
+    }
+
+    fn get_userdata(hwnd: Hwnd) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: Valid window handle.
+        unsafe {
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+        }
+        #[cfg(target_pointer_width = "32")]
+        // SAFETY: Valid window handle.
+        unsafe {
+            GetWindowLongW(hwnd, GWLP_USERDATA) as isize
+        }
+    }
+
+    fn to_wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .filter(|&c| c != 0)
+            .chain(core::iter::once(0))
+            .collect()
+    }
+
+    fn copy_wide_tip(dst: &mut [u16; 128], text: &str) {
+        dst.fill(0);
+        for (slot, unit) in dst.iter_mut().take(127).zip(OsStr::new(text).encode_wide()) {
+            *slot = unit;
+        }
+    }
+
+    fn load_tray_icon(ui_exe: &Path) -> (Hicon, bool) {
+        if ui_exe.exists() {
+            let wide = to_wide(&ui_exe.to_string_lossy());
+            let mut large: Hicon = null_mut();
+            let mut small: Hicon = null_mut();
+            // SAFETY: NUL-terminated path and valid output slots.
+            let count = unsafe { ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1) };
+            if count > 0 {
+                if !small.is_null() {
+                    if !large.is_null() {
+                        // SAFETY: Unused extracted icon handle.
+                        unsafe { DestroyIcon(large) };
+                    }
+                    return (small, true);
+                }
+                if !large.is_null() {
+                    return (large, true);
+                }
+            }
+        }
+        // SAFETY: Stock system icon handle must not be destroyed.
+        let stock = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+        (stock, false)
+    }
+
+    struct StateSnapshot {
+        alive: bool,
+        muted: bool,
+        bypass: bool,
+        fault_passthrough: bool,
+    }
+
+    fn read_snapshot(state: &MappedApoState) -> StateSnapshot {
+        let params = state.try_read_params();
+        let telemetry = state.try_read_telemetry();
+        let now_tick = current_tick_ms();
+        let boot_hash = current_boot_id_hash();
+
+        let (alive, fault_passthrough) = match telemetry {
+            Some(tel) => (
+                is_apo_alive(&tel, now_tick, boot_hash, APO_HEARTBEAT_TIMEOUT_MS),
+                tel.apo_status == APO_STATUS_FAULT_PASSTHROUGH,
+            ),
+            None => (false, false),
+        };
+        let (muted, bypass) = match params {
+            Some(p) => (p.output_muted != 0, p.bypass != 0),
+            None => (false, false),
+        };
+        StateSnapshot {
+            alive,
+            muted,
+            bypass,
+            fault_passthrough,
+        }
+    }
+
+    unsafe extern "system" fn enum_focus_proc(hwnd: Hwnd, l_param: isize) -> Bool {
+        let target_pid = l_param as u32;
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut window_pid = 0_u32;
+        GetWindowThreadProcessId(hwnd, &mut window_pid);
+        if window_pid == target_pid {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+            return 0;
+        }
+        1
+    }
+
+    fn focus_process_window(pid: u32) {
+        // SAFETY: `pid` is passed by value as `l_param`; callback stops after focusing first visible window.
+        unsafe {
+            EnumWindows(enum_focus_proc, pid as isize);
+        }
+    }
+
+    struct TrayContext {
+        hwnd: Hwnd,
+        hwnd_atomic: Arc<AtomicUsize>,
+        state: Arc<MappedApoState>,
+        ui_exe: PathBuf,
+        transport_mode: String,
+        icon: Hicon,
+        owns_icon: bool,
+        icon_added: bool,
+        taskbar_created_msg: u32,
+        last_view: Option<TrayView>,
+        ui_child: Option<Child>,
+        ui_running: Arc<AtomicBool>,
+    }
+
+    impl TrayContext {
+        fn build_nid(&self, tooltip: &str) -> NotifyIconDataW {
+            // SAFETY: All-zero initialization is valid for `NOTIFYICONDATAW`.
+            let mut nid: NotifyIconDataW = unsafe { zeroed() };
+            nid.cb_size = size_of::<NotifyIconDataW>() as u32;
+            nid.h_wnd = self.hwnd;
+            nid.u_id = TRAY_ICON_ID;
+            nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.u_callback_message = WM_TRAYICON;
+            nid.h_icon = self.icon;
+            copy_wide_tip(&mut nid.sz_tip, tooltip);
+            nid
+        }
+
+        fn add_icon(&mut self) {
+            let snap = read_snapshot(&self.state);
+            let view = derive_tray_view(
+                snap.alive,
+                snap.muted,
+                snap.bypass,
+                snap.fault_passthrough,
+                &self.transport_mode,
+            );
+            let nid = self.build_nid(&view.tooltip);
+            // SAFETY: Valid populated `NOTIFYICONDATAW` bound to `self.hwnd`.
+            if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
+                self.icon_added = true;
+                self.last_view = Some(view);
+            }
+        }
+
+        fn remove_icon(&mut self) {
+            if !self.icon_added {
+                return;
+            }
+            let nid = self.build_nid("");
+            // SAFETY: Removes previously added icon for `self.hwnd`.
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+            self.icon_added = false;
+        }
+
+        fn refresh_ui_child_state(&mut self) {
+            let still_running = match self.ui_child.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(None) => true,
+                    Ok(Some(_)) | Err(_) => {
+                        self.ui_child = None;
+                        false
+                    }
+                },
+                None => false,
+            };
+            self.ui_running.store(still_running, Ordering::Release);
+        }
+
+        fn update_tray_if_changed(&mut self) {
+            self.refresh_ui_child_state();
+            if !self.icon_added {
+                return;
+            }
+            let snap = read_snapshot(&self.state);
+            let view = derive_tray_view(
+                snap.alive,
+                snap.muted,
+                snap.bypass,
+                snap.fault_passthrough,
+                &self.transport_mode,
+            );
+            if self.last_view.as_ref() == Some(&view) {
+                return;
+            }
+            let nid = self.build_nid(&view.tooltip);
+            // SAFETY: Modifies existing tray icon tooltip without re-adding.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+            self.last_view = Some(view);
+        }
+
+        fn activate_or_spawn_ui(&mut self) {
+            self.refresh_ui_child_state();
+            if let Some(child) = self.ui_child.as_ref() {
+                focus_process_window(child.id());
+                return;
+            }
+            if let Ok(child) = Command::new(&self.ui_exe).arg("--ui-window").spawn() {
+                self.ui_child = Some(child);
+                self.ui_running.store(true, Ordering::Release);
+            }
+        }
+
+        fn toggle_bypass(&mut self) {
+            if let Some(mut params) = self.state.try_read_params() {
+                params.bypass = u8::from(params.bypass == 0);
+                self.state.write_params(&params);
+                self.update_tray_if_changed();
+            }
+        }
+
+        fn show_context_menu(&mut self) {
+            let snap = read_snapshot(&self.state);
+            // SAFETY: Creates a temporary popup menu destroyed before returning.
+            let menu = unsafe { CreatePopupMenu() };
+            if menu.is_null() {
+                return;
+            }
+
+            let open_label = to_wide("Open AudioForge");
+            let mute_label = to_wide(if snap.muted { "Unmute" } else { "Mute" });
+            let bypass_label = to_wide("Bypass Processing");
+            let quit_label = to_wide("Quit");
+            let mute_flags = MF_STRING | if snap.muted { MF_CHECKED } else { 0 };
+            let bypass_flags = MF_STRING | if snap.bypass { MF_CHECKED } else { 0 };
+
+            // SAFETY: Valid menu handle and NUL-terminated UTF-16 labels.
+            unsafe {
+                AppendMenuW(menu, MF_STRING, IDM_OPEN, open_label.as_ptr());
+                AppendMenuW(menu, mute_flags, IDM_MUTE, mute_label.as_ptr());
+                AppendMenuW(menu, bypass_flags, IDM_BYPASS, bypass_label.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_label.as_ptr());
+            }
+
+            let mut pt = Point { x: 0, y: 0 };
+            // SAFETY: Output cursor coordinates in screen space.
+            unsafe {
+                GetCursorPos(&mut pt);
+                // Required by MSDN so clicking outside dismisses the tray popup menu.
+                SetForegroundWindow(self.hwnd);
+            }
+
+            // SAFETY: `TPM_RETURNCMD` returns the selected item ID synchronously.
+            let selected = unsafe {
+                TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_NONOTIFY | TPM_RETURNCMD,
+                    pt.x,
+                    pt.y,
+                    0,
+                    self.hwnd,
+                    null(),
+                )
+            } as usize;
+
+            // SAFETY: Post `WM_NULL` to finalize menu dismissal and free menu resources.
+            unsafe {
+                PostMessageW(self.hwnd, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+            }
+
+            match selected {
+                IDM_OPEN => self.activate_or_spawn_ui(),
+                IDM_MUTE => {
+                    let _ = self.state.toggle_output_muted();
+                    self.update_tray_if_changed();
+                }
+                IDM_BYPASS => self.toggle_bypass(),
+                IDM_QUIT => {
+                    // SAFETY: Triggers clean teardown via `WM_CLOSE` -> `WM_DESTROY`.
+                    unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Drop for TrayContext {
+        fn drop(&mut self) {
+            self.remove_icon();
+            if self.owns_icon && !self.icon.is_null() {
+                // SAFETY: Icon was extracted via `ExtractIconExW`.
+                unsafe { DestroyIcon(self.icon) };
+                self.icon = null_mut();
+            }
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ctx_ptr = get_userdata(hwnd) as *mut TrayContext;
+            if ctx_ptr.is_null() {
+                return DefWindowProcW(hwnd, msg, w_param, l_param);
+            }
+            let ctx = &mut *ctx_ptr;
+
+            if msg == ctx.taskbar_created_msg && ctx.taskbar_created_msg != 0 {
+                ctx.icon_added = false;
+                ctx.add_icon();
+                return 0;
+            }
+
+            match msg {
+                WM_TIMER if w_param == TIMER_ID => {
+                    ctx.update_tray_if_changed();
+                    0
+                }
+                WM_TRAYICON => {
+                    let event = (l_param as usize & 0xFFFF) as u32;
+                    match event {
+                        WM_LBUTTONDBLCLK => {
+                            ctx.activate_or_spawn_ui();
+                            0
+                        }
+                        WM_RBUTTONUP | WM_CONTEXTMENU => {
+                            ctx.show_context_menu();
+                            0
+                        }
+                        _ => 0,
+                    }
+                }
+                WM_PIPE_ACTIVATE => {
+                    ctx.activate_or_spawn_ui();
+                    0
+                }
+                WM_PIPE_TOGGLE_MUTE => {
+                    ctx.update_tray_if_changed();
+                    0
+                }
+                WM_PIPE_WINDOW_CLOSING => {
+                    ctx.refresh_ui_child_state();
+                    0
+                }
+                WM_PIPE_QUIT | WM_CLOSE => {
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_QUERYENDSESSION => 1,
+                WM_ENDSESSION => {
+                    if w_param != 0 {
+                        ctx.hwnd_atomic.store(0, Ordering::Release);
+                        KillTimer(hwnd, TIMER_ID);
+                        ctx.remove_icon();
+                        PostQuitMessage(0);
+                    }
+                    0
+                }
+                WM_DESTROY => {
+                    ctx.hwnd_atomic.store(0, Ordering::Release);
+                    KillTimer(hwnd, TIMER_ID);
+                    ctx.remove_icon();
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+            }
+        }));
+        result.unwrap_or(0)
+    }
+
+    pub(super) fn run(options: TrayHostOptions) -> Result<(), String> {
+        let class_wide = to_wide(CLASS_NAME);
+        let window_title = to_wide("AudioForge Tray Host");
+        let taskbar_msg_name = to_wide("TaskbarCreated");
+
+        // SAFETY: Query module handle for the current executable.
+        let h_instance = unsafe { GetModuleHandleW(null()) };
+        // SAFETY: Register Explorer restart notification message.
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
+
+        let wc = WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: null_mut(),
+            h_cursor: null_mut(),
+            hbr_background: null_mut(),
+            lpsz_menu_name: null(),
+            lpsz_class_name: class_wide.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+
+        // SAFETY: Registers a private window class for the hidden tray host window.
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            return Err(format!(
+                "RegisterClassExW failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        // Hidden top-level window (NOT `HWND_MESSAGE`) so Windows delivers
+        // broadcast messages: `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `TaskbarCreated`.
+        // SAFETY: Valid registered class name and zeroed hidden style.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_wide.as_ptr(),
+                window_title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                h_instance,
+                null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: Roll back window class registration on failure.
+            unsafe { UnregisterClassW(class_wide.as_ptr(), h_instance) };
+            return Err(format!("CreateWindowExW failed: {err}"));
+        }
+
+        let (icon, owns_icon) = load_tray_icon(&options.ui_exe);
+        let hwnd_atomic = Arc::new(AtomicUsize::new(hwnd as usize));
+        let ui_running = Arc::new(AtomicBool::new(false));
+
+        let mut ctx = Box::new(TrayContext {
+            hwnd,
+            hwnd_atomic: Arc::clone(&hwnd_atomic),
+            state: Arc::clone(&options.state),
+            ui_exe: options.ui_exe,
+            transport_mode: options.transport_mode,
+            icon,
+            owns_icon,
+            icon_added: false,
+            taskbar_created_msg,
+            last_view: None,
+            ui_child: None,
+            ui_running: Arc::clone(&ui_running),
+        });
+        ctx.add_icon();
+        let ctx_ptr: *mut TrayContext = &mut *ctx;
+        set_userdata(hwnd, ctx_ptr as isize);
+
+        // SAFETY: Start 500 ms timer to refresh tooltip only when state changes.
+        unsafe { SetTimer(hwnd, TIMER_ID, POLL_INTERVAL_MS, null()) };
+
+        let pipe_state = Arc::clone(&options.state);
+        let pipe_hwnd = Arc::clone(&hwnd_atomic);
+        let pipe_ui_running = Arc::clone(&ui_running);
+        let handler: CommandHandler = Arc::new(move |cmd| {
+            let post = |msg: u32| {
+                let raw = pipe_hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    // SAFETY: Window handle is cleared before `TrayContext` teardown.
+                    unsafe { PostMessageW(raw as Hwnd, msg, 0, 0) };
+                }
+            };
+            match cmd {
+                IpcCommand::Activate => {
+                    post(WM_PIPE_ACTIVATE);
+                    r#"{"ok":true,"cmd":"activate"}"#.to_owned()
+                }
+                IpcCommand::ToggleMute => {
+                    let muted = pipe_state.toggle_output_muted().unwrap_or(false);
+                    post(WM_PIPE_TOGGLE_MUTE);
+                    format!(r#"{{"ok":true,"cmd":"toggle-mute","muted":{muted}}}"#)
+                }
+                IpcCommand::WindowClosing => {
+                    post(WM_PIPE_WINDOW_CLOSING);
+                    r#"{"ok":true,"cmd":"window-closing"}"#.to_owned()
+                }
+                IpcCommand::Status => {
+                    let snap = read_snapshot(&pipe_state);
+                    format_status_response(
+                        snap.alive,
+                        snap.muted,
+                        snap.bypass,
+                        snap.fault_passthrough,
+                        pipe_ui_running.load(Ordering::Acquire),
+                    )
+                }
+                IpcCommand::Quit => {
+                    post(WM_PIPE_QUIT);
+                    r#"{"ok":true,"cmd":"quit"}"#.to_owned()
+                }
+            }
+        });
+
+        let mut pipe_server = PipeServer::start(options.pipe_name, handler)?;
+
+        // SAFETY: Standard Win32 message loop for the hidden tray host window.
+        let mut msg: WinMsg = unsafe { zeroed() };
+        loop {
+            // SAFETY: Valid `MSG` buffer and thread message queue.
+            let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+            if ret <= 0 {
+                break;
+            }
+            // SAFETY: Forward message to `wnd_proc`.
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Stop pipe server before clearing `GWLP_USERDATA` and dropping `TrayContext`.
+        pipe_server.stop();
+        hwnd_atomic.store(0, Ordering::Release);
+        set_userdata(hwnd, 0);
+        // SAFETY: Ensure class registration is cleaned up on exit.
+        unsafe { UnregisterClassW(class_wide.as_ptr(), h_instance) };
+        drop(ctx);
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+
+    pub(super) fn run(_options: TrayHostOptions) -> Result<(), String> {
+        Err("audioforge-tray native Win32 host is only supported on Windows".to_owned())
+    }
+}
+
+/// Run the resident tray host message loop until quit or session end.
+pub fn run_tray_host(options: TrayHostOptions) -> Result<(), String> {
+    imp::run(options)
+}

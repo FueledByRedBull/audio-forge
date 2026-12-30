@@ -1,0 +1,8 @@
+//! Standalone transactional Windows APO registration, `AUDCLNT_STREAMOPTIONS_RAW`
+//! bypass defense, and self-healing controller for AudioForge.
+
+pub mod clsid;
+pub mod journal;
+pub mod raw_policy;
+pub mod registry;
+pub mod tasks;

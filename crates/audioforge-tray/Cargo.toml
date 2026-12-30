@@ -1,0 +1,18 @@
+[package]
+name = "audioforge-tray"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Lightweight native Win32 resident tray host for AudioForge Direct APO mode"
+license = "MIT"
+
+[lib]
+name = "audioforge_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "audioforge-tray"
+path = "src/main.rs"
+
+[dependencies]
+audioforge-apo-ipc = { path = "../audioforge-apo-ipc" }

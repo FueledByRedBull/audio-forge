@@ -1,0 +1,610 @@
+//! File-backed memory mapping for `%ProgramData%\AudioForge\state.bin`.
+//!
+//! Uses an unnamed file-backed `CreateFileMappingW` / `MapViewOfFile` view on
+//! Windows with an explicit SDDL (`STATE_SDDL`) so `audiodg.exe` (`LOCAL SERVICE`)
+//! and the interactive user share state without `SeCreateGlobalPrivilege`.
+
+use crate::abi::{ApoParams, ApoTelemetry, SharedApoState};
+use crate::heartbeat::{current_boot_id_hash, current_tick_ms, is_apo_alive};
+use std::path::{Path, PathBuf};
+
+/// Return the default shared-memory state file path for the current platform.
+pub fn default_state_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("PROGRAMDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("AudioForge").join("state.bin")
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("AudioForge").join("state.bin")
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::abi::STATE_SDDL;
+    use core::ffi::c_void;
+    use core::mem::{align_of, size_of};
+    use core::ptr::{null, null_mut};
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Bool = i32;
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: Bool,
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_BEGIN: u32 = 0;
+    const PAGE_READWRITE: u32 = 0x0000_0004;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    const SDDL_REVISION_1: u32 = 1;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    const INVALID_HANDLE_VALUE: Handle = (-1_isize) as Handle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *const SecurityAttributes,
+        ) -> Bool;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn GetFileSizeEx(h_file: Handle, lp_file_size: *mut i64) -> Bool;
+        fn SetFilePointerEx(
+            h_file: Handle,
+            li_distance_to_move: i64,
+            lp_new_file_pointer: *mut i64,
+            dw_move_method: u32,
+        ) -> Bool;
+        fn SetEndOfFile(h_file: Handle) -> Bool;
+        fn CreateFileMappingW(
+            h_file: Handle,
+            lp_file_mapping_attributes: *const SecurityAttributes,
+            fl_protect: u32,
+            dw_maximum_size_high: u32,
+            dw_maximum_size_low: u32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn MapViewOfFile(
+            h_file_mapping_object: Handle,
+            dw_desired_access: u32,
+            dw_file_offset_high: u32,
+            dw_file_offset_low: u32,
+            dw_number_of_bytes_to_map: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(lp_base_address: *const c_void) -> Bool;
+        fn CloseHandle(h_object: Handle) -> Bool;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> Bool;
+    }
+
+    struct OwnedHandle(Handle);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: Owned handle returned by a successful Win32 call.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct OwnedSecurityDescriptor(*mut c_void);
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Buffer allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn to_wide_os(value: &OsStr) -> Result<Vec<u16>, String> {
+        let wide: Vec<u16> = value.encode_wide().collect();
+        if wide.contains(&0) {
+            return Err("path contains interior NUL character".to_owned());
+        }
+        let mut out = Vec::with_capacity(wide.len() + 1);
+        out.extend_from_slice(&wide);
+        out.push(0);
+        Ok(out)
+    }
+
+    fn build_security_descriptor(sddl: &str) -> Result<OwnedSecurityDescriptor, String> {
+        let wide = to_wide_os(OsStr::new(sddl))?;
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sd` is a valid output slot.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(format!(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(OwnedSecurityDescriptor(sd))
+    }
+
+    fn ensure_parent_dir(parent: &Path, sa: Option<&SecurityAttributes>) -> Result<(), String> {
+        if parent.as_os_str().is_empty() || parent.is_dir() {
+            return Ok(());
+        }
+        let mut ancestors = Vec::new();
+        let mut cursor = Some(parent);
+        while let Some(dir) = cursor {
+            if dir.as_os_str().is_empty() || dir.is_dir() {
+                break;
+            }
+            ancestors.push(dir);
+            cursor = dir.parent();
+        }
+        let sa_ptr = sa.map_or(null(), |attrs| attrs as *const SecurityAttributes);
+        for dir in ancestors.into_iter().rev() {
+            let wide = to_wide_os(dir.as_os_str())?;
+            // SAFETY: Valid NUL-terminated path and optional security descriptor pointer.
+            let ok = unsafe { CreateDirectoryW(wide.as_ptr(), sa_ptr) };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+                    return Err(format!("CreateDirectoryW({}) failed: {err}", dir.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) struct MappingHandle {
+        ptr: *mut SharedApoState,
+        _mapping: OwnedHandle,
+        _file: OwnedHandle,
+    }
+
+    // SAFETY: The mapped `SharedApoState` is synchronized via atomic seqlock counters.
+    unsafe impl Send for MappingHandle {}
+    unsafe impl Sync for MappingHandle {}
+
+    impl MappingHandle {
+        pub(super) fn state(&self) -> &SharedApoState {
+            // SAFETY: `ptr` is non-null, properly aligned, and mapped for `size_of::<SharedApoState>()`.
+            unsafe { &*self.ptr }
+        }
+
+        pub(super) fn open(path: &Path, apply_programdata_sddl: bool) -> Result<Self, String> {
+            let sd_holder = if apply_programdata_sddl {
+                Some(build_security_descriptor(STATE_SDDL)?)
+            } else {
+                None
+            };
+            let sa = sd_holder.as_ref().map(|sd| SecurityAttributes {
+                n_length: size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: sd.0,
+                b_inherit_handle: 0,
+            });
+            let sa_ptr = sa
+                .as_ref()
+                .map_or(null(), |attrs| attrs as *const SecurityAttributes);
+
+            if let Some(parent) = path.parent() {
+                ensure_parent_dir(parent, sa.as_ref())?;
+            }
+
+            let wide_path = to_wide_os(path.as_os_str())?;
+            // SAFETY: Valid NUL-terminated path and optional security descriptor pointer.
+            let raw_file = unsafe {
+                CreateFileW(
+                    wide_path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    sa_ptr,
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                )
+            };
+            if raw_file == INVALID_HANDLE_VALUE || raw_file.is_null() {
+                return Err(format!(
+                    "CreateFileW({}) failed: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            let file = OwnedHandle(raw_file);
+
+            let required_size = size_of::<SharedApoState>() as i64;
+            let mut current_size = 0_i64;
+            // SAFETY: `file.0` is an open valid file handle.
+            if unsafe { GetFileSizeEx(file.0, &mut current_size) } == 0 {
+                return Err(format!(
+                    "GetFileSizeEx({}) failed: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            if current_size < required_size {
+                // SAFETY: Extend backing file to hold full `SharedApoState` (NTFS zero-fills).
+                if unsafe { SetFilePointerEx(file.0, required_size, null_mut(), FILE_BEGIN) } == 0 {
+                    return Err(format!(
+                        "SetFilePointerEx({}) failed: {}",
+                        path.display(),
+                        io::Error::last_os_error()
+                    ));
+                }
+                // SAFETY: Paired with `SetFilePointerEx` above on an open writable file.
+                if unsafe { SetEndOfFile(file.0) } == 0 {
+                    return Err(format!(
+                        "SetEndOfFile({}) failed: {}",
+                        path.display(),
+                        io::Error::last_os_error()
+                    ));
+                }
+            }
+
+            let size_low = size_of::<SharedApoState>() as u32;
+            // SAFETY: Unnamed file-backed mapping requires no `Global\` privilege.
+            let raw_mapping =
+                unsafe { CreateFileMappingW(file.0, sa_ptr, PAGE_READWRITE, 0, size_low, null()) };
+            if raw_mapping.is_null() {
+                return Err(format!(
+                    "CreateFileMappingW({}) failed: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            let mapping = OwnedHandle(raw_mapping);
+
+            // SAFETY: `mapping.0` is a valid `PAGE_READWRITE` section of size `size_of::<SharedApoState>()`.
+            let raw_view = unsafe {
+                MapViewOfFile(
+                    mapping.0,
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    size_of::<SharedApoState>(),
+                )
+            };
+            if raw_view.is_null() {
+                return Err(format!(
+                    "MapViewOfFile({}) failed: {}",
+                    path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            if !(raw_view as usize).is_multiple_of(align_of::<SharedApoState>()) {
+                // SAFETY: Unmap misaligned view before returning error.
+                unsafe { UnmapViewOfFile(raw_view) };
+                return Err("MapViewOfFile returned misaligned pointer".to_owned());
+            }
+
+            let ptr = raw_view.cast::<SharedApoState>();
+            // SAFETY: Initialize the mapped region via raw pointer before creating any `&SharedApoState`.
+            unsafe { SharedApoState::ensure_initialized_ptr(ptr) };
+            let handle = Self {
+                ptr,
+                _mapping: mapping,
+                _file: file,
+            };
+            Ok(handle)
+        }
+    }
+
+    impl Drop for MappingHandle {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: Unmaps the view before `_mapping` and `_file` handles are dropped.
+                unsafe { UnmapViewOfFile(self.ptr.cast()) };
+                self.ptr = null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+    use core::mem::offset_of;
+    use core::mem::size_of;
+    use core::sync::atomic::Ordering;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::Mutex;
+
+    pub(super) struct MappingHandle {
+        state: Box<SharedApoState>,
+        file: Mutex<File>,
+    }
+
+    impl MappingHandle {
+        pub(super) fn state(&self) -> &SharedApoState {
+            &self.state
+        }
+
+        pub(super) fn open(path: &Path, _apply_programdata_sddl: bool) -> Result<Self, String> {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        format!("create_dir_all({}) failed: {err}", parent.display())
+                    })?;
+                }
+            }
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|err| format!("open({}) failed: {err}", path.display()))?;
+
+            let required = size_of::<SharedApoState>();
+            let len = file
+                .metadata()
+                .map_err(|err| format!("metadata({}) failed: {err}", path.display()))?
+                .len() as usize;
+
+            let mut state = Box::new(SharedApoState::default());
+            if len >= required {
+                let mut raw = vec![0_u8; required];
+                file.seek(SeekFrom::Start(0))
+                    .and_then(|_| file.read_exact(&mut raw))
+                    .map_err(|err| format!("read({}) failed: {err}", path.display()))?;
+                // SAFETY: `state` is uniquely owned here before sharing any `&SharedApoState`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        raw.as_ptr(),
+                        (&mut *state as *mut SharedApoState).cast::<u8>(),
+                        required,
+                    );
+                }
+            } else {
+                file.set_len(required as u64)
+                    .map_err(|err| format!("set_len({}) failed: {err}", path.display()))?;
+            }
+
+            let was_valid = state.validate_header();
+            state.ensure_initialized();
+            let handle = Self {
+                state,
+                file: Mutex::new(file),
+            };
+            if !was_valid {
+                handle.flush_to_disk();
+            }
+            Ok(handle)
+        }
+
+        pub(super) fn flush_to_disk(&self) {
+            let Ok(mut file) = self.file.lock() else {
+                return;
+            };
+            let len = size_of::<SharedApoState>();
+            let mut raw = vec![0_u8; len];
+            // SAFETY: Snapshots the raw `SharedApoState` bytes for portable test persistence.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (&*self.state as *const SharedApoState).cast::<u8>(),
+                    raw.as_mut_ptr(),
+                    len,
+                );
+            }
+            let _ = file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.write_all(&raw));
+        }
+
+        pub(super) fn reload_from_disk(&self) {
+            let Ok(mut file) = self.file.lock() else {
+                return;
+            };
+            let len = size_of::<SharedApoState>();
+            let mut raw = vec![0_u8; len];
+            if file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_exact(&mut raw))
+                .is_ok()
+            {
+                let params_off = offset_of!(SharedApoState, params);
+                let params_len = size_of::<ApoParams>();
+                let params_seq_off = offset_of!(SharedApoState, params_seq);
+                let telemetry_off = offset_of!(SharedApoState, telemetry);
+                let telemetry_len = size_of::<ApoTelemetry>();
+                let telemetry_seq_off = offset_of!(SharedApoState, telemetry_seq);
+                let params_seq =
+                    u64::from_ne_bytes(raw[params_seq_off..params_seq_off + 8].try_into().unwrap());
+                let telemetry_seq = u64::from_ne_bytes(
+                    raw[telemetry_seq_off..telemetry_seq_off + 8]
+                        .try_into()
+                        .unwrap(),
+                );
+                // SAFETY: Only updates interior-mutable `UnsafeCell` payloads and `AtomicU64` counters.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        raw.as_ptr().add(params_off),
+                        self.state.params.get().cast::<u8>(),
+                        params_len,
+                    );
+                    self.state.params_seq.store(params_seq, Ordering::Release);
+                    core::ptr::copy_nonoverlapping(
+                        raw.as_ptr().add(telemetry_off),
+                        self.state.telemetry.get().cast::<u8>(),
+                        telemetry_len,
+                    );
+                    self.state
+                        .telemetry_seq
+                        .store(telemetry_seq, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+enum Backing {
+    InMemory(Box<SharedApoState>),
+    Mapped(imp::MappingHandle),
+}
+
+/// Handle to a mapped `SharedApoState` (file-backed mmap on Windows, portable file/heap fallback elsewhere).
+pub struct MappedApoState {
+    backing: Backing,
+    path: Option<PathBuf>,
+}
+
+impl MappedApoState {
+    /// Open or create a file-backed `SharedApoState`.
+    ///
+    /// On Windows, when `apply_programdata_sddl` is `true`, applies [`crate::abi::STATE_SDDL`]
+    /// to any newly created parent directory, file, and mapping section.
+    pub fn open_or_create(path: &Path, apply_programdata_sddl: bool) -> Result<Self, String> {
+        let handle = imp::MappingHandle::open(path, apply_programdata_sddl)?;
+        Ok(Self {
+            backing: Backing::Mapped(handle),
+            path: Some(path.to_path_buf()),
+        })
+    }
+
+    /// Open an existing `state.bin` mapping (or create it if absent), used by `audioforge_apo.dll`.
+    pub fn open_existing(path: &Path) -> Result<Self, String> {
+        Self::open_or_create(path, false)
+    }
+
+    /// Allocate an isolated in-memory `SharedApoState` for deterministic unit tests.
+    pub fn new_in_memory() -> Self {
+        Self {
+            backing: Backing::InMemory(Box::default()),
+            path: None,
+        }
+    }
+
+    /// Return the backing file path, or `None` for in-memory test mappings.
+    #[inline]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Borrow the underlying [`SharedApoState`].
+    #[inline]
+    pub fn state(&self) -> &SharedApoState {
+        match &self.backing {
+            Backing::InMemory(boxed) => boxed,
+            Backing::Mapped(handle) => handle.state(),
+        }
+    }
+
+    /// Validate the header magic, ABI version, and struct size.
+    #[inline]
+    pub fn validate_header(&self) -> bool {
+        self.state().validate_header()
+    }
+
+    /// Write a complete [`ApoParams`] snapshot via seqlock.
+    #[inline]
+    pub fn write_params(&self, params: &ApoParams) {
+        self.state().write_params(params);
+        #[cfg(not(windows))]
+        if let Backing::Mapped(handle) = &self.backing {
+            handle.flush_to_disk();
+        }
+    }
+
+    /// Read [`ApoParams`] with bounded, spin-free seqlock retries.
+    #[inline]
+    pub fn try_read_params(&self) -> Option<ApoParams> {
+        #[cfg(not(windows))]
+        if let Backing::Mapped(handle) = &self.backing {
+            handle.reload_from_disk();
+        }
+        self.state().try_read_params()
+    }
+
+    /// Write a complete [`ApoTelemetry`] snapshot via wait-free seqlock.
+    #[inline]
+    pub fn write_telemetry(&self, telemetry: &ApoTelemetry) {
+        self.state().write_telemetry(telemetry);
+        #[cfg(not(windows))]
+        if let Backing::Mapped(handle) = &self.backing {
+            handle.flush_to_disk();
+        }
+    }
+
+    /// Read [`ApoTelemetry`] with bounded, spin-free seqlock retries.
+    #[inline]
+    pub fn try_read_telemetry(&self) -> Option<ApoTelemetry> {
+        #[cfg(not(windows))]
+        if let Backing::Mapped(handle) = &self.backing {
+            handle.reload_from_disk();
+        }
+        self.state().try_read_telemetry()
+    }
+
+    /// Atomically flip `output_muted` in `params`, returning the new muted state.
+    #[inline]
+    pub fn toggle_output_muted(&self) -> Option<bool> {
+        #[cfg(not(windows))]
+        if let Backing::Mapped(handle) = &self.backing {
+            handle.reload_from_disk();
+        }
+        let muted = self.state().toggle_output_muted();
+        #[cfg(not(windows))]
+        if muted.is_some() {
+            if let Backing::Mapped(handle) = &self.backing {
+                handle.flush_to_disk();
+            }
+        }
+        muted
+    }
+
+    /// Convenience check returning whether the APO telemetry heartbeat is live right now.
+    pub fn is_alive(&self, max_age_ms: u64) -> bool {
+        let Some(telemetry) = self.try_read_telemetry() else {
+            return false;
+        };
+        is_apo_alive(
+            &telemetry,
+            current_tick_ms(),
+            current_boot_id_hash(),
+            max_age_ms,
+        )
+    }
+}

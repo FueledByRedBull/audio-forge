@@ -120,6 +120,67 @@ Page {
             Layout.fillWidth: true
             Layout.leftMargin: 32
         }
+        // Quiet v1.30 status strip: hidden when idle and default-off (zero extra pixels).
+        Flow {
+            id: v130Strip
+            objectName: "overviewV130Strip"
+            readonly property var v: overviewPage.m.v130 ?? null
+            readonly property bool hasUsedBy: !!v && v.usedByText !== ""
+            readonly property bool hasRoute: !!v && v.activeRouteSummary !== ""
+            readonly property bool active: hasUsedBy || hasRoute
+            visible: active
+            opacity: active ? 1 : 0
+            spacing: 8
+            Layout.fillWidth: true
+            Layout.leftMargin: 32
+            Layout.topMargin: 6
+            Behavior on opacity {
+                NumberAnimation { duration: Look.t.motionStatus; easing.type: Easing.OutCubic }
+            }
+            Rectangle {
+                id: usedByChip
+                objectName: "overviewUsedByChip"
+                visible: v130Strip.hasUsedBy
+                implicitWidth: usedByLabel.implicitWidth + 16
+                implicitHeight: 24
+                radius: height / 2
+                color: Look.t.pill_surface
+                border.color: Look.t.pill_edge
+                Accessible.role: Accessible.StaticText
+                Accessible.name: v130Strip.v ? v130Strip.v.usedByText : ""
+                Text {
+                    id: usedByLabel
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: v130Strip.v ? v130Strip.v.usedByText : ""
+                    color: Look.t.text_primary
+                    font.pixelSize: Look.fsCaption
+                    Accessible.ignored: true
+                }
+            }
+            Rectangle {
+                id: transportChip
+                objectName: "overviewTransportChip"
+                visible: v130Strip.hasRoute
+                implicitWidth: transportLabel.implicitWidth + 16
+                implicitHeight: 24
+                radius: height / 2
+                color: Look.t.pill_surface
+                border.color: Look.t.pill_edge
+                Accessible.role: Accessible.StaticText
+                Accessible.name: v130Strip.v ? v130Strip.v.activeRouteSummary : ""
+                Text {
+                    id: transportLabel
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: v130Strip.v ? v130Strip.v.activeRouteSummary : ""
+                    color: Look.t.text_primary
+                    font.pixelSize: Look.fsCaption
+                    font.features: { "tnum": 1 }
+                    Accessible.ignored: true
+                }
+            }
+        }
         // The way to where clipping can be fixed, or to leave it for this run.
         Rectangle {
             objectName: "overviewClippingNotice"

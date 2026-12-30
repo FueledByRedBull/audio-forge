@@ -70,6 +70,7 @@ from .noise_controls import NoiseControl
 from .quick_error_screen import show_quick_error
 from .processing_controls import SettingControl, GateText
 from .theme import PALETTE, RADIUS_CONTROL, qcolor
+from .v130_controls import V130ControlsState
 
 # Level history behind the noise suppression trace: 6 seconds at 20 Hz.
 TRACE_INTERVAL_MS = 50
@@ -511,6 +512,9 @@ class QuickBridge(QObject):
         self._age_timer = QTimer(self)
         self._age_timer.setInterval(AGE_INTERVAL_MS)
         self._age_timer.timeout.connect(window.history_chip.refresh)
+        v130 = self._model.get("v130")
+        if v130 is not None and hasattr(v130, "refresh"):
+            self._age_timer.timeout.connect(v130.refresh)
         # A readout, not an animation: reduced motion keeps it. Like the meters, it
         # runs only while the window shows.
         window.installEventFilter(self)
@@ -539,6 +543,9 @@ class QuickBridge(QObject):
 
         # Nothing is left to let go of a hold the scene began.
         self._window.eq_state.release_original()
+        v130 = self._model.get("v130") if hasattr(self, "_model") else None
+        if v130 is not None and hasattr(v130, "stopVerifyPlayback"):
+            v130.stopVerifyPlayback()
         # The compact window shows this scene's proxies too.
         self._window.close_compact_window()
         self.deleteLater()
@@ -958,6 +965,9 @@ class QuickBridge(QObject):
                 "route_status_label", "preset_status_label", "calibration_status_label",
             )),
         ])
+        v130 = V130ControlsState(self, w)
+        w.engine_session.changed.connect(v130.refresh)
+        text("transmission_status_label").changed.connect(v130.refresh)
         # Connected after the window's and the Overview's handlers, so it reads the state they left.
         compare = EQHoldCompare(self, w.eq_state, overview, w)
         w.engine_session.changed.connect(compare.session_changed)
@@ -1022,6 +1032,7 @@ class QuickBridge(QObject):
             "equalizerPage": w.EQUALIZER_PAGE_INDEX,
             "inspector": inspector,
             "overview": overview,
+            "v130": v130,
             "startBlockedReason": NO_MIC_REASON,
             "ribbonPoints": RIBBON_POINTS,
             "levelIntervalMs": TRACE_INTERVAL_MS,

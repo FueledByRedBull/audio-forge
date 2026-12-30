@@ -1073,3 +1073,237 @@ fn real_models_stream_multi_second_mixed_content_stably() {
         assert_multi_second_streaming_is_stable(file_name, precision, variant);
     }
 }
+
+fn synthetic_voice_hold_specs() -> (
+    Vec<super::StateSpec>,
+    Vec<super::StateSpec>,
+    Vec<super::StateSpec>,
+) {
+    (
+        vec![super::StateSpec {
+            input_name: "enc_s0_in".to_string(),
+            output_name: "enc_s0_out".to_string(),
+            shape: vec![1, 2, 4],
+        }],
+        vec![super::StateSpec {
+            input_name: "erb_s0_in".to_string(),
+            output_name: "erb_s0_out".to_string(),
+            shape: vec![1, 4],
+        }],
+        vec![super::StateSpec {
+            input_name: "df_s0_in".to_string(),
+            output_name: "df_s0_out".to_string(),
+            shape: vec![2, 1, 4],
+        }],
+    )
+}
+
+fn fill_state_group(states: &mut [ndarray::ArrayD<f32>], value: f32) {
+    for (idx, state) in states.iter_mut().enumerate() {
+        for (elem_idx, elem) in state.iter_mut().enumerate() {
+            *elem = value + idx as f32 * 0.1 + elem_idx as f32 * 0.01;
+        }
+    }
+}
+
+#[test]
+fn voice_hold_state_disabled_is_a_no_op_and_preserves_state() {
+    let (enc_specs, erb_specs, df_specs) = synthetic_voice_hold_specs();
+    let mut vh = super::VoiceHoldState::new(&enc_specs, &erb_specs, &df_specs);
+    assert!(!vh.is_enabled());
+    assert!(!vh.has_snapshot());
+    assert_eq!(vh.restore_count(), 0);
+
+    let mut enc = super::alloc_states(&enc_specs);
+    let mut erb = super::alloc_states(&erb_specs);
+    let mut df = super::alloc_states(&df_specs);
+    fill_state_group(&mut enc, 1.0);
+    fill_state_group(&mut erb, 2.0);
+    fill_state_group(&mut df, 3.0);
+
+    for _ in 0..50 {
+        assert_eq!(vh.observe_frame(true), super::VoiceHoldAction::None);
+    }
+    for _ in 0..500 {
+        assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::None);
+    }
+    assert!(!vh.has_snapshot());
+    assert!(!vh.restore_into(&mut enc, &mut erb, &mut df));
+    assert_eq!(vh.restore_count(), 0);
+}
+
+#[test]
+fn voice_hold_state_snapshots_after_15_active_and_restores_every_200_silent_frames() {
+    let (enc_specs, erb_specs, df_specs) = synthetic_voice_hold_specs();
+    let mut vh = super::VoiceHoldState::new(&enc_specs, &erb_specs, &df_specs);
+    vh.set_enabled(true);
+
+    let mut enc = super::alloc_states(&enc_specs);
+    let mut erb = super::alloc_states(&erb_specs);
+    let mut df = super::alloc_states(&df_specs);
+
+    // Silence before any snapshot never restores.
+    for _ in 0..super::VOICE_HOLD_RESTORE_INTERVAL_FRAMES * 2 {
+        assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::None);
+    }
+    assert!(!vh.has_snapshot());
+    assert_eq!(vh.restore_count(), 0);
+
+    // 14 consecutive active frames do not trigger a snapshot yet; the 15th does.
+    for _ in 0..(super::VOICE_HOLD_SNAPSHOT_FRAMES - 1) {
+        assert_eq!(vh.observe_frame(true), super::VoiceHoldAction::None);
+    }
+    assert_eq!(vh.observe_frame(true), super::VoiceHoldAction::Snapshot);
+    fill_state_group(&mut enc, 10.0);
+    fill_state_group(&mut erb, 20.0);
+    fill_state_group(&mut df, 30.0);
+    let expected_enc = enc.clone();
+    let expected_erb = erb.clone();
+    let expected_df = df.clone();
+    assert!(vh.snapshot_from(&enc, &erb, &df));
+    assert!(vh.has_snapshot());
+
+    // Simulate drift onto background TV during a long pause.
+    fill_state_group(&mut enc, -9.0);
+    fill_state_group(&mut erb, -8.0);
+    fill_state_group(&mut df, -7.0);
+
+    for _ in 0..(super::VOICE_HOLD_RESTORE_INTERVAL_FRAMES - 1) {
+        assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::None);
+    }
+    assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::Restore);
+    assert!(vh.restore_into(&mut enc, &mut erb, &mut df));
+    assert_eq!(enc, expected_enc);
+    assert_eq!(erb, expected_erb);
+    assert_eq!(df, expected_df);
+    assert_eq!(vh.restore_count(), 1);
+
+    // Second consecutive 200-frame silence interval triggers a second restore.
+    fill_state_group(&mut enc, 99.0);
+    for _ in 0..(super::VOICE_HOLD_RESTORE_INTERVAL_FRAMES - 1) {
+        assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::None);
+    }
+    assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::Restore);
+    assert!(vh.restore_into(&mut enc, &mut erb, &mut df));
+    assert_eq!(enc, expected_enc);
+    assert_eq!(vh.restore_count(), 2);
+
+    // Speech resume resets the silence counter without immediately overwriting
+    // the clean snapshot on a brief burst (< 15 frames).
+    for _ in 0..50 {
+        assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::None);
+    }
+    assert_eq!(vh.observe_frame(true), super::VoiceHoldAction::None);
+    for _ in 0..(super::VOICE_HOLD_RESTORE_INTERVAL_FRAMES - 1) {
+        assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::None);
+    }
+    assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::Restore);
+}
+
+#[test]
+fn voice_hold_state_clear_snapshot_resets_snapshot_and_counters() {
+    let (enc_specs, erb_specs, df_specs) = synthetic_voice_hold_specs();
+    let mut vh = super::VoiceHoldState::new(&enc_specs, &erb_specs, &df_specs);
+    vh.set_enabled(true);
+
+    let mut enc = super::alloc_states(&enc_specs);
+    let mut erb = super::alloc_states(&erb_specs);
+    let mut df = super::alloc_states(&df_specs);
+    fill_state_group(&mut enc, 5.0);
+    fill_state_group(&mut erb, 6.0);
+    fill_state_group(&mut df, 7.0);
+
+    for _ in 0..super::VOICE_HOLD_SNAPSHOT_FRAMES {
+        let _ = vh.observe_frame(true);
+    }
+    assert!(vh.snapshot_from(&enc, &erb, &df));
+    assert!(vh.has_snapshot());
+
+    vh.clear_snapshot();
+    assert!(!vh.has_snapshot());
+    assert!(vh.is_enabled());
+    assert!(!vh.restore_into(&mut enc, &mut erb, &mut df));
+    for _ in 0..super::VOICE_HOLD_RESTORE_INTERVAL_FRAMES * 2 {
+        assert_eq!(vh.observe_frame(false), super::VoiceHoldAction::None);
+    }
+}
+
+#[test]
+fn voice_hold_state_snapshot_and_restore_do_not_allocate() {
+    let (enc_specs, erb_specs, df_specs) = synthetic_voice_hold_specs();
+    let mut vh = super::VoiceHoldState::new(&enc_specs, &erb_specs, &df_specs);
+    vh.set_enabled(true);
+
+    let mut enc = super::alloc_states(&enc_specs);
+    let mut erb = super::alloc_states(&erb_specs);
+    let mut df = super::alloc_states(&df_specs);
+    fill_state_group(&mut enc, 1.5);
+    fill_state_group(&mut erb, 2.5);
+    fill_state_group(&mut df, 3.5);
+
+    crate::test_alloc::assert_no_allocations("voice hold snapshot/restore", || {
+        for _ in 0..super::VOICE_HOLD_SNAPSHOT_FRAMES {
+            let _ = vh.observe_frame(true);
+        }
+        assert!(vh.snapshot_from(&enc, &erb, &df));
+        for _ in 0..super::VOICE_HOLD_RESTORE_INTERVAL_FRAMES {
+            if vh.observe_frame(false) == super::VoiceHoldAction::Restore {
+                assert!(vh.restore_into(&mut enc, &mut erb, &mut df));
+            }
+        }
+        vh.clear_snapshot();
+    });
+}
+
+#[test]
+fn deepfilter_ort_voice_hold_disabled_is_bit_exact_and_reset_clears_snapshot() {
+    let Some(model_path) = require_afdf_model(LOW_LATENCY_AFDF) else {
+        return;
+    };
+    let mut baseline =
+        super::DeepFilterOrt::from_file(&model_path).expect("DeepFilterNet3_ll_ort.afdf must load");
+    let mut candidate =
+        super::DeepFilterOrt::from_file(&model_path).expect("DeepFilterNet3_ll_ort.afdf must load");
+    assert!(!candidate.voice_hold_enabled());
+    assert_eq!(candidate.voice_hold_restore_count(), 0);
+
+    let mut signal = TestSignal::new(0xC0DE_1234);
+    let mut input = [0.0f32; HOP_SIZE];
+    let mut out_a = [0.0f32; HOP_SIZE];
+    let mut out_b = [0.0f32; HOP_SIZE];
+    for frame in 0..30 {
+        signal.fill(&mut input, 1.0, VOICE_NOISE_FLOOR);
+        let lsnr_a = baseline
+            .process_frame(&input, &mut out_a)
+            .expect("baseline process_frame");
+        let lsnr_b = candidate
+            .process_frame_with_speech(&input, &mut out_b, Some(false))
+            .expect("candidate process_frame_with_speech");
+        assert_eq!(
+            lsnr_a.to_bits(),
+            lsnr_b.to_bits(),
+            "lsnr mismatch frame {frame}"
+        );
+        for (i, (&a, &b)) in out_a.iter().zip(out_b.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "sample mismatch frame {frame} idx {i}"
+            );
+        }
+    }
+
+    // Enabling Voice Hold snapshots after 15 active frames and reset() clears it.
+    candidate.set_voice_hold_enabled(true);
+    assert!(candidate.voice_hold_enabled());
+    for _ in 0..super::VOICE_HOLD_SNAPSHOT_FRAMES {
+        signal.fill(&mut input, 1.0, VOICE_NOISE_FLOOR);
+        candidate
+            .process_frame_with_speech(&input, &mut out_b, Some(true))
+            .expect("voice hold active frame");
+    }
+    assert!(candidate.voice_hold.has_snapshot());
+    candidate.reset();
+    assert!(!candidate.voice_hold.has_snapshot());
+    assert!(candidate.voice_hold_enabled());
+}

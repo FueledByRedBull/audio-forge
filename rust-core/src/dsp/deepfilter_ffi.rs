@@ -58,6 +58,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::vec::Vec;
 pub(crate) use worker::worker_scheduling_degraded;
+pub use worker::AdaptiveLadderTier;
 #[cfg(feature = "deepfilter")]
 pub(crate) use worker::WORKER_TRANSIT_SAMPLES;
 use worker::{InferenceWorker, WorkerLink, WORKER_QUEUE_FRAMES};
@@ -510,6 +511,27 @@ impl DeepFilterFFI {
         }
     }
 
+    /// Enable or disable recurrent-state Voice Hold on the ORT backend.
+    pub fn set_voice_hold_enabled(&mut self, enabled: bool) {
+        match &mut self.backend {
+            DeepFilterBackend::Ort(engine) => engine.set_voice_hold_enabled(enabled),
+        }
+    }
+
+    /// Whether recurrent-state Voice Hold is enabled.
+    pub fn voice_hold_enabled(&self) -> bool {
+        match &self.backend {
+            DeepFilterBackend::Ort(engine) => engine.voice_hold_enabled(),
+        }
+    }
+
+    /// Total number of recurrent-state Voice Hold restores performed.
+    pub fn voice_hold_restore_count(&self) -> u64 {
+        match &self.backend {
+            DeepFilterBackend::Ort(engine) => engine.voice_hold_restore_count(),
+        }
+    }
+
     fn release_backend(&mut self) {}
 }
 
@@ -576,6 +598,29 @@ impl DeepFilterFFI {
     pub fn set_post_filter_beta(&mut self, beta: f32) {
         if let DeepFilterBackend::Ort(engine) = &mut self.backend {
             engine.set_post_filter_beta(beta);
+        }
+    }
+
+    /// Enable or disable recurrent-state Voice Hold on the ORT backend.
+    pub fn set_voice_hold_enabled(&mut self, enabled: bool) {
+        if let DeepFilterBackend::Ort(engine) = &mut self.backend {
+            engine.set_voice_hold_enabled(enabled);
+        }
+    }
+
+    /// Whether recurrent-state Voice Hold is enabled.
+    pub fn voice_hold_enabled(&self) -> bool {
+        match &self.backend {
+            DeepFilterBackend::Ort(engine) => engine.voice_hold_enabled(),
+            DeepFilterBackend::Fake(_) => false,
+        }
+    }
+
+    /// Total number of recurrent-state Voice Hold restores performed.
+    pub fn voice_hold_restore_count(&self) -> u64 {
+        match &self.backend {
+            DeepFilterBackend::Ort(engine) => engine.voice_hold_restore_count(),
+            DeepFilterBackend::Fake(_) => 0,
         }
     }
 
@@ -1107,6 +1152,13 @@ impl DeepFilterProcessor {
                     if let Some(wake) = self.done_wake.get() {
                         worker.set_done_wake(Arc::clone(wake));
                     }
+                    if self.model == DeepFilterModel::Standard {
+                        if let Some(ll_path) =
+                            Self::verified_model_path(DeepFilterModel::LowLatency)
+                        {
+                            let _ = worker.set_adaptive_fallback_ll_path(ll_path);
+                        }
+                    }
                     self.link = Some(WorkerLink::new(worker));
                 }
                 Err(error) => {
@@ -1148,6 +1200,79 @@ impl DeepFilterProcessor {
     /// Return the configured DeepFilter attenuation limit (dB).
     pub fn get_attenuation_limit_db(&self) -> f32 {
         f32::from_bits(self.attenuation_limit_db.load(Ordering::Relaxed))
+    }
+
+    /// Enable or disable recurrent-state Voice Hold.
+    pub fn set_voice_hold_enabled(&mut self, enabled: bool) {
+        if let Some(link) = self.link.as_ref() {
+            link.set_voice_hold_enabled(enabled);
+        }
+        if let Some(df) = self.df.as_mut() {
+            df.set_voice_hold_enabled(enabled);
+        }
+    }
+
+    /// Whether recurrent-state Voice Hold is currently enabled.
+    pub fn voice_hold_enabled(&self) -> bool {
+        if let Some(link) = self.link.as_ref() {
+            link.voice_hold_enabled()
+        } else if let Some(df) = self.df.as_ref() {
+            df.voice_hold_enabled()
+        } else {
+            false
+        }
+    }
+
+    /// Total number of recurrent-state Voice Hold restores performed.
+    pub fn voice_hold_restore_count(&self) -> u64 {
+        if let Some(link) = self.link.as_ref() {
+            link.voice_hold_restore_count()
+        } else if let Some(df) = self.df.as_ref() {
+            df.voice_hold_restore_count()
+        } else {
+            0
+        }
+    }
+
+    /// Wait-free speech activity hint for Voice Hold when running on a worker.
+    pub fn set_speech_active_hint(&self, active: bool) {
+        if let Some(link) = self.link.as_ref() {
+            link.set_speech_active_hint(active);
+        }
+    }
+
+    /// Enable or disable the worker-side adaptive CPU model ladder.
+    pub fn set_adaptive_ladder_enabled(&self, enabled: bool) {
+        if let Some(link) = self.link.as_ref() {
+            link.set_adaptive_ladder_enabled(enabled);
+        }
+    }
+
+    /// Whether the worker-side adaptive CPU model ladder is enabled.
+    pub fn adaptive_ladder_enabled(&self) -> bool {
+        self.link
+            .as_ref()
+            .is_some_and(WorkerLink::adaptive_ladder_enabled)
+    }
+
+    /// Active tier of the worker-side adaptive CPU model ladder.
+    pub fn adaptive_ladder_tier(&self) -> AdaptiveLadderTier {
+        self.link.as_ref().map_or(
+            AdaptiveLadderTier::Standard,
+            WorkerLink::adaptive_ladder_tier,
+        )
+    }
+
+    /// Number of step-downs performed by the adaptive CPU model ladder.
+    pub fn adaptive_stepdown_count(&self) -> u64 {
+        self.link
+            .as_ref()
+            .map_or(0, WorkerLink::adaptive_stepdown_count)
+    }
+
+    /// Most recent worker-thread DeepFilter frame inference duration (microseconds).
+    pub fn last_inference_us(&self) -> u32 {
+        self.link.as_ref().map_or(0, WorkerLink::last_inference_us)
     }
 
     /// Check if FFI is available (not in passthrough fallback mode)

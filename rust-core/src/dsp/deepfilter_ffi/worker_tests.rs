@@ -6,8 +6,9 @@
 
 use super::fake::{inline_processor, worker_processor, Fake};
 use super::worker::{
-    poll_interval, TestFault, IDLE_AFTER, IDLE_POLL_INTERVAL, WORKER_LATE_AFTER,
-    WORKER_QUEUE_FRAMES, WORKER_TRANSIT_SAMPLES,
+    poll_interval, AdaptiveLadderState, AdaptiveLadderTier, DelayMatchedBypassRing, TestFault,
+    ADAPTIVE_OVERRUN_TRIGGER_COUNT, ADAPTIVE_RECOVERY_FRAMES, IDLE_AFTER, IDLE_POLL_INTERVAL,
+    WORKER_LATE_AFTER, WORKER_QUEUE_FRAMES, WORKER_TRANSIT_SAMPLES,
 };
 use super::*;
 use std::time::{Duration, Instant};
@@ -919,4 +920,263 @@ fn attenuation_limit_defaults_to_30_and_propagates_lock_free_inline_and_to_worke
         9.0
     );
     assert_eq!(worker_fake.created.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn adaptive_ladder_tier_round_trips_u8() {
+    assert_eq!(AdaptiveLadderTier::Standard.as_u8(), 0);
+    assert_eq!(AdaptiveLadderTier::LowLatency.as_u8(), 1);
+    assert_eq!(AdaptiveLadderTier::Bypass.as_u8(), 2);
+    assert_eq!(AdaptiveLadderTier::from_u8(0), AdaptiveLadderTier::Standard);
+    assert_eq!(
+        AdaptiveLadderTier::from_u8(1),
+        AdaptiveLadderTier::LowLatency
+    );
+    assert_eq!(AdaptiveLadderTier::from_u8(2), AdaptiveLadderTier::Bypass);
+    assert_eq!(
+        AdaptiveLadderTier::from_u8(255),
+        AdaptiveLadderTier::Standard
+    );
+}
+
+#[test]
+fn adaptive_ladder_disabled_never_steps_down_and_resets_to_standard() {
+    let mut ladder = AdaptiveLadderState::new();
+    for _ in 0..50 {
+        assert_eq!(
+            ladder.record_frame(false, 15_000, true),
+            AdaptiveLadderTier::Standard
+        );
+    }
+    assert_eq!(ladder.stepdown_count(), 0);
+
+    // Step down while enabled, then verify disabling immediately returns to Standard.
+    for _ in 0..ADAPTIVE_OVERRUN_TRIGGER_COUNT {
+        let _ = ladder.record_frame(true, 15_000, false);
+    }
+    assert_eq!(ladder.tier(), AdaptiveLadderTier::Bypass);
+    assert_eq!(ladder.stepdown_count(), 1);
+    assert_eq!(
+        ladder.record_frame(false, 15_000, false),
+        AdaptiveLadderTier::Standard
+    );
+    assert_eq!(ladder.ewma_us(), 0);
+}
+
+#[test]
+fn adaptive_ladder_ignores_brief_spikes_without_flapping() {
+    let mut ladder = AdaptiveLadderState::new();
+    for _ in 0..20 {
+        assert_eq!(
+            ladder.record_frame(true, 1_000, false),
+            AdaptiveLadderTier::Standard
+        );
+    }
+    // Single 30 ms spike must not step down.
+    assert_eq!(
+        ladder.record_frame(true, 30_000, false),
+        AdaptiveLadderTier::Standard
+    );
+    for _ in 0..20 {
+        assert_eq!(
+            ladder.record_frame(true, 1_000, false),
+            AdaptiveLadderTier::Standard
+        );
+    }
+    // Five consecutive 9 ms frames followed by normal frames must not step down.
+    for _ in 0..5 {
+        assert_eq!(
+            ladder.record_frame(true, 9_000, false),
+            AdaptiveLadderTier::Standard
+        );
+    }
+    for _ in 0..20 {
+        assert_eq!(
+            ladder.record_frame(true, 1_000, false),
+            AdaptiveLadderTier::Standard
+        );
+    }
+    // 11 overruns (< 12) in a 20-frame window must not step down.
+    for i in 0..20 {
+        let dur = if i < ADAPTIVE_OVERRUN_TRIGGER_COUNT - 1 {
+            9_000
+        } else {
+            1_000
+        };
+        assert_eq!(
+            ladder.record_frame(true, dur, false),
+            AdaptiveLadderTier::Standard
+        );
+    }
+    assert_eq!(ladder.stepdown_count(), 0);
+}
+
+#[test]
+fn adaptive_ladder_steps_down_on_sustained_ewma_or_window_overrun() {
+    // 1. Sustained 8.0 ms frames (below 8.5 ms window threshold, above 7.5 ms EWMA).
+    let mut ewma_ladder = AdaptiveLadderState::new();
+    let mut stepped = false;
+    for _ in 0..100 {
+        if ewma_ladder.record_frame(true, 8_000, false) == AdaptiveLadderTier::Bypass {
+            stepped = true;
+            break;
+        }
+    }
+    assert!(stepped, "sustained 8 ms frames must exceed 7.5 ms EWMA");
+    assert_eq!(ewma_ladder.stepdown_count(), 1);
+
+    // 2. 12 frames of 9.0 ms interleaved with 8 frames of 1.0 ms trigger window overrun.
+    let mut win_ladder = AdaptiveLadderState::new();
+    let mut triggered = false;
+    for i in 0..20 {
+        let dur = if i % 5 < 3 { 9_000 } else { 1_000 };
+        if win_ladder.record_frame(true, dur, false) == AdaptiveLadderTier::Bypass {
+            triggered = true;
+            break;
+        }
+    }
+    assert!(triggered, "12/20 overruns > 8.5 ms must trigger step-down");
+    assert_eq!(win_ladder.stepdown_count(), 1);
+}
+
+#[test]
+fn adaptive_ladder_two_tier_progression_and_hysteresis_recovery() {
+    let mut ladder = AdaptiveLadderState::new();
+
+    // Standard -> LowLatency when fallback LL is available.
+    for _ in 0..ADAPTIVE_OVERRUN_TRIGGER_COUNT {
+        let _ = ladder.record_frame(true, 10_000, true);
+    }
+    assert_eq!(ladder.tier(), AdaptiveLadderTier::LowLatency);
+    assert_eq!(ladder.stepdown_count(), 1);
+
+    // LowLatency -> Bypass on continued overrun.
+    for _ in 0..ADAPTIVE_OVERRUN_TRIGGER_COUNT {
+        let _ = ladder.record_frame(true, 10_000, true);
+    }
+    assert_eq!(ladder.tier(), AdaptiveLadderTier::Bypass);
+    assert_eq!(ladder.stepdown_count(), 2);
+
+    // Bypass stays latched for 499 cooldown frames and steps up to LowLatency on frame 500.
+    for _ in 0..(ADAPTIVE_RECOVERY_FRAMES - 1) {
+        assert_eq!(ladder.record_bypass_frame(true), AdaptiveLadderTier::Bypass);
+    }
+    assert_eq!(
+        ladder.record_bypass_frame(true),
+        AdaptiveLadderTier::LowLatency
+    );
+
+    // LowLatency recovers to Standard only after 500 frames with EWMA < 4.5 ms.
+    for _ in 0..(ADAPTIVE_RECOVERY_FRAMES - 1) {
+        assert_eq!(
+            ladder.record_frame(true, 2_000, true),
+            AdaptiveLadderTier::LowLatency
+        );
+    }
+    assert_eq!(
+        ladder.record_frame(true, 2_000, true),
+        AdaptiveLadderTier::Standard
+    );
+    assert_eq!(ladder.stepdown_count(), 2);
+
+    // Single-model Bypass recovers directly to Standard.
+    ladder.force_bypass();
+    assert_eq!(ladder.tier(), AdaptiveLadderTier::Bypass);
+    assert_eq!(ladder.stepdown_count(), 3);
+    ladder.enter_bypass_fallback();
+    assert_eq!(ladder.stepdown_count(), 3);
+    for _ in 0..(ADAPTIVE_RECOVERY_FRAMES - 1) {
+        assert_eq!(
+            ladder.record_bypass_frame(false),
+            AdaptiveLadderTier::Bypass
+        );
+    }
+    assert_eq!(
+        ladder.record_bypass_frame(false),
+        AdaptiveLadderTier::Standard
+    );
+}
+
+#[test]
+fn delay_matched_bypass_ring_preserves_exact_delay_and_sample_accounting() {
+    let mut input = [0.0_f32; FRAME];
+    let mut output = [0.0_f32; FRAME];
+    for delay in 0..=3 {
+        let mut ring = DelayMatchedBypassRing::new(delay);
+        assert_eq!(ring.delay_frames(), delay);
+        for n in 0..10 {
+            input.fill(level(n));
+            ring.process_frame(&input, &mut output);
+            let expected = if n < delay { 0.0 } else { level(n - delay) };
+            assert!(
+                output.iter().all(|&s| s.to_bits() == expected.to_bits()),
+                "delay={delay} frame={n}: got {}, expected {expected}",
+                output[0]
+            );
+        }
+        ring.reset();
+        input.fill(level(0));
+        ring.process_frame(&input, &mut output);
+        let expected_after_reset = if delay == 0 { level(0) } else { 0.0 };
+        assert!(output
+            .iter()
+            .all(|&s| s.to_bits() == expected_after_reset.to_bits()));
+    }
+}
+
+#[test]
+fn worker_voice_hold_and_adaptive_ladder_defaults_and_controls() {
+    let fake = Fake::new();
+    let mut worker = worker_processor(&fake, LL, 1.0);
+    let w = link(&worker);
+    assert!(!w.voice_hold_enabled());
+    assert_eq!(w.voice_hold_restore_count(), 0);
+    assert!(!w.adaptive_ladder_enabled());
+    assert_eq!(w.adaptive_ladder_tier(), AdaptiveLadderTier::Standard);
+    assert_eq!(w.adaptive_stepdown_count(), 0);
+
+    w.set_voice_hold_enabled(true);
+    assert!(w.voice_hold_enabled());
+    w.set_speech_active_hint(true);
+    w.set_speech_active_hint(false);
+    w.set_voice_hold_enabled(false);
+    assert!(!w.voice_hold_enabled());
+
+    assert!(w.set_adaptive_fallback_ll_path(PathBuf::from("nonexistent-ll.afdf")));
+    assert!(!w.set_adaptive_fallback_ll_path(PathBuf::from("second-ll.afdf")));
+
+    push_level(&mut worker, 0);
+    let output = collect_frames(&mut worker, 1);
+    assert_frame(&output, 0, level(0) * 0.5);
+    assert_eq!(
+        link(&worker).adaptive_ladder_tier(),
+        AdaptiveLadderTier::Standard
+    );
+    assert_eq!(link(&worker).adaptive_stepdown_count(), 0);
+    assert!(link(&worker).last_inference_us() < 1_000_000);
+}
+
+#[test]
+fn worker_adaptive_ladder_bypass_preserves_exact_sample_count() {
+    let fake = Fake::new();
+    fake.delay_ms.store(12, Ordering::Release);
+    let mut worker = worker_processor(&fake, LL, 1.0);
+    link(&worker).set_adaptive_ladder_enabled(true);
+    assert!(link(&worker).adaptive_ladder_enabled());
+
+    // Push enough frames to exceed the overrun window / EWMA threshold.
+    let total_frames = 25usize;
+    for n in 0..total_frames {
+        push_level(&mut worker, n);
+    }
+    let output = collect_frames(&mut worker, total_frames);
+    assert_eq!(output.len(), total_frames * FRAME);
+    assert_eq!(
+        link(&worker).adaptive_ladder_tier(),
+        AdaptiveLadderTier::Bypass
+    );
+    assert!(link(&worker).adaptive_stepdown_count() >= 1);
+    // Final frame in Bypass must match the 1-frame-delayed dry input.
+    assert_frame(&output, total_frames - 1, level(total_frames - 2));
+    assert!(!worker.backend_failed());
 }

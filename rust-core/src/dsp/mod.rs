@@ -15,6 +15,7 @@ pub(crate) mod sha256;
 pub mod svf;
 pub mod true_peak;
 pub mod util;
+pub mod voice_guard;
 pub mod warmth;
 
 #[cfg(feature = "vad")]
@@ -40,13 +41,14 @@ pub use noise_suppressor::{NoiseModel, NoiseSuppressionEngine, NoiseSuppressor};
 pub use rnnoise::{RNNoiseProcessor, RNNOISE_FRAME_SIZE};
 pub use svf::SvfSection;
 pub use true_peak::{TruePeakDetector, TruePeakLimiter, TruePeakLimiterBlockStats};
+pub use voice_guard::{VoiceGuard, VoiceGuardConfig, CLICK_LOOKAHEAD_MS};
 pub use warmth::WarmthProcessor;
 
 #[cfg(feature = "vad")]
 pub use vad::{GateMode, VadAutoGate};
 
 #[cfg(feature = "deepfilter")]
-pub use deepfilter_ffi::{DeepFilterProcessor, DEEPFILTER_FRAME_SIZE};
+pub use deepfilter_ffi::{AdaptiveLadderTier, DeepFilterProcessor, DEEPFILTER_FRAME_SIZE};
 
 #[cfg(test)]
 mod migrated_dsp_tests;

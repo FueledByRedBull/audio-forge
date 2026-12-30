@@ -46,6 +46,174 @@ const MAX_STATE_ELEMENTS: usize = 16 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 16;
 const SILENCE_SKIP_FRAMES: usize = 5;
 
+/// Minimum consecutive active-speech frames (~150 ms at 10 ms/frame) before
+/// taking or refreshing the Voice Hold recurrent-state snapshot.
+pub(crate) const VOICE_HOLD_SNAPSHOT_FRAMES: usize = 15;
+/// Consecutive silent frames (~2.0 s at 10 ms/frame) before restoring the
+/// snapshotted recurrent state, and interval between subsequent restores.
+pub(crate) const VOICE_HOLD_RESTORE_INTERVAL_FRAMES: usize = 200;
+/// Conservative mean-square power floor (~-45 dBFS) used when Voice Hold is
+/// enabled without an explicit `speech_active` hint.
+pub(crate) const VOICE_HOLD_ENERGY_POWER_FLOOR: f32 = 3.162_277_7e-5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceHoldAction {
+    None,
+    Snapshot,
+    Restore,
+}
+
+/// Preallocated snapshot buffer and frame counters for recurrent-state
+/// "Voice Hold". STFT overlap and rolling spectrum buffers are intentionally
+/// excluded so transitions remain click-free.
+#[derive(Debug, Clone)]
+pub(crate) struct VoiceHoldState {
+    enabled: bool,
+    has_snapshot: bool,
+    active_frames: usize,
+    silent_frames: usize,
+    restore_count: u64,
+    enc_snapshot: Vec<ArrayD<f32>>,
+    erb_dec_snapshot: Vec<ArrayD<f32>>,
+    df_dec_snapshot: Vec<ArrayD<f32>>,
+}
+
+impl VoiceHoldState {
+    pub(crate) fn new(
+        enc_specs: &[StateSpec],
+        erb_dec_specs: &[StateSpec],
+        df_dec_specs: &[StateSpec],
+    ) -> Self {
+        Self {
+            enabled: false,
+            has_snapshot: false,
+            active_frames: 0,
+            silent_frames: 0,
+            restore_count: 0,
+            enc_snapshot: alloc_states(enc_specs),
+            erb_dec_snapshot: alloc_states(erb_dec_specs),
+            df_dec_snapshot: alloc_states(df_dec_specs),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.active_frames = 0;
+            self.silent_frames = 0;
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.has_snapshot
+    }
+
+    #[inline]
+    pub(crate) fn restore_count(&self) -> u64 {
+        self.restore_count
+    }
+
+    pub(crate) fn clear_snapshot(&mut self) {
+        self.has_snapshot = false;
+        self.active_frames = 0;
+        self.silent_frames = 0;
+        for state in self
+            .enc_snapshot
+            .iter_mut()
+            .chain(self.erb_dec_snapshot.iter_mut())
+            .chain(self.df_dec_snapshot.iter_mut())
+        {
+            state.fill(0.0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn observe_frame(&mut self, is_speech: bool) -> VoiceHoldAction {
+        if !self.enabled {
+            return VoiceHoldAction::None;
+        }
+        if is_speech {
+            self.silent_frames = 0;
+            self.active_frames = self.active_frames.saturating_add(1);
+            if self.active_frames >= VOICE_HOLD_SNAPSHOT_FRAMES {
+                VoiceHoldAction::Snapshot
+            } else {
+                VoiceHoldAction::None
+            }
+        } else {
+            self.active_frames = 0;
+            if !self.has_snapshot {
+                return VoiceHoldAction::None;
+            }
+            self.silent_frames = self.silent_frames.saturating_add(1);
+            if self.silent_frames >= VOICE_HOLD_RESTORE_INTERVAL_FRAMES {
+                self.silent_frames = 0;
+                VoiceHoldAction::Restore
+            } else {
+                VoiceHoldAction::None
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_from(
+        &mut self,
+        enc: &[ArrayD<f32>],
+        erb_dec: &[ArrayD<f32>],
+        df_dec: &[ArrayD<f32>],
+    ) -> bool {
+        let ok = copy_state_slices(&mut self.enc_snapshot, enc)
+            && copy_state_slices(&mut self.erb_dec_snapshot, erb_dec)
+            && copy_state_slices(&mut self.df_dec_snapshot, df_dec);
+        if ok {
+            self.has_snapshot = true;
+        }
+        ok
+    }
+
+    pub(crate) fn restore_into(
+        &mut self,
+        enc: &mut [ArrayD<f32>],
+        erb_dec: &mut [ArrayD<f32>],
+        df_dec: &mut [ArrayD<f32>],
+    ) -> bool {
+        if !self.has_snapshot {
+            return false;
+        }
+        let ok = copy_state_slices(enc, &self.enc_snapshot)
+            && copy_state_slices(erb_dec, &self.erb_dec_snapshot)
+            && copy_state_slices(df_dec, &self.df_dec_snapshot);
+        if ok {
+            self.restore_count = self.restore_count.saturating_add(1);
+        }
+        ok
+    }
+}
+
+#[inline]
+fn copy_state_slices(dst: &mut [ArrayD<f32>], src: &[ArrayD<f32>]) -> bool {
+    if dst.len() != src.len() {
+        return false;
+    }
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        let (Some(d_slice), Some(s_slice)) = (d.as_slice_mut(), s.as_slice()) else {
+            return false;
+        };
+        if d_slice.len() != s_slice.len() {
+            return false;
+        }
+        d_slice.copy_from_slice(s_slice);
+    }
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StateSpec {
     pub input_name: String,
@@ -773,6 +941,7 @@ pub struct DeepFilterOrt {
     lsnr_hysteresis_db: f32,
     stage_state: StageState,
     skip_counter: usize,
+    voice_hold: VoiceHoldState,
 }
 
 impl DeepFilterOrt {
@@ -880,6 +1049,8 @@ impl DeepFilterOrt {
         let enc_states = alloc_states(&meta.enc_states);
         let erb_dec_states = alloc_states(&meta.erb_dec_states);
         let df_dec_states = alloc_states(&meta.df_dec_states);
+        let voice_hold =
+            VoiceHoldState::new(&meta.enc_states, &meta.erb_dec_states, &meta.df_dec_states);
 
         let feat_erb = Array4::<f32>::zeros((1, 1, 1, meta.nb_erb));
         let feat_spec = Array4::<f32>::zeros((1, 2, 1, meta.nb_df));
@@ -923,6 +1094,7 @@ impl DeepFilterOrt {
             lsnr_hysteresis_db: DEFAULT_LSNR_HYSTERESIS_DB,
             stage_state: StageState::default(),
             skip_counter: 0,
+            voice_hold,
         })
     }
 
@@ -989,6 +1161,21 @@ impl DeepFilterOrt {
     }
 
     #[allow(dead_code)]
+    pub fn set_voice_hold_enabled(&mut self, enabled: bool) {
+        self.voice_hold.set_enabled(enabled);
+    }
+
+    #[allow(dead_code)]
+    pub fn voice_hold_enabled(&self) -> bool {
+        self.voice_hold.is_enabled()
+    }
+
+    #[allow(dead_code)]
+    pub fn voice_hold_restore_count(&self) -> u64 {
+        self.voice_hold.restore_count()
+    }
+
+    #[allow(dead_code)]
     pub fn apply_stages(&self, lsnr: f32) -> (bool, bool, bool) {
         apply_stages(
             lsnr,
@@ -1026,6 +1213,7 @@ impl DeepFilterOrt {
         self.ring_x_head = 0;
         self.stage_state = StageState::default();
         self.skip_counter = 0;
+        self.voice_hold.clear_snapshot();
     }
 
     /// Process one 480-sample mono frame at 48 kHz and return the estimated LSNR in dB.
@@ -1033,6 +1221,20 @@ impl DeepFilterOrt {
         &mut self,
         input: &[f32; HOP_SIZE],
         output: &mut [f32; HOP_SIZE],
+    ) -> Result<f32, String> {
+        self.process_frame_with_speech(input, output, None)
+    }
+
+    /// Process one 480-sample mono frame at 48 kHz with an optional external
+    /// speech-activity hint for recurrent-state Voice Hold.
+    ///
+    /// When Voice Hold is disabled (default), this is bit-identical to
+    /// [`Self::process_frame`].
+    pub fn process_frame_with_speech(
+        &mut self,
+        input: &[f32; HOP_SIZE],
+        output: &mut [f32; HOP_SIZE],
+        speech_active: Option<bool>,
     ) -> Result<f32, String> {
         let mut energy = 0.0f32;
         for &s in input {
@@ -1059,6 +1261,16 @@ impl DeepFilterOrt {
                 }
                 self.ring_y_head = 0;
                 self.ring_x_head = 0;
+            }
+            if self.voice_hold.is_enabled() {
+                let action = self.voice_hold.observe_frame(false);
+                if action == VoiceHoldAction::Restore {
+                    self.voice_hold.restore_into(
+                        &mut self.enc_states,
+                        &mut self.erb_dec_states,
+                        &mut self.df_dec_states,
+                    );
+                }
             }
             output.fill(0.0);
             return Ok(self.min_db_thresh);
@@ -1325,6 +1537,27 @@ impl DeepFilterOrt {
         self.stft.synthesis(&self.spec_enh, output)?;
         if output.iter().any(|s| !s.is_finite()) {
             return Err("DeepFilterOrt produced non-finite output sample".to_string());
+        }
+
+        if self.voice_hold.is_enabled() {
+            let is_speech = speech_active.unwrap_or(mean_power >= VOICE_HOLD_ENERGY_POWER_FLOOR);
+            match self.voice_hold.observe_frame(is_speech) {
+                VoiceHoldAction::None => {}
+                VoiceHoldAction::Snapshot => {
+                    self.voice_hold.snapshot_from(
+                        &self.enc_states,
+                        &self.erb_dec_states,
+                        &self.df_dec_states,
+                    );
+                }
+                VoiceHoldAction::Restore => {
+                    self.voice_hold.restore_into(
+                        &mut self.enc_states,
+                        &mut self.erb_dec_states,
+                        &mut self.df_dec_states,
+                    );
+                }
+            }
         }
 
         Ok(lsnr)

@@ -5,6 +5,13 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
+use audioforge_apo_ctl::canary::{
+    install_with_canary_fallback, CanaryInstallOptions, Win32AudioServiceRestarter,
+};
+use audioforge_apo_ctl::canary::{
+    CanaryConfig, CanaryProbe, Win32CanaryProbe, DEFAULT_CANARY_TIMEOUT_MS,
+};
+#[cfg(windows)]
 use audioforge_apo_ctl::clsid::{
     endpoint_fx_properties_key, endpoint_properties_key,
     PKEY_DEVICES_AUDIO_DEVICE_RAW_PROCESSING_SUPPORTED,
@@ -39,7 +46,8 @@ audioforge-apo-ctl - AudioForge Windows APO registration and recovery CLI
 USAGE:
   audioforge-apo-ctl status [--dry-run] [--json]
   audioforge-apo-ctl --smoke-test
-  audioforge-apo-ctl install --endpoint <id> [--slot auto|efx|sfx|mfx] [--aec] [--disable-raw] [--dll <path>] [--no-com]
+  audioforge-apo-ctl install --endpoint <id> [--slot auto|efx|sfx|mfx] [--aec] [--disable-raw] [--dll <path>] [--no-com] [--verify] [--canary-timeout-ms <ms>] [--state-path <path>]
+  audioforge-apo-ctl canary --endpoint <id> [--timeout-ms 2500] [--state-path <path>] [--json]
   audioforge-apo-ctl uninstall
   audioforge-apo-ctl repair
   audioforge-apo-ctl reconcile [--endpoint <id>]
@@ -236,6 +244,11 @@ fn require_arg_value<'a>(
         .ok_or_else(|| format!("missing value for '{flag}'"))
 }
 
+fn parse_u64_flag(raw: &str, flag: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid integer value '{raw}' for '{flag}'"))
+}
+
 fn cmd_install(args: &[String]) -> Result<(), String> {
     let mut endpoint_id: Option<String> = None;
     let mut slot_request = SlotRequest::Auto;
@@ -243,6 +256,9 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     let mut disable_raw = false;
     let mut dll_path: Option<PathBuf> = None;
     let mut register_com = true;
+    let mut verify = false;
+    let mut canary_timeout_ms = DEFAULT_CANARY_TIMEOUT_MS;
+    let mut state_path: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -264,6 +280,18 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
                 dll_path = Some(PathBuf::from(require_arg_value(args, &mut i, "--dll")?));
             }
             "--no-com" => register_com = false,
+            "--verify" => verify = true,
+            "--canary-timeout-ms" => {
+                let raw = require_arg_value(args, &mut i, "--canary-timeout-ms")?;
+                canary_timeout_ms = parse_u64_flag(raw, "--canary-timeout-ms")?;
+            }
+            "--state-path" => {
+                state_path = Some(PathBuf::from(require_arg_value(
+                    args,
+                    &mut i,
+                    "--state-path",
+                )?));
+            }
             other => return Err(format!("unknown flag '{other}' for install")),
         }
         i += 1;
@@ -286,6 +314,45 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed to load journal: {e}"))?
             .unwrap_or_default();
         let mut store = open_live_store();
+
+        if verify {
+            let probe = Win32CanaryProbe::new(state_path);
+            let restarter = Win32AudioServiceRestarter;
+            let result = install_with_canary_fallback(
+                &mut store,
+                &mut journal,
+                &journal_path,
+                &CanaryInstallOptions {
+                    endpoint_id,
+                    slot_request,
+                    want_aec,
+                    disable_raw,
+                    dll_path,
+                    register_com,
+                    canary_config: CanaryConfig {
+                        timeout_ms: canary_timeout_ms,
+                        ..CanaryConfig::default()
+                    },
+                },
+                &probe,
+                &restarter,
+            )?;
+            println!("{}", result.summary);
+            for attempt in &result.attempts {
+                let detail = attempt
+                    .error
+                    .as_deref()
+                    .or_else(|| attempt.outcome.as_ref().map(|o| o.reason.as_str()))
+                    .unwrap_or("ok");
+                println!("  attempt slot={}: {detail}", attempt.slot);
+            }
+            if result.installed_slot.is_none() {
+                return Err(result.summary);
+            }
+            return Ok(());
+        }
+
+        let _ = (canary_timeout_ms, state_path);
         let outcome = install_endpoint_apo(
             &mut store,
             &mut journal,
@@ -322,8 +389,79 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
             disable_raw,
             dll_path,
             register_com,
+            verify,
+            canary_timeout_ms,
+            state_path,
         );
         open_live_store()
+    }
+}
+
+fn cmd_canary(args: &[String]) -> Result<(), String> {
+    let mut endpoint_id: Option<String> = None;
+    let mut timeout_ms = DEFAULT_CANARY_TIMEOUT_MS;
+    let mut state_path: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => {
+                endpoint_id = Some(normalize_guid(require_arg_value(
+                    args,
+                    &mut i,
+                    "--endpoint",
+                )?)?);
+            }
+            "--timeout-ms" => {
+                let raw = require_arg_value(args, &mut i, "--timeout-ms")?;
+                timeout_ms = parse_u64_flag(raw, "--timeout-ms")?;
+            }
+            "--state-path" => {
+                state_path = Some(PathBuf::from(require_arg_value(
+                    args,
+                    &mut i,
+                    "--state-path",
+                )?));
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{other}' for canary")),
+        }
+        i += 1;
+    }
+
+    let endpoint_id = endpoint_id.ok_or_else(|| "canary requires --endpoint <id>".to_string())?;
+    let probe = Win32CanaryProbe::new(state_path);
+    let outcome = probe.probe_endpoint(
+        &endpoint_id,
+        &CanaryConfig {
+            timeout_ms,
+            ..CanaryConfig::default()
+        },
+    )?;
+
+    if as_json {
+        println!("{}", outcome.to_json());
+    } else {
+        println!(
+            "canary {}: slot={} status={} blocks_delta={} fault_delta={} non_finite_delta={} rate={} ch={} elapsed={}ms",
+            if outcome.passed { "PASS" } else { "FAIL" },
+            outcome.slot_reported,
+            outcome.status_reported,
+            outcome.blocks_delta,
+            outcome.fault_count_delta,
+            outcome.non_finite_delta,
+            outcome.sample_rate,
+            outcome.channels,
+            outcome.elapsed_ms
+        );
+        println!("  reason: {}", outcome.reason);
+    }
+
+    if outcome.passed {
+        Ok(())
+    } else {
+        Err(outcome.reason)
     }
 }
 
@@ -578,6 +716,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "--smoke-test" => cmd_status(&["--dry-run".to_string()]),
         "status" => cmd_status(rest),
         "install" => cmd_install(rest),
+        "canary" => cmd_canary(rest),
         "uninstall" => {
             if !rest.is_empty() {
                 return Err("uninstall does not accept extra arguments".to_string());

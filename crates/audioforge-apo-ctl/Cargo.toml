@@ -14,5 +14,6 @@ path = "src/lib.rs"
 name = "audioforge-apo-ctl"
 path = "src/main.rs"
 
-# Zero external dependencies by design: pure Rust std + direct Win32 FFI.
+# Pure Rust std + direct Win32 FFI + local shared-memory IPC crate (zero third-party crates).
 [dependencies]
+audioforge-apo-ipc = { path = "../audioforge-apo-ipc" }

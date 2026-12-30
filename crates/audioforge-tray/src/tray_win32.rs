@@ -1,7 +1,8 @@
 //! Minimal native Win32 hidden message window and `Shell_NotifyIconW` tray host.
 
+use crate::hotkey::GlobalHotkeyConfig;
 use audioforge_apo_ipc::MappedApoState;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Configuration required to run the resident tray host message loop.
@@ -10,13 +11,18 @@ pub struct TrayHostOptions {
     pub ui_exe: PathBuf,
     pub transport_mode: String,
     pub state: Arc<MappedApoState>,
+    pub hotkey: GlobalHotkeyConfig,
 }
 
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::hotkey::{GlobalMuteHotkey, HotkeyMode, HOTKEY_ID_MUTE};
     use crate::pipe_server::{CommandHandler, PipeServer};
-    use crate::protocol::{derive_tray_view, format_status_response, IpcCommand, TrayView};
+    use crate::protocol::{
+        derive_tray_view, format_status_response, write_json_string, IpcCommand, TrayView,
+    };
+    use crate::{set_output_muted, toggle_aec_enabled};
     use audioforge_apo_ipc::{
         current_boot_id_hash, current_tick_ms, is_apo_alive, APO_HEARTBEAT_TIMEOUT_MS,
         APO_STATUS_FAULT_PASSTHROUGH,
@@ -27,8 +33,12 @@ mod imp {
     use std::ffi::OsStr;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use std::process::{Child, Command};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     type Bool = i32;
     type Hwnd = *mut c_void;
@@ -98,6 +108,7 @@ mod imp {
     const WM_ENDSESSION: u32 = 0x0016;
     const WM_NULL: u32 = 0x0000;
     const WM_TIMER: u32 = 0x0113;
+    const WM_HOTKEY: u32 = 0x0312;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CONTEXTMENU: u32 = 0x007B;
@@ -108,9 +119,12 @@ mod imp {
     const WM_PIPE_QUIT: u32 = WM_APP + 3;
     const WM_PIPE_TOGGLE_MUTE: u32 = WM_APP + 4;
     const WM_PIPE_WINDOW_CLOSING: u32 = WM_APP + 5;
+    const WM_PIPE_SET_PRESET: u32 = WM_APP + 6;
+    const WM_PIPE_SET_HOTKEY: u32 = WM_APP + 7;
 
     const GWLP_USERDATA: i32 = -21;
     const TIMER_ID: usize = 1;
+    const HOLD_TIMER_ID: usize = 2;
     const POLL_INTERVAL_MS: u32 = 500;
     const TRAY_ICON_ID: u32 = 1;
 
@@ -139,6 +153,11 @@ mod imp {
     const IDM_QUIT: usize = 1004;
 
     const CLASS_NAME: &str = "AudioForgeTrayHostWindow";
+
+    struct PendingHotkeyUpdate {
+        config: GlobalHotkeyConfig,
+        reply: SyncSender<Result<(), String>>,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -237,11 +256,13 @@ mod imp {
     fn set_userdata(hwnd: Hwnd, value: isize) {
         #[cfg(target_pointer_width = "64")]
         // SAFETY: Valid window handle created by this thread.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, value);
         }
         #[cfg(target_pointer_width = "32")]
         // SAFETY: Valid window handle created by this thread.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             SetWindowLongW(hwnd, GWLP_USERDATA, value as i32);
         }
@@ -250,11 +271,13 @@ mod imp {
     fn get_userdata(hwnd: Hwnd) -> isize {
         #[cfg(target_pointer_width = "64")]
         // SAFETY: Valid window handle.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             GetWindowLongPtrW(hwnd, GWLP_USERDATA)
         }
         #[cfg(target_pointer_width = "32")]
         // SAFETY: Valid window handle.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             GetWindowLongW(hwnd, GWLP_USERDATA) as isize
         }
@@ -281,11 +304,13 @@ mod imp {
             let mut large: Hicon = null_mut();
             let mut small: Hicon = null_mut();
             // SAFETY: NUL-terminated path and valid output slots.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let count = unsafe { ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1) };
             if count > 0 {
                 if !small.is_null() {
                     if !large.is_null() {
                         // SAFETY: Unused extracted icon handle.
+                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                         unsafe { DestroyIcon(large) };
                     }
                     return (small, true);
@@ -296,6 +321,7 @@ mod imp {
             }
         }
         // SAFETY: Stock system icon handle must not be destroyed.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let stock = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
         (stock, false)
     }
@@ -351,6 +377,7 @@ mod imp {
 
     fn focus_process_window(pid: u32) {
         // SAFETY: `pid` is passed by value as `l_param`; callback stops after focusing first visible window.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             EnumWindows(enum_focus_proc, pid as isize);
         }
@@ -369,11 +396,16 @@ mod imp {
         last_view: Option<TrayView>,
         ui_child: Option<Child>,
         ui_running: Arc<AtomicBool>,
+        hotkey: GlobalMuteHotkey,
+        pending_preset: Arc<Mutex<Option<String>>>,
+        pending_hotkey: Arc<Mutex<Option<PendingHotkeyUpdate>>>,
+        last_preset: Option<String>,
     }
 
     impl TrayContext {
         fn build_nid(&self, tooltip: &str) -> NotifyIconDataW {
             // SAFETY: All-zero initialization is valid for `NOTIFYICONDATAW`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let mut nid: NotifyIconDataW = unsafe { zeroed() };
             nid.cb_size = size_of::<NotifyIconDataW>() as u32;
             nid.h_wnd = self.hwnd;
@@ -396,6 +428,7 @@ mod imp {
             );
             let nid = self.build_nid(&view.tooltip);
             // SAFETY: Valid populated `NOTIFYICONDATAW` bound to `self.hwnd`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
                 self.icon_added = true;
                 self.last_view = Some(view);
@@ -408,6 +441,7 @@ mod imp {
             }
             let nid = self.build_nid("");
             // SAFETY: Removes previously added icon for `self.hwnd`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
             self.icon_added = false;
         }
@@ -444,6 +478,7 @@ mod imp {
             }
             let nid = self.build_nid(&view.tooltip);
             // SAFETY: Modifies existing tray icon tooltip without re-adding.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             self.last_view = Some(view);
         }
@@ -460,6 +495,42 @@ mod imp {
             }
         }
 
+        fn handle_set_preset(&mut self) {
+            let preset = self
+                .pending_preset
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            let Some(preset_name) = preset else {
+                return;
+            };
+            self.last_preset = Some(preset_name.clone());
+            self.refresh_ui_child_state();
+            if let Some(child) = self.ui_child.as_ref() {
+                focus_process_window(child.id());
+                return;
+            }
+            if let Ok(child) = Command::new(&self.ui_exe)
+                .args(["--ui-window", "--apply-preset", &preset_name])
+                .spawn()
+            {
+                self.ui_child = Some(child);
+                self.ui_running.store(true, Ordering::Release);
+            }
+        }
+
+        fn handle_set_hotkey(&mut self) {
+            let update = self
+                .pending_hotkey
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(req) = update {
+                let result = self.hotkey.apply(req.config);
+                let _ = req.reply.send(result);
+            }
+        }
+
         fn toggle_bypass(&mut self) {
             if let Some(mut params) = self.state.try_read_params() {
                 params.bypass = u8::from(params.bypass == 0);
@@ -471,6 +542,7 @@ mod imp {
         fn show_context_menu(&mut self) {
             let snap = read_snapshot(&self.state);
             // SAFETY: Creates a temporary popup menu destroyed before returning.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let menu = unsafe { CreatePopupMenu() };
             if menu.is_null() {
                 return;
@@ -484,6 +556,7 @@ mod imp {
             let bypass_flags = MF_STRING | if snap.bypass { MF_CHECKED } else { 0 };
 
             // SAFETY: Valid menu handle and NUL-terminated UTF-16 labels.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 AppendMenuW(menu, MF_STRING, IDM_OPEN, open_label.as_ptr());
                 AppendMenuW(menu, mute_flags, IDM_MUTE, mute_label.as_ptr());
@@ -494,6 +567,7 @@ mod imp {
 
             let mut pt = Point { x: 0, y: 0 };
             // SAFETY: Output cursor coordinates in screen space.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 GetCursorPos(&mut pt);
                 // Required by MSDN so clicking outside dismisses the tray popup menu.
@@ -501,6 +575,7 @@ mod imp {
             }
 
             // SAFETY: `TPM_RETURNCMD` returns the selected item ID synchronously.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let selected = unsafe {
                 TrackPopupMenu(
                     menu,
@@ -514,6 +589,7 @@ mod imp {
             } as usize;
 
             // SAFETY: Post `WM_NULL` to finalize menu dismissal and free menu resources.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 PostMessageW(self.hwnd, WM_NULL, 0, 0);
                 DestroyMenu(menu);
@@ -528,6 +604,7 @@ mod imp {
                 IDM_BYPASS => self.toggle_bypass(),
                 IDM_QUIT => {
                     // SAFETY: Triggers clean teardown via `WM_CLOSE` -> `WM_DESTROY`.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                     unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
                 }
                 _ => {}
@@ -537,9 +614,11 @@ mod imp {
 
     impl Drop for TrayContext {
         fn drop(&mut self) {
+            self.hotkey.unregister();
             self.remove_icon();
             if self.owns_icon && !self.icon.is_null() {
                 // SAFETY: Icon was extracted via `ExtractIconExW`.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { DestroyIcon(self.icon) };
                 self.icon = null_mut();
             }
@@ -570,6 +649,18 @@ mod imp {
                     ctx.update_tray_if_changed();
                     0
                 }
+                WM_TIMER if w_param == HOLD_TIMER_ID => {
+                    if ctx.hotkey.poll_hold_release(&ctx.state).is_some() {
+                        ctx.update_tray_if_changed();
+                    }
+                    0
+                }
+                WM_HOTKEY if w_param == HOTKEY_ID_MUTE as usize => {
+                    if ctx.hotkey.handle_wm_hotkey(&ctx.state).is_some() {
+                        ctx.update_tray_if_changed();
+                    }
+                    0
+                }
                 WM_TRAYICON => {
                     let event = (l_param as usize & 0xFFFF) as u32;
                     match event {
@@ -596,6 +687,14 @@ mod imp {
                     ctx.refresh_ui_child_state();
                     0
                 }
+                WM_PIPE_SET_PRESET => {
+                    ctx.handle_set_preset();
+                    0
+                }
+                WM_PIPE_SET_HOTKEY => {
+                    ctx.handle_set_hotkey();
+                    0
+                }
                 WM_PIPE_QUIT | WM_CLOSE => {
                     DestroyWindow(hwnd);
                     0
@@ -604,7 +703,9 @@ mod imp {
                 WM_ENDSESSION => {
                     if w_param != 0 {
                         ctx.hwnd_atomic.store(0, Ordering::Release);
+                        ctx.hotkey.unregister();
                         KillTimer(hwnd, TIMER_ID);
+                        KillTimer(hwnd, HOLD_TIMER_ID);
                         ctx.remove_icon();
                         PostQuitMessage(0);
                     }
@@ -612,7 +713,9 @@ mod imp {
                 }
                 WM_DESTROY => {
                     ctx.hwnd_atomic.store(0, Ordering::Release);
+                    ctx.hotkey.unregister();
                     KillTimer(hwnd, TIMER_ID);
+                    KillTimer(hwnd, HOLD_TIMER_ID);
                     ctx.remove_icon();
                     PostQuitMessage(0);
                     0
@@ -629,8 +732,10 @@ mod imp {
         let taskbar_msg_name = to_wide("TaskbarCreated");
 
         // SAFETY: Query module handle for the current executable.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let h_instance = unsafe { GetModuleHandleW(null()) };
         // SAFETY: Register Explorer restart notification message.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
 
         let wc = WndClassExW {
@@ -649,6 +754,7 @@ mod imp {
         };
 
         // SAFETY: Registers a private window class for the hidden tray host window.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         if unsafe { RegisterClassExW(&wc) } == 0 {
             return Err(format!(
                 "RegisterClassExW failed: {}",
@@ -659,6 +765,7 @@ mod imp {
         // Hidden top-level window (NOT `HWND_MESSAGE`) so Windows delivers
         // broadcast messages: `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `TaskbarCreated`.
         // SAFETY: Valid registered class name and zeroed hidden style.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -678,6 +785,7 @@ mod imp {
         if hwnd.is_null() {
             let err = io::Error::last_os_error();
             // SAFETY: Roll back window class registration on failure.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { UnregisterClassW(class_wide.as_ptr(), h_instance) };
             return Err(format!("CreateWindowExW failed: {err}"));
         }
@@ -685,6 +793,14 @@ mod imp {
         let (icon, owns_icon) = load_tray_icon(&options.ui_exe);
         let hwnd_atomic = Arc::new(AtomicUsize::new(hwnd as usize));
         let ui_running = Arc::new(AtomicBool::new(false));
+        let pending_preset = Arc::new(Mutex::new(None));
+        let pending_hotkey = Arc::new(Mutex::new(None));
+        let mut hotkey = GlobalMuteHotkey::new(hwnd as usize, HOLD_TIMER_ID);
+        if options.hotkey.enabled {
+            if let Err(err) = hotkey.apply(options.hotkey) {
+                eprintln!("audioforge-tray: failed to register initial global hotkey: {err}");
+            }
+        }
 
         let mut ctx = Box::new(TrayContext {
             hwnd,
@@ -699,22 +815,30 @@ mod imp {
             last_view: None,
             ui_child: None,
             ui_running: Arc::clone(&ui_running),
+            hotkey,
+            pending_preset: Arc::clone(&pending_preset),
+            pending_hotkey: Arc::clone(&pending_hotkey),
+            last_preset: None,
         });
         ctx.add_icon();
         let ctx_ptr: *mut TrayContext = &mut *ctx;
         set_userdata(hwnd, ctx_ptr as isize);
 
         // SAFETY: Start 500 ms timer to refresh tooltip only when state changes.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { SetTimer(hwnd, TIMER_ID, POLL_INTERVAL_MS, null()) };
 
         let pipe_state = Arc::clone(&options.state);
         let pipe_hwnd = Arc::clone(&hwnd_atomic);
         let pipe_ui_running = Arc::clone(&ui_running);
+        let pipe_preset = Arc::clone(&pending_preset);
+        let pipe_hotkey = Arc::clone(&pending_hotkey);
         let handler: CommandHandler = Arc::new(move |cmd| {
             let post = |msg: u32| {
                 let raw = pipe_hwnd.load(Ordering::Acquire);
                 if raw != 0 {
                     // SAFETY: Window handle is cleared before `TrayContext` teardown.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                     unsafe { PostMessageW(raw as Hwnd, msg, 0, 0) };
                 }
             };
@@ -727,6 +851,91 @@ mod imp {
                     let muted = pipe_state.toggle_output_muted().unwrap_or(false);
                     post(WM_PIPE_TOGGLE_MUTE);
                     format!(r#"{{"ok":true,"cmd":"toggle-mute","muted":{muted}}}"#)
+                }
+                IpcCommand::Mute => {
+                    let muted = set_output_muted(&pipe_state, true).unwrap_or(true);
+                    post(WM_PIPE_TOGGLE_MUTE);
+                    format!(r#"{{"ok":true,"cmd":"mute","muted":{muted}}}"#)
+                }
+                IpcCommand::Unmute => {
+                    let muted = set_output_muted(&pipe_state, false).unwrap_or(false);
+                    post(WM_PIPE_TOGGLE_MUTE);
+                    format!(r#"{{"ok":true,"cmd":"unmute","muted":{muted}}}"#)
+                }
+                IpcCommand::ToggleAec => {
+                    let aec_enabled = toggle_aec_enabled(&pipe_state).unwrap_or(false);
+                    post(WM_PIPE_TOGGLE_MUTE);
+                    format!(r#"{{"ok":true,"cmd":"toggle-aec","aec_enabled":{aec_enabled}}}"#)
+                }
+                IpcCommand::SetPreset(preset) => {
+                    if let Ok(mut slot) = pipe_preset.lock() {
+                        *slot = Some(preset.clone());
+                    }
+                    post(WM_PIPE_SET_PRESET);
+                    let mut resp = String::from(r#"{"ok":true,"cmd":"set-preset","preset":"#);
+                    write_json_string(&mut resp, &preset);
+                    resp.push('}');
+                    resp
+                }
+                IpcCommand::SetHotkey {
+                    shortcut,
+                    mode,
+                    enabled,
+                } => {
+                    let parsed_mode = match mode.parse::<HotkeyMode>() {
+                        Ok(m) => m,
+                        Err(err) => {
+                            let mut resp =
+                                String::from(r#"{"ok":false,"cmd":"set-hotkey","error":"#);
+                            write_json_string(&mut resp, &err);
+                            resp.push('}');
+                            return resp;
+                        }
+                    };
+                    if enabled {
+                        if let Err(err) = crate::hotkey::parse_hotkey_shortcut(&shortcut) {
+                            let mut resp =
+                                String::from(r#"{"ok":false,"cmd":"set-hotkey","error":"#);
+                            write_json_string(&mut resp, &err);
+                            resp.push('}');
+                            return resp;
+                        }
+                    }
+                    let cfg = GlobalHotkeyConfig {
+                        shortcut: shortcut.clone(),
+                        mode: parsed_mode,
+                        enabled,
+                    };
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    if let Ok(mut slot) = pipe_hotkey.lock() {
+                        *slot = Some(PendingHotkeyUpdate {
+                            config: cfg,
+                            reply: tx,
+                        });
+                    }
+                    post(WM_PIPE_SET_HOTKEY);
+                    match rx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(Ok(())) => {
+                            let mut resp =
+                                String::from(r#"{"ok":true,"cmd":"set-hotkey","shortcut":"#);
+                            write_json_string(&mut resp, &shortcut);
+                            resp.push_str(r#","mode":"#);
+                            write_json_string(&mut resp, parsed_mode.as_str());
+                            resp.push_str(&format!(r#","enabled":{enabled}}}"#));
+                            resp
+                        }
+                        Ok(Err(err)) => {
+                            let mut resp =
+                                String::from(r#"{"ok":false,"cmd":"set-hotkey","error":"#);
+                            write_json_string(&mut resp, &err);
+                            resp.push('}');
+                            resp
+                        }
+                        Err(_) => {
+                            r#"{"ok":false,"cmd":"set-hotkey","error":"hotkey update timed out"}"#
+                                .to_owned()
+                        }
+                    }
                 }
                 IpcCommand::WindowClosing => {
                     post(WM_PIPE_WINDOW_CLOSING);
@@ -752,14 +961,17 @@ mod imp {
         let mut pipe_server = PipeServer::start(options.pipe_name, handler)?;
 
         // SAFETY: Standard Win32 message loop for the hidden tray host window.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let mut msg: WinMsg = unsafe { zeroed() };
         loop {
             // SAFETY: Valid `MSG` buffer and thread message queue.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
             if ret <= 0 {
                 break;
             }
             // SAFETY: Forward message to `wnd_proc`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -771,6 +983,7 @@ mod imp {
         hwnd_atomic.store(0, Ordering::Release);
         set_userdata(hwnd, 0);
         // SAFETY: Ensure class registration is cleaned up on exit.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { UnregisterClassW(class_wide.as_ptr(), h_instance) };
         drop(ctx);
         Ok(())

@@ -1,5 +1,6 @@
 //! Native Win32 resident tray host library for AudioForge Direct APO mode.
 
+pub mod hotkey;
 pub mod pipe_server;
 pub mod protocol;
 pub mod tray_win32;
@@ -7,12 +8,64 @@ pub mod tray_win32;
 use audioforge_apo_ipc::MappedApoState;
 use std::path::PathBuf;
 
-pub use pipe_server::{CommandHandler, PipeServer};
+pub use hotkey::{
+    parse_hotkey_shortcut, GlobalHotkeyConfig, GlobalMuteHotkey, HotkeyMode, HOLD_RELEASE_POLL_MS,
+    HOTKEY_ID_MUTE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+};
+pub use pipe_server::{send_pipe_command, CommandHandler, PipeServer};
 pub use protocol::{
     default_user_scope, derive_tray_view, format_status_response, parse_command,
-    pipe_name_for_scope, IpcCommand, TrayTone, TrayView, PIPE_PREFIX, TRAY_TOOLTIP_LIMIT,
+    pipe_name_for_scope, write_json_string, IpcCommand, TrayTone, TrayView, PIPE_PREFIX,
+    TRAY_TOOLTIP_LIMIT,
 };
 pub use tray_win32::{run_tray_host, TrayHostOptions};
+
+/// Set `params.output_muted` idempotently in `state.bin`.
+pub fn set_output_muted(state: &MappedApoState, muted: bool) -> Option<bool> {
+    let mut params = state.try_read_params()?;
+    params.output_muted = u8::from(muted);
+    state.write_params(&params);
+    Some(muted)
+}
+
+/// Flip `params.aec_enabled` atomically in `state.bin`, returning the new state.
+pub fn toggle_aec_enabled(state: &MappedApoState) -> Option<bool> {
+    let mut params = state.try_read_params()?;
+    let next = params.aec_enabled == 0;
+    params.aec_enabled = u8::from(next);
+    state.write_params(&params);
+    Some(next)
+}
+
+/// One-shot CLI client command sent over the named pipe to a running tray host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliCommand {
+    Mute,
+    Unmute,
+    ToggleMute,
+    ToggleAec,
+    Preset(String),
+    StatusJson,
+}
+
+impl CliCommand {
+    /// Encode this CLI command as a wire payload understood by [`parse_command`].
+    pub fn to_wire_payload(&self) -> String {
+        match self {
+            Self::Mute => "mute".to_owned(),
+            Self::Unmute => "unmute".to_owned(),
+            Self::ToggleMute => "toggle-mute".to_owned(),
+            Self::ToggleAec => "toggle-aec".to_owned(),
+            Self::Preset(name) => {
+                let mut out = String::from(r#"{"cmd":"set-preset","preset":"#);
+                write_json_string(&mut out, name);
+                out.push('}');
+                out
+            }
+            Self::StatusJson => "status".to_owned(),
+        }
+    }
+}
 
 /// Parsed command-line options for `audioforge-tray`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +76,9 @@ pub struct TrayConfig {
     pub state_path: Option<PathBuf>,
     pub user_scope: Option<String>,
     pub transport_mode: String,
+    pub hotkey: Option<String>,
+    pub hotkey_mode: HotkeyMode,
+    pub cli_command: Option<CliCommand>,
 }
 
 impl Default for TrayConfig {
@@ -38,8 +94,19 @@ impl Default for TrayConfig {
             state_path: None,
             user_scope: None,
             transport_mode: "direct_apo".to_owned(),
+            hotkey: None,
+            hotkey_mode: HotkeyMode::Toggle,
+            cli_command: None,
         }
     }
+}
+
+fn set_cli_command(slot: &mut Option<CliCommand>, cmd: CliCommand) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("specify only one CLI client command per invocation".to_owned());
+    }
+    *slot = Some(cmd);
+    Ok(())
 }
 
 /// Parse CLI arguments (excluding `argv[0]`).
@@ -88,15 +155,43 @@ where
                     }
                 }
             }
+            "--hotkey" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --hotkey".to_owned())?;
+                parse_hotkey_shortcut(&value)?;
+                cfg.hotkey = Some(value);
+            }
+            "--hotkey-mode" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --hotkey-mode".to_owned())?;
+                cfg.hotkey_mode = value.parse::<HotkeyMode>()?;
+            }
+            "--mute" => set_cli_command(&mut cfg.cli_command, CliCommand::Mute)?,
+            "--unmute" => set_cli_command(&mut cfg.cli_command, CliCommand::Unmute)?,
+            "--toggle-mute" => set_cli_command(&mut cfg.cli_command, CliCommand::ToggleMute)?,
+            "--toggle-aec" => set_cli_command(&mut cfg.cli_command, CliCommand::ToggleAec)?,
+            "--preset" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --preset".to_owned())?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("--preset must not be empty".to_owned());
+                }
+                set_cli_command(&mut cfg.cli_command, CliCommand::Preset(trimmed.to_owned()))?;
+            }
+            "--status-json" => set_cli_command(&mut cfg.cli_command, CliCommand::StatusJson)?,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     Ok(cfg)
 }
 
-/// Validate ABI header, IPC command parsing, pipe naming, and tray view logic in memory.
+/// Validate ABI header, IPC command parsing, hotkey parser, pipe naming, and tray view logic in memory.
 ///
-/// Touches neither `%ProgramData%` nor the Win32 shell/tray icon.
+/// Touches neither `%ProgramData%`, pipes, hotkeys, nor the Win32 shell/tray icon.
 pub fn run_smoke_test() -> Result<(), String> {
     let state = MappedApoState::new_in_memory();
     if !state.validate_header() {
@@ -105,15 +200,47 @@ pub fn run_smoke_test() -> Result<(), String> {
     if state.toggle_output_muted() != Some(true) || state.toggle_output_muted() != Some(false) {
         return Err("SharedApoState toggle_output_muted smoke check failed".to_owned());
     }
+    if set_output_muted(&state, true) != Some(true)
+        || set_output_muted(&state, false) != Some(false)
+    {
+        return Err("set_output_muted smoke check failed".to_owned());
+    }
+    if toggle_aec_enabled(&state) != Some(true) || toggle_aec_enabled(&state) != Some(false) {
+        return Err("toggle_aec_enabled smoke check failed".to_owned());
+    }
+
+    let _ = parse_hotkey_shortcut("Ctrl+Alt+M")?;
 
     let cases = [
         ("activate", IpcCommand::Activate),
         ("toggle-mute", IpcCommand::ToggleMute),
+        ("mute", IpcCommand::Mute),
+        ("unmute", IpcCommand::Unmute),
+        ("toggle-aec", IpcCommand::ToggleAec),
+        (
+            "set-preset Studio Warm",
+            IpcCommand::SetPreset("Studio Warm".to_owned()),
+        ),
         ("quit", IpcCommand::Quit),
         ("window-closing", IpcCommand::WindowClosing),
         ("status", IpcCommand::Status),
         (r#"{"cmd":"activate"}"#, IpcCommand::Activate),
         (r#"{"cmd":"toggle-mute"}"#, IpcCommand::ToggleMute),
+        (r#"{"cmd":"mute"}"#, IpcCommand::Mute),
+        (r#"{"cmd":"unmute"}"#, IpcCommand::Unmute),
+        (r#"{"cmd":"toggle-aec"}"#, IpcCommand::ToggleAec),
+        (
+            r#"{"cmd":"set-preset","preset":"Studio Warm"}"#,
+            IpcCommand::SetPreset("Studio Warm".to_owned()),
+        ),
+        (
+            r#"{"cmd":"set-hotkey","shortcut":"Ctrl+Alt+M","mode":"hold","enabled":true}"#,
+            IpcCommand::SetHotkey {
+                shortcut: "Ctrl+Alt+M".to_owned(),
+                mode: "hold".to_owned(),
+                enabled: true,
+            },
+        ),
         (r#"{"cmd":"quit"}"#, IpcCommand::Quit),
         (r#"{"cmd":"window-closing"}"#, IpcCommand::WindowClosing),
         (r#"{"cmd":"status"}"#, IpcCommand::Status),
@@ -157,6 +284,14 @@ mod tests {
             parse_command("  toggle-mute\r\n"),
             Some(IpcCommand::ToggleMute)
         );
+        assert_eq!(parse_command("mute"), Some(IpcCommand::Mute));
+        assert_eq!(parse_command("unmute"), Some(IpcCommand::Unmute));
+        assert_eq!(parse_command("toggle-aec"), Some(IpcCommand::ToggleAec));
+        assert_eq!(
+            parse_command("set-preset Studio Warm"),
+            Some(IpcCommand::SetPreset("Studio Warm".to_owned()))
+        );
+        assert_eq!(parse_command("set-preset   "), None);
         assert_eq!(parse_command("quit"), Some(IpcCommand::Quit));
         assert_eq!(
             parse_command("window-closing"),
@@ -176,6 +311,28 @@ mod tests {
             parse_command(r#"{"cmd":"status","extra":1}"#),
             Some(IpcCommand::Status)
         );
+        assert_eq!(
+            parse_command(r#"{"preset":"Studio \"Warm\" \\ v2","cmd":"set-preset"}"#),
+            Some(IpcCommand::SetPreset(r#"Studio "Warm" \ v2"#.to_owned()))
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"set-hotkey","shortcut":"Ctrl+Alt+M","mode":"hold","enabled":true}"#
+            ),
+            Some(IpcCommand::SetHotkey {
+                shortcut: "Ctrl+Alt+M".to_owned(),
+                mode: "hold".to_owned(),
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"set-hotkey","enabled":false,"mode":"toggle"}"#),
+            Some(IpcCommand::SetHotkey {
+                shortcut: String::new(),
+                mode: "toggle".to_owned(),
+                enabled: false,
+            })
+        );
 
         assert_eq!(parse_command(""), None);
         assert_eq!(parse_command("   "), None);
@@ -183,6 +340,38 @@ mod tests {
         assert_eq!(parse_command(r#"{"cmd":"unknown"}"#), None);
         assert_eq!(parse_command(r#"{"other":"status"}"#), None);
         assert_eq!(parse_command(r#"{"cmd":"status""#), None);
+        assert_eq!(
+            parse_command(r#"{"cmd":"set-preset","preset":"   "}"#),
+            None
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"set-hotkey","shortcut":"Ctrl+Alt+M","mode":"bogus","enabled":true}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn state_mutation_round_trips_mute_unmute_and_toggle_aec() {
+        let state = MappedApoState::new_in_memory();
+
+        assert_eq!(set_output_muted(&state, true), Some(true));
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+        // Idempotent second call keeps muted = 1.
+        assert_eq!(set_output_muted(&state, true), Some(true));
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+
+        assert_eq!(set_output_muted(&state, false), Some(false));
+        assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+        assert_eq!(set_output_muted(&state, false), Some(false));
+        assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+
+        assert_eq!(state.try_read_params().unwrap().aec_enabled, 0);
+        assert_eq!(toggle_aec_enabled(&state), Some(true));
+        assert_eq!(state.try_read_params().unwrap().aec_enabled, 1);
+        assert_eq!(toggle_aec_enabled(&state), Some(false));
+        assert_eq!(state.try_read_params().unwrap().aec_enabled, 0);
     }
 
     #[test]
@@ -238,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_cli_flags_and_rejects_bad_transport() {
+    fn parses_cli_flags_daemon_and_client_commands() {
         let cfg = parse_args([
             "--smoke-test",
             "--ui-exe",
@@ -249,6 +438,10 @@ mod tests {
             "S-1-5-21-99",
             "--transport",
             "virtual_cable",
+            "--hotkey",
+            "Ctrl+Alt+M",
+            "--hotkey-mode",
+            "hold",
         ])
         .expect("parse_args");
         assert!(cfg.smoke_test);
@@ -256,7 +449,44 @@ mod tests {
         assert_eq!(cfg.state_path, Some(PathBuf::from(r"C:\Temp\state.bin")));
         assert_eq!(cfg.user_scope.as_deref(), Some("S-1-5-21-99"));
         assert_eq!(cfg.transport_mode, "virtual_cable");
+        assert_eq!(cfg.hotkey.as_deref(), Some("Ctrl+Alt+M"));
+        assert_eq!(cfg.hotkey_mode, HotkeyMode::Hold);
+        assert_eq!(cfg.cli_command, None);
 
+        assert_eq!(
+            parse_args(["--mute"]).unwrap().cli_command,
+            Some(CliCommand::Mute)
+        );
+        assert_eq!(
+            parse_args(["--unmute"]).unwrap().cli_command,
+            Some(CliCommand::Unmute)
+        );
+        assert_eq!(
+            parse_args(["--toggle-mute"]).unwrap().cli_command,
+            Some(CliCommand::ToggleMute)
+        );
+        assert_eq!(
+            parse_args(["--toggle-aec"]).unwrap().cli_command,
+            Some(CliCommand::ToggleAec)
+        );
+        assert_eq!(
+            parse_args(["--preset", "Studio Warm"]).unwrap().cli_command,
+            Some(CliCommand::Preset("Studio Warm".to_owned()))
+        );
+        assert_eq!(
+            parse_args(["--status-json"]).unwrap().cli_command,
+            Some(CliCommand::StatusJson)
+        );
+
+        assert_eq!(
+            CliCommand::Preset("Studio \"Warm\"".to_owned()).to_wire_payload(),
+            r#"{"cmd":"set-preset","preset":"Studio \"Warm\""}"#
+        );
+
+        assert!(parse_args(["--mute", "--unmute"]).is_err());
+        assert!(parse_args(["--preset", "  "]).is_err());
+        assert!(parse_args(["--hotkey", "M"]).is_err());
+        assert!(parse_args(["--hotkey-mode", "bogus"]).is_err());
         assert!(parse_args(["--transport", "bogus"]).is_err());
         assert!(parse_args(["--unknown"]).is_err());
         assert!(parse_args(["--ui-exe"]).is_err());

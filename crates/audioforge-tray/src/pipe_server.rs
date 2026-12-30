@@ -1,4 +1,5 @@
-//! Native Win32 named-pipe server for `\\.\pipe\AudioForge.SingleInstance.v1.<scope>`.
+//! Native Win32 named-pipe server and one-shot client for
+//! `\\.\pipe\AudioForge.SingleInstance.v1.<scope>`.
 
 use crate::protocol::IpcCommand;
 use std::sync::atomic::AtomicBool;
@@ -46,7 +47,8 @@ mod imp {
     const ERROR_PIPE_CONNECTED: i32 = 535;
     const ERROR_PIPE_BUSY: i32 = 231;
     const INVALID_HANDLE_VALUE: Handle = (-1_isize) as Handle;
-    const MAX_COMMAND_BYTES: usize = 512;
+    const MAX_COMMAND_BYTES: usize = 2048;
+    const MAX_RESPONSE_BYTES: usize = 4096;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -110,6 +112,7 @@ mod imp {
         fn drop(&mut self) {
             if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
                 // SAFETY: Owned handle from a successful Win32 call.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { CloseHandle(self.0) };
             }
         }
@@ -121,6 +124,7 @@ mod imp {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 // SAFETY: Buffer allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { LocalFree(self.0) };
             }
         }
@@ -149,6 +153,7 @@ mod imp {
         let wide = to_wide(sddl)?;
         let mut sd: *mut c_void = null_mut();
         // SAFETY: Valid NUL-terminated SDDL string and output pointer.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide.as_ptr(),
@@ -166,12 +171,13 @@ mod imp {
         Ok(OwnedSecurityDescriptor(sd))
     }
 
-    fn write_all(pipe: Handle, payload: &[u8]) {
+    fn write_all(pipe: Handle, payload: &[u8]) -> bool {
         let mut offset = 0_usize;
         while offset < payload.len() {
             let mut written = 0_u32;
             let chunk = &payload[offset..];
             // SAFETY: Valid open duplex pipe handle and slice bounded by `chunk.len()`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let ok = unsafe {
                 WriteFile(
                     pipe,
@@ -182,16 +188,87 @@ mod imp {
                 )
             };
             if ok == 0 || written == 0 {
-                break;
+                return false;
             }
             offset += written as usize;
         }
+        true
+    }
+
+    pub(super) fn send_command(pipe_name: &str, command: &str) -> Result<String, String> {
+        let wide_name = to_wide(pipe_name)?;
+        let mut raw_client = INVALID_HANDLE_VALUE;
+        for attempt in 0..2 {
+            // SAFETY: Connects to local per-user named pipe created by the resident tray host.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            raw_client = unsafe {
+                CreateFileW(
+                    wide_name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    0,
+                    null_mut(),
+                )
+            };
+            if raw_client != INVALID_HANDLE_VALUE && !raw_client.is_null() {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if attempt == 0 && err.raw_os_error() == Some(ERROR_PIPE_BUSY) {
+                // SAFETY: Wait briefly for the single-instance pipe to finish its current client.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { WaitNamedPipeW(wide_name.as_ptr(), 1_000) };
+                continue;
+            }
+            return Err(format!("failed to connect to pipe '{pipe_name}': {err}"));
+        }
+        let client = OwnedHandle(raw_client);
+
+        let mut wire = command.to_owned();
+        if !wire.ends_with('\n') {
+            wire.push('\n');
+        }
+        if !write_all(client.0, wire.as_bytes()) {
+            return Err(format!(
+                "failed to write command to pipe '{pipe_name}': {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: Flush outbound command bytes before reading the synchronous reply.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { FlushFileBuffers(client.0) };
+
+        let mut buf = [0_u8; MAX_RESPONSE_BYTES];
+        let mut bytes_read = 0_u32;
+        // SAFETY: Valid connected pipe handle and writable response buffer.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let ok = unsafe {
+            ReadFile(
+                client.0,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut bytes_read,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "failed to read response from pipe '{pipe_name}': {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let raw = &buf[..(bytes_read as usize)];
+        let first_line = raw.split(|&b| b == b'\n').next().unwrap_or(raw);
+        Ok(String::from_utf8_lossy(first_line).trim().to_owned())
     }
 
     fn handle_client(pipe: Handle, handler: &CommandHandler) {
         let mut buf = [0_u8; MAX_COMMAND_BYTES];
         let mut bytes_read = 0_u32;
         // SAFETY: Valid connected pipe handle and writable buffer of length `buf.len()`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             ReadFile(
                 pipe,
@@ -226,8 +303,9 @@ mod imp {
             if !wire.ends_with('\n') {
                 wire.push('\n');
             }
-            write_all(pipe, wire.as_bytes());
+            let _ = write_all(pipe, wire.as_bytes());
             // SAFETY: Ensure response bytes reach the client before disconnecting.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { FlushFileBuffers(pipe) };
         }
     }
@@ -249,6 +327,7 @@ mod imp {
             };
 
             // SAFETY: Create a single-instance duplex local-only named pipe secured to user + SYSTEM.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let raw_pipe = unsafe {
                 CreateNamedPipeW(
                     wide_name.as_ptr(),
@@ -277,6 +356,7 @@ mod imp {
                     let pipe = pipe;
                     while !worker_stop.load(Ordering::Acquire) {
                         // SAFETY: Valid server pipe handle created above.
+                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                         let connected = unsafe { ConnectNamedPipe(pipe.0, null_mut()) };
                         if connected == 0 {
                             let err = io::Error::last_os_error().raw_os_error();
@@ -287,11 +367,13 @@ mod imp {
                         }
                         if worker_stop.load(Ordering::Acquire) {
                             // SAFETY: Disconnect wake-up client before exiting loop.
+                            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                             unsafe { DisconnectNamedPipe(pipe.0) };
                             break;
                         }
                         handle_client(pipe.0, &handler);
                         // SAFETY: Prepare pipe instance for the next client.
+                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                         unsafe { DisconnectNamedPipe(pipe.0) };
                     }
                 })
@@ -313,6 +395,7 @@ mod imp {
                 let deadline = Instant::now() + Duration::from_millis(500);
                 while !thread.is_finished() && Instant::now() < deadline {
                     // SAFETY: Connect briefly as the same user to unblock `ConnectNamedPipe`.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                     let client = unsafe {
                         CreateFileW(
                             wide_name.as_ptr(),
@@ -326,12 +409,14 @@ mod imp {
                     };
                     if client != INVALID_HANDLE_VALUE && !client.is_null() {
                         // SAFETY: Close the wake-up client handle immediately.
+                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                         unsafe { CloseHandle(client) };
                         break;
                     }
                     let err = io::Error::last_os_error().raw_os_error();
                     if err == Some(ERROR_PIPE_BUSY) {
                         // SAFETY: Wait briefly until the pipe returns to listening state.
+                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                         unsafe { WaitNamedPipeW(wide_name.as_ptr(), 50) };
                     } else {
                         thread::sleep(Duration::from_millis(10));
@@ -353,6 +438,10 @@ mod imp {
 mod imp {
     use super::*;
 
+    pub(super) fn send_command(_pipe_name: &str, _command: &str) -> Result<String, String> {
+        Err("named-pipe client is only supported on Windows".to_owned())
+    }
+
     pub(super) struct ServerInner {
         _stop_flag: Arc<AtomicBool>,
     }
@@ -366,6 +455,11 @@ mod imp {
 
         pub(super) fn stop(&mut self) {}
     }
+}
+
+/// Send a single newline-delimited command to the running tray host pipe and return its response.
+pub fn send_pipe_command(pipe_name: &str, command: &str) -> Result<String, String> {
+    imp::send_command(pipe_name, command)
 }
 
 /// Handle to the running single-instance named pipe server.

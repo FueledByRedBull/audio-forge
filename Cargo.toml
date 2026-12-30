@@ -4,6 +4,7 @@ members = [
     "crates/audioforge-dsp",
     "crates/audioforge-apo-ipc",
     "crates/audioforge-apo-ctl",
+    "crates/audioforge-apo",
     "crates/audioforge-tray",
 ]
 resolver = "2"

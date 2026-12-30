@@ -18,6 +18,8 @@ from .win_power_session import (
     PowerSessionEvent,
     PowerSessionLifecycleController,
     WinPowerSessionFilter,
+    register_wts_notifications,
+    unregister_wts_notifications,
 )
 
 logger = logging.getLogger(__name__)
@@ -291,6 +293,7 @@ class PlatformServicesCoordinator:
         self.status_pill: Any | None = None
         self.power_filter: WinPowerSessionFilter | None = None
         self._power_controller: _CoordinatorPowerController | None = None
+        self._wts_hwnd: int = 0
 
         self._input_device_name: str | None = None
         self._volume_lock_enabled = False
@@ -429,7 +432,7 @@ class PlatformServicesCoordinator:
         except Exception:
             logger.warning("Failed to synchronize app preset matcher", exc_info=True)
 
-    def install_power_filter(self, app: Any) -> bool:
+    def install_power_filter(self, app: Any, window: Any | None = None) -> bool:
         """Install the Win32 power/session native event filter onto ``app``."""
 
         if not self._is_windows or app is None:
@@ -437,28 +440,45 @@ class PlatformServicesCoordinator:
         install = getattr(app, "installNativeEventFilter", None)
         if not callable(install):
             return False
-        if self.power_filter is not None:
-            return True
-        inner = PowerSessionLifecycleController(
-            is_running=lambda: True,
-            on_release=self._handle_power_release,
-            on_resume=self._handle_power_resume,
-            release_on_lock=self._power_release_on_lock,
-        )
-        controller = _CoordinatorPowerController(self, inner)
-        event_filter = WinPowerSessionFilter(controller)  # type: ignore[arg-type]
-        try:
-            install(event_filter)
-        except Exception:
-            logger.warning("Could not install Windows power/session filter", exc_info=True)
-            event_filter.close()
-            return False
-        self._power_controller = controller
-        self.power_filter = event_filter
+        if self.power_filter is None:
+            inner = PowerSessionLifecycleController(
+                is_running=lambda: True,
+                on_release=self._handle_power_release,
+                on_resume=self._handle_power_resume,
+                release_on_lock=self._power_release_on_lock,
+            )
+            controller = _CoordinatorPowerController(self, inner)
+            event_filter = WinPowerSessionFilter(controller)  # type: ignore[arg-type]
+            try:
+                install(event_filter)
+            except Exception:
+                logger.warning("Could not install Windows power/session filter", exc_info=True)
+                event_filter.close()
+                return False
+            self._power_controller = controller
+            self.power_filter = event_filter
+        if window is not None and self._wts_hwnd <= 0:
+            win_id_fn = getattr(window, "winId", None)
+            if callable(win_id_fn):
+                try:
+                    raw_win_id: Any = win_id_fn()
+                    hwnd = int(raw_win_id)
+                except Exception:
+                    hwnd = 0
+                if hwnd > 0 and register_wts_notifications(hwnd):
+                    self._wts_hwnd = hwnd
         return True
 
     def uninstall_power_filter(self, app: Any | None = None) -> None:
         """Detach and close the Win32 power/session native event filter."""
+
+        hwnd = self._wts_hwnd
+        self._wts_hwnd = 0
+        if hwnd > 0:
+            try:
+                unregister_wts_notifications(hwnd)
+            except Exception:
+                logger.debug("Error unregistering WTS notifications", exc_info=True)
 
         event_filter = self.power_filter
         self.power_filter = None

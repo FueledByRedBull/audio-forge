@@ -53,14 +53,12 @@ _V130_FLOAT_FIELDS = frozenset(
 _V130_ENUM_FIELDS: dict[str, frozenset[str]] = {
     "apo_status": frozenset(
         {
-            "ok",
-            "idle",
+            "unloaded",
             "active",
-            "passthrough",
-            "faulted",
-            "disconnected",
-            "unavailable",
-            "stopped",
+            "bypass",
+            "fault_passthrough",
+            "fault passthrough",
+            "disabled",
             "unknown",
             "other",
         }
@@ -68,12 +66,9 @@ _V130_ENUM_FIELDS: dict[str, frozenset[str]] = {
     "apo_slot": frozenset(
         {
             "none",
-            "a",
-            "b",
-            "slot_a",
-            "slot_b",
-            "primary",
-            "secondary",
+            "efx",
+            "sfx",
+            "mfx",
             "unknown",
             "other",
         }

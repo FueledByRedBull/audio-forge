@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QIcon
 
 from .. import dialogs
-from ..desktop_integration import activate_window, show_in_state
+from ..desktop_integration import activate_window, send_ipc_command, show_in_state
 from ..engine_session import QuitChoice
 from ..quick_scene import open_dialogs
 from ..theme import muted_icon
@@ -274,13 +274,37 @@ class DesktopIntegrationMixin:
                 logger.warning("Could not query Direct APO status before tray exit", exc_info=True)
         resident_tray_host = bool(self.__dict__.get("_resident_tray_host", False))
         if (
+            resident_tray_host
+            and not self.__dict__.get("_quitting", False)
+            and not os.environ.get("AUDIOFORGE_SMOKE_TEST")
+        ):
+            try:
+                send_ipc_command("window-closing")
+            except Exception:
+                logger.debug("Could not notify native tray of window close", exc_info=True)
+            self._quitting = True
+            self._shutdown()
+            app = QGuiApplication.instance()
+            if app is not None:
+                app.quit()
+            return
+        if (
             apo is not None
             and transport == "direct_apo"
-            and (apo_alive or resident_tray_host)
+            and apo_alive
             and not self.__dict__.get("_quitting", False)
             and not os.environ.get("AUDIOFORGE_SMOKE_TEST")
             and callable(getattr(apo, "launch_native_tray", None))
         ):
+            si = self.__dict__.get("single_instance")
+            if si is not None and callable(getattr(si, "close", None)):
+                try:
+                    si.close()
+                except Exception:
+                    logger.warning(
+                        "Could not release single-instance lock before launching native tray",
+                        exc_info=True,
+                    )
             try:
                 result = apo.launch_native_tray(
                     hotkey=str(getattr(config, "mute_hotkey", "") or ""),
@@ -304,6 +328,14 @@ class DesktopIntegrationMixin:
                 if app is not None:
                     app.quit()
                 return
+            if si is not None and callable(getattr(si, "acquire", None)):
+                try:
+                    si.acquire(activate_existing=False)
+                except Exception:
+                    logger.warning(
+                        "Could not re-acquire single-instance lock after tray launch failed",
+                        exc_info=True,
+                    )
         if not self.__dict__.get("_hidden_to_tray"):
             self._tray_icon.showMessage(
                 "AudioForge is running in the background",

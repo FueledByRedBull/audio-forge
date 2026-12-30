@@ -22,6 +22,7 @@ from ..config_parts.app_config import (
     AppPresetRule,
 )
 from . import platform_text
+from .apo_transport import normalize_endpoint_guid
 
 _LOG = logging.getLogger(__name__)
 _MAX_APP_PRESET_RULES = 64
@@ -419,11 +420,11 @@ class V130ControlsState(QObject):
     def _resolve_endpoint_id(self) -> str:
         configured = str(self._apo_endpoint_id or "").strip()
         if configured:
-            return configured
+            return normalize_endpoint_guid(configured)
         cfg = self._config()
         cfg_endpoint = str(getattr(cfg, "apo_endpoint_id", "") or "").strip() if cfg is not None else ""
         if cfg_endpoint:
-            return cfg_endpoint
+            return normalize_endpoint_guid(cfg_endpoint)
         input_choice = self._window_attr("input_choice", None)
         combo_fn = getattr(self._window, "_combo_device_identity", None)
         if input_choice is not None and callable(combo_fn):
@@ -433,7 +434,7 @@ class V130ControlsState(QObject):
                     for attr in ("endpoint_id", "device_id", "id"):
                         val = str(getattr(identity, attr, "") or "").strip()
                         if val:
-                            return val
+                            return normalize_endpoint_guid(val)
             except Exception:
                 _LOG.debug("Could not resolve input endpoint id", exc_info=True)
         return ""

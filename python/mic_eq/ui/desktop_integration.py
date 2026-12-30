@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -63,6 +64,7 @@ def _user_scope() -> str:
 
 _USER_SCOPE = _user_scope()
 SINGLE_INSTANCE_SERVER = f"AudioForge.SingleInstance.v1.{_USER_SCOPE}"
+UI_WINDOW_SERVER = f"AudioForge.UiWindow.v1.{_USER_SCOPE}"
 # A launch with one of these arguments controls the running host and exits.
 MUTE_ARGUMENT = "--mute"
 MUTE_COMMAND = "mute"
@@ -74,12 +76,93 @@ TOGGLE_AEC_ARGUMENT = "--toggle-aec"
 TOGGLE_AEC_COMMAND = "toggle-aec"
 PRESET_ARGUMENT = "--preset"
 SET_PRESET_COMMAND = "set-preset"
+APPLY_PRESET_ARGUMENT = "--apply-preset"
 STATUS_JSON_ARGUMENT = "--status-json"
 STATUS_COMMAND = "status"
+QUIT_COMMAND = "quit"
+SHOW_COMMAND = "show"
 TRAY_HOST_ARGUMENT = "--tray-host"
 UI_WINDOW_ARGUMENT = "--ui-window"
 MAX_IPC_COMMAND_BYTES = 4096
 MAX_IPC_RESPONSE_BYTES = 16384
+
+
+def ui_window_pipe_name() -> str:
+    """Return the per-user IPC endpoint name used by ``--ui-window``."""
+    return UI_WINDOW_SERVER
+
+
+def ui_window_lock_name() -> str:
+    """Return the per-user lock file name paired with ``ui_window_pipe_name()``."""
+    return f"AudioForge.UiWindow.{_USER_SCOPE}.lock"
+
+
+@dataclass(frozen=True, slots=True)
+class CliCommand:
+    """Parsed command-line options for AudioForge startup and IPC control."""
+
+    control_command: str | None = None
+    control_payload: dict[str, Any] = field(default_factory=dict)
+    login_startup: bool = False
+    tray_host: bool = False
+    ui_window: bool = False
+    apply_preset: str | None = None
+    toggle_mute_shortcut: bool = False
+
+
+def parse_cli_args(argv: Sequence[str]) -> CliCommand:
+    """Parse startup flags, ``--apply-preset``, and headless control commands.
+
+    ``--apply-preset <name>`` configures the initial preset when opening the
+    UI window and is deliberately NOT treated as a headless control command.
+    """
+    login_startup = False
+    tray_host = False
+    ui_window = False
+    apply_preset: str | None = None
+    toggle_mute_shortcut = False
+
+    count = len(argv)
+    index = 0
+    while index < count:
+        arg = argv[index]
+        if arg == "--":
+            break
+        if arg == LOGIN_STARTUP_ARGUMENT:
+            login_startup = True
+        elif arg == TRAY_HOST_ARGUMENT:
+            tray_host = True
+        elif arg == UI_WINDOW_ARGUMENT:
+            ui_window = True
+        elif arg == TOGGLE_MUTE_ARGUMENT:
+            toggle_mute_shortcut = True
+        elif arg == APPLY_PRESET_ARGUMENT:
+            if index + 1 < count:
+                candidate = argv[index + 1].strip()
+                if candidate and not candidate.startswith("--"):
+                    apply_preset = candidate
+                    index += 1
+        elif arg.startswith(f"{APPLY_PRESET_ARGUMENT}="):
+            candidate = arg[len(APPLY_PRESET_ARGUMENT) + 1 :].strip()
+            apply_preset = candidate or None
+        index += 1
+
+    control = parse_cli_control_command(argv)
+    control_command: str | None = None
+    control_payload: dict[str, Any] = {}
+    if control is not None:
+        control_command, raw_payload = control
+        control_payload = dict(raw_payload)
+
+    return CliCommand(
+        control_command=control_command,
+        control_payload=control_payload,
+        login_startup=login_startup,
+        tray_host=tray_host,
+        ui_window=ui_window,
+        apply_preset=apply_preset,
+        toggle_mute_shortcut=toggle_mute_shortcut,
+    )
 
 
 def parse_cli_control_command(argv: Sequence[str]) -> tuple[str, dict[str, Any]] | None:
@@ -627,19 +710,24 @@ class SingleInstanceCoordinator:
     def __init__(
         self,
         *,
-        server_name: str = SINGLE_INSTANCE_SERVER,
+        server_name: str | None = None,
         lock_path: Path | None = None,
+        lock_name: str | None = None,
     ) -> None:
-        self.server_name = str(server_name)
+        self.server_name = str(
+            SINGLE_INSTANCE_SERVER if server_name is None else server_name
+        )
         self._directory = _private_directory()
         if self._directory is not None:
             # A name given as an absolute path stays where it is. The directory already
             # belongs to this account, and a Unix socket path can't pass about 107 bytes,
             # so a long user name must not count against it twice.
             self.server_name = str(self._directory / self.server_name.replace(f".{_USER_SCOPE}", ""))
+        effective_lock_name = (
+            str(lock_name) if lock_name else f"AudioForge.SingleInstance.{_USER_SCOPE}.lock"
+        )
         self._lock_path = lock_path or (
-            (self._directory or Path(tempfile.gettempdir()))
-            / f"AudioForge.SingleInstance.{_USER_SCOPE}.lock"
+            (self._directory or Path(tempfile.gettempdir())) / effective_lock_name
         )
         self._server = QLocalServer()
         self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
@@ -678,6 +766,12 @@ class SingleInstanceCoordinator:
         if self._listen_for_activation():
             self._closed = False  # a closed coordinator can take the guard again
             return self.ACQUIRED
+        if activate_existing and self._request_activation():
+            lock_file = self._lock_file
+            self._lock_file = None
+            if lock_file is not None and lock_file.isLocked():
+                lock_file.unlock()
+            return self.FORWARDED
         lock_file = self._lock_file
         self._lock_file = None
         if lock_file is not None and lock_file.isLocked():
@@ -1007,6 +1101,16 @@ class SingleInstanceCoordinator:
         self._dispatch_activation()
 
 
+def send_ipc_command(command: str, *, server_name: str | None = None) -> bool:
+    """Send a plain-text IPC command to the running instance or native tray."""
+    try:
+        client = SingleInstanceCoordinator(server_name=server_name)
+        return client.send_command(command)
+    except Exception:
+        logger.debug("Could not send IPC command %r", command, exc_info=True)
+        return False
+
+
 def relaunch_with_software_rendering(
     instance: SingleInstanceCoordinator | None, bus: ApplicationBusService | None = None
 ) -> bool:
@@ -1046,12 +1150,16 @@ def relaunch_with_software_rendering(
 
 
 __all__ = [
+    "APPLY_PRESET_ARGUMENT",
+    "CliCommand",
     "GlobalMuteHotkey",
     "MUTE_ARGUMENT",
     "MUTE_COMMAND",
     "MuteHotkeyField",
     "PRESET_ARGUMENT",
+    "QUIT_COMMAND",
     "SET_PRESET_COMMAND",
+    "SHOW_COMMAND",
     "STATUS_COMMAND",
     "STATUS_JSON_ARGUMENT",
     "SingleInstanceCoordinator",
@@ -1061,12 +1169,17 @@ __all__ = [
     "TOGGLE_MUTE_COMMAND",
     "TRAY_HOST_ARGUMENT",
     "UI_WINDOW_ARGUMENT",
+    "UI_WINDOW_SERVER",
     "UNMUTE_ARGUMENT",
     "UNMUTE_COMMAND",
     "activate_window",
     "build_tray_tooltip",
+    "parse_cli_args",
     "parse_cli_control_command",
     "parse_global_hotkey",
     "relaunch_with_software_rendering",
+    "send_ipc_command",
     "shortcut_from_key",
+    "ui_window_lock_name",
+    "ui_window_pipe_name",
 ]

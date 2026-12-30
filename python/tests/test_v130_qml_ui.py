@@ -628,3 +628,12 @@ def test_v130_qml_files_use_plain_text_for_raw_text_items() -> None:
         text = (qml_dir / name).read_text(encoding="utf-8")
         assert "Look.t.motion\n" not in text
         assert "Look.t.motion;" not in text
+
+
+def test_v130_controls_normalizes_mmdevice_endpoint_guid(monkeypatch) -> None:
+    monkeypatch.setattr("mic_eq.ui.v130_controls.platform_text.IS_WINDOWS", True)
+    win = _FakeWindow(is_windows=True)
+    win.config.apo_endpoint_id = "{0.0.1.00000000}.{12345678-abcd-ef01-2345-6789abcdef01}"
+    state: Any = V130ControlsState(None, win)
+
+    assert state._resolve_endpoint_id() == "{12345678-ABCD-EF01-2345-6789ABCDEF01}"

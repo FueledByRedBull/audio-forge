@@ -9,8 +9,11 @@ native tray launching/IPC commands.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes
 import json
 import math
+import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -99,6 +102,53 @@ _EQ_FILTER_TYPE_MAP: dict[str, int] = {
 _CTL_BINARY_NAME = "audioforge-apo-ctl.exe"
 _DLL_BINARY_NAME = "audioforge_apo.dll"
 _TRAY_BINARY_NAME = "audioforge-tray.exe"
+
+_MMDEVICE_ENDPOINT_RE = re.compile(
+    r"^\{0\.0\.[01]\.00000000\}\.(\{[0-9a-fA-F-]{36}\})$"
+)
+_BARE_GUID_RE = re.compile(r"^\{[0-9a-fA-F-]{36}\}$")
+
+SEE_MASK_NOCLOSEPROCESS = 0x00000040
+SEE_MASK_NOASYNC = 0x00000100
+SW_HIDE = 0
+ERROR_CANCELLED = 1223
+WAIT_OBJECT_0 = 0x00000000
+WAIT_TIMEOUT = 0x00000102
+
+
+class SHELLEXECUTEINFOW(ctypes.Structure):
+    """Win32 ``SHELLEXECUTEINFOW`` structure for direct ``ShellExecuteExW`` elevation."""
+
+    _fields_ = [
+        ("cbSize", ctypes.wintypes.DWORD),
+        ("fMask", ctypes.wintypes.ULONG),
+        ("hwnd", ctypes.wintypes.HWND),
+        ("lpVerb", ctypes.wintypes.LPCWSTR),
+        ("lpFile", ctypes.wintypes.LPCWSTR),
+        ("lpParameters", ctypes.wintypes.LPCWSTR),
+        ("lpDirectory", ctypes.wintypes.LPCWSTR),
+        ("nShow", ctypes.c_int),
+        ("hInstApp", ctypes.wintypes.HINSTANCE),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", ctypes.wintypes.LPCWSTR),
+        ("hkeyClass", ctypes.wintypes.HANDLE),
+        ("dwHotKey", ctypes.wintypes.DWORD),
+        ("hIcon", ctypes.wintypes.HANDLE),
+        ("hProcess", ctypes.wintypes.HANDLE),
+    ]
+
+
+def normalize_endpoint_guid(raw: str) -> str:
+    """Normalize a Windows MMDevice endpoint ID or bare GUID to uppercase ``{GUID}``."""
+    stripped = str(raw or "").strip()
+    if not stripped:
+        return ""
+    mm_match = _MMDEVICE_ENDPOINT_RE.match(stripped)
+    if mm_match is not None:
+        return mm_match.group(1).upper()
+    if _BARE_GUID_RE.match(stripped):
+        return stripped.upper()
+    return stripped
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,11 +258,6 @@ def _creation_flags(*, detached: bool = False) -> int:
     if detached:
         flags |= int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
     return flags
-
-
-def _ps_quote(value: str) -> str:
-    """Quote a literal argument safely for PowerShell single-quoted strings."""
-    return "'" + value.replace("'", "''") + "'"
 
 
 def _parse_json_object(raw: str) -> dict[str, Any]:
@@ -395,10 +440,11 @@ def build_install_args(
     verify: bool = True,
     canary_timeout_ms: int = 2500,
     dll_path: Path | None = None,
+    source_dir: str | Path | None = None,
     state_path: Path | None = None,
 ) -> list[str]:
     """Build exact ``audioforge-apo-ctl.exe install`` CLI arguments."""
-    cleaned_endpoint = endpoint_id.strip()
+    cleaned_endpoint = normalize_endpoint_guid(endpoint_id)
     if not cleaned_endpoint:
         raise ValueError("endpoint_id must not be empty")
     normalized_slot = slot.strip().lower()
@@ -420,6 +466,8 @@ def build_install_args(
         args.append("--disable-raw")
     if verify:
         args.extend(["--verify", "--canary-timeout-ms", str(max(100, int(canary_timeout_ms)))])
+    if source_dir is not None:
+        args.extend(["--source-dir", str(source_dir)])
     if dll_path is not None:
         args.extend(["--dll", str(dll_path)])
     if state_path is not None:
@@ -807,7 +855,7 @@ def _run_elevated_windows(
     *,
     timeout_s: float = 120.0,
 ) -> ApoActionResult:
-    """Invoke a Windows executable with explicit UAC elevation via PowerShell."""
+    """Invoke a Windows executable with explicit UAC elevation via ``ShellExecuteExW``."""
     if sys.platform != "win32":
         return ApoActionResult(
             ok=False,
@@ -815,62 +863,105 @@ def _run_elevated_windows(
             exit_code=-1,
         )
 
-    ps_args = ", ".join(_ps_quote(str(arg)) for arg in args)
-    ps_script = (
-        "$ErrorActionPreference = 'Stop'; "
-        f"$p = Start-Process -FilePath {_ps_quote(str(exe_path))} "
-        f"-ArgumentList @({ps_args}) -Verb RunAs -Wait -PassThru; "
-        "Write-Output $p.ExitCode"
-    )
-    try:
-        completed = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                ps_script,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-            creationflags=_creation_flags(detached=False),
-        )
-    except subprocess.TimeoutExpired:
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
         return ApoActionResult(
             ok=False,
-            message=f"Elevated command timed out after {timeout_s:.0f}s.",
+            message="Win32 ShellExecuteExW API is unavailable.",
             exit_code=-1,
         )
+
+    try:
+        shell32 = win_dll("shell32", use_last_error=True)
+        kernel32 = win_dll("kernel32", use_last_error=True)
     except OSError as exc:
         return ApoActionResult(
             ok=False,
-            message=f"Failed to launch elevated command: {exc}",
+            message=f"Failed to load Win32 elevation APIs: {exc}",
             exit_code=-1,
         )
 
-    if completed.returncode != 0:
-        err_text = (completed.stderr or completed.stdout or "").strip()
-        if "canceled" in err_text.lower() or "cancelled" in err_text.lower():
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
+    sei.lpVerb = "runas"
+    sei.lpFile = str(exe_path)
+    sei.lpParameters = subprocess.list2cmdline([str(a) for a in args])
+    sei.lpDirectory = str(exe_path.parent)
+    sei.nShow = SW_HIDE
+
+    shell_exec = shell32.ShellExecuteExW
+    shell_exec.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell_exec.restype = ctypes.wintypes.BOOL
+
+    wait_for_single = kernel32.WaitForSingleObject
+    wait_for_single.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+    wait_for_single.restype = ctypes.wintypes.DWORD
+
+    get_exit_code = kernel32.GetExitCodeProcess
+    get_exit_code.argtypes = [
+        ctypes.wintypes.HANDLE,
+        ctypes.POINTER(ctypes.wintypes.DWORD),
+    ]
+    get_exit_code.restype = ctypes.wintypes.BOOL
+
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.wintypes.HANDLE]
+    close_handle.restype = ctypes.wintypes.BOOL
+
+    set_last_error = getattr(ctypes, "set_last_error", None)
+    if callable(set_last_error):
+        set_last_error(0)
+
+    if not shell_exec(ctypes.byref(sei)):
+        err = int(ctypes.get_last_error())
+        if err == ERROR_CANCELLED:
             return ApoActionResult(
                 ok=False,
                 message="UAC elevation was cancelled by the user.",
-                exit_code=completed.returncode,
+                exit_code=err,
             )
         return ApoActionResult(
             ok=False,
-            message=err_text or f"Elevation failed (exit code {completed.returncode}).",
-            exit_code=completed.returncode,
+            message=f"Failed to launch elevated command (Win32 error {err}).",
+            exit_code=err or -1,
         )
 
-    raw_code = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "0"
+    proc_handle = sei.hProcess
+    if not proc_handle:
+        return ApoActionResult(
+            ok=False,
+            message="Failed to obtain process handle for elevated command.",
+            exit_code=-1,
+        )
+
     try:
-        child_code = int(raw_code)
-    except ValueError:
-        child_code = 0 if completed.returncode == 0 else completed.returncode
+        timeout_ms = max(0, int(timeout_s * 1000))
+        wait_rc = int(wait_for_single(proc_handle, timeout_ms))
+        if wait_rc == WAIT_TIMEOUT:
+            return ApoActionResult(
+                ok=False,
+                message=f"Elevated command timed out after {timeout_s:.0f}s.",
+                exit_code=-1,
+            )
+        if wait_rc != WAIT_OBJECT_0:
+            return ApoActionResult(
+                ok=False,
+                message=f"Waiting for elevated command failed (status {wait_rc}).",
+                exit_code=-1,
+            )
+
+        exit_code = ctypes.wintypes.DWORD(0)
+        if not get_exit_code(proc_handle, ctypes.byref(exit_code)):
+            err = int(ctypes.get_last_error())
+            return ApoActionResult(
+                ok=False,
+                message=f"Could not read elevated exit code (Win32 error {err}).",
+                exit_code=-1,
+            )
+        child_code = int(exit_code.value)
+    finally:
+        close_handle(proc_handle)
 
     if child_code == 0:
         return ApoActionResult(
@@ -1226,6 +1317,7 @@ class ApoTransportController:
                 exit_code=-1,
             )
         dll_path = find_apo_binary(_DLL_BINARY_NAME, self._search_roots)
+        source_dir = dll_path.parent if dll_path is not None else None
         try:
             args = build_install_args(
                 endpoint_id,
@@ -1234,7 +1326,8 @@ class ApoTransportController:
                 disable_raw=disable_raw,
                 verify=verify,
                 canary_timeout_ms=canary_timeout_ms,
-                dll_path=dll_path,
+                dll_path=None,
+                source_dir=source_dir,
                 state_path=self._state_path,
             )
         except ValueError as exc:

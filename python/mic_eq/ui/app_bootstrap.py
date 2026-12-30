@@ -27,18 +27,23 @@ from .. import configure_deepfilter_runtime_paths, mic_eq_core
 from ..app_logging import configure_app_logging, get_log_file
 from . import dialogs
 from .desktop_integration import (
+    APPLY_PRESET_ARGUMENT,
     MUTE_COMMAND,
+    QUIT_COMMAND,
     SET_PRESET_COMMAND,
+    SHOW_COMMAND,
     STATUS_COMMAND,
     TOGGLE_AEC_COMMAND,
-    TOGGLE_MUTE_ARGUMENT,
     TOGGLE_MUTE_COMMAND,
     TRAY_HOST_ARGUMENT,
     UI_WINDOW_ARGUMENT,
     UNMUTE_COMMAND,
+    CliCommand,
     SingleInstanceCoordinator,
     activate_window,
-    parse_cli_control_command,
+    parse_cli_args,
+    ui_window_lock_name,
+    ui_window_pipe_name,
 )
 from .login_startup import APP_ID, LOGIN_STARTUP_ARGUMENT, _read_shell_link, _write_shell_link
 from .quick_scene import keep_import_paths, refresh_theme
@@ -576,6 +581,30 @@ def _instantiate_window(
     return cast(Callable[..., QWindow], window_cls)(**accepted)
 
 
+def _strip_bootstrap_args(argv: list[str]) -> list[str]:
+    """Remove AudioForge startup flags (and ``--apply-preset <name>``) before Qt parses argv."""
+    stripped_flags = {LOGIN_STARTUP_ARGUMENT, TRAY_HOST_ARGUMENT, UI_WINDOW_ARGUMENT}
+    out: list[str] = []
+    index = 0
+    count = len(argv)
+    while index < count:
+        arg = argv[index]
+        if arg in stripped_flags:
+            index += 1
+            continue
+        if arg == APPLY_PRESET_ARGUMENT:
+            index += 1
+            if index < count and not argv[index].startswith("--"):
+                index += 1
+            continue
+        if arg.startswith(f"{APPLY_PRESET_ARGUMENT}="):
+            index += 1
+            continue
+        out.append(arg)
+        index += 1
+    return out
+
+
 def _wire_ipc_commands(instance: Any, window: QWindow) -> None:
     """Register plain and JSON control callbacks exposed by ``window``."""
     toggle_mute = getattr(window, "_toggle_mute_from_hotkey", None)
@@ -595,6 +624,7 @@ def _wire_ipc_commands(instance: Any, window: QWindow) -> None:
             TOGGLE_AEC_COMMAND,
             SET_PRESET_COMMAND,
             STATUS_COMMAND,
+            SHOW_COMMAND,
         ):
             def _make_handler(_cmd: str) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
                 def _handler(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -602,6 +632,13 @@ def _wire_ipc_commands(instance: Any, window: QWindow) -> None:
                     return result if isinstance(result, dict) else {"ok": bool(result) if isinstance(result, bool) else True}
                 return _handler
             set_json(cmd, _make_handler(cmd))
+
+        def _quit_handler(payload: dict[str, Any]) -> dict[str, Any]:
+            # Defer quit to the next loop turn so any IPC reply flushes cleanly first.
+            QTimer.singleShot(0, lambda: dispatch(QUIT_COMMAND, payload))
+            return {"ok": True, "command": QUIT_COMMAND}
+
+        set_json(QUIT_COMMAND, _quit_handler)
         return
 
     hook_map: dict[str, str] = {
@@ -655,13 +692,12 @@ def _wire_ipc_commands(instance: Any, window: QWindow) -> None:
 
 def run_qt_app(window_cls: Type[QWindow], *, smoke_test: bool = False) -> int:
     """Run the Qt application for the provided main window class."""
-    if not smoke_test and TOGGLE_MUTE_ARGUMENT in sys.argv:
-        return send_toggle_mute()
     if not smoke_test:
-        cli_command = parse_cli_control_command(sys.argv)
-        if cli_command is not None:
-            command, payload = cli_command
-            return send_cli_control_command(command, payload)
+        cli_cmd = parse_cli_args(sys.argv)
+        if cli_cmd.toggle_mute_shortcut:
+            return send_toggle_mute()
+        if cli_cmd.control_command is not None:
+            return send_cli_control_command(cli_cmd.control_command, cli_cmd.control_payload)
     isolated_config = tempfile.TemporaryDirectory(prefix="audioforge-smoke-") if smoke_test else None
     previous_config_env = {
         name: os.environ.get(name)
@@ -710,11 +746,12 @@ def _run_qt_app(
     log_file = configure_app_logging()
     configure_windows_app_id()
 
-    login_startup = not smoke_test and LOGIN_STARTUP_ARGUMENT in sys.argv
-    tray_host = not smoke_test and TRAY_HOST_ARGUMENT in sys.argv
-    ui_window = not smoke_test and UI_WINDOW_ARGUMENT in sys.argv
-    stripped_args = {LOGIN_STARTUP_ARGUMENT, TRAY_HOST_ARGUMENT, UI_WINDOW_ARGUMENT}
-    app = create_application([arg for arg in sys.argv if arg not in stripped_args])
+    cli_cmd = CliCommand() if smoke_test else parse_cli_args(sys.argv)
+    login_startup = cli_cmd.login_startup
+    tray_host = cli_cmd.tray_host
+    ui_window = cli_cmd.ui_window
+    apply_preset = cli_cmd.apply_preset
+    app = create_application(_strip_bootstrap_args(list(sys.argv)))
     # The main window quits the app when it closes; the compact window, shown while it hides
     # in the tray, would otherwise end the app as the last window to close.
     app.setQuitOnLastWindowClosed(False)
@@ -771,6 +808,7 @@ def _run_qt_app(
     # Claimed before the window is built, so a D-Bus launch finds the name
     # quickly; its calls queue until the event loop runs, after the window exists.
     windows: list[QWindow] = []
+    ui_ipc = None
     bus_service = None
     if instance is not None and sys.platform.startswith("linux"):
         try:
@@ -830,7 +868,36 @@ def _run_qt_app(
         if instance is not None:
             instance.set_activation_callback(lambda: activate_window(window))
             _wire_ipc_commands(instance, window)
+        if ui_window and not smoke_test:
+            secondary = SingleInstanceCoordinator(
+                server_name=ui_window_pipe_name(),
+                lock_name=ui_window_lock_name(),
+            )
+            if secondary.acquire(activate_existing=False) == SingleInstanceCoordinator.ACQUIRED:
+                ui_ipc = secondary
+                setattr(window, "_ui_window_ipc", ui_ipc)
+                app.aboutToQuit.connect(ui_ipc.close)
+                ui_ipc.set_activation_callback(lambda: activate_window(window))
+                _wire_ipc_commands(ui_ipc, window)
+            else:
+                logging.getLogger(__name__).warning(
+                    "Could not open UI window command pipe %s: %s",
+                    ui_window_pipe_name(),
+                    secondary.last_error or "already in use",
+                )
+                secondary.close()
+        if apply_preset:
+            ipc_dispatch = getattr(window, "_handle_ipc_command", None)
+            if callable(ipc_dispatch):
+                try:
+                    ipc_dispatch(SET_PRESET_COMMAND, {"preset": apply_preset})
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Could not apply startup preset %r", apply_preset, exc_info=True
+                    )
     except Exception:
+        if ui_ipc is not None:
+            ui_ipc.close()
         if instance is not None:
             instance.close()
         if login_startup:
@@ -881,6 +948,8 @@ def _run_qt_app(
 
     with _quit_on_termination_signal(app):
         code = app.exec()
+    if ui_ipc is not None:
+        ui_ipc.close()
     # Destroy the window and everything parented to it while QApplication still exists: left to
     # interpreter shutdown, they are freed in an order that crashes on the native Windows platform.
     window.deleteLater()

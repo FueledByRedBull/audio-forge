@@ -46,7 +46,7 @@ from .device_selection import (
     find_identity_index,
     preferred_output_index,
 )
-from .engine_session import EngineSession
+from .engine_session import EngineSession, MuteApplied
 from .engine_tasks import EngineTasks, attempt
 from .tray import QSystemTrayIcon
 from .processing_mode_state import ProcessingModeState
@@ -59,7 +59,7 @@ from .shell_specs import (
     HEALTH_LAYOUT_KEYS as HEALTH_LAYOUT_KEYS,
     TEXT_SPECS,
 )
-from .desktop_integration import MuteHotkeyField
+from .desktop_integration import MuteHotkeyField, activate_window
 from .. import AudioProcessor, __version__, list_input_devices, list_output_devices
 from ..config import (
     DeviceIdentity,
@@ -202,6 +202,11 @@ class _WindowConfigurationHost:
 
     def set_processing_mode(self, mode: str) -> None:
         self._window._set_processing_mode(mode)
+        config = getattr(self._window, "config", None)
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            sync = getattr(self._window, "_apply_v130_dsp_settings", None)
+            if callable(sync):
+                sync()
 
     def calibration_context_key(self) -> str | None:
         return self._window._calibration_context_key()
@@ -216,6 +221,11 @@ class _WindowConfigurationHost:
         self._window._note_configuration_preset_change()
         self._window._update_session_summary()
         self._window._update_history_actions()
+        config = getattr(self._window, "config", None)
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            sync = getattr(self._window, "_apply_v130_dsp_settings", None)
+            if callable(sync):
+                sync()
 
 
 class MainWindow(
@@ -303,6 +313,7 @@ class MainWindow(
         self.verify_self_test: "VerifySelfTestService" = VerifySelfTestService(
             processor=self.processor,
             apo_transport=self.apo_transport,
+            input_device_getter=self._current_input_device_name,
         )
         self.platform_services: "PlatformServicesCoordinator" = PlatformServicesCoordinator(
             on_consumers_changed=self._on_consumers_changed,
@@ -401,6 +412,7 @@ class MainWindow(
         self._setup_menubar()
         self._setup_options_menu()
         self.engine_session.changed.connect(self._on_session_changed)
+        self.engine_session.changed.connect(self._sync_direct_apo_on_session_event)
         for state in (
             self.limiter_state, self.warmth_state, self.deesser_state, self.compressor_state,
             self.gate_state, self.eq_state, self.noise_suppression_state,
@@ -494,7 +506,7 @@ class MainWindow(
             app = QGuiApplication.instance()
             if app is not None:
                 try:
-                    self.platform_services.install_power_filter(app)
+                    self.platform_services.install_power_filter(app, window=self)
                 except Exception:
                     logger.warning("Could not install platform power filter", exc_info=True)
             self._platform_poll_timer.start()
@@ -595,7 +607,7 @@ class MainWindow(
             self.processing_mode_choice,
             hold_mute=lambda muted: self.set_temporary_output_mute(muted, "processing_mode_error"),
             show_status=self._configuration_host.show_status,
-            on_changed=lambda: self._update_session_summary(),
+            on_changed=self._on_processing_mode_state_changed,
         )
         self.processing_mode_choice.currentIndexChanged.connect(self._on_processing_mode_changed)
 
@@ -1221,9 +1233,49 @@ class MainWindow(
         if session is not None and callable(getattr(session, "request_start", None)):
             session.request_start("open")
 
+    def _current_input_device_name(self) -> str | None:
+        input_choice = self.__dict__.get("input_choice")
+        if input_choice is not None:
+            name = self._device_name_from_identity(self._combo_device_identity(input_choice))
+            if name:
+                return name
+        config = self.__dict__.get("config")
+        fallback = (
+            str(getattr(config, "last_input_device", "") or "").strip()
+            if config is not None
+            else ""
+        )
+        return fallback or None
+
+    def _on_processing_mode_state_changed(self) -> None:
+        self._update_session_summary()
+        config = self.__dict__.get("config")
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            self._apply_v130_dsp_settings()
+
+    def _sync_direct_apo_on_session_event(self, view: Any) -> None:
+        if not isinstance(getattr(view, "event", None), MuteApplied):
+            return
+        config = self.__dict__.get("config")
+        if str(getattr(config, "processing_transport", "virtual_cable")) != "direct_apo":
+            return
+        apo = self.__dict__.get("apo_transport")
+        if apo is not None and callable(getattr(apo, "set_output_muted", None)):
+            try:
+                apo.set_output_muted(bool(view.mute_requested))
+            except Exception:
+                logger.warning("Could not mirror mute state to Direct APO", exc_info=True)
+
+    def quit_application(self) -> None:
+        """Close the window and exit the Qt application."""
+        self._quitting = True
+        if self.close():
+            app = QGuiApplication.instance()
+            if app is not None:
+                app.quit()
+
     def _on_power_suspend(self) -> None:
-        if bool(getattr(self.__dict__.get("config"), "power_release_on_lock", True)):
-            self._suspend_audio_for_power()
+        self._suspend_audio_for_power()
 
     def _on_power_resume(self) -> None:
         self._resume_audio_after_power()
@@ -1594,6 +1646,20 @@ class MainWindow(
                 if transport == "direct_apo":
                     self._apply_v130_dsp_settings()
             return {"ok": loaded, "command": cmd, "preset_id": preset_id, "transport": transport}
+
+        if cmd == "quit":
+            quit_fn = getattr(self, "quit_application", None)
+            if callable(quit_fn):
+                quit_fn()
+            return {"ok": True, "command": cmd, "transport": transport}
+
+        if cmd == "show":
+            show_fn = getattr(self, "_show_from_tray", None)
+            if callable(show_fn):
+                show_fn()
+            else:
+                activate_window(self)
+            return {"ok": True, "command": cmd, "transport": transport}
 
         if cmd == "status":
             telemetry = self.__dict__.get("_v130_telemetry", {})

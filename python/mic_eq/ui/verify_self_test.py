@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -383,10 +384,14 @@ class VerifySelfTestService:
         processor: Any | None = None,
         apo_transport: ApoTransportController | None = None,
         preview_player_factory: Callable[[], Any] | None = None,
+        input_device_getter: Callable[[], str | None] | None = None,
+        direct_capture_fn: Callable[[str | None, float], tuple[Sequence[float], int]] | None = None,
     ) -> None:
         self._processor = processor
         self._apo_transport = apo_transport
         self._preview_player_factory = preview_player_factory
+        self._input_device_getter = input_device_getter
+        self._direct_capture_fn = direct_capture_fn
         self._player: Any | None = None
         self._last_samples: tuple[float, ...] = ()
         self._last_sample_rate: int = PROBE_SAMPLE_RATE
@@ -406,6 +411,76 @@ class VerifySelfTestService:
         except Exception:
             return None
 
+    def _capture_direct_input(
+        self,
+        duration_s: float,
+        *,
+        telemetry_cb: Callable[[], Any] | None = None,
+        progress_cb: Callable[[float, str], None] | None = None,
+        label: str = "Recording...",
+    ) -> tuple[list[float], int]:
+        resolved_capture: Callable[[str | None, float], tuple[Sequence[float], int]]
+        if self._direct_capture_fn is not None:
+            resolved_capture = self._direct_capture_fn
+        else:
+            from .. import mic_eq_core
+
+            native_capture = getattr(mic_eq_core, "capture_input_samples", None)
+            if not callable(native_capture):
+                raise RuntimeError(
+                    "Direct input capture is unavailable while audio processing is stopped."
+                )
+            resolved_capture = native_capture  # type: ignore[assignment]
+
+        device_name: str | None = None
+        if self._input_device_getter is not None:
+            try:
+                raw_name = self._input_device_getter()
+                device_name = str(raw_name).strip() or None if raw_name is not None else None
+            except Exception:
+                device_name = None
+
+        dur = max(0.05, float(duration_s))
+        result_box: list[tuple[Sequence[float], int]] = []
+        error_box: list[BaseException] = []
+        done = threading.Event()
+
+        def _worker() -> None:
+            try:
+                result_box.append(resolved_capture(device_name, dur))
+            except BaseException as exc:
+                error_box.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(
+            target=_worker,
+            name="audioforge-direct-apo-capture",
+            daemon=True,
+        )
+        started = time.monotonic()
+        worker.start()
+
+        while not done.is_set():
+            if telemetry_cb is not None:
+                telemetry_cb()
+            if progress_cb is not None:
+                elapsed = time.monotonic() - started
+                progress_cb(max(0.0, min(1.0, elapsed / dur)), label)
+            done.wait(0.05)
+
+        worker.join(timeout=1.0)
+        if error_box:
+            raise error_box[0]
+        if not result_box:
+            raise RuntimeError("Direct input capture did not return samples.")
+        raw_samples, raw_rate = result_box[0]
+        try:
+            rate = int(raw_rate)
+        except (TypeError, ValueError, OverflowError):
+            rate = PROBE_SAMPLE_RATE
+        return ([float(s) for s in raw_samples], rate if rate > 0 else PROBE_SAMPLE_RATE)
+
     def _capture_via_processor(
         self,
         duration_s: float,
@@ -415,8 +490,24 @@ class VerifySelfTestService:
         label: str = "Recording...",
     ) -> tuple[list[float], int]:
         proc = self._processor
-        if proc is None:
-            raise RuntimeError("No audio processor available for self-test recording.")
+        proc_running = False
+        if proc is not None:
+            is_running_fn = getattr(proc, "is_running", None)
+            if callable(is_running_fn):
+                try:
+                    proc_running = bool(is_running_fn())
+                except Exception:
+                    proc_running = False
+            else:
+                # Preserve compatibility with test fakes lacking is_running.
+                proc_running = True
+        if proc is None or not proc_running:
+            return self._capture_direct_input(
+                duration_s,
+                telemetry_cb=telemetry_cb,
+                progress_cb=progress_cb,
+                label=label,
+            )
         proc.start_raw_recording(float(duration_s), before_cleanup=False)
         deadline = time.monotonic() + max(0.5, float(duration_s) + 2.0)
         while not proc.is_recording_complete():

@@ -2,7 +2,7 @@
 
 use crate::hotkey::GlobalHotkeyConfig;
 use audioforge_apo_ipc::MappedApoState;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Configuration required to run the resident tray host message loop.
@@ -12,6 +12,45 @@ pub struct TrayHostOptions {
     pub transport_mode: String,
     pub state: Arc<MappedApoState>,
     pub hotkey: GlobalHotkeyConfig,
+}
+
+/// Resolve `AudioForge.exe` from a configured path and the tray binary location.
+///
+/// Resolution order:
+/// 1. Explicit `configured` path when non-empty and it exists (or is not the
+///    default sibling path `<exe_dir>\AudioForge.exe`).
+/// 2. Sibling `<exe_dir>\AudioForge.exe` (flat dev or bundle-root layout).
+/// 3. Parent `<exe_dir>\..\AudioForge.exe` (PyInstaller `_internal\` layout).
+pub fn resolve_ui_exe(configured: &Path, current_exe: Option<&Path>) -> PathBuf {
+    let is_empty = configured.as_os_str().is_empty();
+    if !is_empty && configured.exists() {
+        return configured.to_path_buf();
+    }
+
+    let Some(exe_dir) = current_exe.and_then(Path::parent) else {
+        return if is_empty {
+            PathBuf::from("AudioForge.exe")
+        } else {
+            configured.to_path_buf()
+        };
+    };
+
+    let sibling = exe_dir.join("AudioForge.exe");
+    let is_default_sibling = configured == sibling;
+    if is_empty || is_default_sibling {
+        if sibling.exists() {
+            return sibling;
+        }
+        if let Some(parent_dir) = exe_dir.parent() {
+            let parent_exe = parent_dir.join("AudioForge.exe");
+            if parent_exe.exists() {
+                return parent_exe;
+            }
+        }
+        return sibling;
+    }
+
+    configured.to_path_buf()
 }
 
 #[cfg(windows)]
@@ -790,7 +829,9 @@ mod imp {
             return Err(format!("CreateWindowExW failed: {err}"));
         }
 
-        let (icon, owns_icon) = load_tray_icon(&options.ui_exe);
+        let current_exe = std::env::current_exe().ok();
+        let ui_exe = resolve_ui_exe(&options.ui_exe, current_exe.as_deref());
+        let (icon, owns_icon) = load_tray_icon(&ui_exe);
         let hwnd_atomic = Arc::new(AtomicUsize::new(hwnd as usize));
         let ui_running = Arc::new(AtomicBool::new(false));
         let pending_preset = Arc::new(Mutex::new(None));
@@ -806,7 +847,7 @@ mod imp {
             hwnd,
             hwnd_atomic: Arc::clone(&hwnd_atomic),
             state: Arc::clone(&options.state),
-            ui_exe: options.ui_exe,
+            ui_exe,
             transport_mode: options.transport_mode,
             icon,
             owns_icon,
@@ -1002,4 +1043,76 @@ mod imp {
 /// Run the resident tray host message loop until quit or session end.
 pub fn run_tray_host(options: TrayHostOptions) -> Result<(), String> {
     imp::run(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "audioforge-tray-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_ui_exe_prefers_explicit_then_sibling_then_parent() {
+        let tmp = TempDir::new("resolve-ui");
+        let bundle_root = tmp.0.join("AudioForge");
+        let internal_dir = bundle_root.join("_internal");
+        fs::create_dir_all(&internal_dir).expect("create _internal");
+
+        let tray_exe = internal_dir.join("audioforge-tray.exe");
+        let sibling_exe = internal_dir.join("AudioForge.exe");
+        let parent_exe = bundle_root.join("AudioForge.exe");
+        let explicit_dir = tmp.0.join("custom");
+        fs::create_dir_all(&explicit_dir).expect("create custom");
+        let explicit_exe = explicit_dir.join("CustomAudioForge.exe");
+
+        // Parent `_internal\..\AudioForge.exe` resolves when sibling is absent.
+        fs::write(&parent_exe, b"parent").expect("write parent");
+        assert_eq!(resolve_ui_exe(Path::new(""), Some(&tray_exe)), parent_exe);
+        assert_eq!(resolve_ui_exe(&sibling_exe, Some(&tray_exe)), parent_exe);
+
+        // Sibling `<exe_dir>\AudioForge.exe` wins over parent when both exist.
+        fs::write(&sibling_exe, b"sibling").expect("write sibling");
+        assert_eq!(resolve_ui_exe(Path::new(""), Some(&tray_exe)), sibling_exe);
+        assert_eq!(resolve_ui_exe(&sibling_exe, Some(&tray_exe)), sibling_exe);
+
+        // Explicit existing path wins over sibling and parent.
+        fs::write(&explicit_exe, b"explicit").expect("write explicit");
+        assert_eq!(resolve_ui_exe(&explicit_exe, Some(&tray_exe)), explicit_exe);
+
+        // Explicit missing non-default path is preserved rather than redirected.
+        let missing_explicit = explicit_dir.join("Missing.exe");
+        assert_eq!(
+            resolve_ui_exe(&missing_explicit, Some(&tray_exe)),
+            missing_explicit
+        );
+
+        // Without current_exe, empty path falls back to bare executable name.
+        assert_eq!(
+            resolve_ui_exe(Path::new(""), None),
+            PathBuf::from("AudioForge.exe")
+        );
+    }
 }

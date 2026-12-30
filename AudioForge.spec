@@ -67,6 +67,17 @@ for ort_dll_name in ort_names:
     if ort_dll.exists():
         binaries.append((str(ort_dll), "."))
 
+if windows:
+    release_dir = repo_root / "target" / "release"
+    for native_name in (
+        "audioforge_apo.dll",
+        "audioforge-apo-ctl.exe",
+        "audioforge-tray.exe",
+    ):
+        native_bin = release_dir / native_name
+        if native_bin.exists():
+            binaries.append((str(native_bin), "."))
+
 models_dir = repo_root / "models"
 for model_name in (
     "DeepFilterNet3_ll_ort.afdf",

@@ -55,6 +55,9 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/PySide6/qml/QtQuick/Controls/Basic/qmldir",
     "_internal/onnxruntime.dll",
     "_internal/onnxruntime_providers_shared.dll",
+    "_internal/audioforge_apo.dll",
+    "_internal/audioforge-apo-ctl.exe",
+    "_internal/audioforge-tray.exe",
     "_internal/models/DeepFilterNet3_ll_ort.afdf",
     "_internal/models/DeepFilterNet3_ort.afdf",
     "_internal/models/silero_vad.onnx",
@@ -66,6 +69,7 @@ REQUIRED_BUNDLE_FILES = (
     "_internal/licenses/ONNXRuntime-LICENSE.txt",
     "_internal/licenses/ONNXRuntime-ThirdPartyNotices.txt",
     "_internal/licenses/Silero-VAD-LICENSE.txt",
+    "_internal/licenses/sonora-BSD-3-Clause.txt",
     "_internal/licenses/THIRD_PARTY_NOTICES.md",
     "_internal/licenses/QtForPython-6.11.1-NOTICES.txt",
 )
@@ -189,6 +193,9 @@ def check_source_packaging() -> list[str]:
 
     spec_expectations = [
         ("AudioForge.spec", "onnxruntime.dll"),
+        ("AudioForge.spec", "audioforge_apo.dll"),
+        ("AudioForge.spec", "audioforge-apo-ctl.exe"),
+        ("AudioForge.spec", "audioforge-tray.exe"),
         ("AudioForge.spec", "DeepFilterNet3_ll_ort.afdf"),
         ("AudioForge.spec", "DeepFilterNet3_ort.afdf"),
         ("AudioForge.spec", "models"),
@@ -201,6 +208,8 @@ def check_source_packaging() -> list[str]:
         ("build_exe.ps1", "VIRTUAL_ENV"),
         ("build_exe.ps1", "EXT_SUFFIX"),
         ("build_exe.ps1", "onnxruntime.dll"),
+        ("build_exe.ps1", "audioforge-apo-ctl"),
+        ("build_exe.ps1", "audioforge-tray"),
         ("build_exe.ps1", "ORT_PREFER_DYNAMIC_LINK"),
         ("build_exe.ps1", "DeepFilterNet3_ll_ort.afdf"),
         ("build_exe.ps1", "DeepFilterNet3_ort.afdf"),

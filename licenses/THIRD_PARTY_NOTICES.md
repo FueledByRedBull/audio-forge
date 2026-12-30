@@ -30,6 +30,7 @@ the wheel `.dist-info` notices and this inventory when redistributing.
 | jeepney (Linux) | MIT license |
 | PyInstaller bootloader | GPLv2 with the upstream bootloader exception; retained upstream license |
 | Rust dependencies | Per-component Cargo license declarations and retained notice files |
+| sonora (WebRTC AEC3 pure-Rust port) | BSD-3-Clause; retained notice in `sonora-BSD-3-Clause.txt` |
 
 The following separately licensed runtime components and model assets are also
 included:
@@ -39,6 +40,7 @@ included:
 | `DeepFilterNet3_ll_ort.afdf`, `DeepFilterNet3_ort.afdf` | DeepFilterNet | `DeepFilterNet-LICENSE.txt` (MIT option) | https://github.com/Rikorose/DeepFilterNet |
 | `silero_vad.onnx` | Silero VAD | `Silero-VAD-LICENSE.txt` | https://github.com/snakers4/silero-vad |
 | `onnxruntime.dll`, `onnxruntime_providers_shared.dll` | ONNX Runtime 1.23.2 CPU package | `ONNXRuntime-LICENSE.txt` and complete `ONNXRuntime-ThirdPartyNotices.txt` | https://github.com/microsoft/onnxruntime/commit/a83fc4d58cb48eb68890dd689f94f28288cf2278 |
+| `audioforge_apo.dll`, `mic_eq_core` (statically linked) | sonora 0.3.0 (WebRTC AEC3 pure-Rust port) | BSD-3-Clause, `sonora-BSD-3-Clause.txt` | https://crates.io/crates/sonora |
 | `libssl.so.3`, `libcrypto.so.3` (Linux only) | OpenSSL 3.x from the Linux build host, used by Python's `ssl` module for HTTPS update checks; the Windows builds use Schannel and ship no OpenSSL | Apache-2.0, `licenses/system/libssl3t64/copyright` | https://www.openssl.org/ |
 | Runtime executable at the start of the AppImage (AppImage only) | AppImage type2-runtime 20251108 | MIT, `LICENSE` in the source archive | https://github.com/AppImage/type2-runtime/tree/20251108 |
 | Linked statically into that runtime (AppImage only) | libfuse 3.15.0 | LGPL-2.1-only, `LICENSE` and `LGPL2.txt` | https://github.com/libfuse/libfuse/releases/tag/fuse-3.15.0 |

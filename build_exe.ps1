@@ -77,6 +77,28 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+& cargo build --release --locked -p audioforge-apo -p audioforge-apo-ctl -p audioforge-tray
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "ERROR: Native APO/tray release build failed." -ForegroundColor Red
+    exit $LASTEXITCODE
+}
+
+$nativeReleaseDir = Join-Path $ProjectRoot "target\release"
+$requiredNativeBinaries = @(
+    "audioforge_apo.dll",
+    "audioforge-apo-ctl.exe",
+    "audioforge-tray.exe"
+)
+$missingNativeBinaries = @(
+    $requiredNativeBinaries |
+        Where-Object { -not (Test-Path -LiteralPath (Join-Path $nativeReleaseDir $_) -PathType Leaf) }
+)
+if ($missingNativeBinaries.Count -gt 0) {
+    Write-Host "ERROR: Required native APO/tray release binaries are missing from ${nativeReleaseDir}:" -ForegroundColor Red
+    $missingNativeBinaries | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    exit 1
+}
+
 $expectedSuffix = & $venvPython -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX') or '.pyd')"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $localPyd = Get-ChildItem -Path (Join-Path $ProjectRoot "python\mic_eq") -Filter "mic_eq_core*$expectedSuffix" | Select-Object -First 1

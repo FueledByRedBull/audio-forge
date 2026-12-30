@@ -21,6 +21,7 @@ import pytest
 import bounded_download
 import check_versions
 import fetch_release_assets
+import license_inventory
 import package_smoke
 import prune_bundle
 import verify_release_assets
@@ -1785,3 +1786,116 @@ def test_version_check_rejects_extra_release_notes(tmp_path, monkeypatch):
     (notes / "release-notes-v9.8.6.md").write_text("Old.\n", encoding="utf-8")
     with pytest.raises(ValueError, match="must hold only release-notes-v9.8.7.md"):
         check_versions._check_only_current_release_notes(version)
+
+
+@pytest.mark.parametrize(
+    "required",
+    [
+        "_internal/audioforge_apo.dll",
+        "_internal/audioforge-apo-ctl.exe",
+        "_internal/audioforge-tray.exe",
+        "_internal/licenses/sonora-BSD-3-Clause.txt",
+    ],
+)
+def test_package_smoke_requires_v130_native_binaries_and_sonora_notice(tmp_path, required):
+    bundle = tmp_path / "AudioForge"
+    _write_valid_bundle(bundle)
+    assert package_smoke.check_dist_bundle(bundle) == []
+
+    (bundle / required).unlink()
+
+    errors = package_smoke.check_dist_bundle(bundle)
+    assert errors == [f"{bundle} does not contain {required}"]
+
+
+def test_license_inventory_excludes_workspace_members_and_retains_sonora(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.30.0"\n', encoding="utf-8")
+    (tmp_path / "requirements").mkdir()
+    (tmp_path / "requirements/runtime.txt").write_text(
+        "pyside6-essentials==6.11.1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "licenses").mkdir()
+    (tmp_path / "licenses/QtForPython-6.11.1-NOTICES.txt").write_text(
+        "Qt notices", encoding="utf-8"
+    )
+    sonora_dir = tmp_path / "vendor" / "sonora-0.3.0"
+    sonora_dir.mkdir(parents=True)
+    sonora_license = sonora_dir / "LICENSE"
+    sonora_license.write_text("BSD-3-Clause license text\n", encoding="utf-8")
+
+    workspace_names = (
+        "mic_eq_core",
+        "audioforge-dsp",
+        "audioforge-apo-ipc",
+        "audioforge-apo",
+        "audioforge-apo-ctl",
+        "audioforge-tray",
+    )
+    workspace_packages = []
+    for name in workspace_names:
+        pkg_dir = tmp_path / "crates" / name
+        pkg_dir.mkdir(parents=True)
+        manifest = pkg_dir / "Cargo.toml"
+        manifest.write_text(f'[package]\nname = "{name}"\n', encoding="utf-8")
+        workspace_packages.append(
+            {
+                "id": f"path+file:///workspace/{name}#0.1.0",
+                "name": name,
+                "version": "0.1.0",
+                "license": "MIT",
+                "manifest_path": str(manifest),
+            }
+        )
+    sonora_manifest = sonora_dir / "Cargo.toml"
+    sonora_manifest.write_text('[package]\nname = "sonora"\n', encoding="utf-8")
+    sonora_package = {
+        "id": "registry+https://github.com/rust-lang/crates.io-index#sonora@0.3.0",
+        "name": "sonora",
+        "version": "0.3.0",
+        "license": "BSD-3-Clause",
+        "manifest_path": str(sonora_manifest),
+    }
+    cargo_metadata = {
+        "workspace_members": [pkg["id"] for pkg in workspace_packages],
+        "resolve": {
+            "nodes": [{"id": pkg["id"]} for pkg in (*workspace_packages, sonora_package)],
+        },
+        "packages": [*workspace_packages, sonora_package],
+    }
+
+    monkeypatch.setattr(license_inventory, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        license_inventory.metadata,
+        "distribution",
+        lambda name: SimpleNamespace(version="6.11.1", files=[], metadata={"Name": name}),
+    )
+    monkeypatch.setattr(
+        license_inventory.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(cargo_metadata)),
+    )
+    monkeypatch.setattr(
+        license_inventory,
+        "load_asset_manifest",
+        lambda *args, **kwargs: SimpleNamespace(assets=[]),
+    )
+    monkeypatch.setattr(
+        license_inventory,
+        "corresponding_source_record",
+        lambda: {"sources": []},
+    )
+
+    output = tmp_path / "build" / "dependency-licenses"
+    inventory = license_inventory.build_inventory(output)
+
+    rust_components = inventory["rust_components"]
+    assert [component["name"] for component in rust_components] == ["sonora"]
+    sonora_entry = rust_components[0]
+    assert sonora_entry["version"] == "0.3.0"
+    assert sonora_entry["license"] == "BSD-3-Clause"
+    assert sonora_entry["source"] == "https://crates.io/crates/sonora/0.3.0"
+    assert len(sonora_entry["notices"]) == 1
+    assert (output / sonora_entry["notices"][0]["file"]).read_bytes() == sonora_license.read_bytes()

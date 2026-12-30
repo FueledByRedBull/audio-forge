@@ -10,8 +10,24 @@ use std::sync::Arc;
 pub const ENABLE_DEEPFILTER_ENV: &str = "AUDIOFORGE_ENABLE_DEEPFILTER";
 
 #[cfg(feature = "deepfilter")]
+static DEEPFILTER_PROGRAMMATIC_ENABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable DeepFilterNet3 programmatically without mutating process environment
+/// variables (used by in-process hosts such as `audioforge_apo.dll` inside
+/// `audiodg.exe`). An explicit `AUDIOFORGE_ENABLE_DEEPFILTER` environment
+/// variable still takes precedence when set.
+#[cfg(feature = "deepfilter")]
+pub fn enable_deepfilter_programmatically() {
+    DEEPFILTER_PROGRAMMATIC_ENABLE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "deepfilter")]
 pub fn deepfilter_experimental_enabled() -> bool {
-    crate::util::env_flag(ENABLE_DEEPFILTER_ENV)
+    if std::env::var_os(ENABLE_DEEPFILTER_ENV).is_some() {
+        return crate::util::env_flag(ENABLE_DEEPFILTER_ENV);
+    }
+    DEEPFILTER_PROGRAMMATIC_ENABLE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Every id a saved preset may name, whether or not this build can run the model.
@@ -193,6 +209,30 @@ pub trait NoiseSuppressor: Send {
     /// Get attenuation limit in dB (DeepFilterNet; default 30 dB for RNNoise).
     fn get_attenuation_limit_db(&self) -> f32 {
         crate::ranges::DEEPFILTER_ATTENUATION_LIMIT_DEFAULT_DB as f32
+    }
+
+    /// Enable or disable recurrent-state Voice Hold (DeepFilterNet; no-op for RNNoise).
+    fn set_voice_hold_enabled(&mut self, _enabled: bool) {}
+
+    /// Total number of recurrent-state Voice Hold restores performed.
+    fn voice_hold_restore_count(&self) -> u64 {
+        0
+    }
+
+    /// Wait-free speech activity hint for Voice Hold (DeepFilterNet worker).
+    fn set_speech_active_hint(&self, _active: bool) {}
+
+    /// Enable or disable the adaptive CPU model ladder (DeepFilterNet worker).
+    fn set_adaptive_ladder_enabled(&self, _enabled: bool) {}
+
+    /// Active adaptive CPU ladder tier (`0 = Standard`, `1 = LowLatency`, `2 = Bypass`).
+    fn adaptive_ladder_tier(&self) -> u8 {
+        0
+    }
+
+    /// Number of step-downs performed by the adaptive CPU model ladder.
+    fn adaptive_stepdown_count(&self) -> u64 {
+        0
     }
 
     /// Enable or disable processing (disabled = passthrough)

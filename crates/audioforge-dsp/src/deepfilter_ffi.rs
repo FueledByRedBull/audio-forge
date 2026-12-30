@@ -310,10 +310,19 @@ fn find_model_path(
 
     // 3. Dev convenience (and release unit tests) anchored to the compiled manifest, never the CWD.
     #[cfg(any(debug_assertions, test))]
-    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        let candidate = root.join("models").join(filename);
-        if candidate.is_file() {
-            return candidate.canonicalize().ok();
+    {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for root in [
+            manifest_dir.parent(),
+            manifest_dir.parent().and_then(Path::parent),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let candidate = root.join("models").join(filename);
+            if candidate.is_file() {
+                return candidate.canonicalize().ok();
+            }
         }
     }
 
@@ -1363,6 +1372,30 @@ impl NoiseSuppressor for DeepFilterProcessor {
 
     fn get_attenuation_limit_db(&self) -> f32 {
         DeepFilterProcessor::get_attenuation_limit_db(self)
+    }
+
+    fn set_voice_hold_enabled(&mut self, enabled: bool) {
+        DeepFilterProcessor::set_voice_hold_enabled(self, enabled);
+    }
+
+    fn voice_hold_restore_count(&self) -> u64 {
+        DeepFilterProcessor::voice_hold_restore_count(self)
+    }
+
+    fn set_speech_active_hint(&self, active: bool) {
+        DeepFilterProcessor::set_speech_active_hint(self, active);
+    }
+
+    fn set_adaptive_ladder_enabled(&self, enabled: bool) {
+        DeepFilterProcessor::set_adaptive_ladder_enabled(self, enabled);
+    }
+
+    fn adaptive_ladder_tier(&self) -> u8 {
+        DeepFilterProcessor::adaptive_ladder_tier(self).as_u8()
+    }
+
+    fn adaptive_stepdown_count(&self) -> u64 {
+        DeepFilterProcessor::adaptive_stepdown_count(self)
     }
 
     fn set_enabled(&mut self, enabled: bool) {

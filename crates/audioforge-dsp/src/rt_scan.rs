@@ -402,6 +402,16 @@ const OFFLINE: &str = "offline analysis or UI curve, never called from the loop"
 #[test]
 fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
     for (file, source, non_rt) in [
+        #[cfg(feature = "aec3")]
+        (
+            "aec3.rs",
+            include_str!("aec3.rs"),
+            &[
+                ("Aec3Processor::new", SETUP),
+                ("Aec3Scratch::new_boxed", SETUP),
+                ("build_apm", SETUP),
+            ][..],
+        ),
         ("biquad.rs", include_str!("biquad.rs"), &[][..]),
         ("compressor.rs", include_str!("compressor.rs"), &[][..]),
         (

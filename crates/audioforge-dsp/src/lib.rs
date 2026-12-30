@@ -40,6 +40,9 @@ pub mod deepfilter_ffi;
 #[cfg(feature = "deepfilter")]
 pub mod deepfilter_ort;
 
+#[cfg(feature = "aec3")]
+pub mod aec3;
+
 pub use biquad::{Biquad, BiquadType};
 pub use compressor::{AutoMakeupActivityInput, Compressor};
 pub use deesser::DeEsser;
@@ -68,6 +71,9 @@ pub use deepfilter_ffi::{
     set_worker_thread_hooks, AdaptiveLadderTier, DeepFilterProcessor, WorkerGuard,
     WorkerThreadHooks, DEEPFILTER_FRAME_SIZE,
 };
+
+#[cfg(feature = "aec3")]
+pub use aec3::{Aec3Metrics, Aec3Processor, AecSuppressionMode, AEC3_FRAME_SIZE, AEC3_SAMPLE_RATE};
 
 #[cfg(test)]
 pub(crate) mod test_alloc {

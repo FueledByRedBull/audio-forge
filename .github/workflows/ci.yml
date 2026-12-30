@@ -86,7 +86,7 @@ jobs:
       - name: Rust fmt, clippy & feature checks
         run: |
           cargo fmt --check
-          cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
+          cargo clippy --workspace --locked --all-targets -- -D warnings
           cargo check --locked -p mic_eq_core --no-default-features
           cargo check --locked -p mic_eq_core --no-default-features --features vad
           cargo check --locked -p mic_eq_core --no-default-features --features deepfilter
@@ -173,15 +173,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
+          cargo clippy --workspace --locked --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --release --locked -p mic_eq_core --lib --test stress_tests
+          cargo test --release --locked --workspace --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked -p mic_eq_core --test stress_tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Rust unit & stress tests (Linux)
         if: runner.os == 'Linux'
         run: |
           export ORT_DYLIB_PATH="$GITHUB_WORKSPACE/target/onnxruntime-cpu/lib/libonnxruntime.so.1.23.2"
-          cargo test --release --locked -p mic_eq_core --lib --test stress_tests
+          cargo test --release --locked --workspace --lib
+          cargo test --release --locked -p mic_eq_core --test stress_tests
 
   python-tests:
     strategy:

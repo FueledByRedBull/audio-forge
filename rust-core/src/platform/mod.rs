@@ -10,6 +10,7 @@ pub mod win32;
 pub mod win32_game_mode;
 pub mod win32_sessions;
 pub mod win32_status_pill;
+pub mod win32_volume_lock;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -603,6 +604,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_capture_endpoint_consumers, m)?)?;
     m.add_function(wrap_pyfunction!(detect_foreground_game, m)?)?;
     m.add_class::<PyNativeStatusPill>()?;
+    win32_volume_lock::register(m)?;
     Ok(())
 }
 

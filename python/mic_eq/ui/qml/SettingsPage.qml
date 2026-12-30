@@ -359,6 +359,36 @@ Page {
             onToggleRequested: next => { if (transportCard.v) transportCard.v.setApoDisableRawBypass(next) }
         }
 
+        RowLayout {
+            objectName: "apoRawPolicyPendingRow"
+            visible: !!transportCard.v && transportCard.v.isWindows && transportCard.v.apoRawPolicyPending
+            spacing: 10
+            Layout.fillWidth: true
+            Layout.leftMargin: 50
+            Layout.rightMargin: 10
+            onVisibleChanged: if (visible) rawPendingFade.restart()
+            FadeIn on opacity { id: rawPendingFade }
+            Caption {
+                objectName: "apoRawPolicyHint"
+                text: transportCard.v ? transportCard.v.apoRawPolicyHint : ""
+                color: Look.t.status_warn_text
+                font.pixelSize: Look.fsCaption
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+                Layout.fillWidth: true
+            }
+            PushButton {
+                objectName: "apoRawPolicyApplyBtn"
+                text: "Apply now"
+                look: "soft"
+                enabled: !!transportCard.v && !transportCard.v.apoActionBusy
+                Accessible.name: "Apply Windows RAW policy change"
+                Accessible.description: "Reinstalls Direct APO with the updated Windows RAW bypass setting (requires administrator approval)."
+                onClicked: if (transportCard.v) transportCard.v.installDirectApo()
+            }
+        }
+
         StatusText {
             objectName: "apoActionMessage"
             visible: text !== ""
@@ -876,15 +906,31 @@ Page {
                     onClicked: {
                         if (!automationCard.v)
                             return
-                        automationCard.v.addAppPresetRule(
-                            ruleProcessInput.text.trim(),
-                            rulePresetInput.text.trim(),
-                            0
-                        )
-                        ruleProcessInput.text = ""
-                        rulePresetInput.text = ""
+                        if (automationCard.v.addAppPresetRule(
+                                ruleProcessInput.text.trim(),
+                                rulePresetInput.text.trim(),
+                                0)) {
+                            ruleProcessInput.text = ""
+                            rulePresetInput.text = ""
+                        }
                     }
                 }
+            }
+
+            Caption {
+                objectName: "appRuleErrorText"
+                visible: !!automationCard.v && automationCard.v.appRuleError !== ""
+                text: automationCard.v ? automationCard.v.appRuleError : ""
+                color: Look.t.status_warn_text
+                font.pixelSize: Look.fsCaption
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+                Layout.leftMargin: 10
+                Layout.rightMargin: 10
+                Layout.fillWidth: true
+                onVisibleChanged: if (visible) ruleErrFade.restart()
+                FadeIn on opacity { id: ruleErrFade }
             }
         }
     }

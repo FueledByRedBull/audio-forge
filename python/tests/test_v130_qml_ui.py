@@ -453,17 +453,25 @@ def test_v130_controls_setters_rules_and_proxies(qapp, monkeypatch) -> None:
     assert state.statusPillCorner == "bottom_left"
 
     state.setAppPresetRestoreOnExit(False)
-    state.addAppPresetRule("Discord.exe", "builtin:broadcast", 5)
-    state.addAppPresetRule("", "invalid")
+    assert state.addAppPresetRule("Discord.exe", "builtin:broadcast", 5) is True
+    assert state.appRuleError == ""
+    assert state.addAppPresetRule("", "invalid") is False
+    assert state.appRuleError != ""
     assert len(state.appPresetRules) == 1
     assert state.appPresetRules[0]["process_name"] == "discord.exe"
     assert state.appPresetRules[0]["preset_id"] == "builtin:broadcast"
     assert state.appPresetRules[0]["priority"] == 5
 
+    # Duplicate rule is rejected with a clear error message.
+    assert state.addAppPresetRule("discord.exe", "builtin:studio", 0) is False
+    assert "already exists" in state.appRuleError.lower()
+    assert len(state.appPresetRules) == 1
+
     state.toggleAppPresetRule(0, False)
     assert state.appPresetRules[0]["enabled"] is False
     state.removeAppPresetRule(0)
     assert state.appPresetRules == []
+    assert state.appRuleError == ""
 
     win._v130_telemetry["breaker_tripped"] = True
     win._v130_telemetry["breaker_failures_in_window"] = 3
@@ -637,3 +645,139 @@ def test_v130_controls_normalizes_mmdevice_endpoint_guid(monkeypatch) -> None:
     state: Any = V130ControlsState(None, win)
 
     assert state._resolve_endpoint_id() == "{12345678-ABCD-EF01-2345-6789ABCDEF01}"
+
+
+def test_v130_controls_raw_policy_pending_uninstall_endpoint_lock_status_and_verify_reset(
+    qapp, monkeypatch
+) -> None:
+    import threading
+
+    monkeypatch.setattr("mic_eq.ui.v130_controls.platform_text.IS_WINDOWS", True)
+    win = _FakeWindow(is_windows=True)
+    state: Any = V130ControlsState(None, win)
+
+    # M12: RAW bypass policy marks pending when Direct APO is active and clears on install.
+    state.setProcessingTransport("direct_apo")
+    assert state.apoRawPolicyPending is False
+    state.setApoDisableRawBypass(True)
+    assert state.apoRawPolicyPending is True
+    assert "apply" in state.apoRawPolicyHint.lower()
+    state.installDirectApo()
+    _wait_until(lambda: not state.apoActionBusy, qapp)
+    assert state.apoRawPolicyPending is False
+    assert state.apoRawPolicyHint == ""
+
+    # M14: uninstallDirectApo resolves endpoint_id on the GUI thread before spawning worker.
+    resolve_threads: list[int] = []
+    gui_thread_id = threading.get_ident()
+    orig_resolve = state._resolve_endpoint_id
+
+    def _tracked_resolve() -> str:
+        resolve_threads.append(threading.get_ident())
+        return orig_resolve()
+
+    monkeypatch.setattr(state, "_resolve_endpoint_id", _tracked_resolve)
+    state.uninstallDirectApo()
+    _wait_until(lambda: not state.apoActionBusy, qapp)
+    assert resolve_threads == [gui_thread_id]
+
+    # L4: Mic lock backend active/error status exposed accurately.
+    win.config.mic_volume_lock_enabled = True
+    win._v130_telemetry["mic_volume_lock_active"] = False
+    win._v130_telemetry["mic_volume_lock_error"] = "endpoint busy"
+    state.refresh()
+    assert state.micVolumeLockActive is False
+    assert state.micVolumeLockError == "endpoint busy"
+
+    win._v130_telemetry["mic_volume_lock_active"] = True
+    win._v130_telemetry["mic_volume_lock_error"] = ""
+    state.refresh()
+    assert state.micVolumeLockActive is True
+    assert state.micVolumeLockError == ""
+
+    # L5: _verify_has_recording clears on start and on failure.
+    state.runApoVoiceCheck()
+    _wait_until(lambda: not state.verifyBusy, qapp)
+    assert state.verifyHasRecording is True
+
+    state._verify_has_recording = True
+    state._run_verify_worker("Checking...", lambda _cb: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert state.verifyHasRecording is False
+    _wait_until(lambda: not state.verifyBusy, qapp)
+    assert state.verifyHasRecording is False
+    assert state.verifyPassed is False
+
+    # Direct _on_verify_done(None, ...) also clears stale recording flag.
+    state._verify_has_recording = True
+    state._on_verify_done(None, "failed")
+    assert state.verifyHasRecording is False
+
+
+def test_qml_health_mic_lock_and_settings_raw_pending_and_rule_error(quick_window, qapp) -> None:
+    window = quick_window
+    root = window.rootObject()
+    v130 = window.quick_bridge.model["v130"]
+
+    # L4: HealthPage shows honest mic lock state.
+    window.shell_page.setIndex(window.HEALTH_PAGE_INDEX)
+    qapp.processEvents()
+    mic_lock_row = _find_item(root, "healthMicLockRow")
+    assert mic_lock_row.property("value") == "Mic lock off"
+
+    window.config.mic_volume_lock_enabled = True
+    window._v130_telemetry["mic_volume_lock_active"] = False
+    window._v130_telemetry["mic_volume_lock_error"] = "access denied"
+    v130.refresh()
+    qapp.processEvents()
+    assert mic_lock_row.property("value") == "Mic lock failed: access denied"
+
+    window._v130_telemetry["mic_volume_lock_active"] = True
+    window._v130_telemetry["mic_volume_lock_error"] = ""
+    window._v130_telemetry["mic_volume_lock_restores"] = 2
+    window.config.mic_volume_lock_percent = 75.0
+    v130.refresh()
+    qapp.processEvents()
+    assert mic_lock_row.property("value") == "Locked at 75% (2 restores)"
+
+    # M12 & L6: SettingsPage RAW pending row and rule error inline validation.
+    window.shell_page.setIndex(window.SETTINGS_PAGE_INDEX)
+    qapp.processEvents()
+    pending_row = _find_item(root, "apoRawPolicyPendingRow")
+    assert pending_row.property("visible") is False
+
+    window.config.processing_transport = "direct_apo"
+    v130.refresh()
+    v130.setApoDisableRawBypass(not window.config.apo_disable_raw_bypass)
+    qapp.processEvents()
+    assert pending_row.property("visible") is True
+    assert _find_item(root, "apoRawPolicyApplyBtn") is not None
+
+    # Open rules disclosure and submit an invalid process name -> inputs kept & error shown.
+    rules_disclosure: Any = _find_item(root, "appPresetRulesDisclosure")
+    rules_disclosure.clicked.emit()
+    qapp.processEvents()
+    proc_input = _find_item(root, "appRuleProcessInput")
+    preset_input = _find_item(root, "appRulePresetInput")
+    add_btn: Any = _find_item(root, "appRuleAddBtn")
+    err_text = _find_item(root, "appRuleErrorText")
+    assert err_text.property("visible") is False
+
+    proc_input.setProperty("text", "bad/path.exe")
+    preset_input.setProperty("text", "builtin:broadcast")
+    qapp.processEvents()
+    add_btn.clicked.emit()
+    qapp.processEvents()
+    assert proc_input.property("text") == "bad/path.exe"
+    assert preset_input.property("text") == "builtin:broadcast"
+    assert err_text.property("visible") is True
+    assert err_text.property("text") != ""
+
+    # Valid rule succeeds -> inputs cleared & error cleared.
+    proc_input.setProperty("text", "discord.exe")
+    preset_input.setProperty("text", "builtin:broadcast")
+    qapp.processEvents()
+    add_btn.clicked.emit()
+    qapp.processEvents()
+    assert proc_input.property("text") == ""
+    assert preset_input.property("text") == ""
+    assert err_text.property("visible") is False

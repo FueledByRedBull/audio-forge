@@ -360,3 +360,162 @@ def test_verify_self_test_uses_processor_when_running_or_missing_is_running() ->
         samples, rate = service._capture_via_processor(0.1)
         assert samples == [0.25, -0.25]
         assert rate == 48_000
+
+
+def _make_aec_status(
+    *,
+    alive: bool = True,
+    processed_blocks: int = 10,
+    fault_count: int = 0,
+    aec_active: bool = True,
+    aec_erle_db: float = 12.0,
+    aec_delay_ms: float = 35.0,
+) -> ApoStatusSnapshot:
+    return ApoStatusSnapshot(
+        available_on_platform=True,
+        ctl_found=True,
+        dll_found=True,
+        tray_found=True,
+        installed=True,
+        alive=alive,
+        status_code=1 if alive else 0,
+        status_label=APO_STATUS_NAMES[1 if alive else 0],
+        active_slot_code=3,
+        active_slot_label=APO_SLOT_NAMES[3],
+        heartbeat_age_ms=10 if alive else 5000,
+        processed_blocks=processed_blocks,
+        fault_count=fault_count,
+        non_finite_count=0,
+        aec_active=aec_active,
+        aec_erle_db=aec_erle_db,
+        aec_delay_ms=aec_delay_ms,
+        aec_aux_underruns=0,
+        df_voice_hold_restores=0,
+        df_adaptive_tier=0,
+        df_adaptive_stepdowns=0,
+        vg_click_reduction_db=0.0,
+        vg_pop_hpf_hz=0.0,
+        vg_speech_blend_ratio=0.0,
+        input_peak_db=-12.0,
+        input_rms_db=-20.0,
+        output_peak_db=-10.0,
+        output_rms_db=-18.0,
+    )
+
+
+def test_aec_echo_probe_rejects_stale_blocks_inactive_apo_and_silent_capture() -> None:
+    # 1. Stale ERLE = 12.0 dB with blocks_delta == 0 must FAIL.
+    stale_statuses = iter([
+        _make_aec_status(alive=True, processed_blocks=100, aec_erle_db=12.0),
+        *[_make_aec_status(alive=True, processed_blocks=100, aec_erle_db=12.0) for _ in range(15)],
+    ])
+    service_stale = VerifySelfTestService(
+        apo_transport=SimpleNamespace(read_status=lambda: next(stale_statuses)),  # type: ignore[arg-type]
+    )
+    stale_report = service_stale.run_aec_echo_probe(
+        duration_s=0.1,
+        capture_fn=lambda _d: [0.2, -0.2, 0.15, -0.15],
+    )
+    assert stale_report.passed is False
+    assert stale_report.apo_verified is False
+    assert stale_report.apo_blocks_delta == 0
+    assert "stale" in stale_report.summary.lower() or "zero new" in stale_report.summary.lower()
+
+    # 2. APO inactive (alive=False) with cached ERLE = 12.0 dB must FAIL.
+    dead_statuses = iter([
+        _make_aec_status(alive=False, processed_blocks=100, aec_erle_db=12.0),
+        *[_make_aec_status(alive=False, processed_blocks=120, aec_erle_db=12.0) for _ in range(15)],
+    ])
+    service_dead = VerifySelfTestService(
+        apo_transport=SimpleNamespace(read_status=lambda: next(dead_statuses)),  # type: ignore[arg-type]
+    )
+    dead_report = service_dead.run_aec_echo_probe(
+        duration_s=0.1,
+        capture_fn=lambda _d: [0.2, -0.2, 0.15, -0.15],
+    )
+    assert dead_report.passed is False
+    assert dead_report.apo_verified is False
+    assert "inactive" in dead_report.summary.lower() or "heartbeat" in dead_report.summary.lower()
+
+    # 3. Silent capture energy must FAIL even with live APO and ERLE = 12.0 dB.
+    silent_statuses = iter([
+        _make_aec_status(alive=True, processed_blocks=10, aec_erle_db=12.0),
+        *[_make_aec_status(alive=True, processed_blocks=25, aec_erle_db=12.0) for _ in range(15)],
+    ])
+    service_silent = VerifySelfTestService(
+        apo_transport=SimpleNamespace(read_status=lambda: next(silent_statuses)),  # type: ignore[arg-type]
+    )
+    silent_report = service_silent.run_aec_echo_probe(
+        duration_s=0.1,
+        capture_fn=lambda _d: [0.0, 0.0, 0.0, 0.0],
+    )
+    assert silent_report.passed is False
+    assert "silent" in silent_report.summary.lower()
+
+    # 4. Live APO + advancing blocks + non-silent capture + healthy ERLE passes.
+    healthy_statuses = iter([
+        _make_aec_status(alive=True, processed_blocks=10, aec_erle_db=12.0),
+        *[_make_aec_status(alive=True, processed_blocks=40, aec_erle_db=12.0) for _ in range(15)],
+    ])
+    service_ok = VerifySelfTestService(
+        apo_transport=SimpleNamespace(read_status=lambda: next(healthy_statuses)),  # type: ignore[arg-type]
+    )
+    ok_report = service_ok.run_aec_echo_probe(
+        duration_s=0.1,
+        capture_fn=lambda _d: [0.2, -0.2, 0.15, -0.15],
+    )
+    assert ok_report.passed is True
+    assert ok_report.apo_verified is True
+    assert ok_report.apo_blocks_delta == 30
+
+
+def test_launch_native_tray_lock_mutes_and_readiness_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tray_path = tmp_path / "audioforge-tray.exe"
+    tray_path.write_bytes(b"tray")
+
+    spawned_cmds: list[list[str]] = []
+    terminated: list[bool] = []
+
+    class _FakeProc:
+        def __init__(self, pid: int = 4321) -> None:
+            self.pid = pid
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            terminated.append(True)
+
+    monkeypatch.setattr(apo_transport.sys, "platform", "win32")
+    monkeypatch.setattr(
+        apo_transport.subprocess,
+        "Popen",
+        lambda cmd, **_kw: spawned_cmds.append(list(cmd)) or _FakeProc(),
+    )
+
+    controller = ApoTransportController(search_roots=[tmp_path])
+    monkeypatch.setattr(controller, "_probe_tray_ready", lambda *, timeout_ms=250: True)
+
+    res = controller.launch_native_tray(
+        hotkey="Ctrl+Alt+M",
+        hotkey_mode="toggle",
+        lock_mutes=True,
+        wait_ready_timeout_s=0.5,
+    )
+    assert res.ok is True
+    assert res.payload["ready"] is True
+    assert "--lock-mutes" in spawned_cmds[0]
+
+    # Readiness failure terminates the unready process and reports ok=False.
+    monkeypatch.setattr(controller, "_probe_tray_ready", lambda *, timeout_ms=250: False)
+    fail_res = controller.launch_native_tray(
+        hotkey="Ctrl+Alt+M",
+        lock_mutes=False,
+        wait_ready_timeout_s=0.05,
+    )
+    assert fail_res.ok is False
+    assert fail_res.payload["ready"] is False
+    assert "--lock-mutes" not in spawned_cmds[1]
+    assert terminated == [True]

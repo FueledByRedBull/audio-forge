@@ -281,7 +281,13 @@ class MainWindow(
     EQUALIZER_PAGE_INDEX = 3
     _stop_box: dialogs.MessageDialog | None = None  # the open Stop question, for a stop that happens meanwhile
 
-    def __init__(self, *, login_startup: bool = False):
+    def __init__(
+        self,
+        *,
+        login_startup: bool = False,
+        tray_host: bool = False,
+        ui_window: bool = False,
+    ):
         super().__init__()
         self.window_surface = WindowSurface(self)
         self.setTitle("AudioForge - Microphone Audio Processor")
@@ -309,6 +315,8 @@ class MainWindow(
         self._last_v130_diag_sample_at = 0.0
         self._last_observed_preset_id = ""
         self._resident_tray_host = False
+        self._tray_host = bool(tray_host)
+        self._ui_window = bool(ui_window)
         self.apo_transport: "ApoTransportController" = ApoTransportController()
         self.verify_self_test: "VerifySelfTestService" = VerifySelfTestService(
             processor=self.processor,
@@ -325,7 +333,12 @@ class MainWindow(
         )
         self._engine = EngineTasks(self)
         # Owns Start, Stop, recovery and the output mute; the window redraws from its views.
-        self.engine_session = EngineSession(self.processor, self._engine, self)
+        self.engine_session = EngineSession(
+            self.processor,
+            self._engine,
+            self,
+            recovery_allowed_cb=self._can_attempt_recovery,
+        )
         # The Input list's label of the microphone a switch from the Overview could not start
         # on, until a start works or another input is picked; the Overview says so meanwhile.
         self._failed_switch_device = ""
@@ -472,7 +485,7 @@ class MainWindow(
         self._update_check_in_flight = False
         self._update_check_retry_after = 0.0
         self._update_check_ready.connect(self._on_update_check_result)
-        if not self._login_startup:
+        if not self._login_startup and not self._tray_host:
             QTimer.singleShot(0, self._maybe_show_first_run_setup)
             # A login launch starts audio itself, so only a normal launch asks.
             QTimer.singleShot(0, self._maybe_start_audio_on_open)
@@ -1265,6 +1278,51 @@ class MainWindow(
                 apo.set_output_muted(bool(view.mute_requested))
             except Exception:
                 logger.warning("Could not mirror mute state to Direct APO", exc_info=True)
+
+    def _can_attempt_recovery(self) -> bool:
+        """Gate automatic engine recovery while the restart circuit breaker is open."""
+        services = self.__dict__.get("platform_services")
+        if services is None:
+            return True
+        try:
+            can_attempt = getattr(services, "can_attempt_restart", None)
+            if callable(can_attempt):
+                return bool(can_attempt())
+            breaker = getattr(services, "restart_breaker", None)
+            if breaker is not None and callable(getattr(breaker, "is_open", None)):
+                clock = getattr(services, "_clock", time.monotonic)
+                return not bool(breaker.is_open(clock()))
+            snapshot_fn = getattr(services, "status_snapshot", None)
+            if callable(snapshot_fn):
+                snap = snapshot_fn()
+                return not bool(getattr(snap, "breaker_tripped", False))
+        except Exception:
+            logger.debug("Could not query restart circuit breaker state", exc_info=True)
+        return True
+
+    def begin_tray_host(self) -> None:
+        """Start resident Virtual Cable tray hosting without keeping GPU textures allocated."""
+        if getattr(self, "_tray_icon", None) is not None:
+            self._hidden_to_tray = True
+            self._hide_to_tray()
+        else:
+            self._hidden_to_tray = True
+            self.hide()
+            surface_fn = getattr(self, "surface", None)
+            if callable(surface_fn):
+                try:
+                    surface = surface_fn()
+                    release = getattr(surface, "releaseResources", None)
+                    if callable(release):
+                        release()
+                except Exception:
+                    logger.debug(
+                        "Could not release QML scene-graph resources in begin_tray_host",
+                        exc_info=True,
+                    )
+        start_on_open = getattr(self, "_maybe_start_audio_on_open", None)
+        if not self.__dict__.get("_quitting", False) and callable(start_on_open):
+            start_on_open()
 
     def quit_application(self) -> None:
         """Close the window and exit the Qt application."""

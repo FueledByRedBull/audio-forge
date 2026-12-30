@@ -200,3 +200,158 @@ def test_handle_ipc_command_supports_quit_show_and_set_preset() -> None:
     quit_reply = MainWindow._handle_ipc_command(owner, "quit")
     assert quit_reply["ok"] is True
     assert calls[-1] == "quit"
+
+
+def test_hide_to_tray_unregisters_hotkey_passes_lock_mutes_and_restores_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+    launch_kwargs: list[dict[str, Any]] = []
+    fake_app = SimpleNamespace(quit=Mock())
+    monkeypatch.setattr(desktop_mod.QGuiApplication, "instance", lambda: fake_app)
+
+    released: list[bool] = []
+    si = SimpleNamespace(
+        close=lambda: order.append("si.close"),
+        acquire=lambda *, activate_existing=False: order.append(
+            f"si.acquire:{activate_existing}"
+        ),
+    )
+    apo = SimpleNamespace(
+        is_alive=lambda: True,
+        launch_native_tray=lambda **kw: (
+            launch_kwargs.append(dict(kw))
+            or order.append("launch_native_tray")
+            or SimpleNamespace(ok=True)
+        ),
+    )
+    owner: Any = SimpleNamespace(
+        _tray_icon=SimpleNamespace(showMessage=Mock()),
+        apo_transport=apo,
+        single_instance=si,
+        config=SimpleNamespace(
+            processing_transport="direct_apo",
+            mute_hotkey="Ctrl+Alt+M",
+            mute_hotkey_mode="toggle",
+            power_release_on_lock=True,
+        ),
+        _resident_tray_host=False,
+        _quitting=False,
+        _unregister_mute_hotkey=lambda: order.append("hotkey.unregister"),
+        _register_mute_hotkey=lambda key: order.append(f"hotkey.register:{key}"),
+        _shutdown=lambda: order.append("shutdown"),
+        surface=lambda: SimpleNamespace(releaseResources=lambda: released.append(True)),
+        hide=Mock(),
+        status_message=Mock(),
+    )
+
+    MainWindow._hide_to_tray(owner)
+    assert order == ["hotkey.unregister", "si.close", "launch_native_tray", "shutdown"]
+    assert launch_kwargs[0]["lock_mutes"] is True
+    assert launch_kwargs[0]["hotkey"] == "Ctrl+Alt+M"
+    assert launch_kwargs[0]["wait_ready_timeout_s"] == pytest.approx(
+        desktop_mod._NATIVE_TRAY_READY_TIMEOUT_S
+    )
+    fake_app.quit.assert_called_once()
+
+    # On failure: re-acquires single_instance, re-registers hotkey, hides and releases GPU resources.
+    order.clear()
+    owner._quitting = False
+    owner._hidden_to_tray = False
+    apo.launch_native_tray = lambda **_kw: (
+        order.append("launch_native_tray") or SimpleNamespace(ok=False)
+    )
+    MainWindow._hide_to_tray(owner)
+    assert order == [
+        "hotkey.unregister",
+        "si.close",
+        "launch_native_tray",
+        "si.acquire:False",
+        "hotkey.register:Ctrl+Alt+M",
+    ]
+    assert owner._quitting is False
+    owner.hide.assert_called_once()
+    assert released == [True]
+
+
+def test_virtual_cable_hide_to_tray_and_begin_tray_host_release_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released: list[str] = []
+    started: list[bool] = []
+    owner: Any = SimpleNamespace(
+        _tray_icon=SimpleNamespace(showMessage=Mock()),
+        apo_transport=None,
+        config=SimpleNamespace(processing_transport="virtual_cable"),
+        _resident_tray_host=False,
+        _quitting=False,
+        _hidden_to_tray=False,
+        surface=lambda: SimpleNamespace(releaseResources=lambda: released.append("released")),
+        hide=lambda: released.append("hidden"),
+        status_message=Mock(),
+        _hide_to_tray=lambda: MainWindow._hide_to_tray(owner),
+        _maybe_start_audio_on_open=lambda: started.append(True),
+    )
+
+    MainWindow.begin_tray_host(owner)
+    assert started == [True]
+    assert released == ["hidden", "released"]
+    owner._tray_icon.showMessage.assert_not_called()
+
+
+def test_engine_session_tick_respects_recovery_circuit_breaker(qapp) -> None:
+    from mic_eq.ui.engine_session import EngineSession
+
+    recovery_calls = 0
+
+    class _SyncTasks:
+        threaded = False
+
+        def submit(self, call, done) -> None:
+            done(call())
+
+        def wait(self, timeout_ms: int = -1) -> bool:
+            _ = timeout_ms
+            return True
+
+    def _service_recovery() -> bool:
+        nonlocal recovery_calls
+        recovery_calls += 1
+        return True
+
+    processor = SimpleNamespace(
+        service_recovery=_service_recovery,
+        get_last_restart_reason=lambda: "",
+        get_last_stream_error=lambda: "",
+    )
+    prepare = SimpleNamespace(
+        engine_started=lambda: None,
+    )
+    allowed = [False]
+    session = EngineSession(
+        processor,
+        _SyncTasks(),
+        prepare,  # type: ignore[arg-type]
+        recovery_allowed_cb=lambda: allowed[0],
+    )
+
+    # Tripped breaker: tick() must skip processor.service_recovery().
+    session.tick()
+    session.tick()
+    assert recovery_calls == 0
+
+    # After reset: recovery resumes immediately.
+    allowed[0] = True
+    session.tick()
+    assert recovery_calls == 1
+
+    # MainWindow._can_attempt_recovery delegates to platform_services breaker.
+    tripped = [True]
+    win: Any = SimpleNamespace(
+        platform_services=SimpleNamespace(
+            can_attempt_restart=lambda: not tripped[0],
+        )
+    )
+    assert MainWindow._can_attempt_recovery(win) is False
+    tripped[0] = False
+    assert MainWindow._can_attempt_recovery(win) is True

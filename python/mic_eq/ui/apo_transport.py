@@ -16,6 +16,7 @@ import math
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1381,11 +1382,42 @@ class ApoTransportController:
             )
         return _run_elevated_windows(ctl_path, ["reconcile"])
 
+    def _probe_tray_ready(self, *, timeout_ms: int = 250) -> bool:
+        """Probe whether the resident tray IPC pipe responds to ``status``."""
+        try:
+            from .desktop_integration import SingleInstanceCoordinator
+
+            client = SingleInstanceCoordinator()
+            reply = client.send_json_command({"cmd": "status"}, timeout_ms=timeout_ms)
+            return isinstance(reply, dict) and reply.get("ok") is not False
+        except Exception:
+            return False
+
+    def wait_for_tray_ready(
+        self,
+        proc: Any,
+        timeout_s: float = 1.2,
+    ) -> bool:
+        """Wait briefly for a spawned native tray process to stay alive and bind IPC."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            poll = getattr(proc, "poll", None)
+            if callable(poll) and poll() is not None:
+                return False
+            if self._probe_tray_ready(timeout_ms=250):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            time.sleep(min(0.05, remaining))
+
     def launch_native_tray(
         self,
         *,
         hotkey: str = "",
         hotkey_mode: str = "toggle",
+        lock_mutes: bool = False,
+        wait_ready_timeout_s: float = 0.0,
         extra_args: Sequence[str] = (),
     ) -> ApoActionResult:
         if sys.platform != "win32":
@@ -1411,6 +1443,8 @@ class ApoTransportController:
         mode = hotkey_mode.strip().lower()
         if mode in {"toggle", "hold"}:
             cmd.extend(["--hotkey-mode", mode])
+        if lock_mutes:
+            cmd.append("--lock-mutes")
         cmd.extend(str(arg) for arg in extra_args)
 
         try:
@@ -1422,11 +1456,36 @@ class ApoTransportController:
                 close_fds=True,
                 creationflags=_creation_flags(detached=True),
             )
+            ready = True
+            if wait_ready_timeout_s > 0.0:
+                ready = self.wait_for_tray_ready(proc, timeout_s=wait_ready_timeout_s)
+                if not ready:
+                    exit_code: Any = proc.poll()
+                    if exit_code is None:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        return ApoActionResult(
+                            ok=False,
+                            message=(
+                                f"{_TRAY_BINARY_NAME} did not bind its IPC pipe "
+                                f"within {wait_ready_timeout_s:.1f}s."
+                            ),
+                            exit_code=-1,
+                            payload={"pid": proc.pid, "ready": False},
+                        )
+                    return ApoActionResult(
+                        ok=False,
+                        message=f"{_TRAY_BINARY_NAME} exited prematurely (code {exit_code}).",
+                        exit_code=int(exit_code),
+                        payload={"pid": proc.pid, "ready": False},
+                    )
             return ApoActionResult(
                 ok=True,
                 message=f"Launched {_TRAY_BINARY_NAME} (pid={proc.pid}).",
                 exit_code=0,
-                payload={"pid": proc.pid},
+                payload={"pid": proc.pid, "ready": ready},
             )
         except OSError as exc:
             return ApoActionResult(

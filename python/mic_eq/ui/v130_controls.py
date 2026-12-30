@@ -260,6 +260,9 @@ class V130ControlsState(QObject):
         self._apo_action_busy = False
         self._apo_action_message = ""
         self._apo_action_ok = True
+        self._apo_raw_policy_pending = False
+        self._apo_clear_raw_policy_on_ok = False
+        self._app_rule_error = ""
         self._verify_busy = False
         self._verify_progress = 0.0
         self._verify_status_text = ""
@@ -306,6 +309,8 @@ class V130ControlsState(QObject):
 
         self._mic_volume_lock_enabled = False
         self._mic_volume_lock_percent = 80.0
+        self._mic_volume_lock_active = False
+        self._mic_volume_lock_error = ""
         self._mic_volume_lock_restores = 0
         self._auto_mute_on_screen_lock = False
         self._power_release_on_lock = True
@@ -537,6 +542,33 @@ class V130ControlsState(QObject):
         game_mode_active = bool(
             tel.get("game_mode_active", getattr(plat_snap, "game_mode_active", False))
         )
+        vol_status: Any = None
+        if services is not None and callable(getattr(services, "volume_lock_status", None)):
+            try:
+                vol_status = services.volume_lock_status()
+            except Exception:
+                _LOG.debug("platform_services.volume_lock_status failed", exc_info=True)
+
+        if "mic_volume_lock_active" in tel:
+            mic_volume_lock_active = bool(tel.get("mic_volume_lock_active"))
+        elif isinstance(vol_status, dict) and "active" in vol_status:
+            mic_volume_lock_active = bool(vol_status.get("active"))
+        elif vol_status is not None and hasattr(vol_status, "active"):
+            mic_volume_lock_active = bool(getattr(vol_status, "active"))
+        else:
+            mic_volume_lock_active = bool(getattr(plat_snap, "volume_lock_active", False))
+
+        raw_lock_error: Any = ""
+        if "mic_volume_lock_error" in tel:
+            raw_lock_error = tel.get("mic_volume_lock_error")
+        elif isinstance(vol_status, dict) and "error" in vol_status:
+            raw_lock_error = vol_status.get("error")
+        elif vol_status is not None and hasattr(vol_status, "error"):
+            raw_lock_error = getattr(vol_status, "error")
+        else:
+            raw_lock_error = getattr(plat_snap, "volume_lock_error", "")
+        mic_volume_lock_error = str(raw_lock_error or "").strip()
+
         mic_volume_lock_restores = max(
             0,
             _safe_int(
@@ -611,6 +643,8 @@ class V130ControlsState(QObject):
             "mic_volume_lock_percent": max(
                 1.0, min(100.0, _safe_float(getattr(cfg, "mic_volume_lock_percent", 80.0), 80.0))
             ),
+            "mic_volume_lock_active": mic_volume_lock_active,
+            "mic_volume_lock_error": mic_volume_lock_error,
             "mic_volume_lock_restores": mic_volume_lock_restores,
             "auto_mute_on_screen_lock": bool(getattr(cfg, "auto_mute_on_screen_lock", False)),
             "power_release_on_lock": bool(getattr(cfg, "power_release_on_lock", True)),
@@ -662,6 +696,8 @@ class V130ControlsState(QObject):
             round(data["vg_max_speech_attenuation_db"], 1),
             data["mic_volume_lock_enabled"],
             round(data["mic_volume_lock_percent"], 1),
+            data["mic_volume_lock_active"],
+            data["mic_volume_lock_error"],
             data["mic_volume_lock_restores"],
             data["auto_mute_on_screen_lock"],
             data["power_release_on_lock"],
@@ -678,6 +714,8 @@ class V130ControlsState(QObject):
             self._apo_action_busy,
             self._apo_action_message,
             self._apo_action_ok,
+            self._apo_raw_policy_pending,
+            self._app_rule_error,
             self._verify_busy,
             round(self._verify_progress, 2),
             self._verify_status_text,
@@ -725,6 +763,16 @@ class V130ControlsState(QObject):
     apoActionBusy = Property(bool, lambda self: self._apo_action_busy, notify=changed)
     apoActionMessage = Property(str, lambda self: self._apo_action_message, notify=changed)
     apoActionOk = Property(bool, lambda self: self._apo_action_ok, notify=changed)
+    apoRawPolicyPending = Property(bool, lambda self: self._apo_raw_policy_pending, notify=changed)
+    apoRawPolicyHint = Property(
+        str,
+        lambda self: (
+            "Pending — click Reinstall / Apply to update Windows RAW policy (requires admin)."
+            if self._apo_raw_policy_pending
+            else ""
+        ),
+        notify=changed,
+    )
     apoEvidenceText = Property(
         str,
         lambda self: _format_apo_evidence(
@@ -802,6 +850,8 @@ class V130ControlsState(QObject):
 
     micVolumeLockEnabled = Property(bool, lambda self: self._mic_volume_lock_enabled, notify=changed)
     micVolumeLockPercent = Property(float, lambda self: self._mic_volume_lock_percent, notify=changed)
+    micVolumeLockActive = Property(bool, lambda self: self._mic_volume_lock_active, notify=changed)
+    micVolumeLockError = Property(str, lambda self: self._mic_volume_lock_error, notify=changed)
     micVolumeLockRestores = Property(int, lambda self: self._mic_volume_lock_restores, notify=changed)
     autoMuteOnScreenLock = Property(bool, lambda self: self._auto_mute_on_screen_lock, notify=changed)
     powerReleaseOnLock = Property(bool, lambda self: self._power_release_on_lock, notify=changed)
@@ -811,6 +861,7 @@ class V130ControlsState(QObject):
     statusPillCorner = Property(str, lambda self: self._status_pill_corner, notify=changed)
     appPresetRestoreOnExit = Property(bool, lambda self: self._app_preset_restore_on_exit, notify=changed)
     appPresetRules = Property(list, lambda self: [dict(r) for r in self._app_preset_rules], notify=changed)
+    appRuleError = Property(str, lambda self: self._app_rule_error, notify=changed)
 
     usedByText = Property(str, lambda self: self._used_by_text, notify=changed)
     activeRouteSummary = Property(
@@ -853,19 +904,36 @@ class V130ControlsState(QObject):
 
     @Slot(bool)
     def setApoDisableRawBypass(self, enabled: bool) -> None:
+        next_val = bool(enabled)
+        changed = next_val != self._apo_disable_raw_bypass
+        apo_in_use = (
+            self._processing_transport == "direct_apo"
+            or self._apo_installed
+            or self._apo_alive
+        )
+        if changed and apo_in_use:
+            self._apo_raw_policy_pending = True
+            self._snapshot = None
         self._call_window(
             "set_processing_transport",
             self._processing_transport,
-            apo_disable_raw_bypass=bool(enabled),
+            apo_disable_raw_bypass=next_val,
         )
         self.refresh()
 
-    def _run_apo_worker(self, busy_message: str, worker) -> None:
+    def _run_apo_worker(
+        self,
+        busy_message: str,
+        worker,
+        *,
+        clear_raw_policy_on_ok: bool = False,
+    ) -> None:
         if self._apo_action_busy:
             return
         self._apo_action_busy = True
         self._apo_action_message = busy_message
         self._apo_action_ok = True
+        self._apo_clear_raw_policy_on_ok = bool(clear_raw_policy_on_ok)
         self._snapshot = None
         self.refresh()
 
@@ -889,6 +957,9 @@ class V130ControlsState(QObject):
         self._apo_action_busy = False
         self._apo_action_ok = bool(ok)
         self._apo_action_message = str(message or "")
+        if self._apo_action_ok and self._apo_clear_raw_policy_on_ok:
+            self._apo_raw_policy_pending = False
+        self._apo_clear_raw_policy_on_ok = False
         self._snapshot = None
         self.refresh()
 
@@ -916,6 +987,7 @@ class V130ControlsState(QObject):
                 disable_raw=disable_raw,
                 verify=True,
             ),
+            clear_raw_policy_on_ok=True,
         )
 
     @Slot()
@@ -927,9 +999,11 @@ class V130ControlsState(QObject):
         if apo is None or not callable(getattr(apo, "uninstall_apo_elevated", None)):
             self._on_apo_action_done(False, "Direct APO controller is unavailable.")
             return
+        endpoint_id = self._resolve_endpoint_id() or None
         self._run_apo_worker(
             "Uninstalling Direct APO (approve the Windows prompt)...",
-            lambda: apo.uninstall_apo_elevated(self._resolve_endpoint_id() or None),
+            lambda: apo.uninstall_apo_elevated(endpoint_id),
+            clear_raw_policy_on_ok=True,
         )
 
     @Slot()
@@ -985,6 +1059,7 @@ class V130ControlsState(QObject):
             return
         self._verify_busy = True
         self._verify_progress = 0.0
+        self._verify_has_recording = False
         self._verify_status_text = start_label
         self._snapshot = None
         self.refresh()
@@ -1023,6 +1098,7 @@ class V130ControlsState(QObject):
         if report is None:
             self._verify_has_result = True
             self._verify_passed = False
+            self._verify_has_recording = False
             self._verify_status_text = "Failed"
             self._verify_summary = error or "Self-test could not complete."
             self._verify_details = ""
@@ -1215,29 +1291,71 @@ class V130ControlsState(QObject):
         self._call_window("set_app_preset_rules", rules, restore_on_exit=bool(enabled))
         self.refresh()
 
-    @Slot(str, str)
-    @Slot(str, str, int)
-    def addAppPresetRule(self, process_name: str, preset_id: str, priority: int = 0) -> None:
+    def _set_app_rule_error(self, message: str) -> None:
+        self._app_rule_error = message
+        self._snapshot = None
+        self.refresh()
+
+    @Slot(str, str, result=bool)
+    @Slot(str, str, int, result=bool)
+    def addAppPresetRule(self, process_name: str, preset_id: str, priority: int = 0) -> bool:
+        raw_process = str(process_name or "")
+        stripped_process = raw_process.strip()
+        if not stripped_process:
+            self._set_app_rule_error("Enter a process name such as discord.exe.")
+            return False
+        if (
+            "\0" in stripped_process
+            or "/" in stripped_process
+            or "\\" in stripped_process
+            or len(stripped_process) > 128
+        ):
+            self._set_app_rule_error(
+                "Process name cannot include path separators or exceed 128 characters."
+            )
+            return False
+        raw_preset = str(preset_id or "")
+        stripped_preset = raw_preset.strip()
+        if not stripped_preset:
+            self._set_app_rule_error("Enter a preset identifier such as builtin:broadcast.")
+            return False
+        if "\0" in stripped_preset or len(stripped_preset) > 256:
+            self._set_app_rule_error("Preset identifier is invalid or too long.")
+            return False
         new_rule = AppPresetRule.from_value(
             {
-                "process_name": str(process_name or ""),
-                "preset_id": str(preset_id or ""),
+                "process_name": raw_process,
+                "preset_id": raw_preset,
                 "priority": _safe_int(priority, 0),
                 "enabled": True,
             }
         )
         if new_rule is None:
-            return
+            self._set_app_rule_error(
+                "Rule could not be added. Check the process name and preset identifier."
+            )
+            return False
         existing = _rule_objects_from_dicts(self._app_preset_rules)
+        if any(rule.process_name == new_rule.process_name for rule in existing):
+            self._set_app_rule_error(
+                f"A rule for {new_rule.process_name} already exists."
+            )
+            return False
         if len(existing) >= _MAX_APP_PRESET_RULES:
-            return
+            self._set_app_rule_error(
+                f"Maximum of {_MAX_APP_PRESET_RULES} app preset rules reached."
+            )
+            return False
         existing.append(new_rule)
+        self._app_rule_error = ""
+        self._snapshot = None
         self._call_window(
             "set_app_preset_rules",
             existing,
             restore_on_exit=self._app_preset_restore_on_exit,
         )
         self.refresh()
+        return True
 
     @Slot(int)
     def removeAppPresetRule(self, index: int) -> None:
@@ -1246,6 +1364,8 @@ class V130ControlsState(QObject):
         if idx < 0 or idx >= len(rules):
             return
         rules.pop(idx)
+        self._app_rule_error = ""
+        self._snapshot = None
         self._call_window(
             "set_app_preset_rules",
             rules,

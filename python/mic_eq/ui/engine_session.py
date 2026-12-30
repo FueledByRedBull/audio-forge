@@ -255,12 +255,14 @@ class EngineSession(QObject):
         prepare: Preparation,
         *,
         clock: Callable[[], float] = time.monotonic,
+        recovery_allowed_cb: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self.processor = processor
         self._tasks = tasks
         self._prepare = prepare
         self._clock = clock
+        self._recovery_allowed_cb: Callable[[], bool] | None = recovery_allowed_cb
         self._busy: str | None = None
         self._recovering = False
         # What a click asked for while a recovery poll held the engine: a start, a restart, or a
@@ -509,9 +511,15 @@ class EngineSession(QObject):
 
     # --- recovery ----------------------------------------------------------------------------
 
+    def set_recovery_allowed_cb(self, cb: Callable[[], bool] | None) -> None:
+        """Set an optional callback that gates automatic recovery polls in ``tick()``."""
+        self._recovery_allowed_cb = cb
+
     def tick(self) -> None:
         """Poll the engine's own stream recovery; it detects stalls, backs off and restarts."""
         if self._busy or self._recovering or self._closed:
+            return
+        if self._recovery_allowed_cb is not None and not self._recovery_allowed_cb():
             return
         # Not locked like a click: it asks the engine every tick and mostly has nothing to do.
         self._recovering = True

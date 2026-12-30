@@ -115,14 +115,21 @@ Page {
             value: v130Card.v ? v130Card.v.vgEvidenceText : ""
         }
         V130HealthRow {
+            objectName: "healthMicLockRow"
             label: "Mic lock & apps"
             value: !v130Card.v ? ""
                  : (v130Card.v.micVolumeLockEnabled
-                    ? "Locked at " + Math.round(v130Card.v.micVolumeLockPercent) + "% ("
-                      + v130Card.v.micVolumeLockRestores
-                      + (v130Card.v.micVolumeLockRestores === 1 ? " restore)" : " restores)")
+                    ? (v130Card.v.micVolumeLockActive
+                       ? "Locked at " + Math.round(v130Card.v.micVolumeLockPercent) + "% ("
+                         + v130Card.v.micVolumeLockRestores
+                         + (v130Card.v.micVolumeLockRestores === 1 ? " restore)" : " restores)")
+                       : "Mic lock failed: "
+                         + (v130Card.v.micVolumeLockError !== ""
+                            ? v130Card.v.micVolumeLockError : "inactive"))
                     : "Mic lock off")
                    + (v130Card.v.usedByText !== "" ? " · " + v130Card.v.usedByText : "")
+            valueColor: v130Card.v && v130Card.v.micVolumeLockEnabled && !v130Card.v.micVolumeLockActive
+                        ? Look.t.status_warn_text : Look.t.text_primary
         }
         RowLayout {
             spacing: 10

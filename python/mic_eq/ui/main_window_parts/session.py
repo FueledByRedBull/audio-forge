@@ -199,6 +199,10 @@ class AudioSessionMixin:
                 services.reset_restart_breaker()
             except Exception:
                 logger.warning("Could not reset restart breaker", exc_info=True)
+        telemetry = self.__dict__.get("_v130_telemetry")
+        if isinstance(telemetry, dict):
+            telemetry["breaker_tripped"] = False
+            telemetry["breaker_failures_in_window"] = 0
         self.engine_session.request_restart()
 
     def _request_stop(self: "MainWindow", source: StopSource) -> None:

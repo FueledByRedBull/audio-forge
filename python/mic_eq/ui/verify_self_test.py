@@ -281,11 +281,21 @@ def evaluate_aec_probe_result(
     apo_blocks_delta: int = 0,
     apo_faults_delta: int = 0,
     apo_verified: bool = True,
+    apo_alive: bool | None = None,
+    blocks_delta: int | None = None,
+    faults_delta: int = 0,
+    require_live_apo: bool = False,
 ) -> VerifySelfTestReport:
     """Evaluate a 2-second speaker-to-mic AEC3 echo cancellation probe."""
     peak_db, rms_db, clipped = compute_level_stats_db(samples)
-    blocks_delta = max(0, int(apo_blocks_delta))
-    faults_delta = max(0, int(apo_faults_delta))
+    effective_blocks_delta = (
+        max(0, int(blocks_delta))
+        if blocks_delta is not None
+        else max(0, int(apo_blocks_delta))
+    )
+    effective_faults_delta = max(0, int(apo_faults_delta), int(faults_delta))
+    resolved_apo_verified = bool(apo_verified)
+    has_capture_energy = rms_db > -80.0 or peak_db > -70.0
 
     active_indices = [idx for idx, active in enumerate(aec_active_flags) if bool(active)]
     aec_active_samples = len(active_indices)
@@ -323,13 +333,44 @@ def evaluate_aec_probe_result(
     measured_delay_ms = _percentile(sorted(positive_delays), 0.5)
 
     details: list[str] = []
-    if not apo_verified or faults_delta > 0:
+    if require_live_apo and apo_alive is not True:
+        resolved_apo_verified = False
+        passed = False
+        summary = (
+            "AEC probe failed: APO heartbeat was inactive or stale "
+            "(cannot certify echo telemetry)."
+        )
+        details.append(
+            "Confirm Direct APO is active on your microphone before running the echo probe."
+        )
+    elif require_live_apo and (blocks_delta is None or int(blocks_delta) <= 0):
+        resolved_apo_verified = False
+        passed = False
+        summary = (
+            "AEC probe failed: stale APO telemetry "
+            "(zero new audio blocks processed during probe)."
+        )
+        details.append(
+            "No new blocks passed through the APO during the probe, "
+            "so cached ERLE metrics cannot be trusted."
+        )
+    elif not resolved_apo_verified or effective_faults_delta > 0:
+        resolved_apo_verified = False
         passed = False
         summary = (
             f"AEC probe failed because the APO reported an unhealthy state "
-            f"(faults +{faults_delta})."
+            f"(faults +{effective_faults_delta})."
         )
         details.append("Verify the APO first before running the echo cancellation probe.")
+    elif require_live_apo and not has_capture_energy:
+        passed = False
+        summary = (
+            f"AEC probe failed: microphone capture was silent "
+            f"(peak {peak_db:.1f} dBFS, RMS {rms_db:.1f} dBFS)."
+        )
+        details.append(
+            "Confirm the microphone is unmuted and speakers can be heard during the echo probe."
+        )
     elif aec_active_samples < _MIN_AEC_ACTIVE_SAMPLES:
         passed = False
         summary = "AEC did not detect speaker reference audio during the probe."
@@ -359,9 +400,9 @@ def evaluate_aec_probe_result(
     return VerifySelfTestReport(
         mode="aec_probe",
         passed=passed,
-        apo_verified=bool(apo_verified),
-        apo_blocks_delta=blocks_delta,
-        apo_faults_delta=faults_delta,
+        apo_verified=resolved_apo_verified,
+        apo_blocks_delta=effective_blocks_delta,
+        apo_faults_delta=effective_faults_delta,
         measured_erle_db=measured_erle_db,
         measured_delay_ms=measured_delay_ms,
         aec_active_samples=aec_active_samples,
@@ -695,6 +736,8 @@ class VerifySelfTestService:
         after_faults = int(after.fault_count) if after is not None else 0
         blocks_delta = max(0, after_blocks - before_blocks)
         faults_delta = max(0, after_faults - before_faults)
+        alive_after = bool(after.alive) if after is not None else False
+        require_live_apo = telemetry_fn is None and self._apo_transport is not None
         apo_verified = True
         if after is not None:
             apo_verified = faults_delta == 0 and int(after.status_code) != 3
@@ -707,6 +750,10 @@ class VerifySelfTestService:
             apo_blocks_delta=blocks_delta,
             apo_faults_delta=faults_delta,
             apo_verified=apo_verified,
+            apo_alive=alive_after if after is not None else (False if require_live_apo else None),
+            blocks_delta=blocks_delta,
+            faults_delta=faults_delta,
+            require_live_apo=require_live_apo,
         )
         self._last_samples = report.recorded_samples
         self._last_sample_rate = sample_rate

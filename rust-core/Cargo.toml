@@ -12,6 +12,10 @@ name = "mic_eq_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# Pure-Rust, Python-free DSP library shared with `audioforge-apo`
+audioforge-dsp = { path = "../crates/audioforge-dsp" }
+
+# Audio resampling
 rubato = "0.14"  # High-quality resampling
 # FFT correlation for latency calibration; the version rubato already resolves.
 realfft = "3.5"
@@ -87,10 +91,13 @@ extension-module = ["pyo3/extension-module"]
 # Enables ML-based speech detection for smarter gating
 # Usage: --features vad
 # Requires: ONNX Runtime model file (see README)
-vad = ["dep:ndarray", "dep:ort"]
+vad = ["audioforge-dsp/vad", "dep:ndarray", "dep:ort"]
 
 # DeepFilterNet3 integration via native ONNX Runtime (`ort`) (fallback: passthrough)
 # Loads pinned AFDF v1 containers without any C FFI library or libloading.
 # Usage: --features deepfilter
-# See: rust-core/src/dsp/deepfilter_ort/ and rust-core/src/dsp/deepfilter_ffi.rs
-deepfilter = ["dep:ndarray", "dep:ort"]
+# See: crates/audioforge-dsp/src/deepfilter_ort/ and crates/audioforge-dsp/src/deepfilter_ffi.rs
+deepfilter = ["audioforge-dsp/deepfilter", "dep:ndarray", "dep:ort"]
+
+[dev-dependencies]
+audioforge-dsp = { path = "../crates/audioforge-dsp", features = ["test-helpers"] }

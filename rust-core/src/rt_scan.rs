@@ -379,7 +379,9 @@ fn the_function_scan_matches_the_owning_type_not_just_the_name() {
 #[cfg(feature = "deepfilter")]
 #[test]
 fn the_function_scan_reaches_the_deepfilter_worker_link() {
-    let code = without_test_items(code_only(include_str!("dsp/deepfilter_ffi/worker.rs")));
+    let code = without_test_items(code_only(include_str!(
+        "../../crates/audioforge-dsp/src/deepfilter_ffi/worker.rs"
+    )));
     let names: Vec<String> = functions(&code).into_iter().map(|(name, _)| name).collect();
     for needed in [
         "WorkerLink::offer",
@@ -403,17 +405,29 @@ const OFFLINE: &str = "offline analysis or UI curve, never called from the loop"
 #[test]
 fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
     for (file, source, non_rt) in [
-        ("dsp/biquad.rs", include_str!("dsp/biquad.rs"), &[][..]),
-        ("dsp/compressor.rs", include_str!("dsp/compressor.rs"), &[][..]),
         (
-            "dsp/compressor/makeup.rs",
-            include_str!("dsp/compressor/makeup.rs"),
+            "audioforge-dsp/src/biquad.rs",
+            include_str!("../../crates/audioforge-dsp/src/biquad.rs"),
             &[][..],
         ),
-        ("dsp/deesser.rs", include_str!("dsp/deesser.rs"), &[][..]),
         (
-            "dsp/eq.rs",
-            include_str!("dsp/eq.rs"),
+            "audioforge-dsp/src/compressor.rs",
+            include_str!("../../crates/audioforge-dsp/src/compressor.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/compressor/makeup.rs",
+            include_str!("../../crates/audioforge-dsp/src/compressor/makeup.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/deesser.rs",
+            include_str!("../../crates/audioforge-dsp/src/deesser.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/eq.rs",
+            include_str!("../../crates/audioforge-dsp/src/eq.rs"),
             &[
                 ("EqBandConfig::validate", VALIDATION),
                 ("eq_max_frequency_hz", VALIDATION),
@@ -429,11 +443,15 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
                 ("ParametricEQ::band_magnitude_response_db", OFFLINE),
             ][..],
         ),
-        ("dsp/gate.rs", include_str!("dsp/gate.rs"), &[][..]),
+        (
+            "audioforge-dsp/src/gate.rs",
+            include_str!("../../crates/audioforge-dsp/src/gate.rs"),
+            &[][..],
+        ),
         #[cfg(feature = "deepfilter")]
         (
-            "dsp/deepfilter_ffi.rs",
-            include_str!("dsp/deepfilter_ffi.rs"),
+            "audioforge-dsp/src/deepfilter_ffi.rs",
+            include_str!("../../crates/audioforge-dsp/src/deepfilter_ffi.rs"),
             &[
                 (
                     "DeepFilterRuntimeConfig::try_new",
@@ -454,6 +472,7 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
                 ("configured_app_owned_paths", SETUP),
                 ("find_model_path", SETUP),
                 ("DeepFilterFFI::open", SETUP),
+                ("DeepFilterFFI::from_fake", SETUP),
                 ("DeepFilterProcessor::new_with_config", SETUP),
                 ("DeepFilterProcessor::from_paths", SETUP),
                 ("DeepFilterProcessor::with_backend", SETUP),
@@ -463,8 +482,8 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
         ),
         #[cfg(feature = "deepfilter")]
         (
-            "dsp/deepfilter_ffi/worker.rs",
-            include_str!("dsp/deepfilter_ffi/worker.rs"),
+            "audioforge-dsp/src/deepfilter_ffi/worker.rs",
+            include_str!("../../crates/audioforge-dsp/src/deepfilter_ffi/worker.rs"),
             &[
                 ("InferenceWorker::spawn", SETUP),
                 (
@@ -474,8 +493,8 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
             ][..],
         ),
         (
-            "dsp/limiter.rs",
-            include_str!("dsp/limiter.rs"),
+            "audioforge-dsp/src/limiter.rs",
+            include_str!("../../crates/audioforge-dsp/src/limiter.rs"),
             &[
                 ("Limiter::new_with_lookahead_ms", SETUP),
                 (
@@ -484,41 +503,63 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
                 ),
             ][..],
         ),
-        ("dsp/loudness.rs", include_str!("dsp/loudness.rs"), &[][..]),
         (
-            "dsp/noise_suppressor.rs",
-            include_str!("dsp/noise_suppressor.rs"),
+            "audioforge-dsp/src/loudness.rs",
+            include_str!("../../crates/audioforge-dsp/src/loudness.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/noise_suppressor.rs",
+            include_str!("../../crates/audioforge-dsp/src/noise_suppressor.rs"),
             &[(
                 "new_engine",
                 "engine factory; engines are built on the control thread and queued to the loop",
             )][..],
         ),
         (
-            "dsp/rnnoise.rs",
-            include_str!("dsp/rnnoise.rs"),
+            "audioforge-dsp/src/rnnoise.rs",
+            include_str!("../../crates/audioforge-dsp/src/rnnoise.rs"),
             &[("RNNoiseProcessor::default", SETUP)][..],
         ),
-        ("dsp/svf.rs", include_str!("dsp/svf.rs"), &[][..]),
         (
-            "dsp/true_peak.rs",
-            include_str!("dsp/true_peak.rs"),
+            "audioforge-dsp/src/svf.rs",
+            include_str!("../../crates/audioforge-dsp/src/svf.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/true_peak.rs",
+            include_str!("../../crates/audioforge-dsp/src/true_peak.rs"),
             &[("generate_fir", SETUP)][..],
         ),
-        ("dsp/util.rs", include_str!("dsp/util.rs"), &[][..]),
-        ("dsp/warmth.rs", include_str!("dsp/warmth.rs"), &[][..]),
         (
-            "audio/rt.rs",
-            include_str!("audio/rt.rs"),
+            "audioforge-dsp/src/util.rs",
+            include_str!("../../crates/audioforge-dsp/src/util.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/voice_guard.rs",
+            include_str!("../../crates/audioforge-dsp/src/voice_guard.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/warmth.rs",
+            include_str!("../../crates/audioforge-dsp/src/warmth.rs"),
+            &[][..],
+        ),
+        (
+            "audioforge-dsp/src/rt.rs",
+            include_str!("../../crates/audioforge-dsp/src/rt.rs"),
             &[
                 ("FixedAudioBuffer::new", SETUP),
                 ("FixedAudioRing::new", SETUP),
             ][..],
         ),
         (
-            "audio/buffer.rs",
-            include_str!("audio/buffer.rs"),
+            "audioforge-dsp/src/ring.rs",
+            include_str!("../../crates/audioforge-dsp/src/ring.rs"),
             &[("AudioRingBuffer::split", SETUP)][..],
         ),
+        ("audio/rt.rs", include_str!("audio/rt.rs"), &[][..]),
         (
             "audio/processor/downstream_stages.rs",
             include_str!("audio/processor/downstream_stages.rs"),

@@ -76,6 +76,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "audioforge-apo-ctl"
+version = "1.29.0"
+
+[[package]]
+name = "audioforge-apo-ipc"
+version = "0.1.0"
+
+[[package]]
+name = "audioforge-dsp"
+version = "0.1.0"
+dependencies = [
+ "ebur128",
+ "libc",
+ "ndarray",
+ "nnnoiseless",
+ "no_denormals",
+ "ort",
+ "realfft",
+ "ringbuf",
+ "rubato",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "audioforge-tray"
+version = "0.1.0"
+dependencies = [
+ "audioforge-apo-ipc",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -682,6 +713,7 @@ name = "mic_eq_core"
 version = "1.29.0"
 dependencies = [
  "audio_thread_priority",
+ "audioforge-dsp",
  "cpal",
  "ebur128",
  "libc",

@@ -7255,7 +7255,7 @@ fn test_dsp_loop_consumes_limiter_changes_before_the_processing_paths_split() {
 #[cfg(feature = "deepfilter")]
 #[test]
 fn test_deepfilter_rt_failure_path_does_not_allocate_error_strings() {
-    let source = include_str!("../../dsp/deepfilter_ffi.rs");
+    let source = include_str!("../../../../crates/audioforge-dsp/src/deepfilter_ffi.rs");
     let start = source
         .find("fn process_into(")
         .expect("DeepFilter process_into must exist");

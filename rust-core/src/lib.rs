@@ -497,6 +497,7 @@ fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Device enumeration & preview playback
     m.add_class::<audio::DeviceInfo>()?;
     m.add_class::<audio::PreviewPlayer>()?;
+    audio::apo_bridge::register(m)?;
     m.add_function(wrap_pyfunction!(audio::list_input_devices, m)?)?;
     m.add_function(wrap_pyfunction!(audio::list_output_devices, m)?)?;
     m.add_function(wrap_pyfunction!(

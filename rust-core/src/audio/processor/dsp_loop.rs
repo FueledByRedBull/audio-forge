@@ -6,9 +6,10 @@
 use super::control::{
     apply_compressor_control, apply_deesser_control, apply_eq_control, apply_gate_control,
     apply_limiter_control, apply_suppressor_control, apply_true_peak_limiter_control,
-    apply_warmth_control, release_ms_to_tenth_ms, sync_compressor_limiter_ceiling,
-    AtomicLimiterControlState, CompressorControlState, DeesserControlState, EqControlSnapshot,
-    GateControlState, LimiterControlState, SuppressorControlState, WarmthControlState,
+    apply_voice_guard_control, apply_warmth_control, release_ms_to_tenth_ms,
+    sync_compressor_limiter_ceiling, AtomicLimiterControlState, CompressorControlState,
+    DeesserControlState, EqControlSnapshot, GateControlState, LimiterControlState,
+    SuppressorControlState, VoiceGuardControlState, WarmthControlState,
 };
 use super::diagnostics::{update_backend_status_rt, StreamRecoveryState};
 use super::downstream_stages::{
@@ -59,8 +60,10 @@ use crate::dsp::vad::VadAutoGate;
 use crate::dsp::AutoMakeupActivityInput;
 use crate::dsp::{
     Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakDetector, TruePeakLimiter,
-    WarmthProcessor,
+    VoiceGuard, WarmthProcessor,
 };
+#[cfg(feature = "aec3")]
+use audioforge_dsp::aec3::{Aec3Processor, AecSuppressionMode, AEC3_FRAME_SIZE};
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use rubato::{Resampler, SincFixedIn};
@@ -383,7 +386,7 @@ pub(super) struct DspLoop {
     shared: Arc<Shared>,
     input: InputStage,
     pacing: Pacing,
-    pipeline: Pipeline,
+    pipeline: Box<Pipeline>,
 }
 
 /// Time constant of the block-rate and fill-level metrics.
@@ -401,6 +404,30 @@ const NON_FINITE_REBUILD_THRESHOLD: u32 = 3;
 const NON_FINITE_REBUILD_WINDOW_MS: u64 = 2000;
 const OUTPUT_MAX_CATCHUP_RATIO: f32 = 1.012;
 const OUTPUT_MAX_EMERGENCY_CATCHUP_RATIO: f32 = 1.06;
+#[cfg(feature = "aec3")]
+const AEC_FRAME_SIZE: usize = AEC3_FRAME_SIZE;
+#[cfg(not(feature = "aec3"))]
+const AEC_FRAME_SIZE: usize = 480;
+const RT_AEC_RING_CAPACITY: usize = RT_PROCESS_BUFFER_CAPACITY + AEC_FRAME_SIZE * 2;
+const RT_AEC_MAX_RENDER_FRAMES: usize = 4;
+const RT_VG_DRY_CAPACITY: usize = 16_384;
+
+/// Opt-in AEC3 acoustic echo cancellation framing and loopback reference state.
+struct AecStage {
+    #[cfg(feature = "aec3")]
+    processor: Option<Aec3Processor>,
+    enabled: bool,
+    capture_ring: Box<FixedAudioRing<f32, RT_AEC_RING_CAPACITY>>,
+    render_ring: Box<FixedAudioRing<f32, RT_AEC_RING_CAPACITY>>,
+    output_ring: Box<FixedAudioRing<f32, RT_AEC_RING_CAPACITY>>,
+    capture_frame: [f32; AEC_FRAME_SIZE],
+    render_frame: [f32; AEC_FRAME_SIZE],
+    drain_scratch: [f32; AEC_FRAME_SIZE],
+    loopback_rx: Option<AudioConsumer>,
+    loopback_cmd_rx: Option<HeapCons<Option<AudioConsumer>>>,
+    loopback_retire_tx: Option<HeapProd<AudioConsumer>>,
+    aux_underruns: u64,
+}
 
 /// Capture side: ring consumer, gap detection and the optional resampler.
 struct InputStage {
@@ -654,6 +681,12 @@ struct Pipeline {
     pre_filter_state: InputPreFilterState,
     pre_filter: Biquad,
     adaptive_cleanup: AdaptiveInputCleanupState,
+    aec: Box<AecStage>,
+    voice_guard: Box<VoiceGuard>,
+    vg_control: VoiceGuardControlState,
+    vg_dry_ring: Box<FixedAudioRing<f32, RT_VG_DRY_CAPACITY>>,
+    vg_dry_scratch: FixedAudioBuffer<f32, RT_SUPPRESSOR_OUTPUT_CAPACITY>,
+    vg_dry_seeded_latency: usize,
     recording: AudioProducer,
     input_spectrum: AudioProducer,
     gate: NoiseGate,
@@ -670,6 +703,65 @@ struct Pipeline {
     vad_source_sample_clock: u64,
     #[cfg(feature = "vad")]
     vad_was_skipped: bool,
+}
+
+impl AecStage {
+    #[inline(never)]
+    fn new_boxed(shared: &Shared, sample_rate: u32) -> Box<Self> {
+        let (aec_loopback_cmd_rx, aec_loopback_retire_tx) = shared.aec.take_loopback_loop_ends();
+        #[cfg(feature = "aec3")]
+        let mut aec_processor = if sample_rate == audioforge_dsp::aec3::AEC3_SAMPLE_RATE {
+            Aec3Processor::new(sample_rate).ok()
+        } else {
+            None
+        };
+        let aec_enabled_init = shared.aec.enabled.load(Ordering::Acquire);
+        #[cfg(feature = "aec3")]
+        if let Some(proc) = aec_processor.as_mut() {
+            let control = startup_control(
+                shared.aec.rt_control.snapshot(),
+                super::control::AecControlState::new,
+                &shared.aec.dirty,
+                &shared.dsp.lock_contention_count,
+            );
+            proc.set_enabled(control.enabled);
+            if let Some(mode) = AecSuppressionMode::from_u8(control.suppression_mode) {
+                proc.set_suppression_mode(mode);
+            }
+            proc.set_fixed_delay_ms(control.fixed_delay_ms);
+        }
+        Box::new(Self {
+            #[cfg(feature = "aec3")]
+            processor: aec_processor,
+            enabled: aec_enabled_init,
+            capture_ring: Box::new(FixedAudioRing::new()),
+            render_ring: Box::new(FixedAudioRing::new()),
+            output_ring: Box::new(FixedAudioRing::new()),
+            capture_frame: [0.0; AEC_FRAME_SIZE],
+            render_frame: [0.0; AEC_FRAME_SIZE],
+            drain_scratch: [0.0; AEC_FRAME_SIZE],
+            loopback_rx: None,
+            loopback_cmd_rx: aec_loopback_cmd_rx,
+            loopback_retire_tx: aec_loopback_retire_tx,
+            aux_underruns: 0,
+        })
+    }
+}
+
+#[inline(never)]
+fn build_voice_guard_boxed(
+    shared: &Shared,
+    sample_rate_hz: f64,
+) -> (Box<VoiceGuard>, VoiceGuardControlState) {
+    let mut voice_guard = Box::new(VoiceGuard::new(sample_rate_hz));
+    let vg_snapshot = startup_control(
+        shared.voice_guard.rt_control.snapshot(),
+        VoiceGuardControlState::new,
+        &shared.voice_guard.dirty,
+        &shared.dsp.lock_contention_count,
+    );
+    apply_voice_guard_control(&mut voice_guard, &vg_snapshot);
+    (voice_guard, vg_snapshot)
 }
 
 impl DspLoop {
@@ -740,6 +832,8 @@ impl DspLoop {
         let mut deesser = DeEsser::new(sample_rate_hz);
         let mut warmth = WarmthProcessor::new(sample_rate_hz);
         let mut limiter = Limiter::default_settings(sample_rate_hz);
+        let (voice_guard, vg_snapshot) = build_voice_guard_boxed(&shared, sample_rate_hz);
+        let aec_stage = AecStage::new_boxed(&shared, sample_rate);
         let mut suppressor_engine = suppressor;
         let output_ceiling_linear = Cell::new(10.0_f32.powf(limiter.ceiling_db() as f32 / 20.0));
         let limiter_lookahead_samples = AtomicU64::new(limiter.lookahead_samples() as u64);
@@ -757,6 +851,18 @@ impl DspLoop {
             shared.vad.available.store(false, Ordering::Relaxed);
         }
         apply_suppressor_control(&mut suppressor_engine, &suppressor_control);
+        suppressor_engine.set_voice_hold_enabled(
+            shared
+                .suppressor
+                .df_voice_hold_enabled
+                .load(Ordering::Acquire),
+        );
+        suppressor_engine.set_adaptive_ladder_enabled(
+            shared
+                .suppressor
+                .df_adaptive_ladder_enabled
+                .load(Ordering::Acquire),
+        );
         update_backend_status_rt(
             &shared.suppressor.backend_available,
             &shared.suppressor.backend_failed,
@@ -923,13 +1029,19 @@ impl DspLoop {
             resampler_frame: [0.0; RESAMPLER_CHUNK_SIZE],
             resampled_scratch: FixedAudioBuffer::new(),
         };
-        let pipeline = Pipeline {
+        let pipeline = Box::new(Pipeline {
             sample_rate,
             last_metric_alpha: metric_alpha,
             pre_filter_state: InputPreFilterState::new(sample_rate_hz),
             // Pre-filter at 80Hz to remove rumble before gate/suppressor stages.
             pre_filter: new_input_pre_filter(sample_rate_hz),
             adaptive_cleanup: AdaptiveInputCleanupState::new(sample_rate as f32),
+            aec: aec_stage,
+            voice_guard,
+            vg_control: vg_snapshot,
+            vg_dry_ring: Box::new(FixedAudioRing::new()),
+            vg_dry_scratch: FixedAudioBuffer::new(),
+            vg_dry_seeded_latency: 0,
             recording,
             input_spectrum,
             gate,
@@ -971,7 +1083,7 @@ impl DspLoop {
             vad_source_sample_clock: 0,
             #[cfg(feature = "vad")]
             vad_was_skipped: false,
-        };
+        });
         Self {
             shared,
             input: input_stage,
@@ -1160,6 +1272,9 @@ impl DspLoop {
         self.pipeline
             .suppressor
             .install_pending(shared, suppressor_in_use, &self.pipeline.output);
+        self.pipeline.aec.poll_loopback_consumer();
+        self.pipeline.aec.apply_pending_control(shared);
+        self.pipeline.poll_voice_guard_control(shared);
 
         // Record input buffer fill level (samples waiting to be processed)
         self.pacing
@@ -1578,6 +1693,10 @@ impl Pipeline {
         self.pre_filter_state.reset();
         self.output.true_peak_limiter.reset();
         self.adaptive_cleanup.reset_dynamic_state();
+        self.aec.reset(shared);
+        self.voice_guard.reset();
+        self.vg_dry_ring.clear();
+        self.vg_dry_seeded_latency = 0;
         publish_input_cleanup_bypassed(
             &shared.input.cleanup_hum_detected,
             &shared.input.cleanup_rumble_detected,
@@ -1643,6 +1762,10 @@ impl Pipeline {
         }
         sanitize_non_finite_inplace(buffer);
         self.adaptive_cleanup.reset_dynamic_state();
+        self.aec.reset(shared);
+        self.voice_guard.reset();
+        self.vg_dry_ring.clear();
+        self.vg_dry_seeded_latency = 0;
         publish_input_cleanup_bypassed(
             &shared.input.cleanup_hum_detected,
             &shared.input.cleanup_rumble_detected,
@@ -1702,9 +1825,34 @@ impl Pipeline {
         self.record_dsp_time(shared, dsp_start, buffer.len());
     }
 
-    /// Full chain: gate, suppressor, then the downstream chain. Returns false
-    /// when the suppressor's input buffer overflowed.
+    /// Full chain: optional AEC3, gate, suppressor, optional VoiceGuard, then
+    /// the downstream chain. Returns false when the suppressor's input buffer overflowed.
     fn process_full(&mut self, shared: &Shared, buffer: &mut [f32], dsp_start: Instant) -> bool {
+        let input_len = buffer.len();
+        if self.aec.enabled {
+            self.aec.enqueue_and_process(shared, buffer);
+            let mut ok = true;
+            while !self.aec.output_ring.is_empty() {
+                let n = self.aec.output_ring.pop_into(buffer);
+                if n == 0 {
+                    break;
+                }
+                if !self.process_full_after_aec(shared, &mut buffer[..n]) {
+                    ok = false;
+                    break;
+                }
+            }
+            self.record_dsp_time(shared, dsp_start, input_len);
+            ok
+        } else {
+            let ok = self.process_full_after_aec(shared, buffer);
+            self.record_dsp_time(shared, dsp_start, input_len);
+            ok
+        }
+    }
+
+    /// Process one engine-rate block after optional AEC3 framing.
+    fn process_full_after_aec(&mut self, shared: &Shared, buffer: &mut [f32]) -> bool {
         // Apply pending gate and compressor control updates before deciding
         // whether the Silero VAD worker is needed on this block.
         if shared.gate.enabled.load(Ordering::Acquire) {
@@ -1885,6 +2033,23 @@ impl Pipeline {
                 );
             }
             // Always feed suppressor first so frame accumulation is correct.
+            let voice_hold_enabled = shared
+                .suppressor
+                .df_voice_hold_enabled
+                .load(Ordering::Relaxed);
+            self.suppressor
+                .engine
+                .set_voice_hold_enabled(voice_hold_enabled);
+            self.suppressor.engine.set_adaptive_ladder_enabled(
+                shared
+                    .suppressor
+                    .df_adaptive_ladder_enabled
+                    .load(Ordering::Relaxed),
+            );
+            if voice_hold_enabled && shared.gate.enabled.load(Ordering::Relaxed) {
+                let speech_active = gate_controls.iter().any(|c| c.open);
+                self.suppressor.engine.set_speech_active_hint(speech_active);
+            }
             let accepted = self
                 .suppressor
                 .engine
@@ -1901,11 +2066,12 @@ impl Pipeline {
                 return false;
             }
             self.suppressor.starvation.fed(accepted);
+            if self.vg_control.speech_protection_enabled {
+                self.seed_vg_dry_ring_if_needed();
+                let _ = self.vg_dry_ring.push_slice(&buffer[..accepted]);
+            }
             let _ = self.drain_suppressor(shared, accepted);
             self.suppressor.handed_over = handing_over && !self.suppressor.engine.is_handing_over();
-
-            // Record DSP processing time
-            self.record_dsp_time(shared, dsp_start, buffer.len());
         } else {
             // Suppressor disabled: clear buffer counter
             self.suppressor.starvation.restart();
@@ -1943,6 +2109,21 @@ impl Pipeline {
                 );
             }
             // Suppressor disabled: apply remaining stages directly
+            if self.vg_control.click_ducking_enabled || self.vg_control.pop_guard_enabled {
+                self.voice_guard.process_block_inplace(buffer);
+                shared.voice_guard.click_reduction_db.store(
+                    self.voice_guard.last_click_reduction_db().to_bits(),
+                    Ordering::Relaxed,
+                );
+                shared.voice_guard.pop_hpf_hz.store(
+                    self.voice_guard.last_pop_hpf_hz().to_bits(),
+                    Ordering::Relaxed,
+                );
+                shared
+                    .voice_guard
+                    .speech_blend_ratio
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            }
             self.chain.process(
                 shared,
                 buffer,
@@ -1958,8 +2139,6 @@ impl Pipeline {
             // Send to output
             self.output
                 .write_for_path(shared, buffer, ProcessingPath::Full, false);
-            // Record DSP processing time
-            self.record_dsp_time(shared, dsp_start, buffer.len());
         }
         true
     }
@@ -1971,6 +2150,18 @@ impl Pipeline {
         self.suppressor.engine.process_frames();
         shared.suppressor.successful_inference_frames.store(
             self.suppressor.engine.successful_inference_frames(),
+            Ordering::Relaxed,
+        );
+        shared.suppressor.df_voice_hold_restores.store(
+            self.suppressor.engine.voice_hold_restore_count(),
+            Ordering::Relaxed,
+        );
+        shared.suppressor.df_adaptive_tier.store(
+            self.suppressor.engine.adaptive_ladder_tier(),
+            Ordering::Relaxed,
+        );
+        shared.suppressor.df_adaptive_stepdowns.store(
+            self.suppressor.engine.adaptive_stepdown_count(),
             Ordering::Relaxed,
         );
         update_backend_status_rt(
@@ -2058,6 +2249,46 @@ impl Pipeline {
             }
 
             self.suppressor.recovery_fade.apply(output_slice);
+            if self.vg_control.speech_protection_enabled {
+                let dry_count = output_slice.len().min(self.vg_dry_ring.len());
+                if dry_count > 0 {
+                    self.vg_dry_scratch.clear();
+                    let _ = self.vg_dry_scratch.set_len_zeroed(dry_count);
+                    let popped = self
+                        .vg_dry_ring
+                        .pop_into(self.vg_dry_scratch.as_mut_slice());
+                    #[cfg(feature = "vad")]
+                    let speech_conf = if shared.vad.available.load(Ordering::Relaxed) {
+                        f32::from_bits(shared.vad.meter_probability.load(Ordering::Relaxed))
+                    } else {
+                        0.0
+                    };
+                    #[cfg(not(feature = "vad"))]
+                    let speech_conf = 0.0_f32;
+                    self.voice_guard.apply_speech_protection_blend(
+                        &self.vg_dry_scratch.as_slice()[..popped],
+                        &mut output_slice[..popped],
+                        speech_conf,
+                    );
+                }
+            }
+            if self.vg_control.click_ducking_enabled || self.vg_control.pop_guard_enabled {
+                self.voice_guard.process_block_inplace(output_slice);
+            }
+            if self.vg_control.any_enabled() {
+                shared.voice_guard.click_reduction_db.store(
+                    self.voice_guard.last_click_reduction_db().to_bits(),
+                    Ordering::Relaxed,
+                );
+                shared.voice_guard.pop_hpf_hz.store(
+                    self.voice_guard.last_pop_hpf_hz().to_bits(),
+                    Ordering::Relaxed,
+                );
+                shared.voice_guard.speech_blend_ratio.store(
+                    self.voice_guard.last_speech_blend_ratio().to_bits(),
+                    Ordering::Relaxed,
+                );
+            }
             self.chain.process(
                 shared,
                 output_slice,
@@ -2134,6 +2365,22 @@ impl Pipeline {
 
     /// Restart everything that depends on contiguous input after a gap.
     fn reset_after_input_gap(&mut self, shared: &Shared) {
+        self.aec.reset(shared);
+        self.voice_guard.reset();
+        self.vg_dry_ring.clear();
+        self.vg_dry_seeded_latency = 0;
+        shared
+            .voice_guard
+            .click_reduction_db
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        shared
+            .voice_guard
+            .pop_hpf_hz
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        shared
+            .voice_guard
+            .speech_blend_ratio
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
         self.gate.reset_signal_state();
         self.chain.warmth.reset();
         self.suppressor.engine.soft_reset();
@@ -2195,6 +2442,193 @@ impl Pipeline {
                     .discontinuity_fade_remaining
                     .set(self.output.discontinuity_fade_samples);
             }
+        }
+    }
+    fn poll_voice_guard_control(&mut self, shared: &Shared) {
+        if let Some(control) = take_dirty(
+            &shared.voice_guard.dirty,
+            || shared.voice_guard.rt_control.snapshot(),
+            &shared.dsp.lock_contention_count,
+        ) {
+            let prev_speech = self.vg_control.speech_protection_enabled;
+            self.vg_control = control;
+            apply_voice_guard_control(&mut self.voice_guard, &control);
+            if !control.any_enabled() {
+                self.vg_dry_ring.clear();
+                self.vg_dry_seeded_latency = 0;
+                shared
+                    .voice_guard
+                    .click_reduction_db
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                shared
+                    .voice_guard
+                    .pop_hpf_hz
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                shared
+                    .voice_guard
+                    .speech_blend_ratio
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            } else if control.speech_protection_enabled && !prev_speech {
+                self.vg_dry_ring.clear();
+                self.vg_dry_seeded_latency = 0;
+                self.seed_vg_dry_ring_if_needed();
+            }
+        }
+    }
+
+    fn seed_vg_dry_ring_if_needed(&mut self) {
+        let target_latency = self
+            .suppressor
+            .engine
+            .latency_samples()
+            .min(self.vg_dry_ring.capacity() / 2);
+        if self.vg_dry_seeded_latency == target_latency && !self.vg_dry_ring.is_empty() {
+            return;
+        }
+        self.vg_dry_ring.clear();
+        for _ in 0..target_latency {
+            let _ = self.vg_dry_ring.push(0.0);
+        }
+        self.vg_dry_seeded_latency = target_latency;
+    }
+}
+
+impl AecStage {
+    fn poll_loopback_consumer(&mut self) {
+        let Some(cmd_rx) = self.loopback_cmd_rx.as_mut() else {
+            return;
+        };
+        while let Some(next_consumer) = cmd_rx.try_pop() {
+            if let Some(prev) = self.loopback_rx.take() {
+                if let Some(retire_tx) = self.loopback_retire_tx.as_mut() {
+                    let _ = retire_tx.try_push(prev);
+                }
+            }
+            self.loopback_rx = next_consumer;
+            self.render_ring.clear();
+        }
+    }
+
+    fn apply_pending_control(&mut self, shared: &Shared) {
+        if let Some(control) = take_dirty(
+            &shared.aec.dirty,
+            || shared.aec.rt_control.snapshot(),
+            &shared.dsp.lock_contention_count,
+        ) {
+            let was_enabled = self.enabled;
+            self.enabled = control.enabled;
+            #[cfg(feature = "aec3")]
+            if let Some(proc) = self.processor.as_mut() {
+                proc.set_enabled(control.enabled);
+                if let Some(mode) = AecSuppressionMode::from_u8(control.suppression_mode) {
+                    proc.set_suppression_mode(mode);
+                }
+                proc.set_fixed_delay_ms(control.fixed_delay_ms);
+            }
+            if was_enabled != control.enabled {
+                self.reset(shared);
+            }
+        }
+    }
+
+    fn reset(&mut self, shared: &Shared) {
+        self.capture_ring.clear();
+        self.render_ring.clear();
+        self.output_ring.clear();
+        #[cfg(feature = "aec3")]
+        if let Some(proc) = self.processor.as_mut() {
+            proc.reset();
+        }
+        shared.aec.active.store(false, Ordering::Relaxed);
+        shared
+            .aec
+            .erle_db
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        shared
+            .aec
+            .delay_ms
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+    }
+
+    fn enqueue_and_process(&mut self, shared: &Shared, input: &[f32]) {
+        if let Some(rx) = self.loopback_rx.as_mut() {
+            while self.render_ring.remaining() > 0 {
+                let want = self.render_ring.remaining().min(self.drain_scratch.len());
+                let read = rx.read(&mut self.drain_scratch[..want]);
+                if read == 0 {
+                    break;
+                }
+                let _ = self.render_ring.push_slice(&self.drain_scratch[..read]);
+            }
+        }
+        // Gentle drift catch-up: cap render backlog at 4 frames (40 ms).
+        let max_render_samples = AEC_FRAME_SIZE * RT_AEC_MAX_RENDER_FRAMES;
+        while self.render_ring.len() > max_render_samples {
+            let discard =
+                (self.render_ring.len() - max_render_samples).min(self.drain_scratch.len());
+            if self
+                .render_ring
+                .pop_into(&mut self.drain_scratch[..discard])
+                == 0
+            {
+                break;
+            }
+        }
+
+        let _ = self.capture_ring.push_slice(input);
+        while self.capture_ring.len() >= AEC_FRAME_SIZE
+            && self.output_ring.remaining() >= AEC_FRAME_SIZE
+        {
+            let _ = self.capture_ring.pop_into(&mut self.capture_frame);
+            let has_render = self.render_ring.len() >= AEC_FRAME_SIZE;
+            if has_render {
+                let _ = self.render_ring.pop_into(&mut self.render_frame);
+            } else {
+                self.aux_underruns = self.aux_underruns.saturating_add(1);
+                shared
+                    .aec
+                    .aux_underruns
+                    .store(self.aux_underruns, Ordering::Relaxed);
+            }
+            #[cfg(feature = "aec3")]
+            if let Some(proc) = self.processor.as_mut() {
+                if has_render {
+                    proc.analyze_render_frame(&self.render_frame);
+                }
+                let metrics = proc.process_capture_frame(&mut self.capture_frame, has_render);
+                shared.aec.active.store(metrics.active, Ordering::Relaxed);
+                shared
+                    .aec
+                    .erle_db
+                    .store(metrics.erle_db.to_bits(), Ordering::Relaxed);
+                shared
+                    .aec
+                    .delay_ms
+                    .store(metrics.delay_ms.to_bits(), Ordering::Relaxed);
+            } else {
+                shared.aec.active.store(false, Ordering::Relaxed);
+                shared
+                    .aec
+                    .erle_db
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                shared
+                    .aec
+                    .delay_ms
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            }
+            #[cfg(not(feature = "aec3"))]
+            {
+                shared.aec.active.store(false, Ordering::Relaxed);
+                shared
+                    .aec
+                    .erle_db
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                shared
+                    .aec
+                    .delay_ms
+                    .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            }
+            let _ = self.output_ring.push_slice(&self.capture_frame);
         }
     }
 }
@@ -2277,6 +2711,18 @@ impl SuppressorStage {
             }
             if self.engine.model_type() == control.model {
                 apply_suppressor_control(&mut self.engine, &control);
+                self.engine.set_voice_hold_enabled(
+                    shared
+                        .suppressor
+                        .df_voice_hold_enabled
+                        .load(Ordering::Acquire),
+                );
+                self.engine.set_adaptive_ladder_enabled(
+                    shared
+                        .suppressor
+                        .df_adaptive_ladder_enabled
+                        .load(Ordering::Acquire),
+                );
                 update_backend_status_rt(
                     &shared.suppressor.backend_available,
                     &shared.suppressor.backend_failed,

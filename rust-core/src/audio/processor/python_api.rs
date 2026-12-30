@@ -3190,6 +3190,155 @@ impl PyAudioProcessor {
         py.detach(|| crate::catch_panic(|| Ok(self.processor.list_noise_models())))
     }
 
+    // === Wave 1 & v1.30 Opt-In DSP Controls ===
+
+    /// Configure acoustic echo cancellation (AEC3) settings.
+    #[pyo3(signature = (enabled, suppression_mode = 1, fixed_delay_ms = 0.0, reference_device_name = None))]
+    pub fn set_aec_settings(
+        &self,
+        py: Python<'_>,
+        enabled: bool,
+        suppression_mode: u8,
+        fixed_delay_ms: f32,
+        reference_device_name: Option<String>,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            crate::catch_panic(|| {
+                if suppression_mode > 2 {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                        "suppression_mode must be 0, 1, or 2",
+                    ));
+                }
+                if !fixed_delay_ms.is_finite() {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                        "fixed_delay_ms must be finite",
+                    ));
+                }
+                let prev_enabled = self.processor.shared.aec.enabled.load(Ordering::Acquire);
+                let prev_ref = self
+                    .processor
+                    .shared
+                    .aec
+                    .reference_device_name
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                let ref_changed = prev_ref != reference_device_name;
+                if let Ok(mut guard) = self.processor.shared.aec.reference_device_name.lock() {
+                    *guard = reference_device_name;
+                }
+                self.processor
+                    .shared
+                    .aec
+                    .enabled
+                    .store(enabled, Ordering::Release);
+                self.processor
+                    .shared
+                    .aec
+                    .rt_control
+                    .publish(super::control::AecControlState {
+                        enabled,
+                        suppression_mode,
+                        fixed_delay_ms: fixed_delay_ms.clamp(0.0, 500.0),
+                    });
+                self.processor
+                    .shared
+                    .aec
+                    .dirty
+                    .store(true, Ordering::Release);
+                if self.processor.is_running()
+                    && (enabled != prev_enabled || (enabled && ref_changed))
+                {
+                    self.processor
+                        .reconfigure_aec_loopback(enabled)
+                        .map_err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Enable or disable DeepFilter recurrent-state Voice Hold (default false).
+    pub fn set_deepfilter_voice_hold_enabled(&self, enabled: bool) -> PyResult<()> {
+        crate::catch_panic(|| {
+            self.processor
+                .shared
+                .suppressor
+                .df_voice_hold_enabled
+                .store(enabled, Ordering::Release);
+            self.processor
+                .shared
+                .suppressor
+                .dirty
+                .store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+
+    /// Enable or disable DeepFilter worker-side adaptive CPU ladder (default false).
+    pub fn set_deepfilter_adaptive_ladder_enabled(&self, enabled: bool) -> PyResult<()> {
+        crate::catch_panic(|| {
+            self.processor
+                .shared
+                .suppressor
+                .df_adaptive_ladder_enabled
+                .store(enabled, Ordering::Release);
+            self.processor
+                .shared
+                .suppressor
+                .dirty
+                .store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+
+    /// Configure opt-in VoiceGuard click ducking, pop guard, and speech-protection blend.
+    #[pyo3(signature = (
+        click_ducking_enabled = false,
+        pop_guard_enabled = false,
+        speech_protection_enabled = false,
+        click_max_attenuation_db = 12.0,
+        pop_max_hpf_hz = 150.0,
+        max_speech_attenuation_db = 15.0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_voice_guard_settings(
+        &self,
+        click_ducking_enabled: bool,
+        pop_guard_enabled: bool,
+        speech_protection_enabled: bool,
+        click_max_attenuation_db: f32,
+        pop_max_hpf_hz: f32,
+        max_speech_attenuation_db: f32,
+    ) -> PyResult<()> {
+        crate::catch_panic(|| {
+            if !click_max_attenuation_db.is_finite()
+                || !pop_max_hpf_hz.is_finite()
+                || !max_speech_attenuation_db.is_finite()
+            {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    "VoiceGuard numeric parameters must be finite",
+                ));
+            }
+            self.processor.shared.voice_guard.rt_control.publish(
+                super::control::VoiceGuardControlState {
+                    click_ducking_enabled,
+                    pop_guard_enabled,
+                    speech_protection_enabled,
+                    click_max_attenuation_db,
+                    pop_max_hpf_hz,
+                    max_speech_attenuation_db,
+                },
+            );
+            self.processor
+                .shared
+                .voice_guard
+                .dirty
+                .store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+
     // === EQ ===
 
     fn set_eq_enabled(&self, enabled: bool) {

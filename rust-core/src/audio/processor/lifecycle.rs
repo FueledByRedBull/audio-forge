@@ -23,6 +23,7 @@ use crate::audio::monitor::{MonitorStream, ReclaimableConsumer};
 use crate::audio::output::{AudioOutput, OutputFailure, OutputProbeControl, OutputUnderruns};
 #[cfg(windows)]
 use crate::audio::scheduling::{HighResTimer, ProAudioThread};
+use crate::audio::wasapi_loopback::WasapiLoopbackCapture;
 use crate::dsp::noise_suppressor::{
     new_realtime_noise_suppression_engine as new_noise_suppression_engine,
     ControlledNoiseSuppressionEngine as NoiseSuppressionEngine,
@@ -41,6 +42,7 @@ pub(super) struct Streams {
     input: Option<AudioInput>,
     output: Option<AudioOutput>,
     monitor: Option<MonitorStream>,
+    loopback: Option<WasapiLoopbackCapture>,
     /// The DSP thread.
     pub(super) process_thread: Option<std::thread::JoinHandle<()>>,
     /// Watchdog for callback-based recovery detection.
@@ -312,6 +314,7 @@ impl AudioProcessor {
 
         let (suppressor_rx, retired_suppressor_tx) = self.shared.suppressor.open_queues();
         let (suppressor_initial_control, suppressor_initial_engine) = self.initial_suppressor();
+        self.shared.aec.open_loopback_queues();
 
         // Start processing thread
         self.mark_running();
@@ -363,6 +366,10 @@ impl AudioProcessor {
                 self.stop_locked(streams);
                 return Err(format!("Failed to start input stream: {}", e));
             }
+        }
+
+        if self.shared.aec.enabled.load(Ordering::Acquire) {
+            let _ = self.reconfigure_aec_loopback_locked(streams, true);
         }
 
         Ok(format!(
@@ -988,6 +995,66 @@ impl AudioProcessor {
         Ok((handle, dsp_ready_rx))
     }
 
+    /// Reconfigure the WASAPI loopback capture stream used as the AEC3 render
+    /// reference while running. Hands the new `AudioConsumer` to `DspLoop` over
+    /// a lock-free SPSC queue so the RT loop never locks or allocates.
+    pub(super) fn reconfigure_aec_loopback(&self, enabled: bool) -> Result<(), String> {
+        let mut streams = self.lock_streams();
+        self.reconfigure_aec_loopback_locked(&mut streams, enabled)
+    }
+
+    fn reconfigure_aec_loopback_locked(
+        &self,
+        streams: &mut Streams,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.shared.aec.drain_retired_loopback();
+        if let Some(mut prev) = streams.loopback.take() {
+            prev.stop();
+        }
+
+        if !self.shared.stream.running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        if !enabled {
+            if let Ok(mut tx_guard) = self.shared.aec.loopback_cmd_tx.lock() {
+                if let Some(tx) = tx_guard.as_mut() {
+                    let _ = ringbuf::traits::Producer::try_push(tx, None);
+                }
+            }
+            return Ok(());
+        }
+
+        let hint = self
+            .shared
+            .aec
+            .reference_device_name
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let ring_capacity = (self.sample_rate as usize).max(48_000);
+        let (mut capture, consumer) = WasapiLoopbackCapture::start(hint.as_deref(), ring_capacity)?;
+        let pushed = self
+            .shared
+            .aec
+            .loopback_cmd_tx
+            .lock()
+            .ok()
+            .and_then(|mut tx_guard| {
+                tx_guard
+                    .as_mut()
+                    .map(|tx| ringbuf::traits::Producer::try_push(tx, Some(consumer)).is_ok())
+            })
+            .unwrap_or(false);
+        if !pushed {
+            capture.stop();
+            return Err("AEC loopback command queue is full or unavailable".to_string());
+        }
+        streams.loopback = Some(capture);
+        Ok(())
+    }
+
     /// Stop audio processing
     pub fn stop(&self) {
         let mut streams = self.lock_streams();
@@ -1080,6 +1147,11 @@ impl AudioProcessor {
             let _ = output.pause();
         }
 
+        if let Some(mut loopback) = streams.loopback.take() {
+            loopback.stop();
+            drop(loopback);
+        }
+
         streams.input = None;
         streams.output = None;
         {
@@ -1128,6 +1200,7 @@ impl AudioProcessor {
         if let Ok(mut rx) = self.shared.suppressor.retired_rx.lock() {
             *rx = None;
         }
+        self.shared.aec.close_loopback_queues();
 
         // Reset DSP state so stop/start can recover from stuck envelopes.
         if let Ok(mut e) = self.shared.eq.correction_shadow.lock() {

@@ -570,6 +570,14 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
             include_str!("audio/processor/dsp_loop.rs"),
             &[
                 (
+                    "AecStage::new_boxed",
+                    "runs once on the DSP thread during DspLoop::new before the streams start",
+                ),
+                (
+                    "build_voice_guard_boxed",
+                    "runs once on the DSP thread during DspLoop::new before the streams start",
+                ),
+                (
                     "DspLoop::new",
                     "runs once on the DSP thread before it reports ready, so before the streams start",
                 ),

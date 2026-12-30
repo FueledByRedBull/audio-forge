@@ -5931,12 +5931,30 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     let mut warmth = crate::dsp::WarmthProcessor::new(rate);
     warmth.set_parameters_immediate(true, 12.0, 0.6, 0.8);
     let mut limiter = Limiter::default_settings(rate);
+    let mut voice_guard = crate::dsp::VoiceGuard::new(rate);
+    voice_guard.set_config(crate::dsp::VoiceGuardConfig {
+        click_ducking_enabled: true,
+        pop_guard_enabled: true,
+        speech_protection_enabled: true,
+        ..crate::dsp::VoiceGuardConfig::default()
+    });
+    #[cfg(feature = "aec3")]
+    let mut aec = audioforge_dsp::aec3::Aec3Processor::new(TARGET_SAMPLE_RATE).unwrap();
+    #[cfg(feature = "aec3")]
+    aec.set_enabled(true);
     let mut suppressor =
         new_noise_suppression_engine(NoiseModel::RNNoise, Arc::new(AtomicU32::new(0)));
     let mut cleanup = AdaptiveInputCleanupState::new(TARGET_SAMPLE_RATE as f32);
     // Leave state behind in every stage, including the loudness meter.
     for _ in 0..8 {
+        #[cfg(feature = "aec3")]
+        {
+            let mut aec_frame = [0.1_f32; audioforge_dsp::aec3::AEC3_FRAME_SIZE];
+            aec.analyze_render_frame(&aec_frame);
+            let _ = aec.process_capture_frame(&mut aec_frame, true);
+        }
         gate.process_block_inplace(&mut block);
+        voice_guard.process_block_inplace(&mut block);
         eq.process_block_inplace(&mut block);
         compressor.process_block_inplace(&mut block);
         deesser.process_block_inplace(&mut block);
@@ -5948,7 +5966,10 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     }
 
     crate::test_alloc::assert_no_allocations("processing path change resets", || {
+        #[cfg(feature = "aec3")]
+        aec.reset();
         gate.reset_signal_state();
+        voice_guard.reset();
         eq.reset();
         compressor.reset();
         deesser.reset();
@@ -5967,9 +5988,10 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     );
     assert_eq!(
         path_change.matches(".reset()").count(),
-        8,
+        9,
         "a stage reset was added to or removed from the path change: update this test"
     );
+    assert_eq!(path_change.matches(".aec.reset(shared)").count(), 1);
     assert_eq!(path_change.matches(".reset_signal_state()").count(), 1);
     assert_eq!(path_change.matches(".soft_reset()").count(), 1);
     assert_eq!(path_change.matches("reset_dynamic_state()").count(), 1);
@@ -7104,7 +7126,7 @@ fn suppressor_starvation_count_is_wired_to_the_feed_and_every_reset() {
     let enabled_branch = source_between(
         source,
         "// Always feed suppressor first so frame accumulation is correct.",
-        "// Record DSP processing time",
+        "// Suppressor disabled: clear buffer counter",
     );
     // The processing, the output and the check live in `drain_suppressor`,
     // which the idle passes call too (with nothing fed).

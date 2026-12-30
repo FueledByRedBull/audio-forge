@@ -26,7 +26,8 @@ use crate::dsp::noise_suppressor::{
 #[cfg(feature = "vad")]
 use crate::dsp::vad::GateMode;
 use crate::dsp::{
-    Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakLimiter, WarmthProcessor,
+    Compressor, DeEsser, Limiter, NoiseGate, ParametricEQ, TruePeakLimiter, VoiceGuard,
+    VoiceGuardConfig, WarmthProcessor,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -970,6 +971,170 @@ impl AtomicLimiterControlState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct VoiceGuardControlState {
+    pub(super) click_ducking_enabled: bool,
+    pub(super) pop_guard_enabled: bool,
+    pub(super) speech_protection_enabled: bool,
+    pub(super) click_max_attenuation_db: f32,
+    pub(super) pop_max_hpf_hz: f32,
+    pub(super) max_speech_attenuation_db: f32,
+}
+
+impl VoiceGuardControlState {
+    pub(super) fn new() -> Self {
+        let defaults = VoiceGuardConfig::default();
+        Self {
+            click_ducking_enabled: false,
+            pop_guard_enabled: false,
+            speech_protection_enabled: false,
+            click_max_attenuation_db: defaults.click_max_attenuation_db,
+            pop_max_hpf_hz: defaults.pop_max_hpf_hz,
+            max_speech_attenuation_db: defaults.max_speech_attenuation_db,
+        }
+    }
+
+    pub(super) fn any_enabled(&self) -> bool {
+        self.click_ducking_enabled || self.pop_guard_enabled || self.speech_protection_enabled
+    }
+
+    pub(super) fn to_config(self) -> VoiceGuardConfig {
+        VoiceGuardConfig {
+            click_ducking_enabled: self.click_ducking_enabled,
+            pop_guard_enabled: self.pop_guard_enabled,
+            speech_protection_enabled: self.speech_protection_enabled,
+            click_max_attenuation_db: self.click_max_attenuation_db,
+            pop_max_hpf_hz: self.pop_max_hpf_hz,
+            max_speech_attenuation_db: self.max_speech_attenuation_db,
+            ..VoiceGuardConfig::default()
+        }
+        .sanitized()
+    }
+}
+
+pub(super) struct AtomicVoiceGuardControlState {
+    writer: Mutex<()>,
+    seq: AtomicU64,
+    pub(super) click_ducking_enabled: AtomicBool,
+    pub(super) pop_guard_enabled: AtomicBool,
+    pub(super) speech_protection_enabled: AtomicBool,
+    pub(super) click_max_attenuation_db_bits: AtomicU32,
+    pub(super) pop_max_hpf_hz_bits: AtomicU32,
+    pub(super) max_speech_attenuation_db_bits: AtomicU32,
+}
+
+impl AtomicVoiceGuardControlState {
+    pub(super) fn new() -> Self {
+        let state = VoiceGuardControlState::new();
+        Self {
+            writer: Mutex::new(()),
+            seq: AtomicU64::new(0),
+            click_ducking_enabled: AtomicBool::new(state.click_ducking_enabled),
+            pop_guard_enabled: AtomicBool::new(state.pop_guard_enabled),
+            speech_protection_enabled: AtomicBool::new(state.speech_protection_enabled),
+            click_max_attenuation_db_bits: AtomicU32::new(state.click_max_attenuation_db.to_bits()),
+            pop_max_hpf_hz_bits: AtomicU32::new(state.pop_max_hpf_hz.to_bits()),
+            max_speech_attenuation_db_bits: AtomicU32::new(
+                state.max_speech_attenuation_db.to_bits(),
+            ),
+        }
+    }
+
+    pub(super) fn publish(&self, control: VoiceGuardControlState) {
+        let cfg = control.to_config();
+        locked_control_update(&self.writer, &self.seq, || {
+            self.click_ducking_enabled
+                .store(cfg.click_ducking_enabled, Ordering::Relaxed);
+            self.pop_guard_enabled
+                .store(cfg.pop_guard_enabled, Ordering::Relaxed);
+            self.speech_protection_enabled
+                .store(cfg.speech_protection_enabled, Ordering::Relaxed);
+            self.click_max_attenuation_db_bits
+                .store(cfg.click_max_attenuation_db.to_bits(), Ordering::Relaxed);
+            self.pop_max_hpf_hz_bits
+                .store(cfg.pop_max_hpf_hz.to_bits(), Ordering::Relaxed);
+            self.max_speech_attenuation_db_bits
+                .store(cfg.max_speech_attenuation_db.to_bits(), Ordering::Relaxed);
+        });
+    }
+
+    pub(super) fn snapshot(&self) -> Option<VoiceGuardControlState> {
+        stable_control_snapshot(&self.seq, || VoiceGuardControlState {
+            click_ducking_enabled: self.click_ducking_enabled.load(Ordering::Relaxed),
+            pop_guard_enabled: self.pop_guard_enabled.load(Ordering::Relaxed),
+            speech_protection_enabled: self.speech_protection_enabled.load(Ordering::Relaxed),
+            click_max_attenuation_db: f32::from_bits(
+                self.click_max_attenuation_db_bits.load(Ordering::Relaxed),
+            ),
+            pop_max_hpf_hz: f32::from_bits(self.pop_max_hpf_hz_bits.load(Ordering::Relaxed)),
+            max_speech_attenuation_db: f32::from_bits(
+                self.max_speech_attenuation_db_bits.load(Ordering::Relaxed),
+            ),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AecControlState {
+    pub(super) enabled: bool,
+    pub(super) suppression_mode: u8,
+    pub(super) fixed_delay_ms: f32,
+}
+
+impl AecControlState {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: false,
+            suppression_mode: 1,
+            fixed_delay_ms: 0.0,
+        }
+    }
+}
+
+pub(super) struct AtomicAecControlState {
+    writer: Mutex<()>,
+    seq: AtomicU64,
+    pub(super) enabled: AtomicBool,
+    pub(super) suppression_mode: AtomicU8,
+    pub(super) fixed_delay_ms_bits: AtomicU32,
+}
+
+impl AtomicAecControlState {
+    pub(super) fn new() -> Self {
+        let state = AecControlState::new();
+        Self {
+            writer: Mutex::new(()),
+            seq: AtomicU64::new(0),
+            enabled: AtomicBool::new(state.enabled),
+            suppression_mode: AtomicU8::new(state.suppression_mode),
+            fixed_delay_ms_bits: AtomicU32::new(state.fixed_delay_ms.to_bits()),
+        }
+    }
+
+    pub(super) fn publish(&self, control: AecControlState) {
+        let delay = if control.fixed_delay_ms.is_finite() {
+            control.fixed_delay_ms.clamp(0.0, 500.0)
+        } else {
+            0.0
+        };
+        let mode = control.suppression_mode.min(2);
+        locked_control_update(&self.writer, &self.seq, || {
+            self.enabled.store(control.enabled, Ordering::Relaxed);
+            self.suppression_mode.store(mode, Ordering::Relaxed);
+            self.fixed_delay_ms_bits
+                .store(delay.to_bits(), Ordering::Relaxed);
+        });
+    }
+
+    pub(super) fn snapshot(&self) -> Option<AecControlState> {
+        stable_control_snapshot(&self.seq, || AecControlState {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            suppression_mode: self.suppression_mode.load(Ordering::Relaxed),
+            fixed_delay_ms: f32::from_bits(self.fixed_delay_ms_bits.load(Ordering::Relaxed)),
+        })
+    }
+}
+
 pub(super) fn apply_eq_control(
     correction_eq: &mut ParametricEQ,
     tone_eq: &mut ParametricEQ,
@@ -1087,6 +1252,13 @@ pub(super) fn apply_true_peak_limiter_control(
     control: &LimiterControlState,
 ) {
     limiter.set_release_ms(control.release_ms as f32);
+}
+
+pub(super) fn apply_voice_guard_control(
+    voice_guard: &mut VoiceGuard,
+    control: &VoiceGuardControlState,
+) {
+    voice_guard.set_config(control.to_config());
 }
 
 #[cfg(test)]

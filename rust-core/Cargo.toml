@@ -14,6 +14,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # Pure-Rust, Python-free DSP library shared with `audioforge-apo`
 audioforge-dsp = { path = "../crates/audioforge-dsp" }
+# Shared-memory IPC ABI and Windows mapping for the APO backend
+audioforge-apo-ipc = { path = "../crates/audioforge-apo-ipc" }
 
 # Audio resampling
 rubato = "0.14"  # High-quality resampling
@@ -81,7 +83,7 @@ libc = "0.2"
 ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic"] }
 
 [features]
-default = ["deepfilter", "vad"]
+default = ["deepfilter", "vad", "aec3"]
 
 # Python extension builds should enable this feature through maturin/pyproject.
 # Keep it out of default Rust builds so `cargo test` links a normal test binary.
@@ -98,6 +100,9 @@ vad = ["audioforge-dsp/vad", "dep:ndarray", "dep:ort"]
 # Usage: --features deepfilter
 # See: crates/audioforge-dsp/src/deepfilter_ort/ and crates/audioforge-dsp/src/deepfilter_ffi.rs
 deepfilter = ["audioforge-dsp/deepfilter", "dep:ndarray", "dep:ort"]
+
+# Acoustic Echo Cancellation (AEC3 via audioforge-dsp)
+aec3 = ["audioforge-dsp/aec3"]
 
 [dev-dependencies]
 audioforge-dsp = { path = "../crates/audioforge-dsp", features = ["test-helpers"] }

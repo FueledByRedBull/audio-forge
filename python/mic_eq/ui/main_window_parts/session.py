@@ -62,10 +62,30 @@ class AudioSessionMixin:
 
     def _on_user_mute_toggled(self: "MainWindow", checked: bool) -> None:
         self.engine_session.set_user_muted(checked)
+        config = self.__dict__.get("config")
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            apo = self.__dict__.get("apo_transport")
+            if apo is not None and callable(getattr(apo, "set_output_muted", None)):
+                try:
+                    apo.set_output_muted(bool(checked))
+                except Exception:
+                    logger.warning("Could not mirror user mute to Direct APO", exc_info=True)
         saved = False
-        if self.__dict__.get("config") is not None:
+        if config is not None:
             self.config.user_muted = bool(checked)
             saved = self._save_config_safely()
+        services = self.__dict__.get("platform_services")
+        if services is not None and callable(getattr(services, "update_status_pill", None)):
+            running = bool(getattr(self, "processor", None) and self.processor.is_running())
+            try:
+                services.update_status_pill(
+                    running=running,
+                    muted=bool(self.engine_session.view.mute_requested),
+                    aec_active=bool(self.__dict__.get("_v130_telemetry", {}).get("aec_active", False)),
+                    faulted=bool(self.__dict__.get("_v130_telemetry", {}).get("breaker_tripped", False)),
+                )
+            except Exception:
+                logger.warning("Could not update status pill after mute toggle", exc_info=True)
         mute = self.engine_session.view
         if mute.mute_error:
             message = "Output mute change could not be applied"
@@ -84,6 +104,9 @@ class AudioSessionMixin:
         # The shared state this reads exists once _setup_shell_models has built the route choices.
         if "output_choice" not in self.__dict__:
             return
+        note_preset = getattr(self, "_note_configuration_preset_change", None)
+        if callable(note_preset):
+            note_preset()
         input_name = self._device_name_from_identity(
             self._combo_device_identity(self.input_choice)
         ) or "Default input"
@@ -108,6 +131,12 @@ class AudioSessionMixin:
             transmission += " / Mute pending"
         elif muted:
             transmission += " / Muted"
+        used_by = str(self.__dict__.get("_used_by_text", "") or "").strip()
+        if used_by:
+            if used_by.lower().startswith("used by:"):
+                transmission += f" / {used_by}"
+            else:
+                transmission += f" / Used by: {used_by}"
         # The status dot follows this state: green while heard, amber while muted.
         self.shell_texts["transmission_status_label"].update(
             text=f"Transmission: {transmission}",
@@ -164,6 +193,12 @@ class AudioSessionMixin:
 
     def _on_restart_audio_clicked(self: "MainWindow") -> None:
         self._cancel_login_startup_for_click()
+        services = self.__dict__.get("platform_services")
+        if services is not None and callable(getattr(services, "reset_restart_breaker", None)):
+            try:
+                services.reset_restart_breaker()
+            except Exception:
+                logger.warning("Could not reset restart breaker", exc_info=True)
         self.engine_session.request_restart()
 
     def _request_stop(self: "MainWindow", source: StopSource) -> None:
@@ -268,6 +303,7 @@ class AudioSessionMixin:
                 self.output_choice.setEnabled(False)
                 self.refresh_btn_action.setEnabled(False)
                 self._processing = True
+                self._notify_session_platform_state(running=True, reset_breaker=True, faulted=False)
                 self._update_session_summary()
                 self._sync_meter_timer()
             case StartFailed(error=error, interactive=interactive, switched_input=switched_input):
@@ -287,6 +323,7 @@ class AudioSessionMixin:
                 self.refresh_btn_action.setEnabled(True)
                 self._processing = False
                 self.health_monitor.memory = replace(self.health_monitor.memory, device_wait_since=None)
+                self._notify_session_platform_state(running=False, reset_breaker=False, faulted=False)
                 self._sync_meter_timer()
                 self._update_session_summary()
                 if source == "own_microphone":
@@ -301,10 +338,29 @@ class AudioSessionMixin:
                     f"Audio restarted automatically{suffix}; you may have heard a short gap",
                     4000,
                 )
+                self._notify_session_platform_state(running=True, reset_breaker=True, faulted=False)
                 self._sync_processing_controls()
                 self._reconcile_live_monitoring()
             case RestartFailed(error=error):
-                message = "The selected devices are not available, so AudioForge keeps retrying"
+                breaker_allowed = True
+                services = self.__dict__.get("platform_services")
+                if services is not None and callable(getattr(services, "record_restart_attempt", None)):
+                    try:
+                        breaker_allowed = bool(services.record_restart_attempt())
+                    except Exception:
+                        logger.warning("Could not record restart attempt", exc_info=True)
+                if not breaker_allowed:
+                    telemetry = self.__dict__.setdefault("_v130_telemetry", {})
+                    telemetry["breaker_tripped"] = True
+                    message = (
+                        "Automatic audio restart paused after repeated failures; "
+                        "click Restart Audio to retry"
+                    )
+                else:
+                    message = "The selected devices are not available, so AudioForge keeps retrying"
+                self._notify_session_platform_state(
+                    running=False, reset_breaker=False, faulted=not breaker_allowed
+                )
                 self.status_message.showMessage(f"{message}: {error}" if error else message, 6000)
                 self._sync_processing_controls()
             case InputSwitchRefused(identity=identity):
@@ -421,6 +477,41 @@ class AudioSessionMixin:
             dialogs.warning(self, "Model Switch Failed", str(error))
         else:
             self.status_message.showMessage(f"Switched to {models[index][1]}")
+
+    def _notify_session_platform_state(
+        self: "MainWindow",
+        *,
+        running: bool,
+        reset_breaker: bool,
+        faulted: bool,
+    ) -> None:
+        sync_platform = getattr(self, "_sync_platform_services_from_config", None)
+        if callable(sync_platform):
+            try:
+                sync_platform()
+            except Exception:
+                logger.warning("Could not sync platform services from config", exc_info=True)
+        services = self.__dict__.get("platform_services")
+        if services is None:
+            return
+        if reset_breaker and callable(getattr(services, "reset_restart_breaker", None)):
+            try:
+                services.reset_restart_breaker()
+            except Exception:
+                logger.warning("Could not reset restart breaker", exc_info=True)
+            self.__dict__.setdefault("_v130_telemetry", {})["breaker_tripped"] = False
+        if callable(getattr(services, "update_status_pill", None)):
+            try:
+                services.update_status_pill(
+                    running=running,
+                    muted=bool(self.engine_session.view.mute_requested),
+                    aec_active=bool(self.__dict__.get("_v130_telemetry", {}).get("aec_active", False))
+                    if running
+                    else False,
+                    faulted=faulted,
+                )
+            except Exception:
+                logger.warning("Could not update status pill", exc_info=True)
 
     def _clear_own_microphone_problem(self: "MainWindow") -> None:
         """Called by every start that worked, the window's and a dialog's borrow."""

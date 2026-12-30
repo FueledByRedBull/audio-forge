@@ -7,7 +7,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtGui import QGuiApplication
 
@@ -77,6 +77,244 @@ def _level_reading(processor, name: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _is_direct_apo_live(window: "MainWindow") -> bool:
+    config = window.__dict__.get("config")
+    if str(getattr(config, "processing_transport", "virtual_cable")) != "direct_apo":
+        return False
+    apo = window.__dict__.get("apo_transport")
+    if apo is None or not callable(getattr(apo, "is_alive", None)):
+        return False
+    try:
+        return bool(apo.is_alive())
+    except Exception:
+        return False
+
+
+def _update_v130_telemetry_from_apo(window: "MainWindow", status: object) -> None:
+    telemetry = window.__dict__.setdefault("_v130_telemetry", {})
+    platform_snap = None
+    services = window.__dict__.get("platform_services")
+    if services is not None and callable(getattr(services, "status_snapshot", None)):
+        try:
+            platform_snap = services.status_snapshot()
+        except Exception:
+            platform_snap = None
+    telemetry.update(
+        {
+            "aec_active": bool(getattr(status, "aec_active", False)),
+            "aec_erle_db": _finite_float(getattr(status, "aec_erle_db", 0.0)) or 0.0,
+            "aec_delay_ms": _finite_float(getattr(status, "aec_delay_ms", 0.0)) or 0.0,
+            "aec_aux_underruns": int(getattr(status, "aec_aux_underruns", 0) or 0),
+            "df_voice_hold_restores": int(getattr(status, "df_voice_hold_restores", 0) or 0),
+            "df_adaptive_tier": int(getattr(status, "df_adaptive_tier", 0) or 0),
+            "df_adaptive_stepdowns": int(getattr(status, "df_adaptive_stepdowns", 0) or 0),
+            "vg_click_reduction_db": _finite_float(getattr(status, "vg_click_reduction_db", 0.0)) or 0.0,
+            "vg_pop_hpf_hz": _finite_float(getattr(status, "vg_pop_hpf_hz", 0.0)) or 0.0,
+            "vg_speech_blend_ratio": _finite_float(getattr(status, "vg_speech_blend_ratio", 0.0)) or 0.0,
+            "used_by_text": str(window.__dict__.get("_used_by_text", "") or ""),
+            "mic_volume_lock_restores": int(
+                getattr(
+                    platform_snap,
+                    "volume_lock_restores",
+                    getattr(platform_snap, "mic_volume_lock_restores", 0),
+                )
+                or 0
+            ),
+            "game_mode_active": bool(
+                getattr(platform_snap, "game_mode_active", window.__dict__.get("_game_mode_paused", False))
+            ),
+            "apo_alive": bool(getattr(status, "alive", False)),
+            "apo_status": str(getattr(status, "status_label", "unknown") or "unknown"),
+            "apo_slot": str(getattr(status, "active_slot_label", "unknown") or "unknown"),
+            "apo_fault_count": int(getattr(status, "fault_count", 0) or 0),
+            "breaker_tripped": bool(
+                getattr(platform_snap, "breaker_tripped", telemetry.get("breaker_tripped", False))
+            ),
+        }
+    )
+
+
+def _update_v130_telemetry_snapshot(
+    window: "MainWindow",
+    *,
+    source: object | None = None,
+    apo_status: object | None = None,
+) -> None:
+    telemetry = window.__dict__.setdefault("_v130_telemetry", {})
+    platform_snap = None
+    services = window.__dict__.get("platform_services")
+    if services is not None and callable(getattr(services, "status_snapshot", None)):
+        try:
+            platform_snap = services.status_snapshot()
+        except Exception:
+            platform_snap = None
+    apo_alive = bool(getattr(apo_status, "alive", False)) if apo_status is not None else False
+    if apo_status is None:
+        apo = window.__dict__.get("apo_transport")
+        if apo is not None and callable(getattr(apo, "is_alive", None)):
+            try:
+                apo_alive = bool(apo.is_alive())
+            except Exception:
+                apo_alive = False
+    telemetry.update(
+        {
+            "aec_active": bool(
+                getattr(source, "aec_active", telemetry.get("aec_active", False))
+            ),
+            "aec_erle_db": _finite_float(
+                getattr(source, "aec_erle_db", telemetry.get("aec_erle_db", 0.0))
+            ) or 0.0,
+            "aec_delay_ms": _finite_float(
+                getattr(source, "aec_delay_ms", telemetry.get("aec_delay_ms", 0.0))
+            ) or 0.0,
+            "aec_aux_underruns": int(
+                getattr(source, "aec_aux_underruns", telemetry.get("aec_aux_underruns", 0)) or 0
+            ),
+            "df_voice_hold_restores": int(
+                getattr(source, "df_voice_hold_restores", telemetry.get("df_voice_hold_restores", 0)) or 0
+            ),
+            "df_adaptive_tier": int(
+                getattr(source, "df_adaptive_tier", telemetry.get("df_adaptive_tier", 0)) or 0
+            ),
+            "df_adaptive_stepdowns": int(
+                getattr(source, "df_adaptive_stepdowns", telemetry.get("df_adaptive_stepdowns", 0)) or 0
+            ),
+            "vg_click_reduction_db": _finite_float(
+                getattr(source, "vg_click_reduction_db", telemetry.get("vg_click_reduction_db", 0.0))
+            ) or 0.0,
+            "vg_pop_hpf_hz": _finite_float(
+                getattr(source, "vg_pop_hpf_hz", telemetry.get("vg_pop_hpf_hz", 0.0))
+            ) or 0.0,
+            "vg_speech_blend_ratio": _finite_float(
+                getattr(source, "vg_speech_blend_ratio", telemetry.get("vg_speech_blend_ratio", 0.0))
+            ) or 0.0,
+            "used_by_text": str(window.__dict__.get("_used_by_text", "") or ""),
+            "mic_volume_lock_restores": int(
+                getattr(
+                    platform_snap,
+                    "volume_lock_restores",
+                    getattr(
+                        platform_snap,
+                        "mic_volume_lock_restores",
+                        telemetry.get("mic_volume_lock_restores", 0),
+                    ),
+                )
+                or 0
+            ),
+            "game_mode_active": bool(
+                getattr(platform_snap, "game_mode_active", window.__dict__.get("_game_mode_paused", False))
+            ),
+            "apo_alive": apo_alive,
+            "apo_status": str(
+                getattr(apo_status, "status_label", telemetry.get("apo_status", "unknown")) or "unknown"
+            ),
+            "apo_slot": str(
+                getattr(apo_status, "active_slot_label", telemetry.get("apo_slot", "unknown")) or "unknown"
+            ),
+            "apo_fault_count": int(
+                getattr(apo_status, "fault_count", telemetry.get("apo_fault_count", 0)) or 0
+            ),
+            "breaker_tripped": bool(
+                getattr(platform_snap, "breaker_tripped", telemetry.get("breaker_tripped", False))
+            ),
+        }
+    )
+
+
+def _record_v130_diagnostics_sample(
+    window: "MainWindow",
+    *,
+    now: float,
+    running: bool,
+    reading: tuple[dict[str, Any], Any] | None = None,
+) -> None:
+    last_sample_at = float(window.__dict__.get("_last_v130_diag_sample_at", 0.0))
+    if last_sample_at > 0.0 and (now - last_sample_at) < 1.0:
+        return
+    window._last_v130_diag_sample_at = now
+    started_at = float(window.__dict__.setdefault("_v130_started_monotonic", now))
+    uptime_ms = max(0, int((now - started_at) * 1000.0))
+
+    apo_status = None
+    if _is_direct_apo_live(window):
+        apo = window.__dict__.get("apo_transport")
+        if apo is not None and callable(getattr(apo, "read_status", None)):
+            try:
+                apo_status = apo.read_status()
+            except Exception:
+                apo_status = None
+
+    raw_diag = reading[0] if reading is not None and isinstance(reading[0], dict) else {}
+    _update_v130_telemetry_snapshot(
+        window,
+        source=apo_status if apo_status is not None and not running else window.__dict__.get("_last_live_telemetry"),
+        apo_status=apo_status,
+    )
+    services = window.__dict__.get("platform_services")
+    if services is None:
+        return
+
+    in_peak = (
+        _finite_float(getattr(apo_status, "input_peak_db", None))
+        if apo_status is not None and not running
+        else _finite_float(raw_diag.get("input_peak_db"))
+    )
+    out_peak = (
+        _finite_float(getattr(apo_status, "output_peak_db", None))
+        if apo_status is not None and not running
+        else _finite_float(raw_diag.get("output_true_peak_db"))
+    )
+    if in_peak is None:
+        in_peak = -120.0
+    if out_peak is None:
+        out_peak = -120.0
+
+    def _num(key: str) -> float:
+        return _finite_float(raw_diag.get(key)) or 0.0
+
+    def _cnt(key: str) -> int:
+        val = raw_diag.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return max(0, val)
+        if isinstance(val, float) and math.isfinite(val):
+            return max(0, int(val))
+        return 0
+
+    if callable(getattr(services, "record_telemetry_sample", None)):
+        try:
+            services.record_telemetry_sample(
+                uptime_ms=uptime_ms,
+                input_peak_db=in_peak,
+                output_peak_db=out_peak,
+                clock_drift_ppm=_num("clock_drift_ppm"),
+                input_queue_ms=_num("input_queue_ms"),
+                output_queue_ms=_num("output_queue_ms"),
+                delay_resets=_cnt("delay_resets"),
+                discontinuities=_cnt("discontinuities"),
+                device_restarts=_cnt("stream_restart_count"),
+                queue_overflows=_cnt("rt_buffer_overflow_count"),
+                xruns=_cnt("output_underrun_total"),
+            )
+        except Exception:
+            logger.warning("Could not record EventDeltaTrace sample", exc_info=True)
+
+    telemetry = window.__dict__.get("_v130_telemetry", {})
+    if callable(getattr(services, "update_status_pill", None)):
+        try:
+            services.update_status_pill(
+                running=bool(running or (apo_status is not None and getattr(apo_status, "alive", False))),
+                muted=bool(window.engine_session.view.mute_requested),
+                speaking=in_peak > -45.0,
+                aec_active=bool(telemetry.get("aec_active", False)),
+                faulted=bool(
+                    telemetry.get("breaker_tripped", False)
+                    or int(telemetry.get("apo_fault_count", 0) or 0) > 0
+                ),
+            )
+        except Exception:
+            logger.warning("Could not update status pill", exc_info=True)
+
+
 class DiagnosticsMixin:
     """What the two timers read from the engine and how the Health page shows it."""
 
@@ -102,24 +340,53 @@ class DiagnosticsMixin:
         ):
             self.shell_texts[key].update(tip=TEXT_SPECS[key].tip)
 
+    def _is_direct_apo_live(self: "MainWindow") -> bool:
+        return _is_direct_apo_live(self)
+
+    def _update_v130_telemetry_from_apo(self: "MainWindow", status: object) -> None:
+        _update_v130_telemetry_from_apo(self, status)
+
+    def _update_v130_telemetry_snapshot(
+        self: "MainWindow",
+        *,
+        source: object | None = None,
+        apo_status: object | None = None,
+    ) -> None:
+        _update_v130_telemetry_snapshot(self, source=source, apo_status=apo_status)
+
+    def _record_v130_diagnostics_sample(
+        self: "MainWindow",
+        *,
+        now: float,
+        running: bool,
+        reading: tuple[dict[str, Any], Any] | None = None,
+    ) -> None:
+        _record_v130_diagnostics_sample(self, now=now, running=running, reading=reading)
+
     def _sync_meter_timer(self: "MainWindow") -> None:
         timer = self.__dict__.get("meter_timer")
         if timer is None or self.engine_session.view.in_use:
+            return
+        if self.__dict__.get("_game_mode_paused", False):
+            timer.stop()
+            self._clear_input_analyser()
             return
         try:
             running = self.processor.is_running()
         except (AttributeError, OSError, RuntimeError):
             running = False
-        if running and (self.isVisible() and not self.isMinimized() or _compact_shown(self)):
+        apo_live = _is_direct_apo_live(self)
+        if (running or apo_live) and (self.isVisible() and not self.isMinimized() or _compact_shown(self)):
             if not timer.isActive():
                 # The getters kept collecting while the timer was stopped; the
                 # first tick must not report that whole gap as new clipping.
-                self._note_meter_peaks(partial(_level_reading, self.processor), resumed=True)
+                if running:
+                    self._note_meter_peaks(partial(_level_reading, self.processor), resumed=True)
                 timer.start()
         else:
             timer.stop()
             self._clear_input_analyser()
-            if not running:
+            if not running and not apo_live:
                 self._invalidate_live_meters()
 
     def _invalidate_live_meters(self: "MainWindow") -> None:
@@ -140,6 +407,8 @@ class DiagnosticsMixin:
         """Refresh available live measurements; keep recovery on its own timer."""
         if self.engine_session.view.in_use:
             return
+        if self.__dict__.get("_game_mode_paused", False):
+            return
         if self.__dict__.get("_hidden_to_tray"):
             is_visible = getattr(self, "isVisible", None)
             visible = bool(is_visible()) if callable(is_visible) else False
@@ -148,7 +417,7 @@ class DiagnosticsMixin:
                     running = self.processor.is_running()
                 except (AttributeError, OSError, RuntimeError):
                     running = False
-                if not running:
+                if not running and not _is_direct_apo_live(self):
                     self._invalidate_live_meters()
                     self.health_monitor.memory = replace(
                         self.health_monitor.memory, backend_warning=None
@@ -156,9 +425,51 @@ class DiagnosticsMixin:
                     self._reset_health_labels()
                 return
 
+        if not _has_native_live_telemetry(self.processor):
+            try:
+                proc_running = bool(self.processor.is_running())
+            except (AttributeError, OSError, RuntimeError):
+                proc_running = False
+            if not proc_running and _is_direct_apo_live(self):
+                apo = self.__dict__.get("apo_transport")
+                try:
+                    apo_status = apo.read_status() if apo is not None else None
+                except Exception:
+                    apo_status = None
+                if apo_status is not None and bool(getattr(apo_status, "alive", False)):
+                    self._live_meters_invalidated = False
+                    self.input_meter.set_levels(
+                        _finite_float(getattr(apo_status, "input_rms_db", None)),
+                        _finite_float(getattr(apo_status, "input_peak_db", None)),
+                    )
+                    self.output_meter.set_levels(
+                        _finite_float(getattr(apo_status, "output_rms_db", None)),
+                        _finite_float(getattr(apo_status, "output_peak_db", None)),
+                    )
+                    _update_v130_telemetry_from_apo(self, apo_status)
+                    return
+
         if _has_native_live_telemetry(self.processor):
             snapshot = self._note_meter_peaks(None, return_snapshot=True)
             if snapshot is None or not snapshot.running:
+                if _is_direct_apo_live(self):
+                    apo = self.__dict__.get("apo_transport")
+                    try:
+                        apo_status = apo.read_status() if apo is not None else None
+                    except Exception:
+                        apo_status = None
+                    if apo_status is not None and bool(getattr(apo_status, "alive", False)):
+                        self._live_meters_invalidated = False
+                        self.input_meter.set_levels(
+                            _finite_float(getattr(apo_status, "input_rms_db", None)),
+                            _finite_float(getattr(apo_status, "input_peak_db", None)),
+                        )
+                        self.output_meter.set_levels(
+                            _finite_float(getattr(apo_status, "output_rms_db", None)),
+                            _finite_float(getattr(apo_status, "output_peak_db", None)),
+                        )
+                        _update_v130_telemetry_from_apo(self, apo_status)
+                        return
                 self._invalidate_live_meters()
                 self.health_monitor.memory = replace(self.health_monitor.memory, backend_warning=None)
                 self._reset_health_labels()
@@ -403,6 +714,9 @@ class DiagnosticsMixin:
                 update_summary = getattr(self, "_update_session_summary", None)
                 if callable(update_summary):
                     update_summary()
+            _record_v130_diagnostics_sample(
+                self, now=time.monotonic(), running=False, reading=None
+            )
             return
 
         gate_state = self.__dict__.get("gate_state")
@@ -423,6 +737,7 @@ class DiagnosticsMixin:
         diag_timer = self.__dict__.get("diagnostics_timer")
         if diag_timer is not None and diag_timer.interval() != 250:
             diag_timer.setInterval(250)
+        now = time.monotonic()
         if reading is None:
             self.processing_meters.limiter_gr.set_gain_reduction(None)
             self._show_health(READINGS_UNAVAILABLE)
@@ -431,7 +746,8 @@ class DiagnosticsMixin:
             self.processing_meters.limiter_gr.set_gain_reduction(
                 float(limiter) if isinstance(limiter, int | float) else None
             )
-            self._show_health(self.health_monitor.judge(*reading, now=time.monotonic()))
+            self._show_health(self.health_monitor.judge(*reading, now=now))
+        _record_v130_diagnostics_sample(self, now=now, running=True, reading=reading)
         # Missing presentation data must not suppress native recovery service.
         poll_monitor = getattr(self, "_poll_monitor_health", None)
         if callable(poll_monitor):
@@ -490,6 +806,27 @@ class DiagnosticsMixin:
                     runtime[key] = None  # one failed read must not lose the report
             runtime.update(own_microphone_diagnostics())
             preset = self.configuration.current.to_dict()
+            event_delta_summary: str | None = None
+            services = self.__dict__.get("platform_services")
+            if services is not None and callable(getattr(services, "export_event_trace_summary", None)):
+                try:
+                    raw_summary = services.export_event_trace_summary()
+                    if isinstance(raw_summary, str) and raw_summary.strip():
+                        event_delta_summary = raw_summary
+                except Exception:
+                    logger.warning("Could not read EventDeltaTrace summary for export", exc_info=True)
+            v130_runtime: dict[str, object] | None = None
+            cached_v130 = self.__dict__.get("_v130_telemetry")
+            if isinstance(cached_v130, dict) and cached_v130:
+                v130_runtime = dict(cached_v130)
+                v130_runtime.setdefault(
+                    "processing_transport",
+                    str(getattr(self.config, "processing_transport", "virtual_cable")),
+                )
+                v130_runtime.setdefault(
+                    "aec_suppression_mode",
+                    str(getattr(self.config, "aec_suppression_mode", "moderate")),
+                )
             snapshot = build_diagnostics_snapshot(
                 app_version=__version__,
                 runtime_diagnostics=RuntimeSnapshot.parse(runtime),
@@ -502,6 +839,8 @@ class DiagnosticsMixin:
                 running=bool(self.processor.is_running()),
                 setup_result=self.last_setup_result,
                 interface=self._interface_snapshot(),
+                event_delta_summary=event_delta_summary,
+                v130_runtime=v130_runtime,
             )
             write_diagnostics_snapshot(filepath, snapshot)
         except Exception:

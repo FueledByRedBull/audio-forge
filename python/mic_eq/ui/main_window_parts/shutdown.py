@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 
 from .. import dialogs
-from .shared import ENGINE_CALL_WAIT_MS, SESSION_ENDING_PROPERTY, _close_compact_window
+from .shared import ENGINE_CALL_WAIT_MS, SESSION_ENDING_PROPERTY, _close_compact_window, logger
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow
@@ -77,6 +77,27 @@ class ShutdownMixin:
         watch = self.__dict__.get("virtual_microphone_watch")
         if watch is not None:
             watch.stop()
+        poll_timer = self.__dict__.get("_platform_poll_timer")
+        if poll_timer is not None:
+            poll_timer.stop()
+        platform_services = self.__dict__.get("platform_services")
+        if platform_services is not None:
+            try:
+                platform_services.shutdown(QGuiApplication.instance())
+            except Exception:
+                logger.warning("Platform services shutdown failed", exc_info=True)
+        verify_self_test = self.__dict__.get("verify_self_test")
+        if verify_self_test is not None:
+            try:
+                verify_self_test.stop_playback()
+            except Exception:
+                logger.warning("Verify self-test playback stop failed", exc_info=True)
+        apo_transport = self.__dict__.get("apo_transport")
+        if apo_transport is not None:
+            try:
+                apo_transport.close()
+            except Exception:
+                logger.warning("Direct APO transport close failed", exc_info=True)
         _close_compact_window(self)
         return self.engine_session.shutdown(ENGINE_CALL_WAIT_MS, save=self._save_on_shutdown)
 

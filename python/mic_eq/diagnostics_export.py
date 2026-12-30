@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import math
+import os
 import platform
+import re
 import secrets
+import tempfile
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
@@ -15,6 +20,77 @@ from .runtime_snapshot import RuntimeSnapshot
 SCHEMA_NAME = "audioforge-support-snapshot"
 SCHEMA_VERSION = 3
 MAX_SERIALIZED_BYTES = 128 * 1024
+_MAX_EVENT_DELTA_SUMMARY_CHARS = 512
+_OPTIONAL_ROOT_KEYS = ("event_delta_summary", "v130_runtime")
+
+_V130_BOOL_FIELDS = frozenset(
+    {
+        "aec_active",
+        "game_mode_active",
+        "apo_alive",
+        "breaker_tripped",
+    }
+)
+_V130_INT_FIELDS = frozenset(
+    {
+        "aec_aux_underruns",
+        "df_voice_hold_restores",
+        "df_adaptive_tier",
+        "df_adaptive_stepdowns",
+        "mic_volume_lock_restores",
+        "apo_fault_count",
+    }
+)
+_V130_FLOAT_FIELDS = frozenset(
+    {
+        "aec_erle_db",
+        "aec_delay_ms",
+        "vg_click_reduction_db",
+        "vg_pop_hpf_hz",
+        "vg_speech_blend_ratio",
+    }
+)
+_V130_ENUM_FIELDS: dict[str, frozenset[str]] = {
+    "apo_status": frozenset(
+        {
+            "ok",
+            "idle",
+            "active",
+            "passthrough",
+            "faulted",
+            "disconnected",
+            "unavailable",
+            "stopped",
+            "unknown",
+            "other",
+        }
+    ),
+    "apo_slot": frozenset(
+        {
+            "none",
+            "a",
+            "b",
+            "slot_a",
+            "slot_b",
+            "primary",
+            "secondary",
+            "unknown",
+            "other",
+        }
+    ),
+    "processing_transport": frozenset({"virtual_cable", "direct_apo", "other"}),
+    "aec_suppression_mode": frozenset({"conservative", "moderate", "aggressive", "other"}),
+}
+_V130_ALLOWED_FIELDS = (
+    _V130_BOOL_FIELDS | _V130_INT_FIELDS | _V130_FLOAT_FIELDS | frozenset(_V130_ENUM_FIELDS)
+)
+_MAX_SAFE_INT = (1 << 53) - 1
+_PATH_PATTERN = re.compile(
+    r"(?:[A-Za-z]:\\|\\\\|/(?:home|Users|root|tmp|var|etc|opt|mnt|media)/)[^\s,;\"']+"
+)
+_SECRET_PATTERN = re.compile(
+    r"(?i)\b(?:token|password|passwd|secret|api_key|apikey|auth)\s*[:=]\s*[^\s,;\"']+"
+)
 
 
 def _allowlists() -> dict[str, Any]:
@@ -83,6 +159,85 @@ def _timestamp_utc(value: datetime | None) -> str:
     return timestamp.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def sanitize_event_delta_summary(value: object) -> str | None:
+    """Return a bounded, path- and secret-redacted EventDeltaTrace summary string."""
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in value)
+    cleaned = _SECRET_PATTERN.sub("[redacted]", cleaned)
+    cleaned = _PATH_PATTERN.sub("[path]", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_EVENT_DELTA_SUMMARY_CHARS:
+        cleaned = cleaned[:_MAX_EVENT_DELTA_SUMMARY_CHARS].rstrip()
+    return cleaned
+
+
+def sanitize_v130_runtime(value: object) -> dict[str, Any]:
+    """Keep strictly allowlisted v1.30 runtime scalars and enums; drop everything else."""
+    if not isinstance(value, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key in sorted(_V130_ALLOWED_FIELDS):
+        if key not in value:
+            continue
+        raw = value[key]
+        if key in _V130_BOOL_FIELDS:
+            if isinstance(raw, bool):
+                out[key] = raw
+        elif key in _V130_INT_FIELDS:
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                out[key] = max(0, min(raw, _MAX_SAFE_INT))
+        elif key in _V130_FLOAT_FIELDS:
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                num = float(raw)
+                if math.isfinite(num):
+                    out[key] = num
+        elif key in _V130_ENUM_FIELDS:
+            allowed = _V130_ENUM_FIELDS[key]
+            if isinstance(raw, str):
+                candidate = raw.strip().lower()
+                out[key] = candidate if candidate in allowed else "other"
+            else:
+                out[key] = "other"
+    return out
+
+
+def _split_optional_v130_fields(
+    snapshot: Mapping[str, object],
+) -> tuple[dict[str, object], dict[str, Any]]:
+    base: dict[str, object] = {}
+    extras: dict[str, Any] = {}
+    for key, val in snapshot.items():
+        if key in _OPTIONAL_ROOT_KEYS:
+            extras[key] = val
+        else:
+            base[key] = val
+    return base, extras
+
+
+def _validate_optional_v130_fields(extras: Mapping[str, Any]) -> dict[str, Any]:
+    validated: dict[str, Any] = {}
+    if "event_delta_summary" in extras:
+        raw_summary = extras["event_delta_summary"]
+        if not isinstance(raw_summary, str):
+            raise ValueError("diagnostics snapshot event_delta_summary must be a string")
+        cleaned_summary = sanitize_event_delta_summary(raw_summary)
+        if cleaned_summary is None:
+            raise ValueError("diagnostics snapshot event_delta_summary is empty")
+        validated["event_delta_summary"] = cleaned_summary
+    if "v130_runtime" in extras:
+        raw_runtime = extras["v130_runtime"]
+        if not isinstance(raw_runtime, Mapping):
+            raise ValueError("diagnostics snapshot v130_runtime must be an object")
+        unknown_keys = [k for k in raw_runtime if k not in _V130_ALLOWED_FIELDS]
+        if unknown_keys:
+            raise ValueError("diagnostics snapshot contains unexpected v130_runtime fields")
+        validated["v130_runtime"] = sanitize_v130_runtime(raw_runtime)
+    return validated
+
+
 def sanitize_setup_result(result: object) -> dict[str, Any] | None:
     """Validate and bound one setup result; anything that is not a mapping gives ``None``."""
     from . import mic_eq_core
@@ -107,6 +262,8 @@ def build_diagnostics_snapshot(
     generated_at: datetime | None = None,
     pseudonym_key: bytes | None = None,
     system_info: Mapping[str, str] | None = None,
+    event_delta_summary: str | None = None,
+    v130_runtime: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Build an allowlisted support snapshot without local identifiers."""
     from . import mic_eq_core
@@ -116,7 +273,7 @@ def build_diagnostics_snapshot(
         name: getattr(runtime_diagnostics, name)
         for name in runtime_diagnostics.valid
     }
-    return dict(
+    snapshot = dict(
         mic_eq_core.diagnostics_build_snapshot(
             str(app_version),
             runtime_values,
@@ -136,13 +293,35 @@ def build_diagnostics_snapshot(
             dict(system_info) if system_info is not None else _system_snapshot(),
         )
     )
+    if event_delta_summary is not None:
+        cleaned_summary = sanitize_event_delta_summary(event_delta_summary)
+        if cleaned_summary is not None:
+            snapshot["event_delta_summary"] = cleaned_summary
+    if v130_runtime is not None:
+        cleaned_runtime = sanitize_v130_runtime(v130_runtime)
+        if cleaned_runtime:
+            snapshot["v130_runtime"] = cleaned_runtime
+    return snapshot
 
 
 def serialize_diagnostics_snapshot(snapshot: Mapping[str, object]) -> bytes:
     """Validate and serialize a diagnostics snapshot to UTF-8 JSON bytes."""
     from . import mic_eq_core
 
-    return bytes(mic_eq_core.diagnostics_serialize_snapshot(snapshot))
+    base, extras = _split_optional_v130_fields(snapshot)
+    base_bytes = bytes(mic_eq_core.diagnostics_serialize_snapshot(base))
+    if not extras:
+        return base_bytes
+    validated_extras = _validate_optional_v130_fields(extras)
+    payload = json.loads(base_bytes.decode("utf-8"))
+    payload.update(validated_extras)
+    encoded = (
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        + "\n"
+    ).encode("utf-8")
+    if len(encoded) > MAX_SERIALIZED_BYTES:
+        raise ValueError("diagnostics snapshot exceeds the size limit")
+    return encoded
 
 
 def diagnostics_filename(app_version: str, generated_at: datetime | None = None) -> str:
@@ -163,7 +342,30 @@ def write_diagnostics_snapshot(
     """Atomically write one validated snapshot."""
     from . import mic_eq_core
 
-    mic_eq_core.diagnostics_write_snapshot(str(Path(path)), snapshot)
+    target = Path(path)
+    _base, extras = _split_optional_v130_fields(snapshot)
+    if not extras:
+        mic_eq_core.diagnostics_write_snapshot(str(target), snapshot)
+        return
+    encoded = serialize_diagnostics_snapshot(snapshot)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".audioforge-diag-",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 __all__ = [
@@ -172,7 +374,9 @@ __all__ = [
     "SCHEMA_VERSION",
     "build_diagnostics_snapshot",
     "diagnostics_filename",
+    "sanitize_event_delta_summary",
     "sanitize_setup_result",
+    "sanitize_v130_runtime",
     "serialize_diagnostics_snapshot",
     "write_diagnostics_snapshot",
 ]

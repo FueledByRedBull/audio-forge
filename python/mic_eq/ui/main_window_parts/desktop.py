@@ -2,6 +2,7 @@
 # The methods annotate ``self`` as the window that inherits them, which is not a supertype of the mixin.
 # pyright: reportGeneralTypeIssues=false
 
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -262,6 +263,47 @@ class DesktopIntegrationMixin:
 
     def _hide_to_tray(self: "MainWindow") -> None:
         assert self._tray_icon is not None
+        apo = self.__dict__.get("apo_transport")
+        config = self.__dict__.get("config")
+        transport = str(getattr(config, "processing_transport", "virtual_cable"))
+        apo_alive = False
+        if apo is not None and callable(getattr(apo, "is_alive", None)):
+            try:
+                apo_alive = bool(apo.is_alive())
+            except Exception:
+                logger.warning("Could not query Direct APO status before tray exit", exc_info=True)
+        resident_tray_host = bool(self.__dict__.get("_resident_tray_host", False))
+        if (
+            apo is not None
+            and transport == "direct_apo"
+            and (apo_alive or resident_tray_host)
+            and not self.__dict__.get("_quitting", False)
+            and not os.environ.get("AUDIOFORGE_SMOKE_TEST")
+            and callable(getattr(apo, "launch_native_tray", None))
+        ):
+            try:
+                result = apo.launch_native_tray(
+                    hotkey=str(getattr(config, "mute_hotkey", "") or ""),
+                    hotkey_mode=str(getattr(config, "mute_hotkey_mode", "toggle") or "toggle"),
+                )
+            except Exception:
+                logger.warning("Could not launch native tray helper", exc_info=True)
+                result = None
+            launched = bool(
+                result is not None
+                and (
+                    getattr(result, "ok", False)
+                    if hasattr(result, "ok")
+                    else getattr(result, "success", False)
+                )
+            )
+            if launched:
+                self._quitting = True
+                self._shutdown()
+                app = QGuiApplication.instance()
+                if app is not None:
+                    app.quit()
+                return
         if not self.__dict__.get("_hidden_to_tray"):
             self._tray_icon.showMessage(
                 "AudioForge is running in the background",

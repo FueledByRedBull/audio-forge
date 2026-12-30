@@ -219,12 +219,12 @@ def check_source_packaging() -> list[str]:
             "configure_deepfilter_runtime_paths(None, str(model_dir_with_model))",
         ),
         (
-            "rust-core/src/dsp/deepfilter_ffi.rs",
+            "crates/audioforge-dsp/src/deepfilter_ffi.rs",
             'const ALLOW_EXTERNAL_DF_ENV: &str = "AUDIOFORGE_ALLOW_EXTERNAL_DF";',
         ),
         (
-            "rust-core/src/dsp/deepfilter_ffi.rs",
-            "crate::dsp::util::env_flag(ALLOW_EXTERNAL_DF_ENV)",
+            "crates/audioforge-dsp/src/deepfilter_ffi.rs",
+            "crate::util::env_flag(ALLOW_EXTERNAL_DF_ENV)",
         ),
         ("launcher.py", "os.add_dll_directory(str(dll_dir))"),
     ]

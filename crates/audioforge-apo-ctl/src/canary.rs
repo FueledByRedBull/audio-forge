@@ -10,12 +10,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use audioforge_apo_ipc::{
-    is_apo_alive, ApoTelemetry, APO_HEARTBEAT_TIMEOUT_MS, APO_STATUS_ACTIVE,
+    is_apo_alive, ApoTelemetry, APO_HEARTBEAT_TIMEOUT_MS, APO_STATUS_ACTIVE, APO_STATUS_BYPASS,
     APO_STATUS_FAULT_PASSTHROUGH,
 };
 
 use crate::clsid::{normalize_guid, ApoSlot};
-use crate::journal::RollbackJournal;
+use crate::journal::{EndpointRecord, RollbackJournal};
 use crate::registry::{
     install_endpoint_apo, uninstall_all_from_journal, InstallOptions, RegistryStore, SlotRequest,
 };
@@ -172,11 +172,11 @@ pub fn evaluate_canary_delta(
             false,
             "APO heartbeat is missing, stale, or from a prior boot".to_string(),
         )
-    } else if current.apo_status != APO_STATUS_ACTIVE {
+    } else if current.apo_status != APO_STATUS_ACTIVE && current.apo_status != APO_STATUS_BYPASS {
         (
             false,
             format!(
-                "APO status is {} (expected active = {APO_STATUS_ACTIVE})",
+                "APO status is {} (expected active = {APO_STATUS_ACTIVE} or bypass = {APO_STATUS_BYPASS})",
                 current.apo_status
             ),
         )
@@ -251,11 +251,28 @@ fn rollback_attempt(
         .any(|ep| !ep.endpoint_id.eq_ignore_ascii_case(endpoint_id));
 
     let rollback_journal = if has_other_endpoints {
-        // Keep shared COM keys alive when other endpoints still rely on them.
+        // Keep previously installed endpoints and shared COM keys untouched.
+        let new_clsids: Vec<String> = attempt_journal
+            .installed_clsids
+            .iter()
+            .filter(|clsid| {
+                !base_journal
+                    .installed_clsids
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(clsid))
+            })
+            .cloned()
+            .collect();
+        let target_endpoints: Vec<EndpointRecord> = attempt_journal
+            .endpoints
+            .iter()
+            .filter(|ep| ep.endpoint_id.eq_ignore_ascii_case(endpoint_id))
+            .cloned()
+            .collect();
         RollbackJournal {
             schema_version: attempt_journal.schema_version,
-            installed_clsids: Vec::new(),
-            endpoints: attempt_journal.endpoints.clone(),
+            installed_clsids: new_clsids,
+            endpoints: target_endpoints,
             entries: attempt_journal.entries.clone(),
         }
     } else {
@@ -332,9 +349,12 @@ pub fn install_with_canary_fallback(
     let base_journal = journal.clone();
     let slots = candidate_slot_order(options.slot_request, options.want_aec);
     let mut attempts = Vec::with_capacity(slots.len());
+    let mut any_rolled_back = false;
 
     for slot in slots {
-        let mut attempt_journal = RollbackJournal::new();
+        // Clone base_journal so the write-ahead save inside install_endpoint_apo
+        // never drops previously installed endpoint rollback entries on a crash.
+        let mut attempt_journal = base_journal.clone();
         let install_opts = InstallOptions {
             endpoint_id: endpoint_id.clone(),
             slot_request: SlotRequest::Explicit(slot),
@@ -366,6 +386,7 @@ pub fn install_with_canary_fallback(
                 journal_path,
                 &endpoint_id,
             )?;
+            any_rolled_back = true;
             attempts.push(CanaryAttempt {
                 slot,
                 install_clsid: Some(install_outcome.clsid),
@@ -412,6 +433,7 @@ pub fn install_with_canary_fallback(
                     journal_path,
                     &endpoint_id,
                 )?;
+                any_rolled_back = true;
                 let err_reason = outcome.reason.clone();
                 attempts.push(CanaryAttempt {
                     slot,
@@ -428,6 +450,7 @@ pub fn install_with_canary_fallback(
                     journal_path,
                     &endpoint_id,
                 )?;
+                any_rolled_back = true;
                 attempts.push(CanaryAttempt {
                     slot,
                     install_clsid: Some(install_outcome.clsid),
@@ -439,6 +462,14 @@ pub fn install_with_canary_fallback(
     }
 
     *journal = base_journal;
+    let final_restart_note = if any_rolled_back {
+        match restarter.restart_audio_service() {
+            Ok(()) => String::new(),
+            Err(err) => format!("; final Audiosrv restart failed: {err}"),
+        }
+    } else {
+        String::new()
+    };
     let details = attempts
         .iter()
         .map(|attempt| {
@@ -452,7 +483,7 @@ pub fn install_with_canary_fallback(
         .collect::<Vec<_>>()
         .join("; ");
     let summary = format!(
-        "all APO candidate slots failed canary on {endpoint_id}; rolled back to original state: {details}"
+        "all APO candidate slots failed canary on {endpoint_id}; rolled back to original state: {details}{final_restart_note}"
     );
 
     Ok(InstallCanaryResult {
@@ -536,6 +567,19 @@ mod win32_impl {
         sub_format: Guid,
     }
 
+    /// 7-field Win32 `SERVICE_STATUS` layout passed to `ControlService`.
+    #[repr(C)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    /// 9-field Win32 `SERVICE_STATUS_PROCESS` layout passed to `QueryServiceStatusEx`.
     #[repr(C)]
     struct ServiceStatusProcess {
         dw_service_type: u32,
@@ -548,6 +592,9 @@ mod win32_impl {
         dw_process_id: u32,
         dw_service_flags: u32,
     }
+
+    const _: () = assert!(size_of::<ServiceStatus>() == 28);
+    const _: () = assert!(size_of::<ServiceStatusProcess>() == 36);
 
     const COINIT_MULTITHREADED: u32 = 0;
     const RPC_E_CHANGED_MODE: Hresult = 0x8001_0106_u32 as Hresult;
@@ -634,7 +681,7 @@ mod win32_impl {
         fn ControlService(
             h_service: ScHandle,
             dw_control: u32,
-            lp_service_status: *mut ServiceStatusProcess,
+            lp_service_status: *mut ServiceStatus,
         ) -> Bool;
         fn StartServiceW(
             h_service: ScHandle,
@@ -923,7 +970,8 @@ mod win32_impl {
             let mmdevice_id = format!("{{0.0.1.00000000}}.{normalized}");
             let wide_id = to_wide(&mmdevice_id)?;
 
-            let state = MappedApoState::open_existing(&self.state_path)?;
+            let apply_sddl = self.state_path == audioforge_apo_ipc::default_state_path();
+            let state = MappedApoState::open_or_create(&self.state_path, apply_sddl)?;
             let baseline = state.try_read_telemetry().unwrap_or_default();
 
             let _com = ComGuard::enter()?;
@@ -1199,7 +1247,7 @@ mod win32_impl {
 
             let current_state = query_service_state(svc.0)?;
             if current_state != SERVICE_STOPPED {
-                let mut status = ServiceStatusProcess {
+                let mut status = ServiceStatus {
                     dw_service_type: 0,
                     dw_current_state: 0,
                     dw_controls_accepted: 0,
@@ -1207,8 +1255,6 @@ mod win32_impl {
                     dw_service_specific_exit_code: 0,
                     dw_check_point: 0,
                     dw_wait_hint: 0,
-                    dw_process_id: 0,
-                    dw_service_flags: 0,
                 };
                 // SAFETY: Sends stop control to the open Audiosrv service handle.
                 // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -1376,6 +1422,12 @@ mod tests {
         assert_eq!(outcome.blocks_delta, 5);
         assert_eq!(outcome.fault_count_delta, 0);
         assert_eq!(outcome.non_finite_delta, 0);
+
+        let mut bypass = live_telemetry(15, 5_100, 42);
+        bypass.apo_status = APO_STATUS_BYPASS;
+        let bypass_out = evaluate_canary_delta(&baseline, &bypass, 5_200, 42, 200, &cfg);
+        assert!(bypass_out.passed);
+        assert_eq!(bypass_out.status_reported, APO_STATUS_BYPASS);
     }
 
     #[test]
@@ -1413,7 +1465,11 @@ mod tests {
         assert!(!out.passed);
         assert!(out.reason.contains("stale"));
 
-        let wrong_boot = live_telemetry(20, 5_100, 99);
+        let wrong_boot = live_telemetry(
+            20,
+            5_100,
+            42 + audioforge_apo_ipc::BOOT_EPOCH_TOLERANCE_MS + 1,
+        );
         let out = evaluate_canary_delta(&baseline, &wrong_boot, 5_200, 42, 200, &cfg);
         assert!(!out.passed);
 
@@ -1597,5 +1653,145 @@ mod tests {
             candidate_slot_order(SlotRequest::Explicit(ApoSlot::Sfx), false),
             vec![ApoSlot::Sfx, ApoSlot::Efx, ApoSlot::Mfx]
         );
+    }
+
+    #[test]
+    fn install_with_canary_restarts_service_after_final_all_slot_rollback() {
+        struct CountingRestarter(std::sync::atomic::AtomicUsize);
+        impl ServiceRestarter for CountingRestarter {
+            fn restart_audio_service(&self) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let mut store = seeded_store();
+        let mut journal = RollbackJournal::new();
+        let journal_path = temp_journal_path("final-restart");
+        let probe = ScriptedProbe::new(vec![
+            Ok(make_outcome(false, APO_SLOT_EFX, 0, "EFX failed")),
+            Ok(make_outcome(false, APO_SLOT_MFX, 0, "MFX failed")),
+            Ok(make_outcome(false, APO_SLOT_EFX, 0, "SFX failed")),
+        ]);
+        let restarter = CountingRestarter(std::sync::atomic::AtomicUsize::new(0));
+
+        let opts = CanaryInstallOptions {
+            endpoint_id: TEST_EP.to_string(),
+            slot_request: SlotRequest::Auto,
+            want_aec: false,
+            disable_raw: false,
+            dll_path: None,
+            register_com: false,
+            canary_config: CanaryConfig::default(),
+        };
+
+        let res = install_with_canary_fallback(
+            &mut store,
+            &mut journal,
+            &journal_path,
+            &opts,
+            &probe,
+            &restarter,
+        )
+        .unwrap();
+
+        assert!(res.rolled_back);
+        assert_eq!(res.installed_slot, None);
+        // 3 slot attempts + 1 final restart after rolling back the last failed slot.
+        assert_eq!(restarter.0.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn install_with_canary_preserves_other_endpoint_journal_during_attempt_and_rollback() {
+        const OTHER_EP: &str = "{99999999-2222-3333-4444-555555555555}";
+
+        struct JournalCheckingProbe {
+            journal_path: PathBuf,
+            outcomes: RefCell<VecDeque<Result<CanaryOutcome, String>>>,
+        }
+        impl CanaryProbe for JournalCheckingProbe {
+            fn probe_endpoint(
+                &self,
+                _endpoint_id: &str,
+                _config: &CanaryConfig,
+            ) -> Result<CanaryOutcome, String> {
+                let on_disk = RollbackJournal::load(&self.journal_path)
+                    .unwrap()
+                    .expect("journal must remain on disk during attempt");
+                assert!(
+                    on_disk
+                        .endpoints
+                        .iter()
+                        .any(|ep| ep.endpoint_id.eq_ignore_ascii_case(OTHER_EP)),
+                    "other endpoint must remain in write-ahead journal during canary attempt"
+                );
+                self.outcomes
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| Err("unexpected probe".to_string()))
+            }
+        }
+
+        let mut store = seeded_store();
+        let other_root = endpoint_root_key(OTHER_EP).unwrap();
+        let other_fx = endpoint_fx_properties_key(OTHER_EP).unwrap();
+        store.ensure_key(&other_root);
+        store.ensure_key(&other_fx);
+
+        let journal_path = temp_journal_path("preserve-other");
+        let mut journal = RollbackJournal::new();
+        install_endpoint_apo(
+            &mut store,
+            &mut journal,
+            &journal_path,
+            &InstallOptions {
+                endpoint_id: OTHER_EP.to_string(),
+                slot_request: SlotRequest::Explicit(ApoSlot::Efx),
+                want_aec: false,
+                disable_raw: false,
+                dll_path: None,
+                register_com: false,
+            },
+        )
+        .unwrap();
+
+        let probe = JournalCheckingProbe {
+            journal_path: journal_path.clone(),
+            outcomes: RefCell::new(VecDeque::from(vec![
+                Ok(make_outcome(false, APO_SLOT_EFX, 0, "EFX failed")),
+                Ok(make_outcome(false, APO_SLOT_MFX, 0, "MFX failed")),
+                Ok(make_outcome(false, APO_SLOT_EFX, 0, "SFX failed")),
+            ])),
+        };
+        let res = install_with_canary_fallback(
+            &mut store,
+            &mut journal,
+            &journal_path,
+            &CanaryInstallOptions {
+                endpoint_id: TEST_EP.to_string(),
+                slot_request: SlotRequest::Auto,
+                want_aec: false,
+                disable_raw: false,
+                dll_path: None,
+                register_com: false,
+                canary_config: CanaryConfig::default(),
+            },
+            &probe,
+            &NoopServiceRestarter,
+        )
+        .unwrap();
+
+        assert!(res.rolled_back);
+        assert_eq!(journal.endpoints.len(), 1);
+        assert_eq!(journal.endpoints[0].endpoint_id, OTHER_EP);
+        let persisted = RollbackJournal::load(&journal_path).unwrap().unwrap();
+        assert_eq!(persisted.endpoints.len(), 1);
+        assert_eq!(persisted.endpoints[0].endpoint_id, OTHER_EP);
+        // OTHER_EP's registry registration remains intact.
+        assert!(store
+            .read_value(&other_fx, ApoSlot::Efx.composite_value_name())
+            .unwrap()
+            .is_some());
+        let _ = fs::remove_file(&journal_path);
     }
 }

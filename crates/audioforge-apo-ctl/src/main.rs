@@ -33,7 +33,7 @@ use audioforge_apo_ctl::registry::{
 };
 use audioforge_apo_ctl::tasks::{
     canonical_program_files_apo_dir, install_scheduled_tasks, remove_scheduled_tasks,
-    TASK_RECONCILE_NAME, TASK_REPAIR_NAME,
+    stage_apo_binaries, TASK_RECONCILE_NAME, TASK_REPAIR_NAME,
 };
 
 static WATCH_STOP: AtomicBool = AtomicBool::new(false);
@@ -46,7 +46,7 @@ audioforge-apo-ctl - AudioForge Windows APO registration and recovery CLI
 USAGE:
   audioforge-apo-ctl status [--dry-run] [--json]
   audioforge-apo-ctl --smoke-test
-  audioforge-apo-ctl install --endpoint <id> [--slot auto|efx|sfx|mfx] [--aec] [--disable-raw] [--dll <path>] [--no-com] [--verify] [--canary-timeout-ms <ms>] [--state-path <path>]
+  audioforge-apo-ctl install --endpoint <id> [--slot auto|efx|sfx|mfx] [--aec] [--disable-raw] [--dll <path>] [--source-dir <path>] [--no-com] [--verify] [--canary-timeout-ms <ms>] [--state-path <path>] [--dry-run]
   audioforge-apo-ctl canary --endpoint <id> [--timeout-ms 2500] [--state-path <path>] [--json]
   audioforge-apo-ctl uninstall
   audioforge-apo-ctl repair
@@ -255,8 +255,10 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     let mut want_aec = false;
     let mut disable_raw = false;
     let mut dll_path: Option<PathBuf> = None;
+    let mut source_dir: Option<PathBuf> = None;
     let mut register_com = true;
     let mut verify = false;
+    let mut dry_run = false;
     let mut canary_timeout_ms = DEFAULT_CANARY_TIMEOUT_MS;
     let mut state_path: Option<PathBuf> = None;
 
@@ -279,8 +281,16 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
             "--dll" => {
                 dll_path = Some(PathBuf::from(require_arg_value(args, &mut i, "--dll")?));
             }
+            "--source-dir" => {
+                source_dir = Some(PathBuf::from(require_arg_value(
+                    args,
+                    &mut i,
+                    "--source-dir",
+                )?));
+            }
             "--no-com" => register_com = false,
             "--verify" => verify = true,
+            "--dry-run" => dry_run = true,
             "--canary-timeout-ms" => {
                 let raw = require_arg_value(args, &mut i, "--canary-timeout-ms")?;
                 canary_timeout_ms = parse_u64_flag(raw, "--canary-timeout-ms")?;
@@ -298,17 +308,65 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     }
 
     let endpoint_id = endpoint_id.ok_or_else(|| "install requires --endpoint <id>".to_string())?;
-    let dll_path = if register_com {
-        Some(
-            dll_path
-                .unwrap_or_else(|| canonical_program_files_apo_dir().join("audioforge_apo.dll")),
-        )
-    } else {
-        dll_path
-    };
+    let normalized_endpoint = normalize_guid(&endpoint_id)?;
+    let apo_dir = canonical_program_files_apo_dir();
+
+    if dry_run {
+        let staged_dll = dll_path
+            .clone()
+            .unwrap_or_else(|| apo_dir.join("audioforge_apo.dll"));
+        let planned_src = source_dir.or_else(|| {
+            if dll_path.is_none() {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(PathBuf::from))
+            } else {
+                None
+            }
+        });
+        println!("audioforge-apo-ctl install (dry-run)");
+        println!("  endpoint:   {normalized_endpoint}");
+        println!("  apo_dir:    {}", apo_dir.display());
+        println!("  dll_path:   {}", staged_dll.display());
+        if let Some(src) = planned_src {
+            println!("  source_dir: {}", src.display());
+        }
+        return Ok(());
+    }
 
     #[cfg(windows)]
     {
+        let dll_path = if source_dir.is_some() || (register_com && dll_path.is_none()) {
+            let src = source_dir
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(PathBuf::from))
+                })
+                .ok_or_else(|| {
+                    "cannot determine APO source directory; pass --source-dir <path>".to_string()
+                })?;
+            let _staged_dll = stage_apo_binaries(&src, &apo_dir)?;
+            Some(apo_dir.join("audioforge_apo.dll"))
+        } else if register_com {
+            Some(dll_path.unwrap_or_else(|| apo_dir.join("audioforge_apo.dll")))
+        } else {
+            dll_path
+        };
+
+        let resolved_state_path = state_path
+            .clone()
+            .unwrap_or_else(audioforge_apo_ipc::default_state_path);
+        let apply_sddl = resolved_state_path == audioforge_apo_ipc::default_state_path();
+        let _ =
+            audioforge_apo_ipc::MappedApoState::open_or_create(&resolved_state_path, apply_sddl)
+                .map_err(|e| {
+                    format!(
+                        "failed to initialize APO state file '{}': {e}",
+                        resolved_state_path.display()
+                    )
+                })?;
+
         let journal_path = default_journal_path();
         let mut journal = RollbackJournal::load(&journal_path)
             .map_err(|e| format!("failed to load journal: {e}"))?
@@ -323,7 +381,7 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
                 &mut journal,
                 &journal_path,
                 &CanaryInstallOptions {
-                    endpoint_id,
+                    endpoint_id: normalized_endpoint,
                     slot_request,
                     want_aec,
                     disable_raw,
@@ -358,7 +416,7 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
             &mut journal,
             &journal_path,
             &InstallOptions {
-                endpoint_id,
+                endpoint_id: normalized_endpoint,
                 slot_request,
                 want_aec,
                 disable_raw,
@@ -383,11 +441,13 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = (
-            endpoint_id,
+            normalized_endpoint,
+            apo_dir,
             slot_request,
             want_aec,
             disable_raw,
             dll_path,
+            source_dir,
             register_com,
             verify,
             canary_timeout_ms,
@@ -477,6 +537,15 @@ fn cmd_uninstall() -> Result<(), String> {
         };
         let mut store = open_live_store();
         let report = uninstall_all_from_journal(&mut store, &journal)?;
+        let task_result = remove_scheduled_tasks();
+        if let Err(err) = std::fs::remove_file(&journal_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "failed to remove rollback journal '{}': {err}",
+                    journal_path.display()
+                ));
+            }
+        }
         println!(
             "uninstalled: endpoints={}, clsids_removed={}, com_keys_cleaned={}, raw_restored={}",
             report.endpoints_processed,
@@ -492,6 +561,10 @@ fn cmd_uninstall() -> Result<(), String> {
         }
         for note in report.notes {
             println!("  note: {note}");
+        }
+        if let Err(err) = task_result {
+            eprintln!("  note: scheduled task cleanup failed: {err}");
+            return Err(err);
         }
         Ok(())
     }

@@ -10,8 +10,11 @@ pub use abi::{
     APO_STATUS_FAULT_PASSTHROUGH, APO_STATUS_UNLOADED, EQ_BANDS, MAX_SEQLOCK_READ_RETRIES,
     STATE_ABI_VERSION, STATE_MAGIC, STATE_SDDL,
 };
-pub use heartbeat::{compute_boot_id_hash, current_boot_id_hash, current_tick_ms, is_apo_alive};
-pub use mapping::{default_state_path, MappedApoState};
+pub use heartbeat::{
+    compute_boot_id_hash, current_boot_id_hash, current_tick_ms, is_apo_alive,
+    BOOT_EPOCH_TOLERANCE_MS,
+};
+pub use mapping::{default_state_path, ensure_state_sddl, MappedApoState};
 
 #[cfg(test)]
 mod tests {
@@ -68,6 +71,44 @@ mod tests {
         assert_eq!(state.try_read_params().unwrap().output_muted, 1);
         assert_eq!(state.toggle_output_muted(), Some(false));
         assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+    }
+
+    #[test]
+    fn update_params_concurrent_distinct_fields_never_clobber() {
+        const ITERS: u64 = 1_000;
+        let state = Arc::new(MappedApoState::new_in_memory());
+
+        let s1 = Arc::clone(&state);
+        let t1 = thread::spawn(move || {
+            for _ in 0..ITERS {
+                s1.update_params(|p| {
+                    p.reset_epoch = p.reset_epoch.wrapping_add(1);
+                    p.eq_correction[0].gain_db += 1.0;
+                });
+            }
+        });
+
+        let s2 = Arc::clone(&state);
+        let t2 = thread::spawn(move || {
+            for _ in 0..ITERS {
+                s2.update_params(|p| {
+                    p.gate_threshold_db -= 0.5;
+                    p.eq_correction[1].gain_db += 1.0;
+                });
+            }
+        });
+
+        t1.join().expect("thread 1 panicked");
+        t2.join().expect("thread 2 panicked");
+
+        let final_params = state.try_read_params().expect("final params");
+        assert_eq!(final_params.reset_epoch, ITERS);
+        assert_eq!(final_params.eq_correction[0].gain_db, ITERS as f64);
+        assert_eq!(
+            final_params.gate_threshold_db,
+            ApoParams::default().gate_threshold_db - (ITERS as f64) * 0.5
+        );
+        assert_eq!(final_params.eq_correction[1].gain_db, ITERS as f64);
     }
 
     #[test]
@@ -166,13 +207,59 @@ mod tests {
         ));
         // Clock reset after fast reboot -> inactive even if delta would be small.
         assert!(!is_apo_alive(&tel, 500, boot_a, APO_HEARTBEAT_TIMEOUT_MS));
-        // Boot hash mismatch -> inactive.
+        // Boot epoch difference beyond tolerance -> inactive.
         assert!(!is_apo_alive(
             &tel,
             10_500,
             boot_b,
             APO_HEARTBEAT_TIMEOUT_MS
         ));
+        // Uninitialized boot epoch (0) -> inactive.
+        assert!(!is_apo_alive(&tel, 10_500, 0, APO_HEARTBEAT_TIMEOUT_MS));
+        tel.boot_id_hash = 0;
+        assert!(!is_apo_alive(
+            &tel,
+            10_500,
+            boot_a,
+            APO_HEARTBEAT_TIMEOUT_MS
+        ));
+    }
+
+    #[test]
+    fn heartbeat_boot_epoch_is_continuous_across_30s_midpoint() {
+        // Straddle the old 30s bucket rounding midpoint (15_000 ms).
+        let boot_before_midpoint = compute_boot_id_hash(1_700_000_014_999, 0);
+        let boot_after_midpoint = compute_boot_id_hash(1_700_000_015_001, 0);
+        assert_eq!(boot_before_midpoint, 1_700_000_014_999);
+        assert_eq!(boot_after_midpoint, 1_700_000_015_001);
+
+        let tel = ApoTelemetry {
+            apo_heartbeat_ms: 10_000,
+            boot_id_hash: boot_before_midpoint,
+            apo_status: APO_STATUS_ACTIVE,
+            ..Default::default()
+        };
+        assert!(is_apo_alive(
+            &tel,
+            10_500,
+            boot_after_midpoint,
+            APO_HEARTBEAT_TIMEOUT_MS
+        ));
+        // Exact tolerance boundary is accepted; +1 ms beyond is rejected.
+        assert!(is_apo_alive(
+            &tel,
+            10_500,
+            boot_before_midpoint + BOOT_EPOCH_TOLERANCE_MS,
+            APO_HEARTBEAT_TIMEOUT_MS
+        ));
+        assert!(!is_apo_alive(
+            &tel,
+            10_500,
+            boot_before_midpoint + BOOT_EPOCH_TOLERANCE_MS + 1,
+            APO_HEARTBEAT_TIMEOUT_MS
+        ));
+        // Underflow clamps to 1 rather than reserved 0.
+        assert_eq!(compute_boot_id_hash(100, 500), 1);
     }
 
     #[test]

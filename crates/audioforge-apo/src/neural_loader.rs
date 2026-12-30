@@ -12,12 +12,14 @@
 
 use audioforge_dsp::deepfilter_ffi::{
     configure_app_owned_paths, set_worker_thread_hooks, DeepFilterModel, DeepFilterProcessor,
-    WorkerGuard, WorkerThreadHooks,
+    DeepFilterRuntimeConfig, WorkerGuard, WorkerThreadHooks,
 };
+use audioforge_dsp::noise_suppressor::NoiseSuppressor;
 use audioforge_dsp::ort_init;
 use audioforge_dsp::vad::SileroVAD;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -110,6 +112,10 @@ impl VadAudioRing {
 /// the realtime `APOProcess` path.
 pub struct NeuralSharedState {
     pub vad_ring: VadAudioRing,
+    /// Shared suppressor strength atomic consumed by both inline RNNoise and
+    /// background-constructed `DeepFilterProcessor` instances.
+    pub suppressor_strength: Arc<AtomicU32>,
+    sample_rate: AtomicU32,
     vad_probability_bits: AtomicU32,
     vad_available: AtomicBool,
     vad_enabled: AtomicBool,
@@ -117,8 +123,37 @@ pub struct NeuralSharedState {
     vad_pre_gain_bits: AtomicU32,
     df_ll_available: AtomicBool,
     df_std_available: AtomicBool,
+    df_ll_needed: AtomicBool,
+    df_std_needed: AtomicBool,
+    pending_df_ll: AtomicPtr<DeepFilterProcessor>,
+    pending_df_std: AtomicPtr<DeepFilterProcessor>,
     ort_ready: AtomicBool,
     stop: AtomicBool,
+}
+
+// SAFETY: `DeepFilterProcessor` is `Send`, and ownership of any non-null pointer
+// stored in `pending_df_ll` / `pending_df_std` is transferred atomically via
+// `swap(null_mut(), AcqRel)` (with `Drop` reclaiming any unclaimed pointer).
+unsafe impl Send for NeuralSharedState {}
+unsafe impl Sync for NeuralSharedState {}
+
+impl Drop for NeuralSharedState {
+    fn drop(&mut self) {
+        let ll = self.pending_df_ll.get_mut();
+        if !ll.is_null() {
+            // SAFETY: Unclaimed pointer was allocated by `Box::into_raw` in `publish_df_ll`.
+            let mut proc = unsafe { Box::from_raw(*ll) };
+            proc.retire();
+            *ll = null_mut();
+        }
+        let std_ptr = self.pending_df_std.get_mut();
+        if !std_ptr.is_null() {
+            // SAFETY: Unclaimed pointer was allocated by `Box::into_raw` in `publish_df_std`.
+            let mut proc = unsafe { Box::from_raw(*std_ptr) };
+            proc.retire();
+            *std_ptr = null_mut();
+        }
+    }
 }
 
 impl Default for NeuralSharedState {
@@ -131,6 +166,8 @@ impl NeuralSharedState {
     pub fn new() -> Self {
         Self {
             vad_ring: VadAudioRing::new(VAD_RING_CAPACITY),
+            suppressor_strength: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            sample_rate: AtomicU32::new(0),
             vad_probability_bits: AtomicU32::new(0.0_f32.to_bits()),
             vad_available: AtomicBool::new(false),
             vad_enabled: AtomicBool::new(false),
@@ -138,8 +175,95 @@ impl NeuralSharedState {
             vad_pre_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             df_ll_available: AtomicBool::new(false),
             df_std_available: AtomicBool::new(false),
+            df_ll_needed: AtomicBool::new(true),
+            df_std_needed: AtomicBool::new(true),
+            pending_df_ll: AtomicPtr::new(null_mut()),
+            pending_df_std: AtomicPtr::new(null_mut()),
             ort_ready: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+        }
+    }
+
+    /// Record the negotiated stream sample rate from `LockForProcess`.
+    #[inline]
+    pub fn set_sample_rate(&self, sample_rate: u32) {
+        let rate = if sample_rate == 0 {
+            0
+        } else {
+            sample_rate.max(8_000)
+        };
+        self.sample_rate.store(rate, Ordering::Release);
+    }
+
+    /// Current negotiated stream sample rate (`0` until `LockForProcess`).
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire)
+    }
+
+    /// Request the background loader to construct fresh DeepFilter processors
+    /// off-RT (e.g. after `UnlockForProcess` retired the previous instances).
+    #[inline]
+    pub fn request_df_ll(&self) {
+        self.df_ll_needed.store(true, Ordering::Release);
+    }
+
+    /// Request the background loader to construct a fresh Standard DeepFilter
+    /// processor off-RT.
+    #[inline]
+    pub fn request_df_std(&self) {
+        self.df_std_needed.store(true, Ordering::Release);
+    }
+
+    /// Publish a freshly constructed Low-Latency DeepFilter processor off-RT,
+    /// retiring and dropping any previous unclaimed pointer on the caller thread.
+    pub fn publish_df_ll(&self, processor: Box<DeepFilterProcessor>) {
+        let prev = self
+            .pending_df_ll
+            .swap(Box::into_raw(processor), Ordering::AcqRel);
+        if !prev.is_null() {
+            // SAFETY: Previous pointer came from `Box::into_raw` and is now exclusively owned here.
+            let mut old = unsafe { Box::from_raw(prev) };
+            old.retire();
+        }
+    }
+
+    /// Publish a freshly constructed Standard DeepFilter processor off-RT,
+    /// retiring and dropping any previous unclaimed pointer on the caller thread.
+    pub fn publish_df_std(&self, processor: Box<DeepFilterProcessor>) {
+        let prev = self
+            .pending_df_std
+            .swap(Box::into_raw(processor), Ordering::AcqRel);
+        if !prev.is_null() {
+            // SAFETY: Previous pointer came from `Box::into_raw` and is now exclusively owned here.
+            let mut old = unsafe { Box::from_raw(prev) };
+            old.retire();
+        }
+    }
+
+    /// Take ownership of a ready Low-Latency DeepFilter processor without
+    /// allocating, blocking, or dropping anything on the realtime thread.
+    #[inline]
+    pub fn try_take_df_ll(&self) -> Option<Box<DeepFilterProcessor>> {
+        let ptr = self.pending_df_ll.swap(null_mut(), Ordering::AcqRel);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: Non-null pointer originated from `Box::into_raw` in `publish_df_ll`.
+            Some(unsafe { Box::from_raw(ptr) })
+        }
+    }
+
+    /// Take ownership of a ready Standard DeepFilter processor without
+    /// allocating, blocking, or dropping anything on the realtime thread.
+    #[inline]
+    pub fn try_take_df_std(&self) -> Option<Box<DeepFilterProcessor>> {
+        let ptr = self.pending_df_std.swap(null_mut(), Ordering::AcqRel);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: Non-null pointer originated from `Box::into_raw` in `publish_df_std`.
+            Some(unsafe { Box::from_raw(ptr) })
         }
     }
 
@@ -295,9 +419,18 @@ impl NeuralLoader {
 
     /// Spawn the background loader/VAD thread if not already running.
     ///
+    /// If `sample_rate` is `Some(rate)`, records the negotiated stream rate
+    /// before starting so Silero VAD is constructed with the real rate.
+    /// When `None`, the worker initializes ORT and DeepFilterNet3 immediately
+    /// and waits for `LockForProcess` to publish the negotiated rate before
+    /// constructing Silero VAD.
+    ///
     /// Called only from non-RT `Initialize` / `LockForProcess`, never from
     /// `APOProcess`.
-    pub fn start(&mut self, sample_rate: u32) {
+    pub fn start(&mut self, sample_rate: Option<u32>) {
+        if let Some(sr) = sample_rate {
+            self.shared.set_sample_rate(sr);
+        }
         if self.worker.is_some() {
             return;
         }
@@ -306,7 +439,7 @@ impl NeuralLoader {
         let handle = thread::Builder::new()
             .name("audioforge-apo-neural".to_owned())
             .spawn(move || {
-                run_neural_worker(shared, sample_rate);
+                run_neural_worker(shared);
             });
         if let Ok(join) = handle {
             self.worker = Some(join);
@@ -328,7 +461,38 @@ impl Drop for NeuralLoader {
     }
 }
 
-fn run_neural_worker(shared: Arc<NeuralSharedState>, sample_rate: u32) {
+fn try_build_and_publish_df(shared: &NeuralSharedState, model: DeepFilterModel) {
+    let available = DeepFilterProcessor::is_model_available(model);
+    let avail_flag = match model {
+        DeepFilterModel::LowLatency => &shared.df_ll_available,
+        DeepFilterModel::Standard => &shared.df_std_available,
+    };
+    avail_flag.store(available, Ordering::Release);
+    if !available {
+        return;
+    }
+
+    let mut proc = Box::new(
+        DeepFilterProcessor::new_with_config(
+            Arc::clone(&shared.suppressor_strength),
+            model,
+            DeepFilterRuntimeConfig::default(),
+        )
+        .with_worker(),
+    );
+    if !proc.is_ffi_available() {
+        proc.retire();
+        avail_flag.store(false, Ordering::Release);
+        return;
+    }
+
+    match model {
+        DeepFilterModel::LowLatency => shared.publish_df_ll(proc),
+        DeepFilterModel::Standard => shared.publish_df_std(proc),
+    }
+}
+
+fn run_neural_worker(shared: Arc<NeuralSharedState>) {
     let Some(dll_dir) = resolve_dll_directory() else {
         return;
     };
@@ -339,32 +503,56 @@ fn run_neural_worker(shared: Arc<NeuralSharedState>, sample_rate: u32) {
     shared.ort_ready.store(true, Ordering::Release);
 
     let models_dir = dll_dir.join("models");
-    if let Some(models_str) = models_dir.to_str() {
+    let df_paths_ready = if let Some(models_str) = models_dir.to_str() {
         if configure_app_owned_paths(None, Some(models_str)).is_ok() {
             audioforge_dsp::noise_suppressor::enable_deepfilter_programmatically();
-            shared.df_ll_available.store(
-                DeepFilterProcessor::is_model_available(DeepFilterModel::LowLatency),
-                Ordering::Release,
-            );
-            shared.df_std_available.store(
-                DeepFilterProcessor::is_model_available(DeepFilterModel::Standard),
-                Ordering::Release,
-            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if df_paths_ready {
+        if shared.df_ll_needed.swap(false, Ordering::AcqRel) {
+            try_build_and_publish_df(&shared, DeepFilterModel::LowLatency);
+        }
+        if shared.df_std_needed.swap(false, Ordering::AcqRel) {
+            try_build_and_publish_df(&shared, DeepFilterModel::Standard);
         }
     }
 
     let vad_path = models_dir.join("silero_vad.onnx");
-    let mut vad = if vad_path.is_file() {
-        let initial_threshold = f32::from_bits(shared.vad_threshold_bits.load(Ordering::Acquire));
-        SileroVAD::new_from_path(sample_rate, initial_threshold, &vad_path).ok()
-    } else {
-        None
-    };
-
-    shared.vad_available.store(vad.is_some(), Ordering::Release);
+    let mut vad: Option<SileroVAD> = None;
+    let mut active_vad_rate: u32 = 0;
 
     let mut scratch = vec![0.0_f32; 2048];
     while !shared.stop.load(Ordering::Acquire) {
+        if df_paths_ready {
+            if shared.df_ll_needed.swap(false, Ordering::AcqRel) {
+                try_build_and_publish_df(&shared, DeepFilterModel::LowLatency);
+            }
+            if shared.df_std_needed.swap(false, Ordering::AcqRel) {
+                try_build_and_publish_df(&shared, DeepFilterModel::Standard);
+            }
+        }
+
+        // Construct or rebuild Silero VAD strictly with the real negotiated
+        // stream sample rate published by `LockForProcess` (never hardcoded 48 kHz).
+        let requested_sr = shared.sample_rate();
+        if requested_sr != 0 && requested_sr != active_vad_rate {
+            active_vad_rate = requested_sr;
+            vad = if vad_path.is_file() {
+                let initial_threshold =
+                    f32::from_bits(shared.vad_threshold_bits.load(Ordering::Acquire));
+                SileroVAD::new_from_path(requested_sr, initial_threshold, &vad_path).ok()
+            } else {
+                None
+            };
+            shared.vad_available.store(vad.is_some(), Ordering::Release);
+        }
+
         let read = shared.vad_ring.pop_into(&mut scratch);
         if read == 0 {
             thread::sleep(Duration::from_millis(8));
@@ -393,5 +581,24 @@ fn run_neural_worker(shared: Arc<NeuralSharedState>, sample_rate: u32) {
                 vad = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod remediation_tests {
+    use super::*;
+
+    #[test]
+    fn neural_shared_state_starts_unnegotiated_with_empty_df_slots() {
+        let shared = NeuralSharedState::new();
+        assert_eq!(shared.sample_rate(), 0);
+        assert!(shared.try_take_df_ll().is_none());
+        assert!(shared.try_take_df_std().is_none());
+
+        shared.set_sample_rate(44_100);
+        assert_eq!(shared.sample_rate(), 44_100);
+
+        shared.set_sample_rate(96_000);
+        assert_eq!(shared.sample_rate(), 96_000);
     }
 }

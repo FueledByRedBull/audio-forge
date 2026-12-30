@@ -963,7 +963,7 @@ fn com_entries_for_clsid(
         (
             apo_key.clone(),
             "MinorVersion".to_string(),
-            RegValue::Dword(0),
+            RegValue::Dword(30),
         ),
         (
             apo_key.clone(),
@@ -1132,6 +1132,12 @@ pub fn install_endpoint_apo(
         None
     };
 
+    let prev_endpoint = journal
+        .endpoints
+        .iter()
+        .find(|e| e.endpoint_id.eq_ignore_ascii_case(&endpoint_id))
+        .cloned();
+
     // Snapshot all prior values before any write.
     let prior_single = store
         .read_value(&fx_key, single_name)
@@ -1189,6 +1195,28 @@ pub fn install_endpoint_apo(
         journal.record_prior_once(key, name, prior);
     }
 
+    if let Some(ref prev) = prev_endpoint {
+        if prev.slot != probe.selected {
+            let prev_single = store
+                .read_value(&fx_key, prev.slot.single_value_name())
+                .map_err(|e| format!("failed to read {}: {e}", prev.slot.single_value_name()))?;
+            let prev_composite = store
+                .read_value(&fx_key, prev.slot.composite_value_name())
+                .map_err(|e| format!("failed to read {}: {e}", prev.slot.composite_value_name()))?;
+            let prev_modes = store
+                .read_value(&fx_key, prev.slot.processing_modes_value_name())
+                .map_err(|e| {
+                    format!(
+                        "failed to read {}: {e}",
+                        prev.slot.processing_modes_value_name()
+                    )
+                })?;
+            journal.record_prior_once(&fx_key, prev.slot.single_value_name(), prev_single);
+            journal.record_prior_once(&fx_key, prev.slot.composite_value_name(), prev_composite);
+            journal.record_prior_once(&fx_key, prev.slot.processing_modes_value_name(), prev_modes);
+        }
+    }
+
     journal.record_prior_once(&fx_key, single_name, prior_single.clone());
     journal.record_prior_once(&fx_key, composite_name, prior_composite.clone());
     journal.record_prior_once(&fx_key, modes_name, prior_modes.clone());
@@ -1224,12 +1252,26 @@ pub fn install_endpoint_apo(
             .map_err(|e| format!("failed to write COM value '{key}\\{name}': {e}"))?;
     }
 
+    // Remove AudioForge from the previous slot when migrating the same endpoint
+    // across slots (e.g. EFX -> MFX) so stale registrations are never left behind.
+    if let Some(ref prev) = prev_endpoint {
+        if prev.slot != probe.selected {
+            let _ = remove_af_from_slot(store, journal, &endpoint_id, &fx_key, prev.slot)?;
+        }
+    }
+
+    let replacing_clsid_same_slot = prev_endpoint.as_ref().is_some_and(|prev| {
+        prev.slot == probe.selected && !prev.installed_clsid.eq_ignore_ascii_case(target_clsid)
+    });
+
     // Build updated composite REG_MULTI_SZ preserving vendor order.
     let mut composite = Vec::new();
     let mut promoted_vendor_clsid = None;
     if let Some(RegValue::Sz(vendor)) = &prior_single {
         let trimmed = vendor.trim();
-        if !trimmed.is_empty() && !is_null_clsid(trimmed) {
+        let skip_replaced_af =
+            replacing_clsid_same_slot && is_tracked_af_clsid(trimmed, &journal.installed_clsids);
+        if !trimmed.is_empty() && !is_null_clsid(trimmed) && !skip_replaced_af {
             if !is_audioforge_clsid(trimmed) {
                 promoted_vendor_clsid = Some(trimmed.to_string());
             }
@@ -1238,6 +1280,9 @@ pub fn install_endpoint_apo(
     }
     if let Some(RegValue::MultiSz(existing)) = &prior_composite {
         for item in existing {
+            if replacing_clsid_same_slot && is_tracked_af_clsid(item, &journal.installed_clsids) {
+                continue;
+            }
             push_unique_ci(&mut composite, item);
         }
     }
@@ -1292,6 +1337,135 @@ fn is_tracked_af_clsid(clsid: &str, all_af_clsids: &[String]) -> bool {
             .any(|af| af.eq_ignore_ascii_case(clsid.trim()))
 }
 
+struct SlotRemovalStats {
+    clsids_removed: usize,
+    preserved_third_party: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn remove_af_from_slot(
+    store: &mut dyn RegistryStore,
+    journal: &RollbackJournal,
+    endpoint_id: &str,
+    fx_key: &str,
+    slot: ApoSlot,
+) -> Result<SlotRemovalStats, String> {
+    let mut stats = SlotRemovalStats {
+        clsids_removed: 0,
+        preserved_third_party: Vec::new(),
+        notes: Vec::new(),
+    };
+    let single_name = slot.single_value_name();
+    let composite_name = slot.composite_value_name();
+    let modes_name = slot.processing_modes_value_name();
+
+    let prior_single = journal
+        .find_prior(fx_key, single_name)
+        .and_then(|v| v.as_ref());
+    let prior_composite = journal
+        .find_prior(fx_key, composite_name)
+        .and_then(|v| v.as_ref());
+    let prior_modes = journal
+        .find_prior(fx_key, modes_name)
+        .and_then(|v| v.as_ref());
+
+    let current_composite = store
+        .read_value(fx_key, composite_name)
+        .map_err(|e| format!("failed to read {composite_name} for '{endpoint_id}': {e}"))?;
+
+    let mut others_remain = false;
+    let mut restored_single = false;
+
+    match current_composite {
+        Some(RegValue::MultiSz(items)) => {
+            let mut remaining = Vec::new();
+            for item in items {
+                if is_tracked_af_clsid(&item, &journal.installed_clsids) {
+                    stats.clsids_removed += 1;
+                } else {
+                    push_unique_ci(&mut remaining, &item);
+                }
+            }
+
+            if remaining.is_empty() {
+                store
+                    .delete_value(fx_key, composite_name)
+                    .map_err(|e| format!("failed to delete {composite_name}: {e}"))?;
+                if let Some(RegValue::Sz(orig_vendor)) = prior_single {
+                    if !is_tracked_af_clsid(orig_vendor, &journal.installed_clsids) {
+                        store
+                            .write_value(fx_key, single_name, &RegValue::Sz(orig_vendor.clone()))
+                            .map_err(|e| format!("failed to restore {single_name}: {e}"))?;
+                        restored_single = true;
+                    }
+                }
+            } else if remaining.len() == 1
+                && prior_composite.is_none()
+                && matches!(
+                    prior_single,
+                    Some(RegValue::Sz(orig)) if orig.eq_ignore_ascii_case(&remaining[0])
+                )
+            {
+                // Clean demotion back to the exact original vendor REG_SZ.
+                let orig_vendor = remaining[0].clone();
+                store
+                    .write_value(fx_key, single_name, &RegValue::Sz(orig_vendor))
+                    .map_err(|e| format!("failed to demote {single_name}: {e}"))?;
+                store
+                    .delete_value(fx_key, composite_name)
+                    .map_err(|e| format!("failed to delete {composite_name}: {e}"))?;
+                restored_single = true;
+            } else {
+                // Third-party or additional vendor CLSIDs exist: keep composite intact!
+                others_remain = true;
+                for third in &remaining {
+                    stats.preserved_third_party.push(third.clone());
+                }
+                store
+                    .write_value(fx_key, composite_name, &RegValue::MultiSz(remaining))
+                    .map_err(|e| format!("failed to update {composite_name}: {e}"))?;
+            }
+        }
+        Some(other) => {
+            stats.notes.push(format!(
+                "skipped unexpected {composite_name} type {} on {endpoint_id}",
+                other.type_name()
+            ));
+        }
+        None => {
+            // Also handle edge case where AudioForge ended up in single REG_SZ.
+            if let Some(RegValue::Sz(cur_single)) = store
+                .read_value(fx_key, single_name)
+                .map_err(|e| format!("failed to read {single_name}: {e}"))?
+            {
+                if is_tracked_af_clsid(&cur_single, &journal.installed_clsids) {
+                    store
+                        .delete_value(fx_key, single_name)
+                        .map_err(|e| format!("failed to delete {single_name}: {e}"))?;
+                    stats.clsids_removed += 1;
+                } else {
+                    others_remain = true;
+                }
+            }
+        }
+    }
+
+    // Only restore/remove processing modes when no other APOs remain on the slot.
+    if !others_remain && !restored_single {
+        if let Some(prior_m) = prior_modes {
+            store
+                .write_value(fx_key, modes_name, prior_m)
+                .map_err(|e| format!("failed to restore {modes_name}: {e}"))?;
+        } else if journal.find_prior(fx_key, modes_name).is_some() {
+            store
+                .delete_value(fx_key, modes_name)
+                .map_err(|e| format!("failed to delete {modes_name}: {e}"))?;
+        }
+    }
+
+    Ok(stats)
+}
+
 /// Clean-room third-party-safe uninstall across all endpoints and COM keys
 /// recorded in `journal`.
 ///
@@ -1309,121 +1483,13 @@ pub fn uninstall_all_from_journal(
         report.endpoints_processed += 1;
         let fx_key = endpoint_fx_properties_key(&ep.endpoint_id)?;
         let props_key = endpoint_properties_key(&ep.endpoint_id)?;
-        let single_name = ep.slot.single_value_name();
-        let composite_name = ep.slot.composite_value_name();
-        let modes_name = ep.slot.processing_modes_value_name();
 
-        let prior_single = journal
-            .find_prior(&fx_key, single_name)
-            .and_then(|v| v.as_ref());
-        let prior_composite = journal
-            .find_prior(&fx_key, composite_name)
-            .and_then(|v| v.as_ref());
-        let prior_modes = journal
-            .find_prior(&fx_key, modes_name)
-            .and_then(|v| v.as_ref());
-
-        let current_composite = store.read_value(&fx_key, composite_name).map_err(|e| {
-            format!(
-                "failed to read {composite_name} for '{}': {e}",
-                ep.endpoint_id
-            )
-        })?;
-
-        let mut others_remain = false;
-        let mut restored_single = false;
-
-        match current_composite {
-            Some(RegValue::MultiSz(items)) => {
-                let mut remaining = Vec::new();
-                for item in items {
-                    if is_tracked_af_clsid(&item, &journal.installed_clsids) {
-                        report.clsids_removed += 1;
-                    } else {
-                        push_unique_ci(&mut remaining, &item);
-                    }
-                }
-
-                if remaining.is_empty() {
-                    store
-                        .delete_value(&fx_key, composite_name)
-                        .map_err(|e| format!("failed to delete {composite_name}: {e}"))?;
-                    if let Some(RegValue::Sz(orig_vendor)) = prior_single {
-                        if !is_tracked_af_clsid(orig_vendor, &journal.installed_clsids) {
-                            store
-                                .write_value(
-                                    &fx_key,
-                                    single_name,
-                                    &RegValue::Sz(orig_vendor.clone()),
-                                )
-                                .map_err(|e| format!("failed to restore {single_name}: {e}"))?;
-                            restored_single = true;
-                        }
-                    }
-                } else if remaining.len() == 1
-                    && prior_composite.is_none()
-                    && matches!(
-                        prior_single,
-                        Some(RegValue::Sz(orig)) if orig.eq_ignore_ascii_case(&remaining[0])
-                    )
-                {
-                    // Clean demotion back to the exact original vendor REG_SZ.
-                    let orig_vendor = remaining[0].clone();
-                    store
-                        .write_value(&fx_key, single_name, &RegValue::Sz(orig_vendor))
-                        .map_err(|e| format!("failed to demote {single_name}: {e}"))?;
-                    store
-                        .delete_value(&fx_key, composite_name)
-                        .map_err(|e| format!("failed to delete {composite_name}: {e}"))?;
-                    restored_single = true;
-                } else {
-                    // Third-party or additional vendor CLSIDs exist: keep composite intact!
-                    others_remain = true;
-                    for third in &remaining {
-                        report.preserved_third_party.push(third.clone());
-                    }
-                    store
-                        .write_value(&fx_key, composite_name, &RegValue::MultiSz(remaining))
-                        .map_err(|e| format!("failed to update {composite_name}: {e}"))?;
-                }
-            }
-            Some(other) => {
-                report.notes.push(format!(
-                    "skipped unexpected {composite_name} type {} on {}",
-                    other.type_name(),
-                    ep.endpoint_id
-                ));
-            }
-            None => {
-                // Also handle edge case where AudioForge ended up in single REG_SZ.
-                if let Some(RegValue::Sz(cur_single)) = store
-                    .read_value(&fx_key, single_name)
-                    .map_err(|e| format!("failed to read {single_name}: {e}"))?
-                {
-                    if is_tracked_af_clsid(&cur_single, &journal.installed_clsids) {
-                        store
-                            .delete_value(&fx_key, single_name)
-                            .map_err(|e| format!("failed to delete {single_name}: {e}"))?;
-                        report.clsids_removed += 1;
-                    } else {
-                        others_remain = true;
-                    }
-                }
-            }
-        }
-
-        // Only restore/remove processing modes when no other APOs remain on the slot.
-        if !others_remain && !restored_single {
-            if let Some(prior_m) = prior_modes {
-                store
-                    .write_value(&fx_key, modes_name, prior_m)
-                    .map_err(|e| format!("failed to restore {modes_name}: {e}"))?;
-            } else if journal.find_prior(&fx_key, modes_name).is_some() {
-                store
-                    .delete_value(&fx_key, modes_name)
-                    .map_err(|e| format!("failed to delete {modes_name}: {e}"))?;
-            }
-        }
+        let stats = remove_af_from_slot(store, journal, &ep.endpoint_id, &fx_key, ep.slot)?;
+        report.clsids_removed += stats.clsids_removed;
+        report
+            .preserved_third_party
+            .extend(stats.preserved_third_party);
+        report.notes.extend(stats.notes);
 
         // Restore RawProcessingSupported only if its non-bool header still matches.
         if ep.raw_disabled {
@@ -2228,6 +2294,114 @@ mod tests {
             Some(RegValue::Binary(
                 canonical_raw_processing_blob(true).to_vec()
             ))
+        );
+        let _ = std::fs::remove_dir_all(journal_path.parent().unwrap());
+    }
+
+    #[test]
+    fn com_registration_uses_minor_version_30() {
+        let entries = com_entries_for_clsid(CANONICAL_APO_DLL, AUDIOFORGE_CAPTURE_APO_CLSID, false);
+        let apo_key = format!(r"{CLASSES_APO_ROOT}\{AUDIOFORGE_CAPTURE_APO_CLSID}");
+        let minor = entries
+            .iter()
+            .find(|(k, n, _)| k == &apo_key && n == "MinorVersion")
+            .map(|(_, _, v)| v);
+        assert_eq!(minor, Some(&RegValue::Dword(30)));
+    }
+
+    #[test]
+    fn reinstall_on_different_slot_cleans_previous_slot_and_preserves_vendor() {
+        let journal_path = temp_journal_path("cross-slot");
+        let mut store = MockRegistryStore::new();
+        seed_blank_endpoint(&mut store, EP1);
+        let fx = endpoint_fx_properties_key(EP1).unwrap();
+        store
+            .write_value(
+                &fx,
+                ApoSlot::Efx.single_value_name(),
+                &RegValue::Sz(VENDOR_CLSID.to_string()),
+            )
+            .unwrap();
+
+        let mut journal = RollbackJournal::new();
+        install_endpoint_apo(
+            &mut store,
+            &mut journal,
+            &journal_path,
+            &InstallOptions {
+                endpoint_id: EP1.to_string(),
+                slot_request: SlotRequest::Explicit(ApoSlot::Efx),
+                want_aec: false,
+                disable_raw: false,
+                dll_path: None,
+                register_com: false,
+            },
+        )
+        .unwrap();
+
+        // Reinstall the same endpoint onto MFX.
+        let outcome = install_endpoint_apo(
+            &mut store,
+            &mut journal,
+            &journal_path,
+            &InstallOptions {
+                endpoint_id: EP1.to_string(),
+                slot_request: SlotRequest::Explicit(ApoSlot::Mfx),
+                want_aec: false,
+                disable_raw: false,
+                dll_path: None,
+                register_com: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.slot, ApoSlot::Mfx);
+
+        // EFX must be cleanly demoted back to vendor REG_SZ with AudioForge gone.
+        assert_eq!(
+            store
+                .read_value(&fx, ApoSlot::Efx.single_value_name())
+                .unwrap(),
+            Some(RegValue::Sz(VENDOR_CLSID.to_string()))
+        );
+        assert_eq!(
+            store
+                .read_value(&fx, ApoSlot::Efx.composite_value_name())
+                .unwrap(),
+            None
+        );
+        // MFX must hold AudioForge.
+        assert_eq!(
+            store
+                .read_value(&fx, ApoSlot::Mfx.composite_value_name())
+                .unwrap(),
+            Some(RegValue::MultiSz(vec![
+                AUDIOFORGE_CAPTURE_APO_CLSID.to_string()
+            ]))
+        );
+
+        // Reinstall on MFX with AEC enabled -> replaces non-AEC CLSID instead of stacking both.
+        let aec_outcome = install_endpoint_apo(
+            &mut store,
+            &mut journal,
+            &journal_path,
+            &InstallOptions {
+                endpoint_id: EP1.to_string(),
+                slot_request: SlotRequest::Explicit(ApoSlot::Mfx),
+                want_aec: true,
+                disable_raw: false,
+                dll_path: None,
+                register_com: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(aec_outcome.clsid, AUDIOFORGE_AEC_MFX_APO_CLSID);
+        assert_eq!(
+            store
+                .read_value(&fx, ApoSlot::Mfx.composite_value_name())
+                .unwrap(),
+            Some(RegValue::MultiSz(vec![
+                AUDIOFORGE_AEC_MFX_APO_CLSID.to_string()
+            ]))
         );
         let _ = std::fs::remove_dir_all(journal_path.parent().unwrap());
     }

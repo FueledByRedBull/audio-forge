@@ -7,3 +7,5 @@ pub mod journal;
 pub mod raw_policy;
 pub mod registry;
 pub mod tasks;
+
+pub use tasks::stage_apo_binaries;

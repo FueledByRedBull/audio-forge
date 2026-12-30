@@ -11,10 +11,20 @@ use audioforge_apo_ipc::abi::{
 use audioforge_apo_ipc::{
     current_boot_id_hash, current_tick_ms, default_state_path, is_apo_alive, MappedApoState,
 };
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat};
 use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyModule, PyType};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CAPTURE_MIN_DURATION_SECS: f32 = 0.2;
+const CAPTURE_MAX_DURATION_SECS: f32 = 5.0;
+const CAPTURE_MAX_BUFFER_SECS: usize = 6;
+const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const CAPTURE_DEADLINE_SLACK_SECS: f64 = 1.5;
 
 const INPUT_CHANNEL_MODE_MAX: u8 = 5;
 const INPUT_CLEANUP_MODE_MAX: u8 = 2;
@@ -843,12 +853,12 @@ impl ApoStateBridge {
 
     pub fn write_params(&self, params_dict: &Bound<'_, PyDict>) -> PyResult<()> {
         crate::catch_panic(|| {
-            let mut params = self.state.try_read_params().ok_or_else(|| {
-                PyRuntimeError::new_err("APO params seqlock was contended; retry write")
-            })?;
-            apply_params_dict(&mut params, params_dict)?;
-            self.state.write_params(&params);
-            Ok(())
+            self.state.update_params(|params| {
+                let mut candidate = *params;
+                apply_params_dict(&mut candidate, params_dict)?;
+                *params = candidate;
+                Ok(())
+            })
         })
     }
 
@@ -862,34 +872,28 @@ impl ApoStateBridge {
 
     pub fn set_output_muted(&self, muted: bool) -> PyResult<()> {
         crate::catch_panic(|| {
-            let mut params = self.state.try_read_params().ok_or_else(|| {
-                PyRuntimeError::new_err("APO params seqlock was contended; retry write")
-            })?;
-            params.output_muted = u8::from(muted);
-            self.state.write_params(&params);
+            self.state.update_params(|params| {
+                params.output_muted = u8::from(muted);
+            });
             Ok(())
         })
     }
 
     pub fn set_bypass(&self, bypass: bool) -> PyResult<()> {
         crate::catch_panic(|| {
-            let mut params = self.state.try_read_params().ok_or_else(|| {
-                PyRuntimeError::new_err("APO params seqlock was contended; retry write")
-            })?;
-            params.bypass = u8::from(bypass);
-            self.state.write_params(&params);
+            self.state.update_params(|params| {
+                params.bypass = u8::from(bypass);
+            });
             Ok(())
         })
     }
 
     pub fn reset_fault_latch(&self) -> PyResult<u64> {
         crate::catch_panic(|| {
-            let mut params = self.state.try_read_params().ok_or_else(|| {
-                PyRuntimeError::new_err("APO params seqlock was contended; retry write")
-            })?;
-            params.reset_epoch = params.reset_epoch.wrapping_add(1);
-            let next_epoch = params.reset_epoch;
-            self.state.write_params(&params);
+            let next_epoch = self.state.update_params(|params| {
+                params.reset_epoch = params.reset_epoch.wrapping_add(1);
+                params.reset_epoch
+            });
             Ok(next_epoch)
         })
     }
@@ -904,8 +908,190 @@ impl ApoStateBridge {
     }
 }
 
+fn clamp_capture_duration_secs(duration_secs: f32) -> Result<f32, String> {
+    if !duration_secs.is_finite() {
+        return Err("duration_secs must be finite".to_string());
+    }
+    Ok(duration_secs.clamp(CAPTURE_MIN_DURATION_SECS, CAPTURE_MAX_DURATION_SECS))
+}
+
+fn resolve_input_device(device_name: Option<&str>) -> Result<cpal::Device, String> {
+    let host = cpal::default_host();
+    let requested = device_name.map(str::trim).filter(|name| !name.is_empty());
+    if let Some(needle) = requested {
+        let needle_lower = needle.to_ascii_lowercase();
+        let devices: Vec<_> = host
+            .input_devices()
+            .map_err(|e| format!("failed to enumerate input devices: {e}"))?
+            .collect();
+        let mut partial_match = None;
+        for device in devices {
+            let Ok(name) = crate::audio::device::device_name(&device) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower == needle_lower {
+                return Ok(device);
+            }
+            if partial_match.is_none() && lower.contains(&needle_lower) {
+                partial_match = Some(device);
+            }
+        }
+        return partial_match.ok_or_else(|| format!("no input audio device matched '{needle}'"));
+    }
+    host.default_input_device()
+        .ok_or_else(|| "no default input audio device available".to_string())
+}
+
+fn append_downmixed_mono<T>(data: &[T], channels: usize, cap: usize, out: &mut Vec<f32>)
+where
+    T: Copy,
+    f32: FromSample<T>,
+{
+    if channels == 0 || out.len() >= cap {
+        return;
+    }
+    let inv_channels = 1.0_f32 / channels as f32;
+    for frame in data.chunks_exact(channels) {
+        if out.len() >= cap {
+            break;
+        }
+        let mut sum = 0.0_f32;
+        for &sample in frame {
+            let s = f32::from_sample_(sample);
+            if s.is_finite() {
+                sum += s;
+            }
+        }
+        out.push((sum * inv_channels).clamp(-1.0, 1.0));
+    }
+}
+
+fn capture_input_samples_blocking(
+    device_name: Option<&str>,
+    duration_secs: f32,
+) -> PyResult<(Vec<f32>, u32)> {
+    let device = resolve_input_device(device_name).map_err(PyRuntimeError::new_err)?;
+    let supported_config = device
+        .default_input_config()
+        .map_err(|e| PyRuntimeError::new_err(format!("default_input_config failed: {e}")))?;
+    let sample_rate = supported_config.sample_rate();
+    let channels = usize::from(supported_config.channels());
+    if sample_rate == 0 || channels == 0 {
+        return Err(PyRuntimeError::new_err(format!(
+            "input device reported invalid format ({channels} channels at {sample_rate} Hz)"
+        )));
+    }
+    let sample_format = supported_config.sample_format();
+    let stream_config: cpal::StreamConfig = supported_config.into();
+
+    let max_samples = (sample_rate as usize).saturating_mul(CAPTURE_MAX_BUFFER_SECS);
+    let target_samples = ((f64::from(sample_rate) * f64::from(duration_secs)).round() as usize)
+        .min(max_samples)
+        .max(1);
+    let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(target_samples)));
+    let stream_error = Arc::new(Mutex::new(None::<String>));
+
+    let err_slot = Arc::clone(&stream_error);
+    let on_error = move |err: cpal::Error| {
+        if let Ok(mut slot) = err_slot.try_lock() {
+            if slot.is_none() {
+                *slot = Some(err.to_string());
+            }
+        }
+    };
+
+    let buf_cb = Arc::clone(&samples);
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_input_stream(
+            stream_config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                if let Ok(mut buf) = buf_cb.try_lock() {
+                    append_downmixed_mono(data, channels, target_samples, &mut buf);
+                }
+            },
+            on_error,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            stream_config,
+            move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                if let Ok(mut buf) = buf_cb.try_lock() {
+                    append_downmixed_mono(data, channels, target_samples, &mut buf);
+                }
+            },
+            on_error,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            stream_config,
+            move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                if let Ok(mut buf) = buf_cb.try_lock() {
+                    append_downmixed_mono(data, channels, target_samples, &mut buf);
+                }
+            },
+            on_error,
+            None,
+        ),
+        other => {
+            return Err(PyRuntimeError::new_err(format!(
+                "unsupported input sample format for APO capture self-test: {other}"
+            )));
+        }
+    }
+    .map_err(|e| PyRuntimeError::new_err(format!("failed to open input capture stream: {e}")))?;
+
+    stream.play().map_err(|e| {
+        PyRuntimeError::new_err(format!("failed to start input capture stream: {e}"))
+    })?;
+
+    let deadline = Instant::now()
+        + Duration::from_secs_f64(f64::from(duration_secs) + CAPTURE_DEADLINE_SLACK_SECS);
+    while Instant::now() < deadline {
+        let len = samples.lock().map(|b| b.len()).unwrap_or(0);
+        if len >= target_samples {
+            break;
+        }
+        std::thread::sleep(CAPTURE_POLL_INTERVAL);
+    }
+    drop(stream);
+
+    let captured = {
+        let mut guard = samples.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if captured.is_empty() {
+        if let Some(err) = stream_error.lock().ok().and_then(|mut s| s.take()) {
+            return Err(PyRuntimeError::new_err(format!(
+                "input capture stream failed before delivering samples: {err}"
+            )));
+        }
+    }
+    Ok((captured, sample_rate))
+}
+
+/// Capture shared-mode mono input samples from an endpoint (or default mic).
+///
+/// Opening a shared-mode capture stream prompts Windows `audiodg.exe` to load
+/// and run the Direct APO on that endpoint even while the Virtual Cable
+/// processor is stopped.
+#[pyfunction]
+#[pyo3(signature = (device_name = None, duration_secs = 2.0))]
+pub fn capture_input_samples(
+    py: Python<'_>,
+    device_name: Option<String>,
+    duration_secs: f32,
+) -> PyResult<(Vec<f32>, u32)> {
+    crate::catch_panic(|| {
+        let clamped_secs =
+            clamp_capture_duration_secs(duration_secs).map_err(PyValueError::new_err)?;
+        py.detach(|| capture_input_samples_blocking(device_name.as_deref(), clamped_secs))
+    })
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ApoStateBridge>()?;
+    m.add_function(wrap_pyfunction!(capture_input_samples, m)?)?;
     Ok(())
 }
 
@@ -1148,8 +1334,10 @@ mod tests {
                 0.25
             );
 
-            // Wrong boot hash reports not alive.
-            telemetry.boot_id_hash = telemetry.boot_id_hash.wrapping_add(1);
+            // Prior boot epoch outside BOOT_EPOCH_TOLERANCE_MS reports not alive.
+            telemetry.boot_id_hash = telemetry
+                .boot_id_hash
+                .wrapping_add(audioforge_apo_ipc::BOOT_EPOCH_TOLERANCE_MS + 1);
             bridge.state.write_telemetry(&telemetry);
             assert!(!bridge.is_alive().unwrap());
         });
@@ -1201,5 +1389,36 @@ mod tests {
             .into_owned();
         let _ = std::fs::remove_file(&missing);
         assert!(ApoStateBridge::new(Some(missing), false).is_err());
+    }
+
+    #[test]
+    fn capture_duration_validation_and_mono_downmix() {
+        assert!(clamp_capture_duration_secs(f32::NAN).is_err());
+        assert!(clamp_capture_duration_secs(f32::INFINITY).is_err());
+        assert_eq!(
+            clamp_capture_duration_secs(0.01).unwrap(),
+            CAPTURE_MIN_DURATION_SECS
+        );
+        assert_eq!(
+            clamp_capture_duration_secs(9.0).unwrap(),
+            CAPTURE_MAX_DURATION_SECS
+        );
+        assert_eq!(clamp_capture_duration_secs(2.0).unwrap(), 2.0);
+
+        let mut out = Vec::with_capacity(2);
+        append_downmixed_mono(&[0.5_f32, -0.5, f32::NAN, 0.8, 0.25, 0.25], 2, 2, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.0).abs() < 1e-6);
+        assert!((out[1] - 0.4).abs() < 1e-6);
+
+        let mut out_i16 = Vec::with_capacity(2);
+        append_downmixed_mono(&[i16::MAX, i16::MAX], 2, 2, &mut out_i16);
+        assert_eq!(out_i16.len(), 1);
+        assert!(out_i16[0] > 0.99);
+
+        let mut out_u16 = Vec::with_capacity(1);
+        append_downmixed_mono(&[0_u16, 0_u16], 2, 1, &mut out_u16);
+        assert_eq!(out_u16.len(), 1);
+        assert!(out_u16[0] <= -0.99);
     }
 }

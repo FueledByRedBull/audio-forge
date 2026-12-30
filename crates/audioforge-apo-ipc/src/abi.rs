@@ -9,6 +9,8 @@ use core::cell::UnsafeCell;
 use core::mem::{align_of, offset_of, size_of, MaybeUninit};
 use core::ptr;
 use core::sync::atomic::{fence, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Magic bytes identifying an initialized AudioForge APO shared-memory state file.
 pub const STATE_MAGIC: [u8; 4] = *b"AFAP";
@@ -28,8 +30,14 @@ pub const APO_HEARTBEAT_TIMEOUT_MS: u64 = 2_000;
 /// Maximum retry iterations for a lock-free seqlock reader.
 pub const MAX_SEQLOCK_READ_RETRIES: usize = 4;
 
-/// Maximum CAS retries for multi-writer `params` updates before forcing sequence recovery.
+/// Maximum fast spin/CAS retries before yielding/sleeping in multi-writer `params` acquisition.
 const MAX_PARAM_WRITER_CAS_RETRIES: usize = 64;
+
+/// Number of `thread::yield_now()` calls before escalating to bounded sleep.
+const MAX_PARAM_WRITER_YIELDS: u32 = 8;
+
+/// Maximum time to wait for an odd `params_seq` before treating a prior writer as crashed.
+const MAX_PARAM_WRITER_STALE_WAIT: Duration = Duration::from_millis(100);
 
 /// APO slot identifiers reported in [`ApoTelemetry::active_slot`].
 pub const APO_SLOT_NONE: u32 = 0;
@@ -424,7 +432,7 @@ pub struct SharedApoState {
 
 // SAFETY: `SharedApoState` contains only POD bytes, `AtomicU64` sequence counters,
 // and `UnsafeCell` payloads that are accessed exclusively via atomic `u64` seqlock
-// operations in `write_*` / `try_read_*` / `toggle_output_muted`.
+// operations in `write_*` / `update_params` / `try_read_*` / `toggle_output_muted`.
 unsafe impl Send for SharedApoState {}
 unsafe impl Sync for SharedApoState {}
 
@@ -522,9 +530,11 @@ unsafe fn load_words<T: Copy, const WORDS: usize>(src: *const T) -> T {
 
 /// Try to claim a multi-writer seqlock (`params_seq`).
 ///
-/// Returns the odd sequence number acquired. If a prior writer crashed while
-/// holding the lock odd, falls back after bounded retries so shared memory
-/// cannot stay permanently wedged.
+/// Spins for [`MAX_PARAM_WRITER_CAS_RETRIES`] iterations, then yields and sleeps in
+/// bounded increments up to [`MAX_PARAM_WRITER_STALE_WAIT`] (~100 ms) so live
+/// concurrent writers never break mutual exclusion. Only falls back to forcing
+/// ownership after the timeout elapses, preventing a crashed writer from wedging
+/// shared memory permanently.
 #[inline]
 fn begin_multi_writer(seq: &AtomicU64) -> u64 {
     let mut attempt = 0;
@@ -543,6 +553,37 @@ fn begin_multi_writer(seq: &AtomicU64) -> u64 {
         }
         attempt += 1;
     }
+
+    let start = Instant::now();
+    let mut yields = 0_u32;
+    let mut sleep_us = 100_u64;
+    loop {
+        let cur = seq.load(Ordering::Acquire);
+        if cur & 1 == 0 {
+            let odd = cur.wrapping_add(1);
+            if seq
+                .compare_exchange(cur, odd, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return odd;
+            }
+            continue;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= MAX_PARAM_WRITER_STALE_WAIT {
+            break;
+        }
+        if yields < MAX_PARAM_WRITER_YIELDS {
+            thread::yield_now();
+            yields += 1;
+        } else {
+            let remaining = MAX_PARAM_WRITER_STALE_WAIT.saturating_sub(elapsed);
+            let step = Duration::from_micros(sleep_us).min(remaining);
+            thread::sleep(step);
+            sleep_us = (sleep_us * 2).min(1_000);
+        }
+    }
+
     let prev = seq.fetch_or(1, Ordering::AcqRel);
     prev | 1
 }
@@ -643,6 +684,38 @@ impl SharedApoState {
         end_writer(&self.params_seq, odd);
     }
 
+    /// Atomically read-modify-write [`ApoParams`] inside a single `params_seq` seqlock cycle.
+    ///
+    /// Safe for concurrent writers (UI and tray host) and wait-free readers (`APOProcess`).
+    pub fn update_params<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut ApoParams) -> R,
+    {
+        struct SeqGuard<'a> {
+            seq: &'a AtomicU64,
+            odd_seq: u64,
+        }
+        impl Drop for SeqGuard<'_> {
+            fn drop(&mut self) {
+                end_writer(self.seq, self.odd_seq);
+            }
+        }
+
+        let odd = begin_multi_writer(&self.params_seq);
+        let _guard = SeqGuard {
+            seq: &self.params_seq,
+            odd_seq: odd,
+        };
+        // SAFETY: Writer slot is claimed via `odd`, and `ApoParams` is aligned POD.
+        let mut params = unsafe { load_words::<ApoParams, PARAMS_WORDS>(self.params.get()) };
+        let result = f(&mut params);
+        // SAFETY: Still inside the claimed `odd` write section.
+        unsafe {
+            store_words::<ApoParams, PARAMS_WORDS>(self.params.get(), &params);
+        }
+        result
+    }
+
     /// Attempt a spin-free, zero-allocation read of [`ApoParams`] (max 4 retries).
     ///
     /// Returns `None` if a writer remained active across all retries.
@@ -656,17 +729,11 @@ impl SharedApoState {
     ///
     /// Returns `Some(new_muted)` on success. Never spawns UI or allocates.
     pub fn toggle_output_muted(&self) -> Option<bool> {
-        let odd = begin_multi_writer(&self.params_seq);
-        // SAFETY: Writer slot is claimed via `odd`, and `ApoParams` is aligned POD.
-        let mut params = unsafe { load_words::<ApoParams, PARAMS_WORDS>(self.params.get()) };
-        let new_muted = params.output_muted == 0;
-        params.output_muted = u8::from(new_muted);
-        // SAFETY: Still inside the claimed `odd` write section.
-        unsafe {
-            store_words::<ApoParams, PARAMS_WORDS>(self.params.get(), &params);
-        }
-        end_writer(&self.params_seq, odd);
-        Some(new_muted)
+        Some(self.update_params(|params| {
+            let new_muted = params.output_muted == 0;
+            params.output_muted = u8::from(new_muted);
+            new_muted
+        }))
     }
 
     /// Write a complete [`ApoTelemetry`] snapshot via the `telemetry_seq` seqlock.

@@ -3,8 +3,11 @@
 use crate::abi::{ApoTelemetry, APO_STATUS_UNLOADED};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Wall-clock bucket size used to keep `boot_id_hash` stable across processes in one boot.
-const BOOT_BUCKET_MS: u64 = 30_000;
+/// Tolerance in milliseconds when comparing estimated boot epochs across processes.
+///
+/// Covers cross-process rounding jitter and modest NTP adjustments while still
+/// rejecting reboots and stale pre-reboot state.
+pub const BOOT_EPOCH_TOLERANCE_MS: u64 = 120_000;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -29,30 +32,14 @@ pub fn current_tick_ms() -> u64 {
     }
 }
 
-/// Deterministic SplitMix64 hash that never returns `0` (reserved for uninitialized state).
-#[inline]
-fn mix_boot_bucket(bucket: u64) -> u64 {
-    let mut z = bucket.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    if z == 0 {
-        1
-    } else {
-        z
-    }
-}
-
-/// Compute a stable per-boot identifier hash from wall-clock Unix time and uptime tick.
+/// Compute a continuous per-boot epoch identifier from wall-clock Unix time and uptime tick.
 ///
-/// The estimated boot epoch is rounded to the nearest 30-second bucket so separate
-/// processes (`audiodg.exe`, `audioforge-tray.exe`, UI) agree within the same boot
-/// session while fast reboots produce a different hash.
+/// Returns the estimated boot epoch in milliseconds clamped to `>= 1` (`0` is reserved
+/// for uninitialized state). Comparing with [`BOOT_EPOCH_TOLERANCE_MS`] avoids the
+/// discontinuity of fixed-width bucket rounding.
 #[inline]
 pub fn compute_boot_id_hash(unix_now_ms: u64, uptime_tick_ms: u64) -> u64 {
-    let boot_epoch_ms = unix_now_ms.saturating_sub(uptime_tick_ms);
-    let rounded_bucket = boot_epoch_ms.saturating_add(BOOT_BUCKET_MS / 2) / BOOT_BUCKET_MS;
-    mix_boot_bucket(rounded_bucket)
+    unix_now_ms.saturating_sub(uptime_tick_ms).max(1)
 }
 
 /// Return the current OS boot session hash.
@@ -70,7 +57,8 @@ pub fn current_boot_id_hash() -> u64 {
 /// Returns `false` if:
 /// - `telemetry.apo_heartbeat_ms == 0`
 /// - `telemetry.apo_status == APO_STATUS_UNLOADED` (`0`)
-/// - `telemetry.boot_id_hash != current_boot_hash`
+/// - `telemetry.boot_id_hash == 0` or `current_boot_hash == 0`
+/// - `telemetry.boot_id_hash.abs_diff(current_boot_hash) > BOOT_EPOCH_TOLERANCE_MS`
 /// - `now_tick_ms < telemetry.apo_heartbeat_ms` (tick counter reset after reboot)
 /// - `now_tick_ms.saturating_sub(telemetry.apo_heartbeat_ms) > max_age_ms`
 #[inline]
@@ -86,7 +74,10 @@ pub fn is_apo_alive(
     if telemetry.apo_status == APO_STATUS_UNLOADED {
         return false;
     }
-    if telemetry.boot_id_hash != current_boot_hash {
+    if telemetry.boot_id_hash == 0 || current_boot_hash == 0 {
+        return false;
+    }
+    if telemetry.boot_id_hash.abs_diff(current_boot_hash) > BOOT_EPOCH_TOLERANCE_MS {
         return false;
     }
     if now_tick_ms < telemetry.apo_heartbeat_ms {

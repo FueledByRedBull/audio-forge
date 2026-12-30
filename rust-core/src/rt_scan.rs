@@ -405,6 +405,49 @@ const OFFLINE: &str = "offline analysis or UI curve, never called from the loop"
 #[test]
 fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
     for (file, source, non_rt) in [
+        #[cfg(feature = "aec3")]
+        (
+            "audioforge-dsp/src/aec3.rs",
+            include_str!("../../crates/audioforge-dsp/src/aec3.rs"),
+            &[
+                ("Aec3Scratch::new_boxed", SETUP),
+                ("build_apm", SETUP),
+                ("Aec3Processor::new", SETUP),
+            ][..],
+        ),
+        (
+            "audioforge-apo/src/safety.rs",
+            include_str!("../../crates/audioforge-apo/src/safety.rs"),
+            &[
+                ("InputBackup::empty", SETUP),
+                ("InputBackup::preallocate", SETUP),
+            ][..],
+        ),
+        (
+            "audioforge-apo/src/engine.rs",
+            include_str!("../../crates/audioforge-apo/src/engine.rs"),
+            &[
+                ("AuxRenderRing::new", SETUP),
+                ("MonoFifo::new", SETUP),
+                ("ApoEngine::new", SETUP),
+                ("ApoEngine::lock_for_process", SETUP),
+            ][..],
+        ),
+        (
+            "audioforge-apo/src/com.rs",
+            include_str!("../../crates/audioforge-apo/src/com.rs"),
+            &[
+                ("com_task_free", SETUP),
+                ("ApoObject::new", SETUP),
+                ("inner_release_raw", SETUP),
+                ("apo_reset", SETUP),
+                ("apo_initialize", SETUP),
+                ("apo_lock_for_process", SETUP),
+                ("apo_unlock_for_process", SETUP),
+                ("create_class_factory", SETUP),
+                ("cf_release", SETUP),
+            ][..],
+        ),
         (
             "audioforge-dsp/src/biquad.rs",
             include_str!("../../crates/audioforge-dsp/src/biquad.rs"),

@@ -6,7 +6,23 @@
 //! fixed literal arguments (`"repair"` or `"reconcile"`). No shell wrappers
 //! (`cmd.exe`, `powershell.exe`) and no user-writable paths are permitted.
 
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
+
+/// Required APO binaries that must exist in `source_dir` when staging.
+const REQUIRED_APO_BINARIES: [&str; 2] = ["audioforge_apo.dll", "audioforge-apo-ctl.exe"];
+/// Optional runtime DLLs staged alongside the APO binaries when present.
+const OPTIONAL_APO_DLLS: [&str; 2] = ["onnxruntime.dll", "onnxruntime_providers_shared.dll"];
+/// Allowlisted model files staged into `<target_dir>\models\` when present.
+const ALLOWLISTED_APO_MODELS: [&str; 3] = [
+    "DeepFilterNet3_ll_ort.afdf",
+    "DeepFilterNet3_ort.afdf",
+    "silero_vad.onnx",
+];
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Task name for boot / UAC-free repair of `FxProperties`.
 pub const TASK_REPAIR_NAME: &str = "AudioForgeApoRepair";
@@ -241,13 +257,309 @@ pub fn render_task_xml(task: FixedTask, exe_path: &Path) -> Result<String, Strin
     ))
 }
 
+/// Build a unique temporary task XML path strictly inside an admin-owned directory.
+pub fn task_xml_temp_path(admin_dir: &Path, task: FixedTask, pid: u32, nonce: u64) -> PathBuf {
+    admin_dir.join(format!("audioforge-task-{}-{pid}-{nonce}.xml", task.name()))
+}
+
+fn reject_reparse_point(path: &Path, label: &str) -> Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to inspect {label} '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink for {label} '{}'", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "refusing reparse point for {label} '{}'",
+                path.display()
+            ));
+        }
+    }
+    Ok(meta)
+}
+
+fn reject_reparse_point_if_exists(
+    path: &Path,
+    label: &str,
+) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink for {label} '{}'", path.display()));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(format!(
+                        "refusing reparse point for {label} '{}'",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "failed to inspect {label} '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let wide_src: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_dst: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: Both paths are NUL-terminated UTF-16 buffers outliving the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let ok = unsafe {
+        MoveFileExW(
+            wide_src.as_ptr(),
+            wide_dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn atomic_stage_file(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::io::Write;
+
+    struct Cleanup(Option<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    let src_meta = reject_reparse_point(src, "source file")?;
+    if !src_meta.is_file() {
+        return Err(format!(
+            "source path '{}' is not a regular file",
+            src.display()
+        ));
+    }
+
+    let dst_meta = reject_reparse_point_if_exists(dst, "target file")?;
+    if let Some(ref meta) = dst_meta {
+        if meta.is_dir() {
+            return Err(format!(
+                "target path '{}' is a directory, expected a file",
+                dst.display()
+            ));
+        }
+    }
+
+    let src_canon = fs::canonicalize(src)
+        .map_err(|e| format!("failed to canonicalize source '{}': {e}", src.display()))?;
+    if dst_meta.is_some() {
+        let dst_canon = fs::canonicalize(dst)
+            .map_err(|e| format!("failed to canonicalize target '{}': {e}", dst.display()))?;
+        if src_canon == dst_canon {
+            return Ok(());
+        }
+    }
+
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("target path '{}' has no parent directory", dst.display()))?;
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("target path '{}' has invalid file name", dst.display()))?;
+    let temp_path = parent.join(format!("{file_name}.tmp.{}", std::process::id()));
+
+    if reject_reparse_point_if_exists(&temp_path, "staging temp file")?.is_some() {
+        fs::remove_file(&temp_path).map_err(|e| {
+            format!(
+                "failed to remove stale staging temp file '{}': {e}",
+                temp_path.display()
+            )
+        })?;
+    }
+
+    let mut input = File::open(src)
+        .map_err(|e| format!("failed to open source file '{}': {e}", src.display()))?;
+    let mut output = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|e| {
+            format!(
+                "failed to create staging temp file '{}': {e}",
+                temp_path.display()
+            )
+        })?;
+    let mut cleanup = Cleanup(Some(temp_path.clone()));
+
+    io::copy(&mut input, &mut output).map_err(|e| {
+        format!(
+            "failed to copy '{}' to '{}': {e}",
+            src.display(),
+            temp_path.display()
+        )
+    })?;
+    output
+        .flush()
+        .map_err(|e| format!("failed to flush '{}': {e}", temp_path.display()))?;
+    output
+        .sync_all()
+        .map_err(|e| format!("failed to sync '{}': {e}", temp_path.display()))?;
+    drop(output);
+
+    replace_file_atomic(&temp_path, dst).map_err(|e| {
+        format!(
+            "failed to replace '{}' with '{}': {e}",
+            dst.display(),
+            temp_path.display()
+        )
+    })?;
+    cleanup.0 = None;
+    Ok(())
+}
+
+/// Atomically stage `audioforge_apo.dll`, `audioforge-apo-ctl.exe`, optional
+/// ONNX Runtime DLLs, and allowlisted models from `source_dir` into
+/// `target_dir` (typically `%ProgramFiles%\AudioForge\apo`).
+///
+/// Rejects symlinks and Windows reparse points on source and target paths,
+/// skips self-copy when canonical source and target match, and returns the
+/// canonical path to `<target_dir>\audioforge_apo.dll`.
+pub fn stage_apo_binaries(source_dir: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    let src_dir_meta = reject_reparse_point(source_dir, "source directory")?;
+    if !src_dir_meta.is_dir() {
+        return Err(format!(
+            "source directory '{}' is not a directory",
+            source_dir.display()
+        ));
+    }
+
+    if let Some(target_meta) = reject_reparse_point_if_exists(target_dir, "target directory")? {
+        if !target_meta.is_dir() {
+            return Err(format!(
+                "target path '{}' exists and is not a directory",
+                target_dir.display()
+            ));
+        }
+    }
+
+    for name in REQUIRED_APO_BINARIES {
+        let src = source_dir.join(name);
+        let meta = reject_reparse_point(&src, "required source binary")?;
+        if !meta.is_file() {
+            return Err(format!(
+                "required source binary '{}' is not a regular file",
+                src.display()
+            ));
+        }
+    }
+
+    let src_models_dir = source_dir.join("models");
+    let src_models_present =
+        if let Some(meta) = reject_reparse_point_if_exists(&src_models_dir, "source models dir")? {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "source models path '{}' is not a directory",
+                    src_models_dir.display()
+                ));
+            }
+            true
+        } else {
+            false
+        };
+
+    let target_models_dir = target_dir.join("models");
+    if let Some(meta) = reject_reparse_point_if_exists(&target_models_dir, "target models dir")? {
+        if !meta.is_dir() {
+            return Err(format!(
+                "target models path '{}' exists and is not a directory",
+                target_models_dir.display()
+            ));
+        }
+    }
+
+    fs::create_dir_all(&target_models_dir).map_err(|e| {
+        format!(
+            "failed to create target directory '{}': {e}",
+            target_models_dir.display()
+        )
+    })?;
+    reject_reparse_point(target_dir, "target directory")?;
+    reject_reparse_point(&target_models_dir, "target models dir")?;
+
+    for name in REQUIRED_APO_BINARIES {
+        atomic_stage_file(&source_dir.join(name), &target_dir.join(name))?;
+    }
+
+    for name in OPTIONAL_APO_DLLS {
+        let src = source_dir.join(name);
+        if reject_reparse_point_if_exists(&src, "optional source DLL")?.is_some() {
+            atomic_stage_file(&src, &target_dir.join(name))?;
+        }
+    }
+
+    if src_models_present {
+        for name in ALLOWLISTED_APO_MODELS {
+            let src = src_models_dir.join(name);
+            if reject_reparse_point_if_exists(&src, "source model file")?.is_some() {
+                atomic_stage_file(&src, &target_models_dir.join(name))?;
+            }
+        }
+    }
+
+    let staged_dll = target_dir.join("audioforge_apo.dll");
+    fs::canonicalize(&staged_dll).map_err(|e| {
+        format!(
+            "failed to canonicalize staged APO DLL '{}': {e}",
+            staged_dll.display()
+        )
+    })
+}
+
 /// Register both `AudioForgeApoRepair` and `AudioForgeApoReconcile` via
 /// `C:\Windows\System32\schtasks.exe` with discrete arguments (no shell).
 #[cfg(windows)]
 pub fn install_scheduled_tasks(exe_path: &Path) -> Result<(), String> {
-    use std::fs::{self, File};
     use std::io::Write;
     use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -256,21 +568,50 @@ pub fn install_scheduled_tasks(exe_path: &Path) -> Result<(), String> {
         }
     }
 
-    let schtasks = system_schtasks_path();
-    for task in FixedTask::ALL {
-        let xml = render_task_xml(task, exe_path)?;
-        let bytes = encode_utf16le_bom(&xml);
-        let temp_path = std::env::temp_dir().join(format!(
-            "audioforge-{}-{}.xml",
-            task.name(),
-            std::process::id()
+    let validated = validate_program_files_binary(exe_path, "audioforge-apo-ctl.exe")?;
+    let validated_path = PathBuf::from(&validated);
+    let admin_dir = validated_path
+        .parent()
+        .ok_or_else(|| format!("validated binary path has no parent directory: '{validated}'"))?;
+    let admin_meta = reject_reparse_point(admin_dir, "admin task directory")?;
+    if !admin_meta.is_dir() {
+        return Err(format!(
+            "admin task directory '{}' is not a directory",
+            admin_dir.display()
         ));
-        let _ = fs::remove_file(&temp_path);
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
+    }
+
+    let schtasks = system_schtasks_path();
+    let pid = std::process::id();
+    for task in FixedTask::ALL {
+        let xml = render_task_xml(task, &validated_path)?;
+        let bytes = encode_utf16le_bom(&xml);
+        let base_nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+
+        let mut opened = None;
+        for attempt in 0_u64..64 {
+            let candidate =
+                task_xml_temp_path(admin_dir, task, pid, base_nonce.wrapping_add(attempt));
+            match File::options()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!("failed to write temporary task XML: {err}"));
+                }
+            }
+        }
+        let (temp_path, mut file) =
+            opened.ok_or_else(|| "failed to allocate unique temporary task XML".to_string())?;
         let _cleanup = Cleanup(temp_path.clone());
         file.write_all(&bytes)
             .map_err(|e| format!("failed to write task XML bytes: {e}"))?;
@@ -427,5 +768,86 @@ mod tests {
             Path::new(r"C:\Users\bob\AppData\Local\AudioForge\apo\audioforge-apo-ctl.exe"),
         )
         .is_err());
+    }
+
+    #[test]
+    fn task_xml_temp_path_stays_in_admin_dir() {
+        let admin_dir = Path::new(CANONICAL_APO_DIR);
+        let path = task_xml_temp_path(admin_dir, FixedTask::Repair, 4242, 999_001);
+        assert_eq!(path.parent(), Some(admin_dir));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("audioforge-task-AudioForgeApoRepair-4242-999001.xml")
+        );
+        assert_ne!(path.parent(), Some(std::env::temp_dir().as_path()));
+    }
+
+    #[test]
+    fn stage_apo_binaries_stages_required_optional_and_allowlisted_models() {
+        let root =
+            std::env::temp_dir().join(format!("audioforge-stage-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("models")).unwrap();
+
+        fs::write(src.join("audioforge_apo.dll"), b"dll-bytes").unwrap();
+        fs::write(src.join("audioforge-apo-ctl.exe"), b"exe-bytes").unwrap();
+        fs::write(src.join("onnxruntime.dll"), b"ort-bytes").unwrap();
+        fs::write(src.join("unrelated.dll"), b"skip-me").unwrap();
+        fs::write(src.join("models").join("silero_vad.onnx"), b"vad-bytes").unwrap();
+        fs::write(
+            src.join("models").join("DeepFilterNet3_ll_ort.afdf"),
+            b"df-ll",
+        )
+        .unwrap();
+        fs::write(src.join("models").join("extra.bin"), b"skip-model").unwrap();
+
+        let staged_dll = stage_apo_binaries(&src, &dst).unwrap();
+        assert_eq!(
+            staged_dll,
+            fs::canonicalize(dst.join("audioforge_apo.dll")).unwrap()
+        );
+        assert_eq!(
+            fs::read(dst.join("audioforge_apo.dll")).unwrap(),
+            b"dll-bytes"
+        );
+        assert_eq!(
+            fs::read(dst.join("audioforge-apo-ctl.exe")).unwrap(),
+            b"exe-bytes"
+        );
+        assert_eq!(fs::read(dst.join("onnxruntime.dll")).unwrap(), b"ort-bytes");
+        assert!(!dst.join("onnxruntime_providers_shared.dll").exists());
+        assert!(!dst.join("unrelated.dll").exists());
+        assert_eq!(
+            fs::read(dst.join("models").join("silero_vad.onnx")).unwrap(),
+            b"vad-bytes"
+        );
+        assert_eq!(
+            fs::read(dst.join("models").join("DeepFilterNet3_ll_ort.afdf")).unwrap(),
+            b"df-ll"
+        );
+        assert!(!dst.join("models").join("extra.bin").exists());
+
+        // Self-staging skips copy and succeeds.
+        let self_staged = stage_apo_binaries(&dst, &dst).unwrap();
+        assert_eq!(self_staged, staged_dll);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_apo_binaries_rejects_missing_required_binaries() {
+        let root =
+            std::env::temp_dir().join(format!("audioforge-stage-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("audioforge_apo.dll"), b"dll-only").unwrap();
+
+        let err = stage_apo_binaries(&src, &dst).unwrap_err();
+        assert!(err.contains("audioforge-apo-ctl.exe"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

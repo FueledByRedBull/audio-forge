@@ -18,6 +18,48 @@ const TARGET_SAMPLE_RATE: u32 = 48_000;
 #[cfg_attr(not(windows), allow(dead_code))]
 const SILENCE_BLOCK_SAMPLES: usize = 480;
 
+const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
+const AUDCLNT_E_RESOURCES_INVALIDATED: i32 = 0x8889_0026_u32 as i32;
+const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
+const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+
+const LOOPBACK_REOPEN_MIN_BACKOFF_MS: u64 = 250;
+const LOOPBACK_REOPEN_MAX_BACKOFF_MS: u64 = 2_000;
+#[cfg_attr(not(windows), allow(dead_code))]
+const LOOPBACK_REOPEN_POLL_SLICE_MS: u64 = 25;
+#[cfg_attr(not(windows), allow(dead_code))]
+const LOOPBACK_POLLING_SLEEP_MS: u64 = 5;
+#[cfg_attr(not(windows), allow(dead_code))]
+const LOOPBACK_INITIAL_OPEN_MAX_ATTEMPTS: u32 = 3;
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_device_invalidated(hr: i32) -> bool {
+    matches!(
+        hr,
+        AUDCLNT_E_DEVICE_INVALIDATED
+            | AUDCLNT_E_RESOURCES_INVALIDATED
+            | AUDCLNT_E_SERVICE_NOT_RUNNING
+    )
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_invalid_arg(hr: i32) -> bool {
+    hr == E_INVALIDARG
+}
+
+/// Bounded exponential backoff (ms) before re-opening a loopback endpoint:
+/// attempt 0 -> 250, 1 -> 500, 2 -> 1000, 3+ -> 2000.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const fn loopback_reopen_backoff_ms(attempt: u32) -> u64 {
+    let shift = if attempt >= 3 { 3 } else { attempt };
+    let delay = LOOPBACK_REOPEN_MIN_BACKOFF_MS << shift;
+    if delay > LOOPBACK_REOPEN_MAX_BACKOFF_MS {
+        LOOPBACK_REOPEN_MAX_BACKOFF_MS
+    } else {
+        delay
+    }
+}
+
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -382,8 +424,10 @@ impl Drop for WasapiLoopbackCapture {
 #[cfg(windows)]
 mod win32_loopback {
     use super::{
-        convert_and_downmix_to_mono, parse_mix_format, push_mono_samples, MixFormatInfo,
-        SILENCE_BLOCK_SAMPLES, TARGET_SAMPLE_RATE,
+        convert_and_downmix_to_mono, is_device_invalidated, is_invalid_arg,
+        loopback_reopen_backoff_ms, parse_mix_format, push_mono_samples, MixFormatInfo,
+        LOOPBACK_INITIAL_OPEN_MAX_ATTEMPTS, LOOPBACK_POLLING_SLEEP_MS,
+        LOOPBACK_REOPEN_POLL_SLICE_MS, SILENCE_BLOCK_SAMPLES, TARGET_SAMPLE_RATE,
     };
     use crate::audio::buffer::AudioProducer;
     use rubato::{
@@ -421,9 +465,6 @@ mod win32_loopback {
     const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
 
-    const AUDCLNT_E_DEVICE_INVALIDATED: Hresult = 0x8889_0004_u32 as Hresult;
-    const AUDCLNT_E_RESOURCES_INVALIDATED: Hresult = 0x8889_0026_u32 as Hresult;
-    const AUDCLNT_E_SERVICE_NOT_RUNNING: Hresult = 0x8889_0010_u32 as Hresult;
     const E_FAIL: Hresult = 0x8000_4005_u32 as Hresult;
     const E_POINTER: Hresult = 0x8000_4003_u32 as Hresult;
 
@@ -815,15 +856,6 @@ mod win32_loopback {
         }
     }
 
-    fn is_device_invalidated(hr: Hresult) -> bool {
-        matches!(
-            hr,
-            AUDCLNT_E_DEVICE_INVALIDATED
-                | AUDCLNT_E_RESOURCES_INVALIDATED
-                | AUDCLNT_E_SERVICE_NOT_RUNNING
-        )
-    }
-
     fn from_wide_ptr(ptr: *const u16) -> String {
         if ptr.is_null() {
             return String::new();
@@ -1142,6 +1174,151 @@ mod win32_loopback {
         }
     }
 
+    /// Owns an active WASAPI loopback stream. Field declaration order guarantees
+    /// `capture` is released before `client`, and `client` before `audio_event`.
+    struct LoopbackSession {
+        capture: Com<CaptureClientVtbl>,
+        client: Com<AudioClientVtbl>,
+        audio_event: Option<Event>,
+        pipeline: LoopbackPipeline,
+        friendly_name: Option<String>,
+    }
+
+    impl Drop for LoopbackSession {
+        fn drop(&mut self) {
+            // SAFETY: Client was started successfully before constructing `LoopbackSession`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { (self.client.vtbl().stop)(self.client.raw()) };
+        }
+    }
+
+    fn activate_audio_client(device: &Com<DeviceVtbl>) -> Result<Com<AudioClientVtbl>, String> {
+        let mut raw_client = null_mut();
+        // SAFETY: Activates IAudioClient on a valid IMMDevice.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let hr = (device.vtbl().activate)(
+                device.raw(),
+                &IID_AUDIO_CLIENT,
+                CLSCTX_ALL,
+                null(),
+                &mut raw_client,
+            );
+            Com::<AudioClientVtbl>::own(hr, raw_client)
+        }
+        .map_err(|hr| format!("IMMDevice::Activate(IAudioClient) failed: {hr:#010x}"))
+    }
+
+    fn open_loopback_session(hint: Option<&str>) -> Result<LoopbackSession, String> {
+        let (device, friendly_name) = open_render_device(hint)?;
+        let mut client = activate_audio_client(&device)?;
+        let mut mix_format = MixFormat::of(&client)
+            .map_err(|hr| format!("IAudioClient::GetMixFormat failed: {hr:#010x}"))?;
+        let mut format_info = parse_mix_format(mix_format.bytes())?;
+
+        // SAFETY: Client is live, mix format outlives Initialize, flags request
+        // shared-mode event-driven loopback capture.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let init_hr = unsafe {
+            (client.vtbl().initialize)(
+                client.raw(),
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                LOOPBACK_BUFFER_DURATION_HNS,
+                0,
+                mix_format.as_ptr(),
+                null(),
+            )
+        };
+
+        let audio_event = if init_hr >= 0 {
+            let event = Event::new()
+                .map_err(|hr| format!("CreateEventW for WASAPI loopback failed: {hr:#010x}"))?;
+            // SAFETY: Client is initialized and `event` outlives `client` via `LoopbackSession`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            check(unsafe { (client.vtbl().set_event_handle)(client.raw(), event.raw()) })
+                .map_err(|hr| format!("IAudioClient::SetEventHandle failed: {hr:#010x}"))?;
+            Some(event)
+        } else if is_invalid_arg(init_hr) {
+            // Older drivers reject EVENTCALLBACK with LOOPBACK (E_INVALIDARG);
+            // re-activate a clean IAudioClient and fall back to polling mode.
+            client = activate_audio_client(&device)?;
+            mix_format = MixFormat::of(&client)
+                .map_err(|hr| format!("IAudioClient::GetMixFormat failed: {hr:#010x}"))?;
+            format_info = parse_mix_format(mix_format.bytes())?;
+            // SAFETY: Fresh client, valid mix format, shared-mode polling loopback.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            check(unsafe {
+                (client.vtbl().initialize)(
+                    client.raw(),
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    LOOPBACK_BUFFER_DURATION_HNS,
+                    0,
+                    mix_format.as_ptr(),
+                    null(),
+                )
+            })
+            .map_err(|hr| {
+                format!("IAudioClient::Initialize(LOOPBACK polling fallback) failed: {hr:#010x}")
+            })?;
+            None
+        } else {
+            return Err(format!(
+                "IAudioClient::Initialize(LOOPBACK) failed: {init_hr:#010x}"
+            ));
+        };
+
+        let pipeline = LoopbackPipeline::new(format_info)?;
+
+        let mut raw_capture = null_mut();
+        // SAFETY: Valid initialized client requesting IAudioCaptureClient.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let capture = unsafe {
+            let hr = (client.vtbl().get_service)(
+                client.raw(),
+                &IID_AUDIO_CAPTURE_CLIENT,
+                &mut raw_capture,
+            );
+            Com::<CaptureClientVtbl>::own(hr, raw_capture)
+        }
+        .map_err(|hr| {
+            format!("IAudioClient::GetService(IAudioCaptureClient) failed: {hr:#010x}")
+        })?;
+
+        // SAFETY: Client is initialized and ready to start.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        check(unsafe { (client.vtbl().start)(client.raw()) })
+            .map_err(|hr| format!("IAudioClient::Start(LOOPBACK) failed: {hr:#010x}"))?;
+
+        Ok(LoopbackSession {
+            capture,
+            client,
+            audio_event,
+            pipeline,
+            friendly_name,
+        })
+    }
+
+    fn sleep_for_reopen(delay_ms: u64, stop_flag: &AtomicBool, stop_event: &Event) -> bool {
+        let mut remaining_ms = delay_ms;
+        while remaining_ms > 0 {
+            if stop_flag.load(Ordering::Acquire) {
+                return true;
+            }
+            let slice_ms = remaining_ms.min(LOOPBACK_REOPEN_POLL_SLICE_MS) as u32;
+            let stop_handle = stop_event.raw();
+            // SAFETY: `stop_event` stays open for the lifetime of the loopback thread.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let wait_res = unsafe { WaitForMultipleObjects(1, &stop_handle, 0, slice_ms) };
+            if wait_res == WAIT_OBJECT_0 || stop_flag.load(Ordering::Acquire) {
+                return true;
+            }
+            remaining_ms = remaining_ms.saturating_sub(u64::from(slice_ms));
+        }
+        stop_flag.load(Ordering::Acquire)
+    }
+
     pub(super) fn run_loopback_thread(
         hint: Option<&str>,
         mut producer: AudioProducer,
@@ -1152,135 +1329,136 @@ mod win32_loopback {
     ) {
         let _running_guard = RunningGuard(Arc::clone(&running));
 
-        let init = (|| -> Result<_, String> {
-            let apartment = ComApartment::enter()
-                .map_err(|hr| format!("CoInitializeEx for WASAPI loopback failed: {hr:#010x}"))?;
-            let audio_event = Event::new()
-                .map_err(|hr| format!("CreateEventW for WASAPI loopback failed: {hr:#010x}"))?;
-            let (device, friendly_name) = open_render_device(hint)?;
-
-            let mut raw_client = null_mut();
-            // SAFETY: Activates IAudioClient on a valid IMMDevice.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let client = unsafe {
-                let hr = (device.vtbl().activate)(
-                    device.raw(),
-                    &IID_AUDIO_CLIENT,
-                    CLSCTX_ALL,
-                    null(),
-                    &mut raw_client,
-                );
-                Com::<AudioClientVtbl>::own(hr, raw_client)
-            }
-            .map_err(|hr| format!("IMMDevice::Activate(IAudioClient) failed: {hr:#010x}"))?;
-
-            let mix_format = MixFormat::of(&client)
-                .map_err(|hr| format!("IAudioClient::GetMixFormat failed: {hr:#010x}"))?;
-            let format_info = parse_mix_format(mix_format.bytes())?;
-            let pipeline = LoopbackPipeline::new(format_info)?;
-
-            // SAFETY: Client is live, mix format outlives Initialize, flags request
-            // shared-mode event-driven loopback capture.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            check(unsafe {
-                (client.vtbl().initialize)(
-                    client.raw(),
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    LOOPBACK_BUFFER_DURATION_HNS,
-                    0,
-                    mix_format.as_ptr(),
-                    null(),
-                )
-            })
-            .map_err(|hr| format!("IAudioClient::Initialize(LOOPBACK) failed: {hr:#010x}"))?;
-
-            // SAFETY: Client is initialized and `audio_event` outlives `client`
-            // (declared earlier in this tuple/struct drop order).
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            check(unsafe { (client.vtbl().set_event_handle)(client.raw(), audio_event.raw()) })
-                .map_err(|hr| format!("IAudioClient::SetEventHandle failed: {hr:#010x}"))?;
-
-            let mut raw_capture = null_mut();
-            // SAFETY: Valid initialized client requesting IAudioCaptureClient.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let capture = unsafe {
-                let hr = (client.vtbl().get_service)(
-                    client.raw(),
-                    &IID_AUDIO_CAPTURE_CLIENT,
-                    &mut raw_capture,
-                );
-                Com::<CaptureClientVtbl>::own(hr, raw_capture)
-            }
-            .map_err(|hr| {
-                format!("IAudioClient::GetService(IAudioCaptureClient) failed: {hr:#010x}")
-            })?;
-
-            // SAFETY: Client is initialized with event callback configured.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            check(unsafe { (client.vtbl().start)(client.raw()) })
-                .map_err(|hr| format!("IAudioClient::Start(LOOPBACK) failed: {hr:#010x}"))?;
-
-            Ok((
-                apartment,
-                audio_event,
-                client,
-                capture,
-                pipeline,
-                friendly_name,
-            ))
-        })();
-
-        let (_apartment, audio_event, client, capture, mut pipeline, friendly_name) = match init {
-            Ok(state) => state,
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
+        let _apartment = match ComApartment::enter() {
+            Ok(apt) => apt,
+            Err(hr) => {
+                let _ = ready_tx.send(Err(format!(
+                    "CoInitializeEx for WASAPI loopback failed: {hr:#010x}"
+                )));
                 return;
             }
         };
 
-        running.store(true, Ordering::Release);
-        let _ = ready_tx.send(Ok(friendly_name));
+        let mut ready_tx = Some(ready_tx);
+        let mut reopen_attempt = 0_u32;
+        let mut initial_failures = 0_u32;
 
-        let waits = [stop_event.raw(), audio_event.raw()];
-        let mut last_audio_or_silence = Instant::now();
-
-        loop {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-
-            // SAFETY: Both event handles remain open for the duration of the wait.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let wait_result =
-                unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, LOOPBACK_WAIT_TIMEOUT_MS) };
-            match wait_result {
-                WAIT_OBJECT_0 => break,
-                WAIT_OBJECT_1 => match drain_packets(&capture, &mut pipeline, &mut producer) {
-                    Ok(frames) => {
-                        if frames > 0 {
-                            last_audio_or_silence = Instant::now();
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut session = match open_loopback_session(hint) {
+                Ok(session) => session,
+                Err(err) => {
+                    if ready_tx.is_some() {
+                        initial_failures = initial_failures.saturating_add(1);
+                        if initial_failures >= LOOPBACK_INITIAL_OPEN_MAX_ATTEMPTS {
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Err(err));
+                            }
+                            return;
                         }
                     }
-                    Err(hr) => {
-                        // Exit cleanly on device invalidation or unexpected capture error.
-                        let _ = is_device_invalidated(hr);
+                    let delay_ms = loopback_reopen_backoff_ms(reopen_attempt);
+                    reopen_attempt = reopen_attempt.saturating_add(1);
+                    if sleep_for_reopen(delay_ms, &stop_flag, &stop_event) {
                         break;
                     }
-                },
-                WAIT_TIMEOUT => {
-                    if stop_flag.load(Ordering::Acquire) {
-                        break;
+                    continue;
+                }
+            };
+
+            if let Some(tx) = ready_tx.take() {
+                running.store(true, Ordering::Release);
+                let _ = tx.send(Ok(session.friendly_name.clone()));
+            }
+
+            let mut delivered_packets = false;
+            let mut last_audio_or_silence = Instant::now();
+            let mut reopen_needed = false;
+
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+
+                if let Some(audio_event) = session.audio_event.as_ref() {
+                    let waits = [stop_event.raw(), audio_event.raw()];
+                    // SAFETY: Both event handles remain open for the duration of the wait.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    let wait_result = unsafe {
+                        WaitForMultipleObjects(2, waits.as_ptr(), 0, LOOPBACK_WAIT_TIMEOUT_MS)
+                    };
+                    match wait_result {
+                        WAIT_OBJECT_0 => break,
+                        WAIT_OBJECT_1 => {
+                            match drain_packets(
+                                &session.capture,
+                                &mut session.pipeline,
+                                &mut producer,
+                            ) {
+                                Ok(frames) => {
+                                    if frames > 0 {
+                                        last_audio_or_silence = Instant::now();
+                                        if !delivered_packets {
+                                            delivered_packets = true;
+                                            reopen_attempt = 0;
+                                        }
+                                    }
+                                }
+                                Err(hr) => {
+                                    reopen_needed = is_device_invalidated(hr);
+                                    break;
+                                }
+                            }
+                        }
+                        WAIT_TIMEOUT => {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            // Drain any packets queued without firing an event, otherwise emit
+                            // bounded 10 ms silence blocks so silent endpoints do not stall AEC3.
+                            match drain_packets(
+                                &session.capture,
+                                &mut session.pipeline,
+                                &mut producer,
+                            ) {
+                                Ok(frames) if frames > 0 => {
+                                    last_audio_or_silence = Instant::now();
+                                    if !delivered_packets {
+                                        delivered_packets = true;
+                                        reopen_attempt = 0;
+                                    }
+                                }
+                                Ok(_) => {
+                                    if last_audio_or_silence.elapsed() >= SILENCE_TIMEOUT_THRESHOLD
+                                    {
+                                        session.pipeline.emit_timeout_silence(&mut producer);
+                                        last_audio_or_silence += SILENCE_CADENCE;
+                                        if last_audio_or_silence.elapsed()
+                                            >= SILENCE_TIMEOUT_THRESHOLD
+                                        {
+                                            last_audio_or_silence = Instant::now();
+                                        }
+                                    }
+                                }
+                                Err(hr) => {
+                                    reopen_needed = is_device_invalidated(hr);
+                                    break;
+                                }
+                            }
+                        }
+                        _ => break,
                     }
-                    // Drain any packets queued without firing an event, otherwise emit
-                    // bounded 10 ms silence blocks so silent endpoints do not stall AEC3.
-                    match drain_packets(&capture, &mut pipeline, &mut producer) {
+                } else {
+                    match drain_packets(&session.capture, &mut session.pipeline, &mut producer) {
                         Ok(frames) if frames > 0 => {
                             last_audio_or_silence = Instant::now();
+                            if !delivered_packets {
+                                delivered_packets = true;
+                                reopen_attempt = 0;
+                            }
                         }
                         Ok(_) => {
                             if last_audio_or_silence.elapsed() >= SILENCE_TIMEOUT_THRESHOLD {
-                                pipeline.emit_timeout_silence(&mut producer);
+                                session.pipeline.emit_timeout_silence(&mut producer);
                                 last_audio_or_silence += SILENCE_CADENCE;
                                 if last_audio_or_silence.elapsed() >= SILENCE_TIMEOUT_THRESHOLD {
                                     last_audio_or_silence = Instant::now();
@@ -1288,21 +1466,29 @@ mod win32_loopback {
                             }
                         }
                         Err(hr) => {
-                            let _ = is_device_invalidated(hr);
+                            reopen_needed = is_device_invalidated(hr);
                             break;
                         }
                     }
+                    if sleep_for_reopen(LOOPBACK_POLLING_SLEEP_MS, &stop_flag, &stop_event) {
+                        break;
+                    }
                 }
-                _ => break,
+            }
+
+            // Explicitly stop and release the capture client, audio client, and
+            // event handle before backing off and re-opening the render endpoint.
+            drop(session);
+
+            if !reopen_needed || stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let delay_ms = loopback_reopen_backoff_ms(reopen_attempt);
+            reopen_attempt = reopen_attempt.saturating_add(1);
+            if sleep_for_reopen(delay_ms, &stop_flag, &stop_event) {
+                break;
             }
         }
-
-        // SAFETY: Client was started successfully above and is still valid.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { (client.vtbl().stop)(client.raw()) };
-        // Explicit drop ordering: release COM interfaces before `audio_event` and `_apartment`.
-        drop(capture);
-        drop(client);
     }
 }
 
@@ -1424,6 +1610,26 @@ mod tests {
         capture.stop();
         capture.stop();
         assert!(!capture.is_running());
+    }
+
+    #[test]
+    fn reopen_backoff_and_hresult_classification() {
+        assert_eq!(loopback_reopen_backoff_ms(0), 250);
+        assert_eq!(loopback_reopen_backoff_ms(1), 500);
+        assert_eq!(loopback_reopen_backoff_ms(2), 1_000);
+        assert_eq!(loopback_reopen_backoff_ms(3), 2_000);
+        assert_eq!(loopback_reopen_backoff_ms(10), 2_000);
+        assert_eq!(loopback_reopen_backoff_ms(u32::MAX), 2_000);
+
+        assert!(is_device_invalidated(AUDCLNT_E_DEVICE_INVALIDATED));
+        assert!(is_device_invalidated(AUDCLNT_E_RESOURCES_INVALIDATED));
+        assert!(is_device_invalidated(AUDCLNT_E_SERVICE_NOT_RUNNING));
+        assert!(!is_device_invalidated(E_INVALIDARG));
+        assert!(!is_device_invalidated(0));
+
+        assert!(is_invalid_arg(E_INVALIDARG));
+        assert!(!is_invalid_arg(AUDCLNT_E_DEVICE_INVALIDATED));
+        assert!(!is_invalid_arg(0));
     }
 
     #[cfg(not(windows))]

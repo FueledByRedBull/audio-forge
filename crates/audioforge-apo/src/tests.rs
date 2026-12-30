@@ -29,7 +29,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
 /// Serializes tests that observe process-global `DLL_LOCK_COUNT`.
-static COM_LOCK_TEST_GUARD: Mutex<()> = Mutex::new(());
+pub(crate) static COM_LOCK_TEST_GUARD: Mutex<()> = Mutex::new(());
 
 // ---- Thread-local counting allocator for zero-alloc RT verification ----
 
@@ -327,14 +327,19 @@ fn com_aggregation_contract_and_delegation() {
             &mut ignored,
         );
     }
-    assert_eq!(outer.add_ref_calls.load(Ordering::Relaxed), 1);
+    // Inner QI for a delegating tearoff delegates its AddRef to `outer` (+1),
+    // plus the explicit `apo->AddRef()` above (+1) = 2 total outer AddRefs.
+    assert_eq!(outer.add_ref_calls.load(Ordering::Relaxed), 2);
     assert_eq!(outer.release_calls.load(Ordering::Relaxed), 1);
     assert_eq!(outer.qi_calls.load(Ordering::Relaxed), 1);
 
-    // Balance the inner AddRef taken by inner QI for `apo_ptr`, then release inner and factory.
+    // Release the delegating `apo_ptr` (balances outer AddRef from inner QI),
+    // then release the single non-delegating `inner_unk` reference and factory.
     unsafe {
-        ((*(*inner_unk).lp_vtbl).release)(inner_unk);
-        ((*(*inner_unk).lp_vtbl).release)(inner_unk);
+        let _ = ((*(*apo_hdr).lp_vtbl).release)(apo_ptr.cast());
+        assert_eq!(outer.release_calls.load(Ordering::Relaxed), 2);
+        let inner_remaining = ((*(*inner_unk).lp_vtbl).release)(inner_unk);
+        assert_eq!(inner_remaining, 0);
         release_raw(cf);
     }
     assert_eq!(dll_lock_count(), locks_before);

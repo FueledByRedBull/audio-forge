@@ -9,13 +9,14 @@ use crate::engine::{ApoEngine, AuxRenderRing};
 use crate::neural_loader::{NeuralLoader, NeuralSharedState};
 use crate::safety::{catch_abi_panic, MxcsrGuard};
 use crate::DLL_LOCK_COUNT;
+use audioforge_apo_ipc::abi::{APO_SLOT_EFX, APO_SLOT_MFX};
 use audioforge_apo_ipc::mapping::{default_state_path, MappedApoState};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use core::ptr::{null_mut, read_unaligned};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// COM `HRESULT` type.
 pub type HRESULT = i32;
@@ -187,6 +188,34 @@ pub const IID_IAPO_AUXILIARY_INPUT_RT: Guid = Guid::new(
     0x49A0,
     [0xB1, 0xB2, 0xB6, 0x6F, 0x01, 0x79, 0x43, 0xAB],
 );
+/// `AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION`
+/// `{6F64ADBE-8211-11E2-8C70-2C27D7F001FA}` (Windows SDK `10.0.26100.0` `shared/ksmedia.h`).
+pub const AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION: Guid = Guid::new(
+    0x6F64_ADBE,
+    0x8211,
+    0x11E2,
+    [0x8C, 0x70, 0x2C, 0x27, 0xD7, 0xF0, 0x01, 0xFA],
+);
+
+/// `AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION`
+/// `{6F64ADBF-8211-11E2-8C70-2C27D7F001FA}` (Windows SDK `10.0.26100.0` `shared/ksmedia.h`).
+/// Note: `{E07F903F-62FD-4E60-8CDD-DEA7236665B5}` is `KSNODETYPE_NOISE_SUPPRESS`.
+pub const AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION: Guid = Guid::new(
+    0x6F64_ADBF,
+    0x8211,
+    0x11E2,
+    [0x8C, 0x70, 0x2C, 0x27, 0xD7, 0xF0, 0x01, 0xFA],
+);
+
+/// `AUDIO_EFFECT_TYPE_OTHER` `{9B40C97E-3B60-4763-B7A1-0D388D964B4A}`.
+/// Note: not defined in Windows SDK `10.0.26100.0` `shared/ksmedia.h`.
+pub const AUDIO_EFFECT_TYPE_OTHER: Guid = Guid::new(
+    0x9B40_C97E,
+    0x3B60,
+    0x4763,
+    [0xB7, 0xA1, 0x0D, 0x38, 0x8D, 0x96, 0x4B, 0x4A],
+);
+
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` `{00000003-0000-0010-8000-00AA00389B71}`
 pub const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid::new(
     0x0000_0003,
@@ -196,6 +225,54 @@ pub const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid::new(
 );
 
 // ---- SDK-verified `#[repr(C)]` ABI structs ----
+
+/// `APOInitBaseStruct` (`um/audioenginebaseapo.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ApoInitBaseStruct {
+    pub cb_size: u32,
+    pub clsid: Guid,
+}
+
+/// `APOInitSystemEffects` (`um/audioenginebaseapo.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ApoInitSystemEffects {
+    pub apo_init: ApoInitBaseStruct,
+    pub p_apo_endpoint_properties: *mut c_void,
+    pub p_apo_system_effects_properties: *mut c_void,
+    pub p_reserved: *mut c_void,
+    pub p_device_collection: *mut c_void,
+}
+
+/// `APOInitSystemEffects2` (`um/audioenginebaseapo.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ApoInitSystemEffects2 {
+    pub apo_init: ApoInitBaseStruct,
+    pub p_apo_endpoint_properties: *mut c_void,
+    pub p_apo_system_effects_properties: *mut c_void,
+    pub p_reserved: *mut c_void,
+    pub p_device_collection: *mut c_void,
+    pub n_software_io_device_in_collection: u32,
+    pub n_software_io_connector_index: u32,
+    pub audio_processing_mode: Guid,
+    pub initialize_for_discovery_only: i32,
+}
+
+/// `APOInitSystemEffects3` (`um/audioengineextensionapo.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ApoInitSystemEffects3 {
+    pub apo_init: ApoInitBaseStruct,
+    pub p_apo_endpoint_properties: *mut c_void,
+    pub p_service_provider: *mut c_void,
+    pub p_device_collection: *mut c_void,
+    pub n_software_io_device_in_collection: u32,
+    pub n_software_io_connector_index: u32,
+    pub audio_processing_mode: Guid,
+    pub initialize_for_discovery_only: i32,
+}
 
 /// `UNCOMPRESSEDAUDIOFORMAT` (`um/audiomediatype.h`).
 #[repr(C)]
@@ -526,6 +603,18 @@ pub struct ApoObject {
 
     ref_count: AtomicU32,
     is_aec_mfx: bool,
+    /// Lock-free mirrored control state read/written by COM control queries
+    /// without ever dereferencing `core.get()` concurrently with `APOProcess`.
+    locked: AtomicBool,
+    latency_hns: AtomicI64,
+    channels: AtomicU32,
+    is_bypassed: AtomicBool,
+    reset_pending: AtomicBool,
+    active_slot: AtomicU8,
+    /// Non-RT mutex serializing `Initialize`, `LockForProcess`,
+    /// `UnlockForProcess`, and unlocked `Reset`. NEVER touched by `APOProcess`
+    /// or `AcceptInput`.
+    control_lock: Mutex<()>,
     /// Un-AddRef'd outer `IUnknown` (self's `inner_unknown` when non-aggregated).
     punk_outer: *mut IUnknown,
     /// Lock-free auxiliary render reference ring shared between `AcceptInput` and `APOProcess`.
@@ -545,6 +634,14 @@ impl ApoObject {
             Arc::clone(&aux_ring),
             shared_state,
         );
+        let initial_latency = engine.latency_hns();
+        let initial_channels = engine.channels();
+        let initial_bypassed = engine.is_bypassed();
+        let initial_slot = if is_aec_mfx {
+            APO_SLOT_MFX as u8
+        } else {
+            APO_SLOT_EFX as u8
+        };
         let neural_loader = NeuralLoader::new(neural_shared);
 
         let mut boxed = Box::new(Self {
@@ -590,6 +687,13 @@ impl ApoObject {
             },
             ref_count: AtomicU32::new(1),
             is_aec_mfx,
+            locked: AtomicBool::new(false),
+            latency_hns: AtomicI64::new(initial_latency),
+            channels: AtomicU32::new(initial_channels),
+            is_bypassed: AtomicBool::new(initial_bypassed),
+            reset_pending: AtomicBool::new(false),
+            active_slot: AtomicU8::new(initial_slot),
+            control_lock: Mutex::new(()),
             punk_outer: null_mut(),
             aux_ring,
             core: UnsafeCell::new(ApoCore {
@@ -612,6 +716,23 @@ impl ApoObject {
         boxed.aux_rt.owner = raw;
         boxed.punk_outer = (&mut boxed.inner_unknown as *mut InterfaceSlot<IUnknownVtbl>).cast();
         boxed
+    }
+
+    #[inline]
+    fn effect_type_ids(&self) -> &'static [Guid] {
+        if self.is_aec_mfx {
+            &[
+                AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION,
+                AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION,
+            ]
+        } else {
+            &[AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION]
+        }
+    }
+
+    #[inline]
+    fn supports_effect_id(&self, effect_id: Guid) -> bool {
+        self.effect_type_ids().contains(&effect_id)
     }
 
     #[inline]
@@ -737,7 +858,15 @@ unsafe fn inner_query_interface_raw(
         return E_NOINTERFACE;
     };
 
-    inner_add_ref_raw(obj);
+    if *iid == IID_IUNKNOWN {
+        inner_add_ref_raw(obj);
+    } else {
+        // Delegating tearoffs forward Release() to `punk_outer`, so QI must
+        // delegate AddRef() to `punk_outer` as well (when non-aggregated,
+        // `punk_outer` points to `inner_unknown`).
+        let outer = (*obj).punk_outer;
+        ((*(*outer).lp_vtbl).add_ref)(outer);
+    }
     *ppv = ptr;
     S_OK
 }
@@ -900,6 +1029,18 @@ unsafe fn check_format_supported(
 unsafe extern "system" fn apo_reset(this: *mut c_void) -> HRESULT {
     catch_abi_panic(E_FAIL, || {
         let obj = owner_from_slot::<IAudioProcessingObjectVtbl>(this);
+        if (*obj).locked.load(Ordering::Acquire) {
+            (*obj).reset_pending.store(true, Ordering::Release);
+            return S_OK;
+        }
+        let _guard = (*obj)
+            .control_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if (*obj).locked.load(Ordering::Acquire) {
+            (*obj).reset_pending.store(true, Ordering::Release);
+            return S_OK;
+        }
         let core = &mut *(*obj).core.get();
         core.engine.reset();
         S_OK
@@ -912,8 +1053,7 @@ unsafe extern "system" fn apo_get_latency(this: *mut c_void, p_time: *mut i64) -
             return E_POINTER;
         }
         let obj = owner_from_slot::<IAudioProcessingObjectVtbl>(this);
-        let core = &*(*obj).core.get();
-        *p_time = core.engine.latency_hns();
+        *p_time = (*obj).latency_hns.load(Ordering::Acquire);
         S_OK
     })
 }
@@ -992,24 +1132,63 @@ unsafe extern "system" fn apo_get_registration_properties(
     })
 }
 
+unsafe fn detect_apo_slot(is_aec_mfx: bool, cb_data_size: u32, pby_data: *mut u8) -> u32 {
+    let default_slot = if is_aec_mfx {
+        APO_SLOT_MFX
+    } else {
+        APO_SLOT_EFX
+    };
+    let size = cb_data_size as usize;
+    if pby_data.is_null() || size < size_of::<ApoInitBaseStruct>() {
+        return default_slot;
+    }
+    // SAFETY: Caller verified `pby_data` is non-null and at least `ApoInitBaseStruct` bytes.
+    let base = read_unaligned(pby_data.cast::<ApoInitBaseStruct>());
+    if (base.cb_size as usize) > size || (base.cb_size as usize) < size_of::<ApoInitBaseStruct>() {
+        return default_slot;
+    }
+    let recognized_size = size >= size_of::<ApoInitSystemEffects>()
+        || size >= size_of::<ApoInitSystemEffects3>()
+        || size >= size_of::<ApoInitSystemEffects2>();
+    if !recognized_size {
+        return default_slot;
+    }
+    if base.clsid == AUDIOFORGE_AEC_MFX_APO_CLSID {
+        APO_SLOT_MFX
+    } else if base.clsid == AUDIOFORGE_CAPTURE_APO_CLSID {
+        APO_SLOT_EFX
+    } else {
+        default_slot
+    }
+}
+
 unsafe extern "system" fn apo_initialize(
     this: *mut c_void,
-    _cb_data_size: u32,
-    _pby_data: *mut u8,
+    cb_data_size: u32,
+    pby_data: *mut u8,
 ) -> HRESULT {
     catch_abi_panic(E_FAIL, || {
         let obj = owner_from_slot::<IAudioProcessingObjectVtbl>(this);
+        let _guard = (*obj)
+            .control_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let core = &mut *(*obj).core.get();
         if core.initialized {
             return APOERR_ALREADY_INITIALIZED;
         }
+        let slot = detect_apo_slot((*obj).is_aec_mfx, cb_data_size, pby_data);
+        (*obj).active_slot.store(slot as u8, Ordering::Release);
+        core.engine.set_active_slot(slot);
         if core.engine.shared_state().is_none() {
             let path = default_state_path();
             if let Ok(mapped) = MappedApoState::open_existing(&path) {
                 core.engine.set_shared_state(Some(Arc::new(mapped)));
             }
         }
-        core.neural_loader.start(core.engine.sample_rate());
+        // Start ORT/DeepFilter loading immediately; Silero VAD waits until
+        // `LockForProcess` supplies the real negotiated stream sample rate.
+        core.neural_loader.start(None);
         core.initialized = true;
         S_OK
     })
@@ -1046,8 +1225,7 @@ unsafe extern "system" fn apo_get_input_channel_count(
             return E_POINTER;
         }
         let obj = owner_from_slot::<IAudioProcessingObjectVtbl>(this);
-        let core = &*(*obj).core.get();
-        *pu32_channel_count = core.engine.channels();
+        *pu32_channel_count = (*obj).channels.load(Ordering::Acquire);
         S_OK
     })
 }
@@ -1072,31 +1250,64 @@ unsafe extern "system" fn apo_rt_process(
             return;
         }
         let obj = owner_from_slot::<IAudioProcessingObjectRTVtbl>(this);
-        let core = &mut *(*obj).core.get();
-        if !core.engine.is_locked() {
+        if !(*obj).locked.load(Ordering::Acquire) {
             return;
         }
+        let core = &mut *(*obj).core.get();
+        if (*obj).reset_pending.swap(false, Ordering::AcqRel) {
+            core.engine.reset();
+        }
+        core.engine
+            .set_host_bypass((*obj).is_bypassed.load(Ordering::Relaxed));
+
+        let capture_qpc = if (*in_prop).u32_signature == APO_CONNECTION_PROPERTY_V2_SIGNATURE {
+            let v2 = in_prop.cast::<ApoConnectionPropertyV2>();
+            let qpc = (*v2).u64_qpc_time;
+            (qpc != 0).then_some(qpc)
+        } else {
+            None
+        };
+
         let frames = (*in_prop).u32_valid_frame_count as usize;
-        let channels = core.engine.channels().max(1) as usize;
-        let total = frames.saturating_mul(channels);
+        let clamped = frames.min(core.engine.max_frames());
+        let channels = (*obj).channels.load(Ordering::Acquire).max(1) as usize;
+        let out_total = frames.saturating_mul(channels);
+        let clamped_total = clamped.saturating_mul(channels);
         let out_buf_ptr = (*out_prop).p_buffer as *mut f32;
-        if out_buf_ptr.is_null() || total == 0 {
-            (*out_prop).u32_valid_frame_count = frames as u32;
+        if out_buf_ptr.is_null() || out_total == 0 {
+            (*out_prop).u32_valid_frame_count = clamped as u32;
             (*out_prop).u32_buffer_flags = (*in_prop).u32_buffer_flags;
             return;
         }
-        let out_slice = core::slice::from_raw_parts_mut(out_buf_ptr, total);
+        let out_slice = core::slice::from_raw_parts_mut(out_buf_ptr, out_total);
         let flags = (*in_prop).u32_buffer_flags;
         if flags == BUFFER_SILENT || (*in_prop).p_buffer == 0 {
-            out_slice.fill(0.0);
-            core.engine.process_block_inplace(out_slice, frames);
+            if clamped_total > 0 {
+                out_slice[..clamped_total].fill(0.0);
+                core.engine.process_block_inplace_with_qpc(
+                    &mut out_slice[..clamped_total],
+                    clamped,
+                    capture_qpc,
+                );
+            }
         } else if flags == BUFFER_VALID {
             if (*in_prop).p_buffer == (*out_prop).p_buffer {
-                core.engine.process_block_inplace(out_slice, frames);
-            } else {
+                if clamped_total > 0 {
+                    core.engine.process_block_inplace_with_qpc(
+                        &mut out_slice[..clamped_total],
+                        clamped,
+                        capture_qpc,
+                    );
+                }
+            } else if clamped_total > 0 {
                 let in_slice =
-                    core::slice::from_raw_parts((*in_prop).p_buffer as *const f32, total);
-                core.engine.process_block(in_slice, out_slice, frames);
+                    core::slice::from_raw_parts((*in_prop).p_buffer as *const f32, clamped_total);
+                core.engine.process_block_with_qpc(
+                    in_slice,
+                    &mut out_slice[..clamped_total],
+                    clamped,
+                    capture_qpc,
+                );
             }
         } else {
             out_slice.fill(0.0);
@@ -1104,7 +1315,13 @@ unsafe extern "system" fn apo_rt_process(
             (*out_prop).u32_buffer_flags = BUFFER_INVALID;
             return;
         }
-        (*out_prop).u32_valid_frame_count = frames as u32;
+        if frames > clamped {
+            out_slice[clamped_total..out_total].fill(0.0);
+        }
+        (*obj)
+            .latency_hns
+            .store(core.engine.latency_hns(), Ordering::Release);
+        (*out_prop).u32_valid_frame_count = clamped as u32;
         (*out_prop).u32_buffer_flags = BUFFER_VALID;
     });
 }
@@ -1134,10 +1351,14 @@ unsafe extern "system" fn apo_lock_for_process(
 ) -> HRESULT {
     catch_abi_panic(E_FAIL, || {
         let obj = owner_from_slot::<IAudioProcessingObjectConfigurationVtbl>(this);
-        let core = &mut *(*obj).core.get();
-        if core.engine.is_locked() {
+        let _guard = (*obj)
+            .control_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if (*obj).locked.load(Ordering::Acquire) {
             return APOERR_APO_LOCKED;
         }
+        let core = &mut *(*obj).core.get();
         if num_in != 1 || num_out != 1 || pp_in.is_null() || pp_out.is_null() {
             return APOERR_NUM_CONNECTIONS_INVALID;
         }
@@ -1174,7 +1395,16 @@ unsafe extern "system" fn apo_lock_for_process(
         }
         core.engine
             .lock_for_process(sample_rate, channels, max_frames);
-        core.neural_loader.start(sample_rate);
+        core.neural_loader.start(Some(sample_rate));
+        (*obj).channels.store(channels, Ordering::Release);
+        (*obj)
+            .latency_hns
+            .store(core.engine.latency_hns(), Ordering::Release);
+        (*obj)
+            .active_slot
+            .store(core.engine.active_slot() as u8, Ordering::Release);
+        (*obj).reset_pending.store(false, Ordering::Release);
+        (*obj).locked.store(true, Ordering::Release);
         S_OK
     })
 }
@@ -1182,11 +1412,20 @@ unsafe extern "system" fn apo_lock_for_process(
 unsafe extern "system" fn apo_unlock_for_process(this: *mut c_void) -> HRESULT {
     catch_abi_panic(E_FAIL, || {
         let obj = owner_from_slot::<IAudioProcessingObjectConfigurationVtbl>(this);
-        let core = &mut *(*obj).core.get();
-        if !core.engine.is_locked() {
+        let _guard = (*obj)
+            .control_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !(*obj).locked.load(Ordering::Acquire) {
             return APOERR_ALREADY_UNLOCKED;
         }
+        let core = &mut *(*obj).core.get();
         core.engine.unlock_for_process();
+        (*obj)
+            .latency_hns
+            .store(core.engine.latency_hns(), Ordering::Release);
+        (*obj).reset_pending.store(false, Ordering::Release);
+        (*obj).locked.store(false, Ordering::Release);
         S_OK
     })
 }
@@ -1206,13 +1445,18 @@ unsafe extern "system" fn effects2_get_effects_list(
         *pp_effects_ids = null_mut();
         *pc_effects = 0;
         let obj = owner_from_slot::<IAudioSystemEffects2Vtbl>(this);
-        let raw = com_task_alloc(size_of::<Guid>());
+        let ids = (*obj).effect_type_ids();
+        let bytes = core::mem::size_of_val(ids);
+        let raw = com_task_alloc(bytes);
         if raw.is_null() {
             return E_OUTOFMEMORY;
         }
-        raw.cast::<Guid>().write((*obj).clsid());
-        *pp_effects_ids = raw.cast::<Guid>();
-        *pc_effects = 1;
+        let dst = raw.cast::<Guid>();
+        for (i, id) in ids.iter().enumerate() {
+            dst.add(i).write(*id);
+        }
+        *pp_effects_ids = dst;
+        *pc_effects = ids.len() as u32;
         S_OK
     })
 }
@@ -1239,23 +1483,27 @@ unsafe extern "system" fn effects3_get_controllable_list(
         *effects = null_mut();
         *num_effects = 0;
         let obj = owner_from_slot::<IAudioSystemEffects3Vtbl>(this);
-        let core = &*(*obj).core.get();
-        let raw = com_task_alloc(size_of::<AudioSystemEffect>());
+        let ids = (*obj).effect_type_ids();
+        let bytes = ids.len() * size_of::<AudioSystemEffect>();
+        let raw = com_task_alloc(bytes);
         if raw.is_null() {
             return E_OUTOFMEMORY;
         }
-        let state = if core.engine.is_bypassed() {
+        let state = if (*obj).is_bypassed.load(Ordering::Acquire) {
             AUDIO_SYSTEMEFFECT_STATE_OFF
         } else {
             AUDIO_SYSTEMEFFECT_STATE_ON
         };
-        raw.cast::<AudioSystemEffect>().write(AudioSystemEffect {
-            id: (*obj).clsid(),
-            can_set_state: 1,
-            state,
-        });
-        *effects = raw.cast::<AudioSystemEffect>();
-        *num_effects = 1;
+        let dst = raw.cast::<AudioSystemEffect>();
+        for (i, id) in ids.iter().enumerate() {
+            dst.add(i).write(AudioSystemEffect {
+                id: *id,
+                can_set_state: 1,
+                state,
+            });
+        }
+        *effects = dst;
+        *num_effects = ids.len() as u32;
         S_OK
     })
 }
@@ -1267,16 +1515,12 @@ unsafe extern "system" fn effects3_set_effect_state(
 ) -> HRESULT {
     catch_abi_panic(E_FAIL, || {
         let obj = owner_from_slot::<IAudioSystemEffects3Vtbl>(this);
-        if effect_id != (*obj).clsid() {
+        if !(*obj).supports_effect_id(effect_id) {
             return E_INVALIDARG;
         }
-        let core = &*(*obj).core.get();
-        if let Some(shared) = core.engine.shared_state() {
-            if let Some(mut params) = shared.try_read_params() {
-                params.bypass = u8::from(state == AUDIO_SYSTEMEFFECT_STATE_OFF);
-                shared.write_params(&params);
-            }
-        }
+        (*obj)
+            .is_bypassed
+            .store(state == AUDIO_SYSTEMEFFECT_STATE_OFF, Ordering::Release);
         S_OK
     })
 }
@@ -1606,4 +1850,445 @@ const _: () = {
 
 // Keep `null` used across cfg variations without warnings.
 #[allow(dead_code)]
-const _UNUSED_NULL_CHECK: *const c_void = null();
+const _UNUSED_NULL_CHECK: *const c_void = core::ptr::null();
+
+#[cfg(test)]
+mod remediation_tests {
+    use super::*;
+
+    #[repr(C)]
+    struct TrackingOuterUnknown {
+        lp_vtbl: *const IUnknownVtbl,
+        ref_count: AtomicU32,
+        destroyed: AtomicBool,
+    }
+
+    static TRACKING_OUTER_VTBL: IUnknownVtbl = IUnknownVtbl {
+        query_interface: tracking_outer_qi,
+        add_ref: tracking_outer_add_ref,
+        release: tracking_outer_release,
+    };
+
+    unsafe extern "system" fn tracking_outer_qi(
+        _this: *mut IUnknown,
+        _riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        if !ppv.is_null() {
+            *ppv = null_mut();
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn tracking_outer_add_ref(this: *mut IUnknown) -> u32 {
+        let outer = &*(this.cast::<TrackingOuterUnknown>());
+        outer.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn tracking_outer_release(this: *mut IUnknown) -> u32 {
+        let outer = &*(this.cast::<TrackingOuterUnknown>());
+        let prev = outer.ref_count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            outer.destroyed.store(true, Ordering::Release);
+        }
+        prev - 1
+    }
+
+    #[repr(C)]
+    struct MockFmt {
+        lp_vtbl: *const IAudioMediaTypeVtbl,
+        format: UncompressedAudioFormat,
+    }
+
+    static MOCK_FMT_VTBL: IAudioMediaTypeVtbl = IAudioMediaTypeVtbl {
+        query_interface: mock_fmt_qi,
+        add_ref: mock_fmt_add_ref,
+        release: mock_fmt_release,
+        is_compressed_format: mock_fmt_compressed,
+        is_equal: mock_fmt_equal,
+        get_audio_format: mock_fmt_audio_format,
+        get_uncompressed_audio_format: mock_fmt_uncompressed,
+    };
+
+    unsafe extern "system" fn mock_fmt_qi(
+        _this: *mut IAudioMediaType,
+        _riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        if !ppv.is_null() {
+            *ppv = null_mut();
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "system" fn mock_fmt_add_ref(_this: *mut IAudioMediaType) -> u32 {
+        2
+    }
+    unsafe extern "system" fn mock_fmt_release(_this: *mut IAudioMediaType) -> u32 {
+        1
+    }
+    unsafe extern "system" fn mock_fmt_compressed(
+        _this: *mut IAudioMediaType,
+        pf: *mut i32,
+    ) -> HRESULT {
+        *pf = 0;
+        S_OK
+    }
+    unsafe extern "system" fn mock_fmt_equal(
+        _this: *mut IAudioMediaType,
+        _other: *mut IAudioMediaType,
+        flags: *mut u32,
+    ) -> HRESULT {
+        *flags = 0;
+        S_OK
+    }
+    unsafe extern "system" fn mock_fmt_audio_format(_this: *mut IAudioMediaType) -> *const c_void {
+        core::ptr::null()
+    }
+    unsafe extern "system" fn mock_fmt_uncompressed(
+        this: *mut IAudioMediaType,
+        out: *mut UncompressedAudioFormat,
+    ) -> HRESULT {
+        *out = (*(this.cast::<MockFmt>())).format;
+        S_OK
+    }
+
+    #[test]
+    fn com_aggregation_qi_delegates_addref_to_outer() {
+        let _guard = crate::tests::COM_LOCK_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut outer = TrackingOuterUnknown {
+            lp_vtbl: &TRACKING_OUTER_VTBL,
+            ref_count: AtomicU32::new(1),
+            destroyed: AtomicBool::new(false),
+        };
+        let outer_ptr = (&mut outer as *mut TrackingOuterUnknown).cast::<IUnknown>();
+
+        let mut inner_ptr: *mut c_void = null_mut();
+        let hr =
+            create_apo_instance_for_test(false, None, outer_ptr, &IID_IUNKNOWN, &mut inner_ptr);
+        assert_eq!(hr, S_OK);
+        assert!(!inner_ptr.is_null());
+
+        let inner_unk = inner_ptr.cast::<IUnknown>();
+        let owner = unsafe { owner_from_slot::<IUnknownVtbl>(inner_ptr) };
+        assert_eq!(outer.ref_count.load(Ordering::Acquire), 1);
+        assert_eq!(unsafe { (*owner).ref_count.load(Ordering::Acquire) }, 1);
+
+        // QI for delegating tearoff MUST increment outer refcount and keep inner at 1.
+        let mut apo_ptr: *mut c_void = null_mut();
+        let hr_qi = unsafe {
+            ((*(*inner_unk).lp_vtbl).query_interface)(
+                inner_unk,
+                &IID_IAUDIO_PROCESSING_OBJECT,
+                &mut apo_ptr,
+            )
+        };
+        assert_eq!(hr_qi, S_OK);
+        assert!(!apo_ptr.is_null());
+        assert_eq!(outer.ref_count.load(Ordering::Acquire), 2);
+        assert_eq!(unsafe { (*owner).ref_count.load(Ordering::Acquire) }, 1);
+
+        // Releasing pApo decrements outer back to 1 without destroying outer or inner.
+        let apo_vtbl = unsafe { &*(*apo_ptr.cast::<*const IAudioProcessingObjectVtbl>()) };
+        let outer_after = unsafe { (apo_vtbl.release)(apo_ptr) };
+        assert_eq!(outer_after, 1);
+        assert_eq!(outer.ref_count.load(Ordering::Acquire), 1);
+        assert!(!outer.destroyed.load(Ordering::Acquire));
+        assert_eq!(unsafe { (*owner).ref_count.load(Ordering::Acquire) }, 1);
+
+        // Releasing inner destroys inner (0) while leaving outer untouched at 1.
+        let inner_after = unsafe { ((*(*inner_unk).lp_vtbl).release)(inner_unk) };
+        assert_eq!(inner_after, 0);
+        assert_eq!(outer.ref_count.load(Ordering::Acquire), 1);
+        assert!(!outer.destroyed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn apo_process_clamps_valid_frame_count_and_zero_fills_tail() {
+        let _guard = crate::tests::COM_LOCK_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut unk_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            create_apo_instance_for_test(false, None, null_mut(), &IID_IUNKNOWN, &mut unk_ptr),
+            S_OK
+        );
+        let unk = unk_ptr.cast::<IUnknown>();
+        let mut cfg_ptr: *mut c_void = null_mut();
+        let mut rt_ptr: *mut c_void = null_mut();
+        let mut apo_ptr: *mut c_void = null_mut();
+        unsafe {
+            assert_eq!(
+                ((*(*unk).lp_vtbl).query_interface)(
+                    unk,
+                    &IID_IAUDIO_PROCESSING_OBJECT_CONFIGURATION,
+                    &mut cfg_ptr
+                ),
+                S_OK
+            );
+            assert_eq!(
+                ((*(*unk).lp_vtbl).query_interface)(
+                    unk,
+                    &IID_IAUDIO_PROCESSING_OBJECT_RT,
+                    &mut rt_ptr
+                ),
+                S_OK
+            );
+            assert_eq!(
+                ((*(*unk).lp_vtbl).query_interface)(
+                    unk,
+                    &IID_IAUDIO_PROCESSING_OBJECT,
+                    &mut apo_ptr
+                ),
+                S_OK
+            );
+        }
+
+        let mut fmt = MockFmt {
+            lp_vtbl: &MOCK_FMT_VTBL,
+            format: UncompressedAudioFormat {
+                guid_format_type: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                dw_samples_per_frame: 2,
+                dw_bytes_per_sample_container: 4,
+                dw_valid_bits_per_sample: 32,
+                f_frames_per_second: 48_000.0,
+                dw_channel_mask: 0x3,
+            },
+        };
+        let fmt_ptr = (&mut fmt as *mut MockFmt).cast::<IAudioMediaType>();
+
+        let max_frames = 128_u32;
+        let requested_frames = 256_u32;
+        let channels = 2_usize;
+        let mut in_buf = vec![0.25_f32; requested_frames as usize * channels];
+        let mut out_buf = vec![9.0_f32; requested_frames as usize * channels];
+
+        let mut in_desc = ApoConnectionDescriptor {
+            buffer_type: 0,
+            p_buffer: in_buf.as_mut_ptr() as usize,
+            u32_max_frame_count: max_frames,
+            p_format: fmt_ptr,
+            u32_signature: APO_CONNECTION_DESCRIPTOR_SIGNATURE,
+        };
+        let mut out_desc = ApoConnectionDescriptor {
+            buffer_type: 0,
+            p_buffer: out_buf.as_mut_ptr() as usize,
+            u32_max_frame_count: max_frames,
+            p_format: fmt_ptr,
+            u32_signature: APO_CONNECTION_DESCRIPTOR_SIGNATURE,
+        };
+        let mut in_descs = [&mut in_desc as *mut ApoConnectionDescriptor];
+        let mut out_descs = [&mut out_desc as *mut ApoConnectionDescriptor];
+
+        let cfg_vtbl =
+            unsafe { &*(*cfg_ptr.cast::<*const IAudioProcessingObjectConfigurationVtbl>()) };
+        let rt_vtbl = unsafe { &*(*rt_ptr.cast::<*const IAudioProcessingObjectRTVtbl>()) };
+        let apo_vtbl = unsafe { &*(*apo_ptr.cast::<*const IAudioProcessingObjectVtbl>()) };
+
+        assert_eq!(
+            unsafe {
+                (cfg_vtbl.lock_for_process)(
+                    cfg_ptr,
+                    1,
+                    in_descs.as_mut_ptr(),
+                    1,
+                    out_descs.as_mut_ptr(),
+                )
+            },
+            S_OK
+        );
+
+        // Calling Reset while locked sets atomic `reset_pending` without blocking.
+        let owner = unsafe { owner_from_slot::<IAudioProcessingObjectVtbl>(apo_ptr) };
+        assert_eq!(unsafe { (apo_vtbl.reset)(apo_ptr) }, S_OK);
+        assert!(unsafe { (*owner).reset_pending.load(Ordering::Acquire) });
+
+        let mut in_prop = ApoConnectionProperty {
+            p_buffer: in_buf.as_mut_ptr() as usize,
+            u32_valid_frame_count: requested_frames,
+            u32_buffer_flags: BUFFER_VALID,
+            u32_signature: APO_CONNECTION_PROPERTY_SIGNATURE,
+        };
+        let mut out_prop = ApoConnectionProperty {
+            p_buffer: out_buf.as_mut_ptr() as usize,
+            u32_valid_frame_count: 0,
+            u32_buffer_flags: BUFFER_INVALID,
+            u32_signature: APO_CONNECTION_PROPERTY_SIGNATURE,
+        };
+        let mut in_props = [&mut in_prop as *mut ApoConnectionProperty];
+        let mut out_props = [&mut out_prop as *mut ApoConnectionProperty];
+
+        unsafe {
+            (rt_vtbl.apo_process)(rt_ptr, 1, in_props.as_mut_ptr(), 1, out_props.as_mut_ptr());
+        }
+
+        // `reset_pending` consumed by `apo_rt_process`, output clamped to `max_frames`, tail zeroed.
+        assert!(!unsafe { (*owner).reset_pending.load(Ordering::Acquire) });
+        assert_eq!(out_prop.u32_valid_frame_count, max_frames);
+        assert_eq!(out_prop.u32_buffer_flags, BUFFER_VALID);
+        let tail = &out_buf[max_frames as usize * channels..];
+        assert!(tail.iter().all(|&s| s == 0.0));
+
+        // Channel count & latency queries read atomics cleanly.
+        let mut ch_count = 0_u32;
+        assert_eq!(
+            unsafe { (apo_vtbl.get_input_channel_count)(apo_ptr, &mut ch_count) },
+            S_OK
+        );
+        assert_eq!(ch_count, 2);
+        let mut latency = -1_i64;
+        assert_eq!(
+            unsafe { (apo_vtbl.get_latency)(apo_ptr, &mut latency) },
+            S_OK
+        );
+        assert!(latency >= 0);
+
+        unsafe {
+            assert_eq!((cfg_vtbl.unlock_for_process)(cfg_ptr), S_OK);
+            (apo_vtbl.release)(apo_ptr);
+            (rt_vtbl.release)(rt_ptr);
+            (cfg_vtbl.release)(cfg_ptr);
+            ((*(*unk).lp_vtbl).release)(unk);
+        }
+    }
+
+    #[test]
+    fn effects_lists_return_sdk_effect_type_guids_and_detect_slot() {
+        let _guard = crate::tests::COM_LOCK_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Capture APO returns AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION (not CLSID).
+        let mut std_unk: *mut c_void = null_mut();
+        assert_eq!(
+            create_apo_instance_for_test(false, None, null_mut(), &IID_IUNKNOWN, &mut std_unk),
+            S_OK
+        );
+        let u = std_unk.cast::<IUnknown>();
+        let mut fx3_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            unsafe {
+                ((*(*u).lp_vtbl).query_interface)(u, &IID_IAUDIO_SYSTEM_EFFECTS3, &mut fx3_ptr)
+            },
+            S_OK
+        );
+        let fx3 = unsafe { &*(*fx3_ptr.cast::<*const IAudioSystemEffects3Vtbl>()) };
+
+        let mut ids: *mut Guid = null_mut();
+        let mut count = 0_u32;
+        assert_eq!(
+            unsafe { (fx3.get_effects_list)(fx3_ptr, &mut ids, &mut count, null_mut()) },
+            S_OK
+        );
+        assert_eq!(count, 1);
+        assert_eq!(unsafe { *ids }, AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION);
+        assert_ne!(unsafe { *ids }, AUDIOFORGE_CAPTURE_APO_CLSID);
+        unsafe { com_task_free(ids.cast()) };
+
+        // Reject CLSID in SetAudioSystemEffectState; accept real effect GUID.
+        assert_eq!(
+            unsafe {
+                (fx3.set_audio_system_effect_state)(
+                    fx3_ptr,
+                    AUDIOFORGE_CAPTURE_APO_CLSID,
+                    AUDIO_SYSTEMEFFECT_STATE_OFF,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe {
+                (fx3.set_audio_system_effect_state)(
+                    fx3_ptr,
+                    AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION,
+                    AUDIO_SYSTEMEFFECT_STATE_OFF,
+                )
+            },
+            S_OK
+        );
+
+        let mut ctrl: *mut AudioSystemEffect = null_mut();
+        let mut ctrl_count = 0_u32;
+        assert_eq!(
+            unsafe {
+                (fx3.get_controllable_system_effects_list)(
+                    fx3_ptr,
+                    &mut ctrl,
+                    &mut ctrl_count,
+                    null_mut(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(ctrl_count, 1);
+        unsafe {
+            assert_eq!((*ctrl).id, AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION);
+            assert_eq!((*ctrl).state, AUDIO_SYSTEMEFFECT_STATE_OFF);
+            com_task_free(ctrl.cast());
+            (fx3.release)(fx3_ptr);
+            ((*(*u).lp_vtbl).release)(u);
+        }
+
+        // MFX AEC3 APO returns AEC + NS GUIDs.
+        let mut mfx_unk: *mut c_void = null_mut();
+        assert_eq!(
+            create_apo_instance_for_test(true, None, null_mut(), &IID_IUNKNOWN, &mut mfx_unk),
+            S_OK
+        );
+        let mu = mfx_unk.cast::<IUnknown>();
+        let mut mfx_fx2_ptr: *mut c_void = null_mut();
+        assert_eq!(
+            unsafe {
+                ((*(*mu).lp_vtbl).query_interface)(
+                    mu,
+                    &IID_IAUDIO_SYSTEM_EFFECTS2,
+                    &mut mfx_fx2_ptr,
+                )
+            },
+            S_OK
+        );
+        let mfx_fx2 = unsafe { &*(*mfx_fx2_ptr.cast::<*const IAudioSystemEffects2Vtbl>()) };
+        let mut mfx_ids: *mut Guid = null_mut();
+        let mut mfx_count = 0_u32;
+        assert_eq!(
+            unsafe {
+                (mfx_fx2.get_effects_list)(mfx_fx2_ptr, &mut mfx_ids, &mut mfx_count, null_mut())
+            },
+            S_OK
+        );
+        assert_eq!(mfx_count, 2);
+        unsafe {
+            assert_eq!(
+                *mfx_ids.add(0),
+                AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION
+            );
+            assert_eq!(*mfx_ids.add(1), AUDIO_EFFECT_TYPE_NOISE_SUPPRESSION);
+            com_task_free(mfx_ids.cast());
+            (mfx_fx2.release)(mfx_fx2_ptr);
+            ((*(*mu).lp_vtbl).release)(mu);
+        }
+
+        // Slot detection from APOInitSystemEffects2/3 structs.
+        let mut init_mfx = ApoInitSystemEffects3 {
+            apo_init: ApoInitBaseStruct {
+                cb_size: size_of::<ApoInitSystemEffects3>() as u32,
+                clsid: AUDIOFORGE_AEC_MFX_APO_CLSID,
+            },
+            p_apo_endpoint_properties: null_mut(),
+            p_service_provider: null_mut(),
+            p_device_collection: null_mut(),
+            n_software_io_device_in_collection: 0,
+            n_software_io_connector_index: 0,
+            audio_processing_mode: Guid::new(0, 0, 0, [0; 8]),
+            initialize_for_discovery_only: 0,
+        };
+        let detected = unsafe {
+            detect_apo_slot(
+                false,
+                size_of::<ApoInitSystemEffects3>() as u32,
+                (&mut init_mfx as *mut ApoInitSystemEffects3).cast::<u8>(),
+            )
+        };
+        assert_eq!(detected, APO_SLOT_MFX);
+    }
+}

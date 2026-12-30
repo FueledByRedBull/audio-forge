@@ -12,7 +12,7 @@ pub use hotkey::{
     parse_hotkey_shortcut, GlobalHotkeyConfig, GlobalMuteHotkey, HotkeyMode, HOLD_RELEASE_POLL_MS,
     HOTKEY_ID_MUTE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
-pub use pipe_server::{send_pipe_command, CommandHandler, PipeServer};
+pub use pipe_server::{send_pipe_command, send_pipe_command_to, CommandHandler, PipeServer};
 pub use protocol::{
     default_user_scope, derive_tray_view, format_status_response, parse_command,
     pipe_name_for_scope, write_json_string, IpcCommand, TrayTone, TrayView, PIPE_PREFIX,
@@ -20,21 +20,50 @@ pub use protocol::{
 };
 pub use tray_win32::{run_tray_host, TrayHostOptions};
 
+/// Windows named-pipe prefix for the open UI window IPC endpoint.
+pub const UI_WINDOW_PIPE_PREFIX: &str = r"\\.\pipe\AudioForge.UiWindow.v1.";
+
+/// Build the per-user named-pipe path for the open UI window IPC endpoint.
+pub fn ui_window_pipe_name_for_sid(sid: &str) -> Result<String, String> {
+    if !protocol::is_valid_sid_string(sid) {
+        return Err(format!(
+            "invalid Windows SID string for UI window pipe: {sid:?}"
+        ));
+    }
+    Ok(format!("{UI_WINDOW_PIPE_PREFIX}{sid}"))
+}
+
+/// Return the UI window named-pipe path for the current Windows user SID.
+pub fn current_user_ui_window_pipe_name() -> Result<String, String> {
+    let sid = protocol::current_user_sid()
+        .ok_or_else(|| "unable to determine current Windows user SID".to_owned())?;
+    ui_window_pipe_name_for_sid(&sid)
+}
+
 /// Set `params.output_muted` idempotently in `state.bin`.
 pub fn set_output_muted(state: &MappedApoState, muted: bool) -> Option<bool> {
-    let mut params = state.try_read_params()?;
-    params.output_muted = u8::from(muted);
-    state.write_params(&params);
-    Some(muted)
+    Some(state.update_params(|params| {
+        params.output_muted = u8::from(muted);
+        muted
+    }))
+}
+
+/// Flip `params.output_muted` atomically in `state.bin`, returning the new state.
+pub fn toggle_output_muted(state: &MappedApoState) -> Option<bool> {
+    Some(state.update_params(|params| {
+        let next = params.output_muted == 0;
+        params.output_muted = u8::from(next);
+        next
+    }))
 }
 
 /// Flip `params.aec_enabled` atomically in `state.bin`, returning the new state.
 pub fn toggle_aec_enabled(state: &MappedApoState) -> Option<bool> {
-    let mut params = state.try_read_params()?;
-    let next = params.aec_enabled == 0;
-    params.aec_enabled = u8::from(next);
-    state.write_params(&params);
-    Some(next)
+    Some(state.update_params(|params| {
+        let next = params.aec_enabled == 0;
+        params.aec_enabled = u8::from(next);
+        next
+    }))
 }
 
 /// One-shot CLI client command sent over the named pipe to a running tray host.
@@ -197,8 +226,8 @@ pub fn run_smoke_test() -> Result<(), String> {
     if !state.validate_header() {
         return Err("SharedApoState header validation failed".to_owned());
     }
-    if state.toggle_output_muted() != Some(true) || state.toggle_output_muted() != Some(false) {
-        return Err("SharedApoState toggle_output_muted smoke check failed".to_owned());
+    if toggle_output_muted(&state) != Some(true) || toggle_output_muted(&state) != Some(false) {
+        return Err("toggle_output_muted smoke check failed".to_owned());
     }
     if set_output_muted(&state, true) != Some(true)
         || set_output_muted(&state, false) != Some(false)
@@ -257,6 +286,11 @@ pub fn run_smoke_test() -> Result<(), String> {
     let pipe = pipe_name_for_scope("S-1-5-21-smoke");
     if pipe != r"\\.\pipe\AudioForge.SingleInstance.v1.S-1-5-21-smoke" {
         return Err(format!("unexpected pipe name: {pipe}"));
+    }
+
+    let ui_pipe = ui_window_pipe_name_for_sid("S-1-5-21-100-200-300-1001")?;
+    if ui_pipe != r"\\.\pipe\AudioForge.UiWindow.v1.S-1-5-21-100-200-300-1001" {
+        return Err(format!("unexpected UI window pipe name: {ui_pipe}"));
     }
 
     let status = format_status_response(true, false, false, false, true);
@@ -367,11 +401,52 @@ mod tests {
         assert_eq!(set_output_muted(&state, false), Some(false));
         assert_eq!(state.try_read_params().unwrap().output_muted, 0);
 
+        assert_eq!(toggle_output_muted(&state), Some(true));
+        assert_eq!(state.try_read_params().unwrap().output_muted, 1);
+        assert_eq!(toggle_output_muted(&state), Some(false));
+        assert_eq!(state.try_read_params().unwrap().output_muted, 0);
+
         assert_eq!(state.try_read_params().unwrap().aec_enabled, 0);
         assert_eq!(toggle_aec_enabled(&state), Some(true));
         assert_eq!(state.try_read_params().unwrap().aec_enabled, 1);
         assert_eq!(toggle_aec_enabled(&state), Some(false));
         assert_eq!(state.try_read_params().unwrap().aec_enabled, 0);
+    }
+
+    #[test]
+    fn update_params_backed_mutations_preserve_unrelated_fields() {
+        let state = MappedApoState::new_in_memory();
+        state.update_params(|params| {
+            params.bypass = 1;
+            params.aec_suppression_mode = 2;
+            params.gate_threshold_db = -42.5;
+            params.reset_epoch = 17;
+        });
+
+        assert_eq!(set_output_muted(&state, true), Some(true));
+        assert_eq!(toggle_aec_enabled(&state), Some(true));
+        assert_eq!(toggle_output_muted(&state), Some(false));
+
+        let params = state.try_read_params().expect("read params");
+        assert_eq!(params.output_muted, 0);
+        assert_eq!(params.aec_enabled, 1);
+        assert_eq!(params.bypass, 1);
+        assert_eq!(params.aec_suppression_mode, 2);
+        assert_eq!(params.gate_threshold_db, -42.5);
+        assert_eq!(params.reset_epoch, 17);
+    }
+
+    #[test]
+    fn ui_window_pipe_name_validates_sid_and_formats_path() {
+        assert_eq!(
+            ui_window_pipe_name_for_sid("S-1-5-21-100-200-300-1001").unwrap(),
+            r"\\.\pipe\AudioForge.UiWindow.v1.S-1-5-21-100-200-300-1001"
+        );
+        assert!(ui_window_pipe_name_for_sid("").is_err());
+        assert!(ui_window_pipe_name_for_sid("not-a-sid").is_err());
+        assert!(ui_window_pipe_name_for_sid("S-1-5-21-smoke").is_err());
+        assert!(ui_window_pipe_name_for_sid(r"S-1-5\..\evil").is_err());
+        assert!(ui_window_pipe_name_for_sid("S-1-5)(A;;GA;;;WD").is_err());
     }
 
     #[test]

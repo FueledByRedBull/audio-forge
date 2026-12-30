@@ -187,11 +187,24 @@ impl FromStr for ApoSlot {
     }
 }
 
-/// Validate and normalize a braced GUID string to uppercase
-/// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` format.
+/// Exact 17-character MMDevice capture endpoint ID prefix.
+const MMDEVICE_CAPTURE_PREFIX: &str = "{0.0.1.00000000}.";
+/// Exact 17-character MMDevice render endpoint ID prefix.
+const MMDEVICE_RENDER_PREFIX: &str = "{0.0.0.00000000}.";
+
+/// Validate and normalize a braced GUID string (or full Windows MMDevice
+/// endpoint ID `{0.0.1.00000000}.{GUID}` / `{0.0.0.00000000}.{GUID}`) to
+/// uppercase `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` format.
 pub fn normalize_guid(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
-    let bytes = trimmed.as_bytes();
+    let guid = if let Some(rest) = trimmed.strip_prefix(MMDEVICE_CAPTURE_PREFIX) {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix(MMDEVICE_RENDER_PREFIX) {
+        rest
+    } else {
+        trimmed
+    };
+    let bytes = guid.as_bytes();
     if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
         return Err(format!("invalid braced GUID '{value}'"));
     }
@@ -205,7 +218,7 @@ pub fn normalize_guid(value: &str) -> Result<String, String> {
             return Err(format!("invalid GUID hex digit in '{value}'"));
         }
     }
-    Ok(trimmed.to_ascii_uppercase())
+    Ok(guid.to_ascii_uppercase())
 }
 
 /// Returns true if `clsid` matches one of AudioForge's known APO CLSIDs.
@@ -261,11 +274,37 @@ mod tests {
     }
 
     #[test]
+    fn normalize_guid_accepts_mmdevice_endpoint_ids_and_normalizes_case() {
+        let lower = "{6c197249-50bc-455b-8911-61a2138aaf52}";
+        assert_eq!(
+            normalize_guid(&format!("{{0.0.1.00000000}}.{lower}")).unwrap(),
+            AUDIOFORGE_CAPTURE_APO_CLSID
+        );
+        assert_eq!(
+            normalize_guid(&format!("  {{0.0.0.00000000}}.{lower}  ")).unwrap(),
+            AUDIOFORGE_CAPTURE_APO_CLSID
+        );
+        assert_eq!(normalize_guid(lower).unwrap(), AUDIOFORGE_CAPTURE_APO_CLSID);
+    }
+
+    #[test]
     fn normalize_guid_rejects_malformed_and_traversal_inputs() {
         assert!(normalize_guid("").is_err());
         assert!(normalize_guid("6C197249-50BC-455B-8911-61A2138AAF52").is_err());
         assert!(normalize_guid(r"{6C197249-50BC-455B-8911-61A2138AAF52}\..\foo").is_err());
         assert!(normalize_guid("{6C197249-50BC-455B-8911-61A2138AAF5G}").is_err());
+        assert!(normalize_guid("{0.0.2.00000000}.{6C197249-50BC-455B-8911-61A2138AAF52}").is_err());
+        assert!(normalize_guid("{0.0.1.00000001}.{6C197249-50BC-455B-8911-61A2138AAF52}").is_err());
+        assert!(normalize_guid(
+            "{0.0.1.00000000}.{0.0.1.00000000}.{6C197249-50BC-455B-8911-61A2138AAF52}"
+        )
+        .is_err());
+        assert!(
+            normalize_guid("{0.0.1.00000000}.{6C197249-50BC-455B-8911-61A2138AAF52}extra").is_err()
+        );
+        assert!(
+            normalize_guid("{0.0.1.00000000}.{6C197249-50BC-455B-8911-61A2138AAF52}/../x").is_err()
+        );
     }
 
     #[test]

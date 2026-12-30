@@ -57,11 +57,13 @@ pub fn resolve_ui_exe(configured: &Path, current_exe: Option<&Path>) -> PathBuf 
 mod imp {
     use super::*;
     use crate::hotkey::{GlobalMuteHotkey, HotkeyMode, HOTKEY_ID_MUTE};
-    use crate::pipe_server::{CommandHandler, PipeServer};
+    use crate::pipe_server::{send_pipe_command_to, CommandHandler, PipeServer};
     use crate::protocol::{
         derive_tray_view, format_status_response, write_json_string, IpcCommand, TrayView,
     };
-    use crate::{set_output_muted, toggle_aec_enabled};
+    use crate::{
+        current_user_ui_window_pipe_name, set_output_muted, toggle_aec_enabled, toggle_output_muted,
+    };
     use audioforge_apo_ipc::{
         current_boot_id_hash, current_tick_ms, is_apo_alive, APO_HEARTBEAT_TIMEOUT_MS,
         APO_STATUS_FAULT_PASSTHROUGH,
@@ -72,6 +74,7 @@ mod imp {
     use std::ffi::OsStr;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::process::{Child, Command};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -191,6 +194,11 @@ mod imp {
     const IDM_BYPASS: usize = 1003;
     const IDM_QUIT: usize = 1004;
 
+    const UI_PIPE_TIMEOUT_MS: u32 = 400;
+    const UI_QUIT_WAIT_MS: u32 = 1_500;
+    const UI_CLOSE_FALLBACK_WAIT_MS: u32 = 500;
+    const WAIT_OBJECT_0: u32 = 0;
+
     const CLASS_NAME: &str = "AudioForgeTrayHostWindow";
 
     struct PendingHotkeyUpdate {
@@ -201,6 +209,7 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Hmodule;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
     }
 
     #[link(name = "user32")]
@@ -267,6 +276,7 @@ mod imp {
             l_param: isize,
         ) -> Bool;
         fn GetWindowThreadProcessId(h_wnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindow(h_wnd: Hwnd) -> Bool;
         fn IsWindowVisible(h_wnd: Hwnd) -> Bool;
         fn IsIconic(h_wnd: Hwnd) -> Bool;
         fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> Bool;
@@ -422,6 +432,40 @@ mod imp {
         }
     }
 
+    unsafe extern "system" fn enum_close_proc(hwnd: Hwnd, l_param: isize) -> Bool {
+        let target_pid = l_param as u32;
+        let mut window_pid = 0_u32;
+        GetWindowThreadProcessId(hwnd, &mut window_pid);
+        if window_pid == target_pid {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        1
+    }
+
+    fn close_process_windows(pid: u32) {
+        // SAFETY: `pid` is passed by value as `l_param`; posts `WM_CLOSE` to matching top-level windows.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            EnumWindows(enum_close_proc, pid as isize);
+        }
+    }
+
+    fn wait_for_process_handle(handle: *mut c_void, timeout_ms: u32) -> bool {
+        if handle.is_null() {
+            return true;
+        }
+        // SAFETY: Valid process handle borrowed from `std::process::Child`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0 }
+    }
+
+    fn format_set_preset_payload(preset_name: &str) -> String {
+        let mut payload = String::from(r#"{"cmd":"set-preset","preset":"#);
+        write_json_string(&mut payload, preset_name);
+        payload.push_str("}\n");
+        payload
+    }
+
     struct TrayContext {
         hwnd: Hwnd,
         hwnd_atomic: Arc<AtomicUsize>,
@@ -534,6 +578,35 @@ mod imp {
             }
         }
 
+        fn is_child_running(&mut self) -> bool {
+            self.refresh_ui_child_state();
+            self.ui_child.is_some()
+        }
+
+        fn close_ui_child_gracefully(&mut self) {
+            if !self.is_child_running() {
+                return;
+            }
+            if let Ok(pipe) = current_user_ui_window_pipe_name() {
+                let _ = send_pipe_command_to(&pipe, "quit\n", UI_PIPE_TIMEOUT_MS);
+            }
+            let Some(mut child) = self.ui_child.take() else {
+                self.ui_running.store(false, Ordering::Release);
+                return;
+            };
+            let pid = child.id();
+            let proc_handle = child.as_raw_handle();
+            if wait_for_process_handle(proc_handle, UI_QUIT_WAIT_MS) {
+                let _ = child.try_wait();
+                self.ui_running.store(false, Ordering::Release);
+                return;
+            }
+            close_process_windows(pid);
+            let _ = wait_for_process_handle(proc_handle, UI_CLOSE_FALLBACK_WAIT_MS);
+            let _ = child.try_wait();
+            self.ui_running.store(false, Ordering::Release);
+        }
+
         fn handle_set_preset(&mut self) {
             let preset = self
                 .pending_preset
@@ -544,10 +617,16 @@ mod imp {
                 return;
             };
             self.last_preset = Some(preset_name.clone());
-            self.refresh_ui_child_state();
-            if let Some(child) = self.ui_child.as_ref() {
-                focus_process_window(child.id());
-                return;
+            if self.is_child_running() {
+                let payload = format_set_preset_payload(&preset_name);
+                let forwarded = current_user_ui_window_pipe_name()
+                    .and_then(|pipe| send_pipe_command_to(&pipe, &payload, UI_PIPE_TIMEOUT_MS));
+                if forwarded.is_ok() {
+                    if let Some(child) = self.ui_child.as_ref() {
+                        focus_process_window(child.id());
+                    }
+                    return;
+                }
             }
             if let Ok(child) = Command::new(&self.ui_exe)
                 .args(["--ui-window", "--apply-preset", &preset_name])
@@ -571,11 +650,10 @@ mod imp {
         }
 
         fn toggle_bypass(&mut self) {
-            if let Some(mut params) = self.state.try_read_params() {
+            self.state.update_params(|params| {
                 params.bypass = u8::from(params.bypass == 0);
-                self.state.write_params(&params);
-                self.update_tray_if_changed();
-            }
+            });
+            self.update_tray_if_changed();
         }
 
         fn show_context_menu(&mut self) {
@@ -637,7 +715,7 @@ mod imp {
             match selected {
                 IDM_OPEN => self.activate_or_spawn_ui(),
                 IDM_MUTE => {
-                    let _ = self.state.toggle_output_muted();
+                    let _ = toggle_output_muted(&self.state);
                     self.update_tray_if_changed();
                 }
                 IDM_BYPASS => self.toggle_bypass(),
@@ -735,6 +813,7 @@ mod imp {
                     0
                 }
                 WM_PIPE_QUIT | WM_CLOSE => {
+                    ctx.close_ui_child_gracefully();
                     DestroyWindow(hwnd);
                     0
                 }
@@ -763,6 +842,58 @@ mod imp {
             }
         }));
         result.unwrap_or(0)
+    }
+
+    struct ClassGuard {
+        class_wide: Vec<u16>,
+        h_instance: Hmodule,
+        registered: bool,
+    }
+
+    impl Drop for ClassGuard {
+        fn drop(&mut self) {
+            if self.registered {
+                // SAFETY: Matches the successful `RegisterClassExW` call in `run`.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { UnregisterClassW(self.class_wide.as_ptr(), self.h_instance) };
+                self.registered = false;
+            }
+        }
+    }
+
+    struct WindowGuard {
+        hwnd: Hwnd,
+        hwnd_atomic: Arc<AtomicUsize>,
+        ctx: Option<Box<TrayContext>>,
+    }
+
+    impl Drop for WindowGuard {
+        fn drop(&mut self) {
+            self.hwnd_atomic.store(0, Ordering::Release);
+            if !self.hwnd.is_null() {
+                // SAFETY: Check handle validity before tearing down shell icon, hotkey,
+                // timers, `GWLP_USERDATA`, and the window itself.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                if unsafe { IsWindow(self.hwnd) } != 0 {
+                    if let Some(ctx) = self.ctx.as_mut() {
+                        ctx.hotkey.unregister();
+                        ctx.remove_icon();
+                    }
+                    // SAFETY: Stop timers owned by this window before clearing `GWLP_USERDATA`.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    unsafe {
+                        KillTimer(self.hwnd, TIMER_ID);
+                        KillTimer(self.hwnd, HOLD_TIMER_ID);
+                    }
+                    set_userdata(self.hwnd, 0);
+                    // SAFETY: Destroy window strictly before dropping `TrayContext` or
+                    // unregistering its class.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    unsafe { DestroyWindow(self.hwnd) };
+                }
+            }
+            drop(self.ctx.take());
+        }
     }
 
     pub(super) fn run(options: TrayHostOptions) -> Result<(), String> {
@@ -800,6 +931,11 @@ mod imp {
                 io::Error::last_os_error()
             ));
         }
+        let class_guard = ClassGuard {
+            class_wide,
+            h_instance,
+            registered: true,
+        };
 
         // Hidden top-level window (NOT `HWND_MESSAGE`) so Windows delivers
         // broadcast messages: `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `TaskbarCreated`.
@@ -808,7 +944,7 @@ mod imp {
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
-                class_wide.as_ptr(),
+                class_guard.class_wide.as_ptr(),
                 window_title.as_ptr(),
                 0,
                 0,
@@ -822,11 +958,10 @@ mod imp {
             )
         };
         if hwnd.is_null() {
-            let err = io::Error::last_os_error();
-            // SAFETY: Roll back window class registration on failure.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe { UnregisterClassW(class_wide.as_ptr(), h_instance) };
-            return Err(format!("CreateWindowExW failed: {err}"));
+            return Err(format!(
+                "CreateWindowExW failed: {}",
+                io::Error::last_os_error()
+            ));
         }
 
         let current_exe = std::env::current_exe().ok();
@@ -862,7 +997,20 @@ mod imp {
             last_preset: None,
         });
         ctx.add_icon();
-        let ctx_ptr: *mut TrayContext = &mut *ctx;
+
+        // Guard owns `hwnd` and `ctx` before starting `PipeServer` so startup
+        // failures cleanly tear down timers, `GWLP_USERDATA`, tray icon, hotkey,
+        // and `hwnd` before `class_guard` unregisters the window class.
+        let mut window_guard = WindowGuard {
+            hwnd,
+            hwnd_atomic: Arc::clone(&hwnd_atomic),
+            ctx: Some(ctx),
+        };
+        let ctx_ptr: *mut TrayContext = window_guard
+            .ctx
+            .as_deref_mut()
+            .expect("TrayContext initialized")
+            as *mut TrayContext;
         set_userdata(hwnd, ctx_ptr as isize);
 
         // SAFETY: Start 500 ms timer to refresh tooltip only when state changes.
@@ -889,7 +1037,7 @@ mod imp {
                     r#"{"ok":true,"cmd":"activate"}"#.to_owned()
                 }
                 IpcCommand::ToggleMute => {
-                    let muted = pipe_state.toggle_output_muted().unwrap_or(false);
+                    let muted = toggle_output_muted(&pipe_state).unwrap_or(false);
                     post(WM_PIPE_TOGGLE_MUTE);
                     format!(r#"{{"ok":true,"cmd":"toggle-mute","muted":{muted}}}"#)
                 }
@@ -1019,14 +1167,12 @@ mod imp {
             }
         }
 
-        // Stop pipe server before clearing `GWLP_USERDATA` and dropping `TrayContext`.
+        // Stop pipe server before `window_guard` clears `GWLP_USERDATA`, destroys
+        // `hwnd`, and drops `TrayContext`, and before `class_guard` unregisters
+        // the window class.
         pipe_server.stop();
-        hwnd_atomic.store(0, Ordering::Release);
-        set_userdata(hwnd, 0);
-        // SAFETY: Ensure class registration is cleaned up on exit.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { UnregisterClassW(class_wide.as_ptr(), h_instance) };
-        drop(ctx);
+        drop(window_guard);
+        drop(class_guard);
         Ok(())
     }
 }

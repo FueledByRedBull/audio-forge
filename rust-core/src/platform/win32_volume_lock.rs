@@ -93,13 +93,13 @@ pub(crate) fn clamp_target_percent(target_percent: f64) -> Result<f64, String> {
 }
 
 /// Convert a validated percentage (`[1.0, 100.0]`) to a COM scalar (`[0.01, 1.0]`).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn percent_to_scalar(target_percent: f64) -> f32 {
     (target_percent.clamp(MIN_TARGET_PERCENT, MAX_TARGET_PERCENT) / 100.0) as f32
 }
 
 /// Convert a COM scalar (`[0.0, 1.0]`) to a finite percentage (`[0.0, 100.0]`).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn scalar_to_percent(scalar: f32) -> Option<f64> {
     if !scalar.is_finite() {
         return None;
@@ -1587,6 +1587,13 @@ mod tests {
         assert!(clamp_target_percent(f64::NAN).is_err());
         assert!(clamp_target_percent(f64::INFINITY).is_err());
         assert!(clamp_target_percent(f64::NEG_INFINITY).is_err());
+        assert!((percent_to_scalar(0.0) - 0.01).abs() < 1e-6);
+        assert!((percent_to_scalar(80.0) - 0.80).abs() < 1e-6);
+        assert!((percent_to_scalar(150.0) - 1.0).abs() < 1e-6);
+        assert_eq!(scalar_to_percent(f32::NAN), None);
+        assert_eq!(scalar_to_percent(-0.5), Some(0.0));
+        assert!((scalar_to_percent(0.8).unwrap() - 80.0).abs() < 1e-4);
+        assert_eq!(scalar_to_percent(1.5), Some(100.0));
     }
 
     #[test]

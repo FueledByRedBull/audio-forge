@@ -170,6 +170,7 @@ mod tests {
 
     #[test]
     fn heartbeat_detects_stale_and_rebooted_sessions() {
+        assert!(current_tick_ms() >= 1);
         let boot_a = compute_boot_id_hash(1_700_000_100_000, 100_000);
         let boot_a_later = compute_boot_id_hash(1_700_000_250_000, 250_000);
         let boot_b = compute_boot_id_hash(1_700_000_250_000, 10_000);

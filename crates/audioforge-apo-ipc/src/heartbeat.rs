@@ -16,19 +16,22 @@ unsafe extern "system" {
 }
 
 /// Return monotonic uptime milliseconds matching `GetTickCount64()` on Windows.
+///
+/// Always returns `>= 1` because `0` is reserved for uninitialized heartbeat
+/// fields in [`ApoTelemetry`].
 #[inline]
 pub fn current_tick_ms() -> u64 {
     #[cfg(windows)]
     {
         // SAFETY: Pure clock query taking no arguments and returning uptime in ms.
-        unsafe { GetTickCount64() }
+        unsafe { GetTickCount64() }.max(1)
     }
     #[cfg(not(windows))]
     {
         use std::sync::OnceLock;
         use std::time::Instant;
         static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+        (START.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
     }
 }
 

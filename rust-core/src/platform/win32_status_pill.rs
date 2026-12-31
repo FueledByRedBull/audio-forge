@@ -114,7 +114,7 @@ pub(crate) fn pill_text(state: &StatusPillState) -> String {
 }
 
 /// Compute pill pixel dimensions `(width, height)` for the given display text.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn pill_dimensions(text: &str) -> (i32, i32) {
     let height = 30_i32;
     let char_count = text.chars().count() as i32;
@@ -1322,6 +1322,9 @@ mod tests {
             consumer_app: Some("Discord".to_string()),
         };
         assert_eq!(pill_text(&state), "Live \u{00B7} Discord");
+        assert_eq!(pill_dimensions(""), (104, 30));
+        assert_eq!(pill_dimensions("Live \u{00B7} Discord"), (138, 30));
+        assert_eq!(pill_dimensions(&"a".repeat(60)), (340, 30));
 
         let mut dst = vec![0x1D, 0x17, 0x14, 224];
         let mask = vec![255, 255, 255, 0];

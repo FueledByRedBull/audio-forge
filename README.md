@@ -20,21 +20,26 @@ service: your audio never leaves your PC.
 ![AudioForge Equalizer page for a studio microphone routed to the CABLE Input virtual cable, drawing each band's curve, the Auto-EQ correction, the input filter and their total over the microphone's input spectrum, with the editor for the selected band and level meters.](docs/images/audioforge-routing-eq.png)
 
 > [!IMPORTANT]
-> **On Windows, using AudioForge in Discord, OBS, Zoom, or Teams also needs a
-> virtual audio cable.** AudioForge doesn't install one. It is tested with the free
+> **On Windows, Virtual Cable is the zero-admin default and Direct APO is an
+> optional zero-cable alternative.** Using Virtual Cable mode in Discord, OBS,
+> Zoom, or Teams requires a virtual audio cable (tested with the free
 > [VB-CABLE](https://vb-audio.com/Cable/); other virtual cables should work but
-> haven't been tested. You don't need a cable to monitor yourself on headphones.
-> On Linux, AudioForge creates its own microphone instead; see [Linux](#linux).
+> haven't been tested). If you prefer not to install a virtual cable, you can
+> enable optional **Direct APO** mode under **Settings > Audio transport** with
+> a one-time administrator prompt. You don't need either to monitor yourself on
+> headphones. On Linux, AudioForge creates its own microphone instead; see
+> [Linux](#linux).
 
 ## What It Does
 
 | Your goal | What AudioForge gives you |
 | --- | --- |
-| Remove background noise | RNNoise or native ONNX DeepFilterNet3 (with a 6–30 dB attenuation limit), a speech-aware noise gate with adjustable depth (6–36 dB), and hum cleanup. |
+| Remove background noise | RNNoise or native ONNX DeepFilterNet3 (with a 6–30 dB attenuation limit, Voice Hold, and adaptive CPU ladder), a speech-aware noise gate with adjustable depth (6–36 dB), hum cleanup, and opt-in **VoiceGuard** click, pop, and speech protection. |
+| Cancel speaker echo | Pure-Rust WebRTC **Echo cancellation (AEC3)** in both Virtual Cable mode (WASAPI speaker loopback) and Windows 11 Direct APO MFX mode. |
 | Sound consistent | A compressor with speech-aware automatic makeup gain, plus peak protection that stops clipping. |
 | Shape your voice | A ten-band Nyquist-matched EQ with per-band Dynamic EQ, a one-click mud tamer, an opt-in Warmth stage, Auto-EQ, and guided Auto Voice Setup. |
 | Tame harshness | A de-esser for sharp "s" and "sh" sounds and persistent harshness. |
-| Stay in control | Live headphone monitoring ("Listen to myself"), cable-free live route latency calibration, opt-in Windows Exclusive mic capture, presets, undo and redo, a mute shortcut, level meters that flag clipping, and health advice that says what to change. |
+| Stay in control | Optional Windows Direct APO (no virtual cable), lightweight two-process close-to-tray, live headphone monitoring ("Listen to myself"), cable-free live route latency calibration, opt-in Windows Exclusive mic capture, mic volume lock, per-app preset rules, game-mode UI pause, status pill, screen-lock auto-mute, CLI commands, presets, undo/redo, mute shortcuts, and health advice. |
 
 <details>
 <summary>More screenshots: Overview and Auto Voice Setup</summary>
@@ -55,19 +60,20 @@ Screenshots use example devices and settings.
 
 Open the [latest release](https://github.com/FueledByRedBull/audio-forge/releases/latest) and download **`AudioForge-v<version>-win64.msi`** (recommended installer) or `AudioForge-v<version>-win64-ultra.7z` (portable folder). Both bundle all AI models and runtimes, so you do not need Python or Rust. AudioForge also checks GitHub for newer releases automatically (or manually under **Settings > Help > Check for updates**).
 
-1. **Install VB-CABLE (once).** Download and install the free [VB-CABLE](https://vb-audio.com/Cable/) virtual audio cable (restart if asked). Skip this only if you're listening on headphones.
-2. **Pick devices in AudioForge.** Set **Input** to your real microphone and **Output** to **CABLE Input (VB-Audio Virtual Cable)**. (First-run setup warns you if VB-CABLE is missing and has a Refresh button once installed.)
-3. **Point Discord / OBS / Zoom at the cable.** In your call/streaming app, set the microphone (Input Device) to **CABLE Output (VB-Audio Virtual Cable)**.
-   > **Quick check:** AudioForge Output is **CABLE Input**, and Discord Input is **CABLE Output**. Those two names are easy to swap!
+1. **Choose Virtual Cable (default) or Direct APO.** For the zero-admin Virtual Cable path, download and install the free [VB-CABLE](https://vb-audio.com/Cable/) virtual audio cable (restart if asked). Skip this if you only listen on headphones, or if you plan to enable **Direct APO** under **Settings > Audio transport** (one-time administrator prompt, processes your real microphone directly inside Windows Audio with a 2-second self-test and clean rollback).
+2. **Pick devices in AudioForge.** Set **Input** to your real microphone and **Output** to **CABLE Input (VB-Audio Virtual Cable)** (or select your microphone under **Direct APO**). First-run setup warns you if VB-CABLE is missing and has a Refresh button once installed.
+3. **Point Discord / OBS / Zoom at the cable (Virtual Cable mode).** In your call or streaming app, set the microphone (Input Device) to **CABLE Output (VB-Audio Virtual Cable)**. In Direct APO mode, pick your real microphone directly in Discord or OBS.
+   > **Quick check:** In Virtual Cable mode, AudioForge Output is **CABLE Input**, and Discord Input is **CABLE Output**. Those two names are easy to swap!
 4. **Press Start and speak.** Check that both AudioForge's meters and Discord's mic test bar move.
 5. **Tune your voice.** Run **Auto Voice Setup** (one short room-noise and speech recording, then click **Keep & Finish**; `Ctrl+Z` always undoes), or pick **DeepFilterNet** under **Noise suppression** for stronger background noise removal. Use **Compact window** on Overview (or `Ctrl+Shift+A`) for a small always-on-top call widget.
 
 <details>
-<summary>Startup, quit, and tray options</summary>
+<summary>Startup, quit, tray, and desktop automation</summary>
 
 - **Auto-start audio on open:** On by default for new setups, once Guided Setup completes; an upgrade keeps your saved setting (toggle anytime under **Settings > Tray and background > Start audio when AudioForge opens**).
 - **Listen to myself:** Use the **Listen to myself** bar on Overview to hear your processed voice live in headphones (with its own volume slider) while keeping **Output** routed to **CABLE Input** / **AudioForge Mic Input**.
-- **Keep running in tray:** Turn on **Close to tray** in the same section.
+- **Two-process close-to-tray (Windows):** Turn on **Close to tray** under **Settings > Tray and background**. Closing the window exits the QML interface process completely and leaves a lightweight resident tray host running until you re-open the window.
+- **Desktop automation (Windows):** Under **Settings**, you can lock your Windows microphone level (**Mic volume lock**), switch presets automatically by active app (**Per-app preset rules**), pause UI animations during fullscreen games (**Game mode**), show a small floating **Status pill**, and mute automatically when Windows locks (**Auto-mute on screen lock**).
 - **Launch at Windows login:** Turn on **Configure login shortcut for this copy** under **Settings > Tray and background**. If a USB mic moved ports and changed IDs, AudioForge waits briefly for the exact device, falls back to a unique name match, and shows a tray notification if audio still couldn't start.
 
 </details>
@@ -204,6 +210,16 @@ there.
   (which turns the shortcut on), reset it (which leaves it on or off), and choose **Toggle mute** (each press) or **Hold to mute** (muted
   while the keys are held). If another app already holds the combination, the
   setting says so and keeps the previous key.
+- **Echo cancellation (AEC3) and VoiceGuard:** Turn on **Echo cancellation (AEC3)**
+  in the **Input cleanup** inspector when talking over desk speakers or open-back
+  headphones (Conservative, Moderate, or Aggressive modes, optional fixed delay,
+  and an echo-probe self-test). Open the **Noise suppression** inspector for
+  opt-in **VoiceGuard** (click ducking, plosive pop guard, speech protection),
+  **DeepFilter Voice Hold**, and the **Adaptive CPU ladder**.
+- **Headless CLI commands:** Control a running AudioForge session from scripts,
+  Stream Decks, or OS keybinds without opening the window using `--mute`,
+  `--unmute`, `--toggle-mute`, `--toggle-aec`, `--preset <name>`, and
+  `--status-json`.
 - **Unsaved changes:** quitting or switching presets offers Save, Discard, or
   Cancel.
 
@@ -277,7 +293,17 @@ there.
 Sound processing:
 
 - Noise suppression with RNNoise or native ONNX DeepFilterNet3 (with a
-  configurable 6–30 dB attenuation limit; both included).
+  configurable 6–30 dB attenuation limit, opt-in Voice Hold, and an adaptive CPU
+  ladder; both models included).
+- Pure-Rust WebRTC **Echo cancellation (AEC3)** in Virtual Cable mode (WASAPI
+  speaker loopback) and Windows 11 Direct APO MFX mode.
+- Opt-in **VoiceGuard** stage with transient click ducking, adaptive plosive pop
+  guard, and VAD-backed speech attenuation protection.
+- Optional Windows **Direct APO** mode processing 44.1 kHz, 48 kHz, and other
+  capture sample rates directly inside Windows Audio with vendor-APO
+  preservation, post-install canary slot fallback, protected rollback journal,
+  lazy ONNX loading, click-free live transitions, and fault-isolated
+  passthrough.
 - Noise gate with Threshold Only, VAD Assisted, and VAD Only modes, configurable
   attenuation depth (**Range**, 6–36 dB, default 36 dB), smooth
   speech-confidence gain control, and an automatic threshold that tracks the
@@ -332,7 +358,8 @@ Reliability and diagnostics:
   Streams prefer 48 kHz when the device supports it.
 - **Settings > Help > Export diagnostics** writes a size-limited support file. It
   includes configuration, health fields (including Windows WASAPI RAW-mode
-  status and HRESULT codes), and the last setup result, replaces device names
+  status, HRESULT codes, restart circuit breaker state, and a rolling
+  event-delta trace), and the last setup result, replaces device names
   with report-specific codes, and excludes audio, environment variables,
   secrets, and arbitrary paths.
 
@@ -346,24 +373,28 @@ supported.
 
 Hardware testing so far covers Windows 11 at 48 kHz with USB microphones and
 VB-CABLE, including 30-minute runs and model switching, on earlier release
-candidates. Windows 10, analog inputs, 44.1 kHz, device unplug and replug, sleep
-recovery, and physical Linux PipeWire runs aren't hardware-tested yet. Automated
-CI, extracted-archive smoke checks, and Windows MSI install/upgrade smoke checks
+candidates. Windows 10, analog inputs, 44.1 kHz live endpoints, Direct APO on
+third-party vendor driver stacks, device unplug and replug, sleep recovery, and
+physical Linux PipeWire runs aren't hardware-tested yet. Automated CI,
+extracted-archive smoke checks, and Windows MSI install/upgrade smoke checks
 run on every release build; see [RELEASING.md](RELEASING.md#cutting-a-release).
 Measured sound-processing decisions are indexed in [evaluation/README.md](evaluation/README.md).
 
 ## How It Works
 
-Audio passes through these stages in order:
+Audio passes through these stages in order (in both Virtual Cable mode and
+Windows Direct APO mode):
 
-1. Input cleanup: DC removal and one high-pass filter
-2. Noise gate
-3. Noise suppression
-4. De-esser
-5. Ten-band EQ (with per-band Dynamic EQ)
-6. Compressor
-7. Warmth (optional, off by default)
-8. Limiter and true-peak protection
+1. Input cleanup: DC removal, fixed 80 Hz high-pass filter, and optional adaptive hum/rumble cleanup
+2. Echo cancellation (WebRTC AEC3, optional, off by default)
+3. Noise gate
+4. Noise suppression (RNNoise or DeepFilterNet3)
+5. VoiceGuard (optional click ducking, pop guard, and speech protection, off by default)
+6. De-esser
+7. Ten-band EQ (correction + tone layers, with per-band Dynamic EQ)
+8. Compressor
+9. Warmth (optional, off by default)
+10. Limiter and true-peak protection
 
 The noise gate runs before suppression: with the default threshold gate,
 moving it after suppression clipped the starts of phrases in testing. See
@@ -485,3 +516,4 @@ GPLv3 distribution terms; this source migration does not relicense them.
 - RNNoise by Jean-Marc Valin
 - DeepFilterNet by Hendrik Schroter and contributors
 - Silero VAD contributors
+- sonora (pure-Rust WebRTC AEC3 port, BSD-3-Clause)

@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.30.0
+
+### Windows Direct APO and speaker echo cancellation
+
+- Added optional **Direct APO** mode on Windows 10 and 11 (x64) so AudioForge can process your microphone directly in Windows Audio without VB-CABLE. Virtual Cable stays the zero-admin default.
+- Added a one-time elevated APO installer and manager that stages binaries into an administrator-owned folder, keeps existing vendor APOs in composite endpoint lists, probes EFX/MFX/SFX slots with a post-install canary, and writes a protected rollback journal for clean uninstall and Windows-update repair.
+- Added an opt-in RAW-mode bypass fix and a 2-second live APO verification test in **Settings**.
+- Matched Virtual Cable DSP parity in Direct APO across 44.1 kHz, 48 kHz, and other host sample rates via internal sinc resampling: 80 Hz high-pass, adaptive cleanup, noise gate wet compensation, VAD-gated compressor auto-makeup, warmth, and lookahead/true-peak limiters.
+- Added click-free mute, bypass, and suppressor transitions across arbitrary host block sizes, lazy background ONNX Runtime loading (only when DeepFilterNet or Silero VAD is active), and fault-isolated passthrough that still keeps output mute silent.
+- Added pure-Rust **Echo cancellation (AEC3)** in both Virtual Cable mode (WASAPI speaker loopback) and Windows 11 Direct APO MFX mode, with Conservative, Moderate, and Aggressive presets, optional fixed delay, live echo-reduction status in the **Input cleanup** inspector, and an echo-probe self-test.
+
+### VoiceGuard, DeepFilter controls, and desktop automation
+
+- Added opt-in **VoiceGuard** controls in the **Noise suppression** inspector: click ducking for sharp transients, pop guard for plosives, and speech protection to cap attenuation while you speak.
+- Added opt-in **DeepFilter Voice Hold** and an **Adaptive CPU ladder** that scales back DeepFilter load automatically if processing nears the real-time budget.
+- Split close-to-tray on Windows into two processes so closing the window exits the QML interface completely and leaves a lightweight resident tray host running, cutting background memory and stopped idle CPU.
+- Added Windows desktop controls in **Settings**: **Mic volume lock**, **Per-app preset rules** (automatic preset switching with restore on exit), **Game mode** UI pause during fullscreen games, an optional floating **Status pill**, **Auto-mute on screen lock**, and headless CLI commands (`--mute`, `--unmute`, `--toggle-mute`, `--toggle-aec`, `--preset <name>`, `--status-json`).
+
+### Interface, diagnostics, and dependencies
+
+- Refined the Equalizer, Overview, Inspector, Settings, and Health pages with keyboard-only canvas focus rings, a clearer anchored band inspector and labeled Undo button, a dotted 80 Hz high-pass trace with right-side dBFS input-analyser labels, inline AEC3 and VoiceGuard inspector sections, two-column Settings and Health layouts, and lower stopped UI memory and CPU usage.
+- Added a restart circuit breaker and rolling event-delta trace to **Export diagnostics**.
+- Upgraded `rubato` from 0.14.1 to 5.2.0 and added `sonora` 0.3.0 (BSD-3-Clause) for WebRTC AEC3.
+- `config.json` moves to schema version 5 for the new transport, AEC3, VoiceGuard, and desktop automation settings; existing schema 2–4 configs carry over unchanged, older builds leave schema-5 files untouched, and presets stay at format `1.27.0` (`1.12.0`–`1.27.0` open unchanged).
+
 ## v1.29.0
 
 ### Lower audio latency and faster real-time processing

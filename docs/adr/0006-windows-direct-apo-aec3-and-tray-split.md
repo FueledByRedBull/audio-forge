@@ -1,7 +1,7 @@
 # Windows Direct APO, WebRTC AEC3, and 2-Process Tray Split
 
 Date: 2026-12-30
-Status: Accepted (architecture baseline for Waves 2–5 on `feat/v1.30-apo-aec-suite`)
+Status: Accepted (implemented in v1.30.0)
 
 **Decision:** Evolve AudioForge from a single-process VB-CABLE app into a dual-transport Windows microphone processor while preserving the existing Virtual Cable path and PyO3 API without breaking changes:
 
@@ -25,8 +25,10 @@ Expand root `Cargo.toml` `members`:
 members = [
     "rust-core",
     "crates/audioforge-dsp",
-    "crates/audioforge-apo",
+    "crates/audioforge-apo-ipc",
     "crates/audioforge-apo-ctl",
+    "crates/audioforge-apo",
+    "crates/audioforge-tray",
 ]
 resolver = "2"
 
@@ -59,7 +61,7 @@ Every file listed below moves from `rust-core/src/dsp/` into `crates/audioforge-
 - `vad = ["dep:ndarray", "dep:ort"]`
 - `deepfilter = ["dep:ndarray", "dep:ort"]`
 - `ort-load-dynamic = ["ort?/load-dynamic"]` (enabled by `audioforge-apo` on Windows so `audiodg.exe` never fails DLL load when `onnxruntime.dll` is absent or damaged; left off in `rust-core` on Windows so existing link behavior is unchanged)
-- `aec3 = ["dep:sonora-aec3"]`
+- `aec3 = ["dep:sonora"]`
 
 **No `python313.dll` invariant:** CI checks that `crates/audioforge-dsp` and `crates/audioforge-apo` compile cleanly with no `pyo3` in `cargo tree -p audioforge-dsp` / `cargo tree -p audioforge-apo`.
 

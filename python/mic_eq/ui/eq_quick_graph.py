@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
-from PySide6.QtGui import QHoverEvent, QKeyEvent, QMouseEvent, QPainter
+from PySide6.QtGui import QFocusEvent, QHoverEvent, QKeyEvent, QMouseEvent, QPainter
 from PySide6.QtQuick import QQuickPaintedItem
 
-from .eq_graph import EQGraphModel, EQGraphRenderer, graph_view
+from .eq_graph import EQGraphGeometry, EQGraphModel, EQGraphRenderer, graph_view
 
 
 class EQGraphPreview(QQuickPaintedItem):
@@ -14,6 +14,7 @@ class EQGraphPreview(QQuickPaintedItem):
 
     graphChanged = Signal()
     showChanged = Signal()
+    hasWarningsChanged = Signal()
     # The graph item paints the band handles a user drags.
     HANDLES = False
 
@@ -22,6 +23,7 @@ class EQGraphPreview(QQuickPaintedItem):
         self._graph: EQGraphModel | None = None
         self._show = "total"
         self._dirty = False
+        self._has_warnings = False
         self.setAntialiasing(True)
         self.visibleChanged.connect(self._on_visible_changed)
 
@@ -51,10 +53,22 @@ class EQGraphPreview(QQuickPaintedItem):
             # The analyser and live dynamic offsets move no handle: repaint only while visible.
             self._graph.spectrumChanged.connect(self._repaint_only)
             self._graph.dynamicChanged.connect(self._repaint_only)
+        self._sync_has_warnings()
         self.graphChanged.emit()
         self.update()
 
     graph = Property(QObject, _get_graph, _set_graph, notify=graphChanged)
+
+    def _sync_has_warnings(self) -> None:
+        has_warnings = bool(self._graph and self._graph.interaction_warnings)
+        if has_warnings != self._has_warnings:
+            self._has_warnings = has_warnings
+            self.hasWarningsChanged.emit()
+
+    def _get_has_warnings(self) -> bool:
+        return bool(self._graph and self._graph.interaction_warnings)
+
+    hasWarnings = Property(bool, _get_has_warnings, notify=hasWarningsChanged)
 
     def _get_show(self) -> str:
         return self._show
@@ -78,6 +92,7 @@ class EQGraphPreview(QQuickPaintedItem):
 
     @Slot()  # Register before QML adds properties to the metaobject.
     def _update_graph(self) -> None:
+        self._sync_has_warnings()
         if self.isVisible():
             self._dirty = False
             self.update()
@@ -92,6 +107,9 @@ class EQGraphPreview(QQuickPaintedItem):
         else:
             self._dirty = True
 
+    def _is_keyboard_focused(self) -> bool:
+        return False
+
     def paint(self, painter: QPainter) -> None:
         if self._graph is not None:
             EQGraphRenderer.paint(
@@ -101,6 +119,7 @@ class EQGraphPreview(QQuickPaintedItem):
                 self.height(),
                 handles=self.HANDLES,
                 show=self._show,
+                keyboard_focused=self._is_keyboard_focused(),
             )
 
 
@@ -111,10 +130,12 @@ class EQGraphItem(EQGraphPreview):
     # A handle may have moved: the bands, the selection or the item's size changed.
     handlesChanged = Signal()
     grabbedChanged = Signal()
+    visualFocusChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._grabbed = False
+        self._visual_focus = False
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
         self.setAcceptHoverEvents(True)
         for signal in (self.graphChanged, self.widthChanged, self.heightChanged):
@@ -151,6 +172,41 @@ class EQGraphItem(EQGraphPreview):
 
     # Whether the pointer holds a handle, from the press on; what follows a handle must not lag it.
     grabbed = Property(bool, _get_grabbed, notify=grabbedChanged)
+
+    def _get_visual_focus(self) -> bool:
+        return self._visual_focus
+
+    def _is_keyboard_focused(self) -> bool:
+        return self._visual_focus
+
+    def _set_visual_focus(self, value: bool) -> None:
+        if value != self._visual_focus:
+            self._visual_focus = value
+            self.visualFocusChanged.emit()
+            self.update()
+
+    # True only when focused via keyboard (not mouse click, window activation, or popup close).
+    visualFocus = Property(bool, _get_visual_focus, notify=visualFocusChanged)
+
+    def _get_plot_margin_bottom(self) -> float:
+        return float(EQGraphGeometry.MARGIN_BOTTOM)
+
+    plotMarginBottom = Property(float, _get_plot_margin_bottom, constant=True)
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        self._set_visual_focus(
+            event.reason()
+            not in (
+                Qt.FocusReason.MouseFocusReason,
+                Qt.FocusReason.ActiveWindowFocusReason,
+                Qt.FocusReason.PopupFocusReason,
+            )
+        )
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        self._set_visual_focus(False)
+        super().focusOutEvent(event)
 
     @Slot(int, result=float)
     def handleX(self, band: int) -> float:
@@ -193,7 +249,8 @@ class EQGraphItem(EQGraphPreview):
         ):
             event.ignore()
             return
-        self.forceActiveFocus()
+        self._set_visual_focus(False)
+        self.forceActiveFocus(Qt.FocusReason.MouseFocusReason)
         graph.mouse_press(
             event.position().x(),
             event.position().y(),

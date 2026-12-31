@@ -1,0 +1,17 @@
+[package]
+name = "audioforge-apo"
+version = "1.30.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Aggregatable Windows capture APO DLL with WebRTC AEC3 MFX support, fault isolation, and background ONNX Runtime loading"
+license = "MIT"
+
+[lib]
+name = "audioforge_apo"
+crate-type = ["cdylib", "rlib"]
+
+# Zero pyo3, cpal, or windows-rs dependencies by design: direct Win32/COM FFI
+# matching rust-core/src/platform/win32_sessions.rs and audioforge-apo-ctl.
+[dependencies]
+audioforge-dsp = { path = "../audioforge-dsp", features = ["vad", "deepfilter", "ort-load-dynamic", "aec3"] }
+audioforge-apo-ipc = { path = "../audioforge-apo-ipc" }

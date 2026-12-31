@@ -2,6 +2,7 @@
 # The methods annotate ``self`` as the window that inherits them, which is not a supertype of the mixin.
 # pyright: reportGeneralTypeIssues=false
 
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -9,7 +10,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QIcon
 
 from .. import dialogs
-from ..desktop_integration import activate_window, show_in_state
+from ..desktop_integration import activate_window, send_ipc_command, show_in_state
 from ..engine_session import QuitChoice
 from ..quick_scene import open_dialogs
 from ..theme import muted_icon
@@ -25,6 +26,27 @@ from .shared import (
 
 if TYPE_CHECKING:
     from ..main_window import MainWindow
+
+
+_NATIVE_TRAY_READY_TIMEOUT_S = 1.2
+
+
+def _release_surface_resources(window: "MainWindow") -> None:
+    """Release Qt Quick scene-graph/GPU resources while hidden in the tray."""
+    surface_fn = getattr(window, "surface", None)
+    if not callable(surface_fn):
+        return
+    try:
+        surface = surface_fn()
+    except Exception:
+        logger.debug("Could not access window surface for resource release", exc_info=True)
+        return
+    release = getattr(surface, "releaseResources", None)
+    if callable(release):
+        try:
+            release()
+        except Exception:
+            logger.debug("Could not release QML scene-graph resources", exc_info=True)
 
 
 def _end_session_query() -> None:
@@ -262,6 +284,127 @@ class DesktopIntegrationMixin:
 
     def _hide_to_tray(self: "MainWindow") -> None:
         assert self._tray_icon is not None
+        apo = self.__dict__.get("apo_transport")
+        config = self.__dict__.get("config")
+        transport = str(getattr(config, "processing_transport", "virtual_cable"))
+        apo_alive = False
+        if apo is not None and callable(getattr(apo, "is_alive", None)):
+            try:
+                apo_alive = bool(apo.is_alive())
+            except Exception:
+                logger.warning("Could not query Direct APO status before tray exit", exc_info=True)
+        resident_tray_host = bool(self.__dict__.get("_resident_tray_host", False))
+        if (
+            resident_tray_host
+            and not self.__dict__.get("_quitting", False)
+            and not os.environ.get("AUDIOFORGE_SMOKE_TEST")
+        ):
+            try:
+                send_ipc_command("window-closing")
+            except Exception:
+                logger.debug("Could not notify native tray of window close", exc_info=True)
+            self._quitting = True
+            self._shutdown()
+            app = QGuiApplication.instance()
+            if app is not None:
+                app.quit()
+            return
+        if (
+            apo is not None
+            and transport == "direct_apo"
+            and apo_alive
+            and not self.__dict__.get("_quitting", False)
+            and not os.environ.get("AUDIOFORGE_SMOKE_TEST")
+            and callable(getattr(apo, "launch_native_tray", None))
+        ):
+            saved_hotkey = str(getattr(config, "mute_hotkey", "") or "")
+            unregister_hotkey = getattr(self, "_unregister_mute_hotkey", None)
+            global_hotkey = self.__dict__.get("_mute_hotkey") or self.__dict__.get(
+                "_global_mute_hotkey"
+            )
+            did_unregister_hotkey = False
+            if callable(unregister_hotkey):
+                try:
+                    unregister_hotkey()
+                    did_unregister_hotkey = True
+                except Exception:
+                    logger.warning(
+                        "Could not unregister global mute hotkey before launching native tray",
+                        exc_info=True,
+                    )
+            elif global_hotkey is not None and callable(
+                getattr(global_hotkey, "unregister", None)
+            ):
+                try:
+                    global_hotkey.unregister()
+                    did_unregister_hotkey = True
+                except Exception:
+                    logger.warning(
+                        "Could not unregister global mute hotkey before launching native tray",
+                        exc_info=True,
+                    )
+            si = self.__dict__.get("single_instance")
+            if si is not None and callable(getattr(si, "close", None)):
+                try:
+                    si.close()
+                except Exception:
+                    logger.warning(
+                        "Could not release single-instance lock before launching native tray",
+                        exc_info=True,
+                    )
+            try:
+                result = apo.launch_native_tray(
+                    hotkey=saved_hotkey,
+                    hotkey_mode=str(getattr(config, "mute_hotkey_mode", "toggle") or "toggle"),
+                    lock_mutes=bool(getattr(config, "power_release_on_lock", False)),
+                    wait_ready_timeout_s=_NATIVE_TRAY_READY_TIMEOUT_S,
+                )
+            except Exception:
+                logger.warning("Could not launch native tray helper", exc_info=True)
+                result = None
+            launched = bool(
+                result is not None
+                and (
+                    getattr(result, "ok", False)
+                    if hasattr(result, "ok")
+                    else getattr(result, "success", False)
+                )
+            )
+            if launched:
+                self._quitting = True
+                self._shutdown()
+                app = QGuiApplication.instance()
+                if app is not None:
+                    app.quit()
+                return
+            if si is not None and callable(getattr(si, "acquire", None)):
+                try:
+                    si.acquire(activate_existing=False)
+                except Exception:
+                    logger.warning(
+                        "Could not re-acquire single-instance lock after tray launch failed",
+                        exc_info=True,
+                    )
+            if did_unregister_hotkey and saved_hotkey:
+                register_hotkey = getattr(self, "_register_mute_hotkey", None)
+                if callable(register_hotkey):
+                    try:
+                        register_hotkey(saved_hotkey)
+                    except Exception:
+                        logger.warning(
+                            "Could not re-register global mute hotkey after tray launch failed",
+                            exc_info=True,
+                        )
+                elif global_hotkey is not None and callable(
+                    getattr(global_hotkey, "register", None)
+                ):
+                    try:
+                        global_hotkey.register()
+                    except Exception:
+                        logger.warning(
+                            "Could not re-register global mute hotkey after tray launch failed",
+                            exc_info=True,
+                        )
         if not self.__dict__.get("_hidden_to_tray"):
             self._tray_icon.showMessage(
                 "AudioForge is running in the background",
@@ -272,6 +415,7 @@ class DesktopIntegrationMixin:
             )
         self._hidden_to_tray = True
         self.hide()
+        _release_surface_resources(self)
         self.status_message.showMessage(
             "AudioForge is still running in the tray; use Quit AudioForge to exit",
             5000,

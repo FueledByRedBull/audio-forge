@@ -9,6 +9,7 @@ DEBUG: Added terminal logging for processor state tracking
 from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QIcon
 from PySide6.QtQuick import QQuickView
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -45,7 +46,7 @@ from .device_selection import (
     find_identity_index,
     preferred_output_index,
 )
-from .engine_session import EngineSession
+from .engine_session import EngineSession, MuteApplied
 from .engine_tasks import EngineTasks, attempt
 from .tray import QSystemTrayIcon
 from .processing_mode_state import ProcessingModeState
@@ -58,7 +59,7 @@ from .shell_specs import (
     HEALTH_LAYOUT_KEYS as HEALTH_LAYOUT_KEYS,
     TEXT_SPECS,
 )
-from .desktop_integration import MuteHotkeyField
+from .desktop_integration import MuteHotkeyField, activate_window
 from .. import AudioProcessor, __version__, list_input_devices, list_output_devices
 from ..config import (
     DeviceIdentity,
@@ -95,9 +96,12 @@ from .main_window_parts.updates import UpdatesMixin
 from .main_window_parts.window_surface import WindowSurface, WindowSurfaceMixin
 
 if TYPE_CHECKING:
+    from .apo_transport import ApoTransportController
     from .compact_window import CompactWindow
     from .desktop_integration import GlobalMuteHotkey
+    from .platform_services import PlatformServicesCoordinator
     from .tray import TrayIcon
+    from .verify_self_test import VerifySelfTestService
 
 
 DEFAULT_WINDOW_WIDTH = 1440
@@ -198,6 +202,11 @@ class _WindowConfigurationHost:
 
     def set_processing_mode(self, mode: str) -> None:
         self._window._set_processing_mode(mode)
+        config = getattr(self._window, "config", None)
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            sync = getattr(self._window, "_apply_v130_dsp_settings", None)
+            if callable(sync):
+                sync()
 
     def calibration_context_key(self) -> str | None:
         return self._window._calibration_context_key()
@@ -209,8 +218,14 @@ class _WindowConfigurationHost:
         self._window.status_message.showMessage(text, timeout_ms)
 
     def configuration_changed(self) -> None:
+        self._window._note_configuration_preset_change()
         self._window._update_session_summary()
         self._window._update_history_actions()
+        config = getattr(self._window, "config", None)
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            sync = getattr(self._window, "_apply_v130_dsp_settings", None)
+            if callable(sync):
+                sync()
 
 
 class MainWindow(
@@ -266,7 +281,13 @@ class MainWindow(
     EQUALIZER_PAGE_INDEX = 3
     _stop_box: dialogs.MessageDialog | None = None  # the open Stop question, for a stop that happens meanwhile
 
-    def __init__(self, *, login_startup: bool = False):
+    def __init__(
+        self,
+        *,
+        login_startup: bool = False,
+        tray_host: bool = False,
+        ui_window: bool = False,
+    ):
         super().__init__()
         self.window_surface = WindowSurface(self)
         self.setTitle("AudioForge - Microphone Audio Processor")
@@ -278,12 +299,47 @@ class MainWindow(
         for changed in (self.xChanged, self.yChanged, self.widthChanged, self.heightChanged):
             changed.connect(self._note_normal_geometry)
         self.windowStateChanged.connect(self._on_window_state_changed)
+        self.visibleChanged.connect(self._on_window_visible_changed)
 
         # Create audio processor
         self.processor = AudioProcessor()
+        from .apo_transport import ApoTransportController
+        from .platform_services import PlatformServicesCoordinator
+        from .verify_self_test import VerifySelfTestService
+
+        self._active_consumers: tuple[str, ...] = ()
+        self._used_by_text = ""
+        self._applying_app_rule_preset = False
+        self._game_mode_paused = False
+        self._power_suspended = False
+        self._v130_telemetry: dict[str, Any] = {}
+        self._last_v130_diag_sample_at = 0.0
+        self._last_observed_preset_id = ""
+        self._resident_tray_host = False
+        self._tray_host = bool(tray_host)
+        self._ui_window = bool(ui_window)
+        self.apo_transport: "ApoTransportController" = ApoTransportController()
+        self.verify_self_test: "VerifySelfTestService" = VerifySelfTestService(
+            processor=self.processor,
+            apo_transport=self.apo_transport,
+            input_device_getter=self._current_input_device_name,
+        )
+        self.platform_services: "PlatformServicesCoordinator" = PlatformServicesCoordinator(
+            on_consumers_changed=self._on_consumers_changed,
+            on_app_preset_matched=self._on_app_preset_matched,
+            on_game_mode_changed=self._on_game_mode_changed,
+            on_power_suspend=self._on_power_suspend,
+            on_power_resume=self._on_power_resume,
+            on_screen_lock_changed=self._on_screen_lock_changed,
+        )
         self._engine = EngineTasks(self)
         # Owns Start, Stop, recovery and the output mute; the window redraws from its views.
-        self.engine_session = EngineSession(self.processor, self._engine, self)
+        self.engine_session = EngineSession(
+            self.processor,
+            self._engine,
+            self,
+            recovery_allowed_cb=self._can_attempt_recovery,
+        )
         # The Input list's label of the microphone a switch from the Overview could not start
         # on, until a start works or another input is picked; the Overview says so meanwhile.
         self._failed_switch_device = ""
@@ -370,6 +426,8 @@ class MainWindow(
         self._setup_menubar()
         self._setup_options_menu()
         self.engine_session.changed.connect(self._on_session_changed)
+        self.engine_session.changed.connect(self._sync_direct_apo_on_session_event)
+        self.engine_session.changed.connect(lambda _view: self._sync_platform_poll_timer())
         for state in (
             self.limiter_state, self.warmth_state, self.deesser_state, self.compressor_state,
             self.gate_state, self.eq_state, self.noise_suppression_state,
@@ -429,7 +487,7 @@ class MainWindow(
         self._update_check_in_flight = False
         self._update_check_retry_after = 0.0
         self._update_check_ready.connect(self._on_update_check_result)
-        if not self._login_startup:
+        if not self._login_startup and not self._tray_host:
             QTimer.singleShot(0, self._maybe_show_first_run_setup)
             # A login launch starts audio itself, so only a normal launch asks.
             QTimer.singleShot(0, self._maybe_start_audio_on_open)
@@ -454,6 +512,19 @@ class MainWindow(
         self.diagnostics_timer = QTimer(self)
         self.diagnostics_timer.timeout.connect(self._update_diagnostics)
         self.diagnostics_timer.start(250)
+
+        # Low-rate platform consumer, per-app rule, and game-mode poll timer.
+        self._platform_poll_timer = QTimer(self)
+        self._platform_poll_timer.setInterval(1500)
+        self._platform_poll_timer.timeout.connect(self._poll_platform_services)
+        if not os.environ.get("AUDIOFORGE_SMOKE_TEST"):
+            app = QGuiApplication.instance()
+            if app is not None:
+                try:
+                    self.platform_services.install_power_filter(app, window=self)
+                except Exception:
+                    logger.warning("Could not install platform power filter", exc_info=True)
+            self._sync_platform_poll_timer()
 
     def _apply_initial_window_geometry(self) -> None:
         primary_screen = QGuiApplication.primaryScreen()
@@ -551,7 +622,7 @@ class MainWindow(
             self.processing_mode_choice,
             hold_mute=lambda muted: self.set_temporary_output_mute(muted, "processing_mode_error"),
             show_status=self._configuration_host.show_status,
-            on_changed=lambda: self._update_session_summary(),
+            on_changed=self._on_processing_mode_state_changed,
         )
         self.processing_mode_choice.currentIndexChanged.connect(self._on_processing_mode_changed)
 
@@ -982,6 +1053,11 @@ class MainWindow(
         super().showEvent(event)
         self.on_shown()
 
+    def _on_window_visible_changed(self, visible: bool) -> None:
+        self._sync_platform_poll_timer()
+        if visible and self.__dict__.get("_platform_poll_timer") is not None:
+            self._poll_platform_services()
+
     def _on_window_state_changed(self, _state: object = None) -> None:
         self._sync_meter_timer()
         if self.isVisible() and not self.isMinimized():
@@ -1112,6 +1188,674 @@ class MainWindow(
             "</ul>"
             "<p><b>Target neural-suppression latency:</b> up to about 35ms</p>",
         )
+
+    def _on_consumers_changed(self, consumers: tuple[str, ...], used_by_text: str) -> None:
+        self._active_consumers = tuple(consumers)
+        self._used_by_text = str(used_by_text or "")
+        self.__dict__.setdefault("_v130_telemetry", {})["used_by_text"] = self._used_by_text
+        self._update_session_summary()
+
+    def _on_app_preset_matched(self, preset_id: str | None) -> None:
+        if self.__dict__.get("_quitting", False) or not preset_id:
+            return
+        configuration = self.__dict__.get("configuration")
+        if configuration is None or not callable(getattr(configuration, "load_id", None)):
+            return
+        self._applying_app_rule_preset = True
+        try:
+            outcome = configuration.load_id(preset_id, remember=False)
+            report_load = getattr(self, "_report_load", None)
+            if callable(report_load):
+                report_load(outcome)
+            self._last_observed_preset_id = preset_id
+            if str(getattr(self.config, "processing_transport", "virtual_cable")) == "direct_apo":
+                self._apply_v130_dsp_settings()
+        except Exception:
+            logger.warning("Could not apply app preset rule %r", preset_id, exc_info=True)
+        finally:
+            self._applying_app_rule_preset = False
+
+    def _on_game_mode_changed(self, active: bool) -> None:
+        pause_ui = bool(getattr(self.__dict__.get("config"), "game_mode_pause_ui", True))
+        self._game_mode_paused = bool(active) and pause_ui
+        self.__dict__.setdefault("_v130_telemetry", {})["game_mode_active"] = bool(active)
+        self._sync_meter_timer()
+
+    def _suspend_audio_for_power(self) -> None:
+        processor = self.__dict__.get("processor")
+        if processor is None or self.__dict__.get("_power_suspended", False):
+            return
+        try:
+            running = bool(processor.is_running())
+        except (AttributeError, OSError, RuntimeError):
+            running = False
+        if not running:
+            return
+        self._power_suspended = True
+        session = self.__dict__.get("engine_session")
+        if session is not None and callable(getattr(session, "request_stop", None)):
+            session.request_stop("window")
+
+    def _resume_audio_after_power(self) -> None:
+        if not self.__dict__.get("_power_suspended", False):
+            return
+        self._power_suspended = False
+        if self.__dict__.get("_quitting", False):
+            return
+        processor = self.__dict__.get("processor")
+        try:
+            running = bool(processor is not None and processor.is_running())
+        except (AttributeError, OSError, RuntimeError):
+            running = False
+        if running:
+            return
+        session = self.__dict__.get("engine_session")
+        if session is not None and callable(getattr(session, "request_start", None)):
+            session.request_start("open")
+
+    def _current_input_device_name(self) -> str | None:
+        input_choice = self.__dict__.get("input_choice")
+        if input_choice is not None:
+            name = self._device_name_from_identity(self._combo_device_identity(input_choice))
+            if name:
+                return name
+        config = self.__dict__.get("config")
+        fallback = (
+            str(getattr(config, "last_input_device", "") or "").strip()
+            if config is not None
+            else ""
+        )
+        return fallback or None
+
+    def _on_processing_mode_state_changed(self) -> None:
+        self._update_session_summary()
+        config = self.__dict__.get("config")
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            self._apply_v130_dsp_settings()
+
+    def _sync_direct_apo_on_session_event(self, view: Any) -> None:
+        if not isinstance(getattr(view, "event", None), MuteApplied):
+            return
+        config = self.__dict__.get("config")
+        if str(getattr(config, "processing_transport", "virtual_cable")) != "direct_apo":
+            return
+        apo = self.__dict__.get("apo_transport")
+        if apo is not None and callable(getattr(apo, "set_output_muted", None)):
+            try:
+                apo.set_output_muted(bool(view.mute_requested))
+            except Exception:
+                logger.warning("Could not mirror mute state to Direct APO", exc_info=True)
+
+    def _can_attempt_recovery(self) -> bool:
+        """Gate automatic engine recovery while the restart circuit breaker is open."""
+        services = self.__dict__.get("platform_services")
+        if services is None:
+            return True
+        try:
+            can_attempt = getattr(services, "can_attempt_restart", None)
+            if callable(can_attempt):
+                return bool(can_attempt())
+            breaker = getattr(services, "restart_breaker", None)
+            if breaker is not None and callable(getattr(breaker, "is_open", None)):
+                clock = getattr(services, "_clock", time.monotonic)
+                return not bool(breaker.is_open(clock()))
+            snapshot_fn = getattr(services, "status_snapshot", None)
+            if callable(snapshot_fn):
+                snap = snapshot_fn()
+                return not bool(getattr(snap, "breaker_tripped", False))
+        except Exception:
+            logger.debug("Could not query restart circuit breaker state", exc_info=True)
+        return True
+
+    def begin_tray_host(self) -> None:
+        """Start resident Virtual Cable tray hosting without keeping GPU textures allocated."""
+        if getattr(self, "_tray_icon", None) is not None:
+            self._hidden_to_tray = True
+            self._hide_to_tray()
+        else:
+            self._hidden_to_tray = True
+            self.hide()
+            surface_fn = getattr(self, "surface", None)
+            if callable(surface_fn):
+                try:
+                    surface = surface_fn()
+                    release = getattr(surface, "releaseResources", None)
+                    if callable(release):
+                        release()
+                except Exception:
+                    logger.debug(
+                        "Could not release QML scene-graph resources in begin_tray_host",
+                        exc_info=True,
+                    )
+        start_on_open = getattr(self, "_maybe_start_audio_on_open", None)
+        if not self.__dict__.get("_quitting", False) and callable(start_on_open):
+            start_on_open()
+
+    def quit_application(self) -> None:
+        """Close the window and exit the Qt application."""
+        self._quitting = True
+        if self.close():
+            app = QGuiApplication.instance()
+            if app is not None:
+                app.quit()
+
+    def _on_power_suspend(self) -> None:
+        self._suspend_audio_for_power()
+
+    def _on_power_resume(self) -> None:
+        self._resume_audio_after_power()
+
+    def _on_screen_lock_changed(self, locked: bool) -> None:
+        is_locked = bool(locked)
+        config = self.__dict__.get("config")
+        if bool(getattr(config, "auto_mute_on_screen_lock", False)):
+            self.set_temporary_output_mute(is_locked, reason="screen_lock")
+            if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+                apo = self.__dict__.get("apo_transport")
+                if apo is not None and callable(getattr(apo, "set_output_muted", None)):
+                    try:
+                        session = self.__dict__.get("engine_session")
+                        target_muted = (
+                            True
+                            if is_locked
+                            else bool(session.view.mute_requested) if session is not None else False
+                        )
+                        apo.set_output_muted(target_muted)
+                    except Exception:
+                        logger.warning("Could not mirror screen-lock mute to Direct APO", exc_info=True)
+        if bool(getattr(config, "power_release_on_lock", True)):
+            if is_locked:
+                self._suspend_audio_for_power()
+            else:
+                self._resume_audio_after_power()
+
+    def _should_poll_platform_consumers(self) -> bool:
+        if self.isVisible():
+            return True
+        services = self.__dict__.get("platform_services")
+        if services is None:
+            return False
+        needs_fn = getattr(services, "needs_background_consumer_poll", None)
+        if callable(needs_fn):
+            return bool(needs_fn())
+        return False
+
+    def _is_audio_or_apo_active(self) -> bool:
+        processor = self.__dict__.get("processor")
+        if processor is not None:
+            is_running = getattr(processor, "is_running", None)
+            if callable(is_running):
+                try:
+                    if is_running():
+                        return True
+                except (AttributeError, OSError, RuntimeError):
+                    pass
+        apo = self.__dict__.get("apo_transport")
+        config = self.__dict__.get("config")
+        if (
+            apo is not None
+            and str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo"
+            and callable(getattr(apo, "is_alive", None))
+        ):
+            try:
+                if apo.is_alive():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _sync_platform_poll_timer(self) -> None:
+        timer = self.__dict__.get("_platform_poll_timer")
+        if timer is None:
+            return
+        if self.__dict__.get("_quitting", False) or os.environ.get("AUDIOFORGE_SMOKE_TEST"):
+            timer.stop()
+            return
+        services = self.__dict__.get("platform_services")
+        needs_background = False
+        if services is not None:
+            needs_fn = getattr(services, "needs_background_poll", None)
+            if callable(needs_fn):
+                needs_background = bool(needs_fn())
+            else:
+                needs_consumer_fn = getattr(services, "needs_background_consumer_poll", None)
+                needs_consumer = (
+                    bool(needs_consumer_fn())
+                    if callable(needs_consumer_fn)
+                    else False
+                )
+                needs_game_fn = getattr(services, "needs_background_game_mode_poll", None)
+                needs_game = (
+                    bool(needs_game_fn())
+                    if callable(needs_game_fn)
+                    else False
+                )
+                needs_background = needs_consumer or needs_game
+        if self.isVisible() or needs_background:
+            has_processor = self.__dict__.get("processor") is not None
+            active_now = self._is_audio_or_apo_active() if has_processor else True
+            target_interval = 1500 if (active_now or needs_background) else 4000
+            set_interval = getattr(timer, "setInterval", None)
+            interval_fn = getattr(timer, "interval", None)
+            if callable(set_interval) and (
+                not callable(interval_fn) or interval_fn() != target_interval
+            ):
+                set_interval(target_interval)
+            if not timer.isActive():
+                timer.start()
+        else:
+            timer.stop()
+
+    def _poll_platform_services(self) -> None:
+        if self.__dict__.get("_quitting", False) or os.environ.get("AUDIOFORGE_SMOKE_TEST"):
+            return
+        services = self.__dict__.get("platform_services")
+        if services is None:
+            return
+        should_poll_fn = getattr(self, "_should_poll_platform_consumers", None)
+        should_poll_consumers = (
+            bool(should_poll_fn())
+            if callable(should_poll_fn)
+            else MainWindow._should_poll_platform_consumers(self)
+        )
+        if should_poll_consumers:
+            try:
+                services.poll_consumers_and_rules()
+            except Exception:
+                logger.warning("Platform consumer/rule poll failed", exc_info=True)
+        config = self.__dict__.get("config")
+        if config is not None and hasattr(config, "game_mode_pause_ui"):
+            game_mode_ui_enabled = bool(getattr(config, "game_mode_pause_ui"))
+        else:
+            game_mode_ui_enabled = bool(getattr(services, "_game_mode_pause_ui", False))
+        needs_bg_game_fn = getattr(services, "needs_background_game_mode_poll", None)
+        needs_bg_game = bool(needs_bg_game_fn()) if callable(needs_bg_game_fn) else False
+        is_visible_fn = getattr(self, "isVisible", None)
+        is_minimized_fn = getattr(self, "isMinimized", None)
+        window_showing = (
+            (bool(is_visible_fn()) if callable(is_visible_fn) else True)
+            and not (bool(is_minimized_fn()) if callable(is_minimized_fn) else False)
+        )
+        has_processor = self.__dict__.get("processor") is not None
+        active_now = self._is_audio_or_apo_active() if has_processor else True
+        should_poll_game_mode = needs_bg_game or (
+            window_showing and game_mode_ui_enabled and active_now
+        )
+        if should_poll_game_mode:
+            try:
+                services.poll_game_mode()
+            except Exception:
+                logger.warning("Platform game-mode poll failed", exc_info=True)
+
+    def _current_preset_id(self) -> str:
+        configuration = self.__dict__.get("configuration")
+        if configuration is not None:
+            identity = getattr(configuration, "identity", None)
+            path = getattr(identity, "path", None) if identity is not None else None
+            if path is not None:
+                return f"custom-file:{Path(path).name}"
+        config = self.__dict__.get("config")
+        return str(getattr(config, "last_preset", "") or "")
+
+    def _note_configuration_preset_change(self) -> None:
+        if self.__dict__.get("_applying_app_rule_preset", False):
+            return
+        current = self._current_preset_id()
+        previous = str(self.__dict__.get("_last_observed_preset_id", "") or "")
+        if current and current != previous:
+            self._last_observed_preset_id = current
+            services = self.__dict__.get("platform_services")
+            if services is not None and callable(getattr(services, "note_manual_preset_change", None)):
+                try:
+                    services.note_manual_preset_change(current)
+                except Exception:
+                    logger.warning("Could not record manual preset change", exc_info=True)
+
+    def _sync_platform_services_from_config(self) -> None:
+        services = self.__dict__.get("platform_services")
+        config = self.__dict__.get("config")
+        if services is None or config is None:
+            return
+        input_name = ""
+        input_choice = self.__dict__.get("input_choice")
+        if input_choice is not None:
+            input_name = self._device_name_from_identity(self._combo_device_identity(input_choice))
+        if not input_name:
+            input_name = str(getattr(config, "last_input_device", "") or "")
+        baseline_preset_id = self._current_preset_id()
+        if callable(getattr(services, "apply_config", None)):
+            try:
+                services.apply_config(
+                    config,
+                    input_device_name=input_name or None,
+                    baseline_preset_id=baseline_preset_id or None,
+                )
+            except Exception:
+                logger.warning("Could not sync platform services from config", exc_info=True)
+        sync_timer = getattr(self, "_sync_platform_poll_timer", None)
+        if callable(sync_timer):
+            sync_timer()
+
+    def _apply_v130_dsp_settings(self) -> None:
+        """Push v5 AEC3, DeepFilter v1.30, and VoiceGuard settings to native DSP and Direct APO."""
+        config = self.__dict__.get("config")
+        if config is None:
+            return
+        mode_map = {"conservative": 0, "moderate": 1, "aggressive": 2}
+        aec_enabled = bool(getattr(config, "aec_enabled", False))
+        aec_mode_str = str(getattr(config, "aec_suppression_mode", "moderate") or "moderate")
+        aec_mode = mode_map.get(aec_mode_str, 1)
+        aec_delay_ms = float(getattr(config, "aec_fixed_delay_ms", 0.0) or 0.0)
+        aec_ref_device = str(getattr(config, "aec_reference_device", "") or "") or None
+        df_voice_hold = bool(getattr(config, "df_voice_hold_enabled", False))
+        df_adaptive_ladder = bool(getattr(config, "df_adaptive_ladder_enabled", False))
+        vg_click = bool(getattr(config, "vg_click_ducking_enabled", False))
+        vg_pop = bool(getattr(config, "vg_pop_guard_enabled", False))
+        vg_speech = bool(getattr(config, "vg_speech_protection_enabled", False))
+        vg_click_db = float(getattr(config, "vg_click_max_attenuation_db", 12.0))
+        vg_pop_hz = float(getattr(config, "vg_pop_max_hpf_hz", 150.0))
+        vg_speech_db = float(getattr(config, "vg_max_speech_attenuation_db", 15.0))
+
+        processor = self.__dict__.get("processor")
+        if processor is not None:
+            set_aec = getattr(processor, "set_aec_settings", None)
+            if callable(set_aec):
+                try:
+                    set_aec(aec_enabled, aec_mode, aec_delay_ms, aec_ref_device)
+                except Exception:
+                    logger.warning("Could not apply AEC settings to processor", exc_info=True)
+            set_hold = getattr(processor, "set_deepfilter_voice_hold_enabled", None)
+            if callable(set_hold):
+                try:
+                    set_hold(df_voice_hold)
+                except Exception:
+                    logger.warning("Could not apply DeepFilter Voice Hold setting", exc_info=True)
+            set_ladder = getattr(processor, "set_deepfilter_adaptive_ladder_enabled", None)
+            if callable(set_ladder):
+                try:
+                    set_ladder(df_adaptive_ladder)
+                except Exception:
+                    logger.warning("Could not apply DeepFilter Adaptive Ladder setting", exc_info=True)
+            set_vg = getattr(processor, "set_voice_guard_settings", None)
+            if callable(set_vg):
+                try:
+                    set_vg(
+                        click_ducking_enabled=vg_click,
+                        pop_guard_enabled=vg_pop,
+                        speech_protection_enabled=vg_speech,
+                        click_max_attenuation_db=vg_click_db,
+                        pop_max_hpf_hz=vg_pop_hz,
+                        max_speech_attenuation_db=vg_speech_db,
+                    )
+                except Exception:
+                    logger.warning("Could not apply VoiceGuard settings to processor", exc_info=True)
+
+        if str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo":
+            apo = self.__dict__.get("apo_transport")
+            if apo is not None and callable(getattr(apo, "sync_params", None)):
+                configuration = self.__dict__.get("configuration")
+                processing_settings = (
+                    configuration.current.to_dict()
+                    if configuration is not None and hasattr(configuration, "current")
+                    else None
+                )
+                mode = self._processing_mode() if "processing_mode_state" in self.__dict__ else "normal"
+                session = self.__dict__.get("engine_session")
+                output_muted = bool(session.view.mute_requested) if session is not None else False
+                try:
+                    apo.sync_params(
+                        config,
+                        processing_settings=processing_settings,
+                        bypass=mode == "bypass",
+                        raw_monitor=mode == "raw",
+                        output_muted=output_muted,
+                    )
+                except Exception:
+                    logger.warning("Could not sync v1.30 settings to Direct APO", exc_info=True)
+
+    def set_aec_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        suppression_mode: str | None = None,
+        fixed_delay_ms: float | None = None,
+        reference_device: str | None = None,
+    ) -> None:
+        if enabled is not None:
+            self.config.aec_enabled = bool(enabled)
+        if suppression_mode is not None:
+            normalized = str(suppression_mode).strip().lower()
+            if normalized in {"conservative", "moderate", "aggressive"}:
+                self.config.aec_suppression_mode = normalized
+        if fixed_delay_ms is not None:
+            self.config.aec_fixed_delay_ms = max(0.0, min(500.0, float(fixed_delay_ms)))
+        if reference_device is not None:
+            self.config.aec_reference_device = str(reference_device)
+        self._apply_v130_dsp_settings()
+        self._save_config_safely()
+
+    def set_deepfilter_v130_settings(
+        self,
+        *,
+        voice_hold_enabled: bool | None = None,
+        adaptive_ladder_enabled: bool | None = None,
+    ) -> None:
+        if voice_hold_enabled is not None:
+            self.config.df_voice_hold_enabled = bool(voice_hold_enabled)
+        if adaptive_ladder_enabled is not None:
+            self.config.df_adaptive_ladder_enabled = bool(adaptive_ladder_enabled)
+        self._apply_v130_dsp_settings()
+        self._save_config_safely()
+
+    def set_voice_guard_settings(
+        self,
+        *,
+        click_ducking_enabled: bool | None = None,
+        pop_guard_enabled: bool | None = None,
+        speech_protection_enabled: bool | None = None,
+        click_max_attenuation_db: float | None = None,
+        pop_max_hpf_hz: float | None = None,
+        max_speech_attenuation_db: float | None = None,
+    ) -> None:
+        if click_ducking_enabled is not None:
+            self.config.vg_click_ducking_enabled = bool(click_ducking_enabled)
+        if pop_guard_enabled is not None:
+            self.config.vg_pop_guard_enabled = bool(pop_guard_enabled)
+        if speech_protection_enabled is not None:
+            self.config.vg_speech_protection_enabled = bool(speech_protection_enabled)
+        if click_max_attenuation_db is not None:
+            self.config.vg_click_max_attenuation_db = float(click_max_attenuation_db)
+        if pop_max_hpf_hz is not None:
+            self.config.vg_pop_max_hpf_hz = float(pop_max_hpf_hz)
+        if max_speech_attenuation_db is not None:
+            self.config.vg_max_speech_attenuation_db = float(max_speech_attenuation_db)
+        self._apply_v130_dsp_settings()
+        self._save_config_safely()
+
+    def set_mic_volume_lock(
+        self,
+        *,
+        enabled: bool | None = None,
+        percent: float | None = None,
+    ) -> None:
+        if enabled is not None:
+            self.config.mic_volume_lock_enabled = bool(enabled)
+        if percent is not None:
+            self.config.mic_volume_lock_percent = max(1.0, min(100.0, float(percent)))
+        self._sync_platform_services_from_config()
+        self._save_config_safely()
+
+    def set_processing_transport(
+        self,
+        transport: str,
+        *,
+        apo_endpoint_id: str | None = None,
+        apo_disable_raw_bypass: bool | None = None,
+    ) -> None:
+        normalized = str(transport).strip().lower()
+        if normalized in {"virtual_cable", "direct_apo"}:
+            self.config.processing_transport = normalized
+        if apo_endpoint_id is not None:
+            self.config.apo_endpoint_id = str(apo_endpoint_id)
+        if apo_disable_raw_bypass is not None:
+            self.config.apo_disable_raw_bypass = bool(apo_disable_raw_bypass)
+        self._apply_v130_dsp_settings()
+        self._sync_platform_services_from_config()
+        self._sync_meter_timer()
+        self._save_config_safely()
+
+    def set_status_pill_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        corner: str | None = None,
+    ) -> None:
+        if enabled is not None:
+            self.config.status_pill_enabled = bool(enabled)
+        if corner is not None:
+            self.config.status_pill_corner = str(corner)
+        self._sync_platform_services_from_config()
+        self._save_config_safely()
+
+    def set_power_and_lock_settings(
+        self,
+        *,
+        power_release_on_lock: bool | None = None,
+        auto_mute_on_screen_lock: bool | None = None,
+        game_mode_pause_ui: bool | None = None,
+    ) -> None:
+        if power_release_on_lock is not None:
+            self.config.power_release_on_lock = bool(power_release_on_lock)
+        if auto_mute_on_screen_lock is not None:
+            self.config.auto_mute_on_screen_lock = bool(auto_mute_on_screen_lock)
+        if game_mode_pause_ui is not None:
+            self.config.game_mode_pause_ui = bool(game_mode_pause_ui)
+            if not self.config.game_mode_pause_ui and self.__dict__.get("_game_mode_paused", False):
+                self._game_mode_paused = False
+                self._sync_meter_timer()
+        self._sync_platform_services_from_config()
+        self._save_config_safely()
+
+    def set_app_preset_rules(
+        self,
+        rules: list[Any],
+        *,
+        restore_on_exit: bool | None = None,
+    ) -> None:
+        self.config.app_preset_rules = list(rules)
+        if restore_on_exit is not None:
+            self.config.app_preset_restore_on_exit = bool(restore_on_exit)
+        self._sync_platform_services_from_config()
+        self._save_config_safely()
+
+    def _handle_ipc_command(
+        self,
+        command: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Handle headless IPC/CLI commands in both Virtual Cable and Direct APO modes."""
+        cmd = str(command or "").strip().lower()
+        data = payload if isinstance(payload, dict) else {}
+        config = self.__dict__.get("config")
+        transport = str(getattr(config, "processing_transport", "virtual_cable"))
+        apo = self.__dict__.get("apo_transport")
+        processor = self.__dict__.get("processor")
+        running = bool(processor is not None and processor.is_running())
+
+        if cmd in {"mute", "unmute"}:
+            muted = cmd == "mute"
+            action = self.__dict__.get("user_mute_checkbox_action")
+            if action is not None:
+                action.setChecked(muted)
+            else:
+                self._on_user_mute_toggled(muted)
+            if transport == "direct_apo" and apo is not None and callable(getattr(apo, "set_output_muted", None)):
+                apo.set_output_muted(muted)
+            return {"ok": True, "command": cmd, "muted": muted, "transport": transport}
+
+        if cmd == "toggle-mute":
+            if (
+                transport == "direct_apo"
+                and not running
+                and apo is not None
+                and callable(getattr(apo, "is_alive", None))
+                and apo.is_alive()
+                and callable(getattr(apo, "toggle_output_muted", None))
+            ):
+                toggled = apo.toggle_output_muted()
+                muted = bool(toggled) if toggled is not None else not bool(getattr(config, "user_muted", False))
+            else:
+                session = self.__dict__.get("engine_session")
+                current = bool(session.view.user_muted) if session is not None else bool(getattr(config, "user_muted", False))
+                muted = not current
+                action = self.__dict__.get("user_mute_checkbox_action")
+                if action is not None:
+                    action.setChecked(muted)
+                else:
+                    self._on_user_mute_toggled(muted)
+            return {"ok": True, "command": cmd, "muted": muted, "transport": transport}
+
+        if cmd == "toggle-aec":
+            next_enabled = not bool(getattr(config, "aec_enabled", False))
+            self.set_aec_settings(enabled=next_enabled)
+            return {"ok": True, "command": cmd, "aec_enabled": next_enabled, "transport": transport}
+
+        if cmd == "set-preset":
+            preset_id = str(
+                data.get("preset_id") or data.get("preset") or data.get("name") or ""
+            ).strip()
+            if not preset_id:
+                return {"ok": False, "command": cmd, "error": "missing preset_id"}
+            configuration = self.__dict__.get("configuration")
+            if configuration is None or not callable(getattr(configuration, "load_id", None)):
+                return {"ok": False, "command": cmd, "error": "configuration unavailable"}
+            outcome = configuration.load_id(preset_id, remember=True)
+            report_load = getattr(self, "_report_load", None)
+            loaded = bool(report_load(outcome)) if callable(report_load) else bool(getattr(outcome, "loaded", False))
+            if loaded:
+                self._note_configuration_preset_change()
+                if transport == "direct_apo":
+                    self._apply_v130_dsp_settings()
+            return {"ok": loaded, "command": cmd, "preset_id": preset_id, "transport": transport}
+
+        if cmd == "quit":
+            quit_fn = getattr(self, "quit_application", None)
+            if callable(quit_fn):
+                quit_fn()
+            return {"ok": True, "command": cmd, "transport": transport}
+
+        if cmd == "show":
+            show_fn = getattr(self, "_show_from_tray", None)
+            if callable(show_fn):
+                show_fn()
+            else:
+                activate_window(self)
+            return {"ok": True, "command": cmd, "transport": transport}
+
+        if cmd == "status":
+            telemetry = self.__dict__.get("_v130_telemetry", {})
+            session = self.__dict__.get("engine_session")
+            apo_alive = False
+            if apo is not None and callable(getattr(apo, "is_alive", None)):
+                try:
+                    apo_alive = bool(apo.is_alive())
+                except Exception:
+                    apo_alive = False
+            return {
+                "ok": True,
+                "command": cmd,
+                "transport": transport,
+                "running": running,
+                "muted": bool(session.view.mute_requested) if session is not None else bool(getattr(config, "user_muted", False)),
+                "aec_enabled": bool(getattr(config, "aec_enabled", False)),
+                "preset_id": self._current_preset_id(),
+                "apo_alive": apo_alive,
+                "apo_status": str(telemetry.get("apo_status", "unknown")),
+                "game_mode_active": bool(telemetry.get("game_mode_active", False)),
+                "used_by_text": str(self.__dict__.get("_used_by_text", "") or ""),
+            }
+
+        return {"ok": False, "command": cmd, "error": f"unknown command: {cmd}"}
 
     def closeEvent(self, event):
         self.handle_close(event)

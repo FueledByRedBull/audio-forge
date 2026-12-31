@@ -23,9 +23,9 @@ def _valid_deepfilter_diagnostics(**overrides: object) -> dict[str, object]:
 def test_latency_constants_match_rust_worker() -> None:
     worker_rs = (
         Path(__file__).resolve().parents[2]
-        / "rust-core"
+        / "crates"
+        / "audioforge-dsp"
         / "src"
-        / "dsp"
         / "deepfilter_ffi"
         / "worker.rs"
     )
@@ -36,7 +36,7 @@ def test_latency_constants_match_rust_worker() -> None:
         source,
     )
     seed_match = re.search(
-        r"pub\(crate\)\s+const\s+WORKER_TRANSIT_SAMPLES\s*:\s*usize\s*=\s*([0-9_]+)\s*;",
+        r"pub(?:\(crate\))?\s+const\s+WORKER_TRANSIT_SAMPLES\s*:\s*usize\s*=\s*([0-9_]+)\s*;",
         source,
     )
 

@@ -20,10 +20,12 @@ Rectangle {
     readonly property int fullRightPad: 16
     readonly property int narrowPad: 10
     // The toolbar meters keep their size whatever they read, so the row does not shift.
+    readonly property int meterFullPadX: 8
     readonly property real readoutLabelWidth: Math.ceil(Math.max(clipMetrics.width, outMetrics.width)) + 8
     readonly property real readoutValueWidth: Math.ceil(valueMetrics.width) + 2
-    readonly property int readoutBarWidth: 72
-    readonly property real readoutWidth: readoutLabelWidth + readoutBarWidth + readoutValueWidth + 12
+    readonly property int readoutBarWidth: !toolbar.full ? 60
+        : (toolbar.width >= toolbar.fullWidth + 72 ? 112 : 84)
+    readonly property real readoutWidth: readoutLabelWidth + 76 + readoutValueWidth + 12 + 2 * meterFullPadX
     // The chevron's room, with its two gaps less its negative margins; none when hidden.
     readonly property real routeWidth: route.visible
         ? route.implicitWidth + 2 * gap + route.Layout.leftMargin + route.Layout.rightMargin : 0
@@ -36,6 +38,7 @@ Rectangle {
         + Math.max(latencyFigure.implicitWidth, latencyCaption.implicitWidth)
         + 1 + transport.implicitWidth + reasonWidth
     readonly property bool full: fullWidth <= width
+    readonly property bool showGroupDividers: full && width >= fullWidth + 44
     // A device picker's width with every part shown; the pickers reach their preferred
     // width before the brand widens to line up with the sidebar.
     readonly property int pickerMinimum: 140
@@ -56,8 +59,9 @@ Rectangle {
     TextMetrics {
         id: valueMetrics
         text: "no signal"
-        font.pixelSize: Look.fsCaption
-        font.letterSpacing: Look.tracking(Look.fsCaption)
+        font.pixelSize: Look.fsBody
+        font.weight: Font.DemiBold
+        font.letterSpacing: Look.tracking(Look.fsBody)
     }
     // A dark rim just outside the pane, so its edge holds against the ground.
     Rectangle {
@@ -83,6 +87,23 @@ Rectangle {
         gradient: Gradient {
             GradientStop { position: 0; color: Look.t.toolbar_top }
             GradientStop { position: 1; color: Look.t.toolbar_bottom }
+        }
+        // Subtle horizontal optical specular catchline matching Panel.qml and GlassPanel.qml.
+        Rectangle {
+            objectName: "toolbarHighlight"
+            visible: !Look.t.highContrast
+            x: island.radius
+            y: 1
+            width: Math.max(0, island.width - 2 * island.radius)
+            height: 1
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "transparent" }
+                GradientStop { position: 0.15; color: Qt.alpha(Look.t.panel_highlight, 0.75) }
+                GradientStop { position: 0.5; color: Look.t.panel_highlight }
+                GradientStop { position: 0.85; color: Qt.alpha(Look.t.panel_highlight, 0.75) }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
         }
     }
     TextMetrics { id: modeKey; text: "Mode"; font.pixelSize: Look.fsBody }
@@ -125,6 +146,15 @@ Rectangle {
                     GradientStop { position: 0; color: Look.t.brand_mark_top }
                     GradientStop { position: 1; color: Look.t.brand_mark_bottom }
                 }
+                Rectangle {
+                    visible: !Look.t.highContrast
+                    x: 5
+                    y: 1
+                    width: parent.width - 10
+                    height: 1
+                    color: Qt.alpha(Look.t.brand_mark_glyph, 0.35)
+                    Accessible.ignored: true
+                }
                 Repeater {
                     // A dot, then four strokes as a voice's waveform: x, y, width, height,
                     // each 1.5 px thick with round ends.
@@ -162,24 +192,30 @@ Rectangle {
             glyph: Look.hasIcons ? toolbar.m.glyphs.mic : ""
             Layout.fillWidth: true
             Layout.preferredWidth: toolbar.pickerPreferred
-            Layout.maximumWidth: 260
+            Layout.maximumWidth: 340
             // The pickers give up width first; a cut name is whole in the tooltip.
             Layout.minimumWidth: toolbar.full ? toolbar.pickerMinimum : 100
         }
-        // The signal runs from the microphone to the output.
-        Text {
+        // The signal runs from the microphone to the output (passive directional chevron, never boxed like a button).
+        Item {
             id: route
             objectName: "routeChevron"
             visible: Look.hasIcons
+            implicitWidth: 14
+            implicitHeight: 18
             // Closer to the pickers than the gap between other parts, as it joins them.
             Layout.leftMargin: -4
             Layout.rightMargin: -4
-            text: toolbar.m.glyphs.next
-            textFormat: Text.PlainText
-            font.family: Look.t.iconFont
-            font.pixelSize: Look.fsCaption
-            color: Look.t.text_dim
             Accessible.ignored: true
+            Text {
+                anchors.centerIn: parent
+                text: toolbar.m.glyphs.next
+                textFormat: Text.PlainText
+                font.family: Look.t.iconFont
+                font.pixelSize: Look.fsCaption
+                color: Look.t.text_dim
+                Accessible.ignored: true
+            }
         }
         Picker {
             m: toolbar.m
@@ -188,10 +224,17 @@ Rectangle {
             glyph: Look.hasIcons ? toolbar.m.glyphs.speaker : ""
             Layout.fillWidth: true
             Layout.preferredWidth: toolbar.pickerPreferred
-            Layout.maximumWidth: 260
+            Layout.maximumWidth: 340
             Layout.minimumWidth: toolbar.full ? toolbar.pickerMinimum : 100
         }
-        IconBtn { id: refresh; proxy: toolbar.m.top.refresh; glyph: toolbar.m.glyphs.refresh; label: "Refresh" }
+        IconBtn { id: refresh; proxy: toolbar.m.top.refresh; glyph: toolbar.m.glyphs.refresh; label: "Refresh"; framed: true }
+        Rectangle {
+            visible: toolbar.showGroupDividers && !Look.t.highContrast
+            implicitWidth: 1
+            implicitHeight: 20
+            color: Look.t.panel_edge
+            Accessible.ignored: true
+        }
         Picker {
             m: toolbar.m
             proxy: toolbar.m.top.mode
@@ -202,23 +245,43 @@ Rectangle {
         }
         // The levels and the latency sit between Mute and Start, so one slip cannot hit both.
         MuteBtn { id: muteButton; proxy: toolbar.m.top.mute }
-        // IN over OUT, so the two levels read as one pair and take the room of one.
-        GridLayout {
-            id: meterGrid
-            objectName: "meterGrid"
-            columns: 1
-            rowSpacing: 2
-            Repeater {
-                model: toolbar.m.meters
-                delegate: LevelReadout {
-                    required property var modelData
-                    required property int index
-                    meter: modelData
-                    label: index === 0 ? "IN" : "OUT"
-                    valueShown: toolbar.full
-                    labelWidth: toolbar.readoutLabelWidth
-                    barWidth: toolbar.readoutBarWidth
-                    valueWidth: toolbar.readoutValueWidth
+        Rectangle {
+            visible: toolbar.showGroupDividers && !Look.t.highContrast
+            implicitWidth: 1
+            implicitHeight: 20
+            color: Look.t.panel_edge
+            Accessible.ignored: true
+        }
+        // IN over OUT inside a recessed studio meter capsule, so both read as one pair.
+        Rectangle {
+            id: meterCapsule
+            objectName: "meterCapsule"
+            readonly property int padX: toolbar.full ? toolbar.meterFullPadX : 2
+            readonly property int padY: toolbar.full ? 3 : 2
+            implicitWidth: meterGrid.implicitWidth + 2 * padX
+            implicitHeight: meterGrid.implicitHeight + 2 * padY
+            radius: Look.t.radiusToolbarControl
+            color: Look.t.highContrast ? "transparent" : Look.t.data_surface
+            border.width: Look.t.highContrast ? 0 : 1
+            border.color: Look.t.panel_edge
+            GridLayout {
+                id: meterGrid
+                objectName: "meterGrid"
+                anchors.centerIn: parent
+                columns: 1
+                rowSpacing: 2
+                Repeater {
+                    model: toolbar.m.meters
+                    delegate: LevelReadout {
+                        required property var modelData
+                        required property int index
+                        meter: modelData
+                        label: index === 0 ? "IN" : "OUT"
+                        valueShown: toolbar.full
+                        labelWidth: toolbar.readoutLabelWidth
+                        barWidth: toolbar.readoutBarWidth
+                        valueWidth: toolbar.readoutValueWidth
+                    }
                 }
             }
         }
@@ -233,19 +296,21 @@ Rectangle {
                     text: toolbar.m.top.latency.text
                     textFormat: Text.PlainText
                     color: Look.t.text_primary
-                    font.pixelSize: Look.fsBody
-                    font.weight: Font.Medium
+                    font.pixelSize: Look.fsLead
+                    font.weight: Font.DemiBold
                     font.features: { "tnum": 1 }
                     Accessible.role: Accessible.StaticText
-                    Accessible.name: latencyCaption.text + ": " + text
+                    Accessible.name: (toolbar.m.top.latency.data.measured ? "Latency" : "Latency, not measured") + ": " + text
                 }
                 Text {
                     id: latencyCaption
                     visible: toolbar.full
-                    text: toolbar.m.top.latency.data.measured ? "Latency" : "Latency, not measured"
+                    text: toolbar.m.top.latency.data.measured ? "Route delay"
+                        : (toolbar.running ? "DSP estimate" : "Route delay")
                     textFormat: Text.PlainText
                     color: Look.t.text_muted
                     font.pixelSize: Look.fsCaption
+                    font.weight: Font.Medium
                     Accessible.ignored: true
                 }
             }
@@ -312,6 +377,16 @@ Rectangle {
                     GradientStop { position: 1; color: toolbar.running ? Look.t.stop_bottom : Look.t.start_bottom }
                 }
                 gradient: transport.hcDisabled ? null : transportFill
+                Rectangle {
+                    objectName: "transportHighlight"
+                    visible: !transport.hcDisabled && !Look.t.highContrast
+                    x: parent.radius
+                    y: 1
+                    width: Math.max(0, parent.width - 2 * parent.radius)
+                    height: 1
+                    color: toolbar.running ? Qt.alpha(Look.t.stop_top, 0.7) : Qt.alpha(Look.t.brand_mark_glyph, 0.42)
+                    Accessible.ignored: true
+                }
                 // Hover lifts the face a little, whichever it is.
                 Rectangle {
                     anchors.fill: parent

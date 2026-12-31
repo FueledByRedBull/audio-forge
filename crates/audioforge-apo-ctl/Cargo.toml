@@ -1,0 +1,19 @@
+[package]
+name = "audioforge-apo-ctl"
+version = "1.30.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Standalone transactional Windows APO registration, RAW-bypass defense, and self-healing CLI for AudioForge"
+license = "MIT"
+
+[lib]
+name = "audioforge_apo_ctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "audioforge-apo-ctl"
+path = "src/main.rs"
+
+# Pure Rust std + direct Win32 FFI + local shared-memory IPC crate (zero third-party crates).
+[dependencies]
+audioforge-apo-ipc = { path = "../audioforge-apo-ipc" }

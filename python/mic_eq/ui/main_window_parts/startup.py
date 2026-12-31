@@ -459,3 +459,10 @@ class StartupMixin:
                     "Restored settings applied for this session, but could not be saved",
                     6000,
                 )
+
+        apply_v130 = getattr(self, "_apply_v130_dsp_settings", None)
+        if callable(apply_v130):
+            apply_v130()
+        sync_platform = getattr(self, "_sync_platform_services_from_config", None)
+        if callable(sync_platform):
+            sync_platform()

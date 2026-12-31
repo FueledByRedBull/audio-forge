@@ -19,21 +19,39 @@ Item {
             GradientStop { position: 0; color: Look.t.card_top }
             GradientStop { position: 1; color: Look.t.card_surface }
         }
-        // Light catches the top edge.
+        // Optical specular catchlight across the top edge.
         Rectangle {
             x: parent.radius
             y: 1
             width: parent.width - 2 * parent.radius
             height: 1
-            color: Look.t.card_highlight
+            visible: !Look.t.highContrast
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "transparent" }
+                GradientStop { position: 0.15; color: Qt.alpha(Look.t.card_highlight, 0.22) }
+                GradientStop { position: 0.5; color: Qt.alpha(Look.t.card_highlight, 0.38) }
+                GradientStop { position: 0.85; color: Qt.alpha(Look.t.card_highlight, 0.22) }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
         }
-        layer.enabled: surface.shadows
+        // Machined bottom inner edge shadow.
+        Rectangle {
+            x: parent.radius
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 1
+            width: parent.width - 2 * parent.radius
+            height: 1
+            visible: !Look.t.highContrast
+            color: Qt.alpha(Look.t.window_ground, 0.20)
+        }
+        layer.enabled: surface.shadows && surface.visible
         layer.effect: MultiEffect {
             shadowEnabled: true
             shadowColor: "black"
-            shadowOpacity: 0.4
-            shadowBlur: 0.8
-            shadowVerticalOffset: 5
+            shadowOpacity: 0.48
+            shadowBlur: 0.9
+            shadowVerticalOffset: 6
         }
     }
     ColumnLayout {

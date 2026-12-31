@@ -312,9 +312,14 @@ def build_inventory(output: Path, platform: str = "windows") -> dict[str, Any]:
         cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8",
     ).stdout)
     resolved = {node["id"] for node in cargo["resolve"]["nodes"]}
+    workspace_members = set(cargo.get("workspace_members", ()))
     rust_components = []
     for package in sorted(cargo["packages"], key=lambda item: (item["name"], item["version"])):
-        if package["id"] not in resolved or package["name"] == "mic_eq_core":
+        if (
+            package["id"] not in resolved
+            or package["id"] in workspace_members
+            or package["name"] == "mic_eq_core"
+        ):
             continue
         directory = Path(package["manifest_path"]).parent
         paths = [path for path in directory.rglob("*") if _notice_name(path) and path.is_file()]

@@ -92,6 +92,26 @@ pub struct LiveTelemetrySnapshot {
     pub gate_effective_threshold_db: Option<f32>,
     #[pyo3(get)]
     pub eq_dynamic_gains_db: Vec<f32>,
+    #[pyo3(get)]
+    pub aec_active: bool,
+    #[pyo3(get)]
+    pub aec_erle_db: f32,
+    #[pyo3(get)]
+    pub aec_delay_ms: f32,
+    #[pyo3(get)]
+    pub aec_aux_underruns: u64,
+    #[pyo3(get)]
+    pub df_voice_hold_restores: u64,
+    #[pyo3(get)]
+    pub df_adaptive_tier: u8,
+    #[pyo3(get)]
+    pub df_adaptive_stepdowns: u64,
+    #[pyo3(get)]
+    pub vg_click_reduction_db: f32,
+    #[pyo3(get)]
+    pub vg_pop_hpf_hz: f32,
+    #[pyo3(get)]
+    pub vg_speech_blend_ratio: f32,
 }
 
 impl AudioProcessor {
@@ -174,6 +194,39 @@ impl AudioProcessor {
         let gate_detector_db = self.get_gate_detector_db();
         let gate_effective_threshold_db = self.get_gate_effective_threshold_db();
         let eq_dynamic_gains_db = self.get_eq_dynamic_gains_db();
+        let aec_active = self.shared.aec.active.load(Ordering::Relaxed);
+        let aec_erle_db = f32::from_bits(self.shared.aec.erle_db.load(Ordering::Relaxed));
+        let aec_delay_ms = f32::from_bits(self.shared.aec.delay_ms.load(Ordering::Relaxed));
+        let aec_aux_underruns = self.shared.aec.aux_underruns.load(Ordering::Relaxed);
+        let df_voice_hold_restores = self
+            .shared
+            .suppressor
+            .df_voice_hold_restores
+            .load(Ordering::Relaxed);
+        let df_adaptive_tier = self
+            .shared
+            .suppressor
+            .df_adaptive_tier
+            .load(Ordering::Relaxed);
+        let df_adaptive_stepdowns = self
+            .shared
+            .suppressor
+            .df_adaptive_stepdowns
+            .load(Ordering::Relaxed);
+        let vg_click_reduction_db = f32::from_bits(
+            self.shared
+                .voice_guard
+                .click_reduction_db
+                .load(Ordering::Relaxed),
+        );
+        let vg_pop_hpf_hz =
+            f32::from_bits(self.shared.voice_guard.pop_hpf_hz.load(Ordering::Relaxed));
+        let vg_speech_blend_ratio = f32::from_bits(
+            self.shared
+                .voice_guard
+                .speech_blend_ratio
+                .load(Ordering::Relaxed),
+        );
 
         LiveTelemetrySnapshot {
             running,
@@ -204,6 +257,16 @@ impl AudioProcessor {
             gate_detector_db,
             gate_effective_threshold_db,
             eq_dynamic_gains_db,
+            aec_active,
+            aec_erle_db,
+            aec_delay_ms,
+            aec_aux_underruns,
+            df_voice_hold_restores,
+            df_adaptive_tier,
+            df_adaptive_stepdowns,
+            vg_click_reduction_db,
+            vg_pop_hpf_hz,
+            vg_speech_blend_ratio,
         }
     }
 }

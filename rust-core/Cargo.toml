@@ -1,6 +1,6 @@
 [package]
 name = "mic_eq_core"
-version = "1.29.0"
+version = "1.30.0"
 edition = "2021"
 rust-version = "1.94"
 description = "High-performance DSP engine for AudioForge - real-time noise suppression and equalization"
@@ -12,7 +12,13 @@ name = "mic_eq_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rubato = "0.14"  # High-quality resampling
+# Pure-Rust, Python-free DSP library shared with `audioforge-apo`
+audioforge-dsp = { path = "../crates/audioforge-dsp" }
+# Shared-memory IPC ABI and Windows mapping for the APO backend
+audioforge-apo-ipc = { path = "../crates/audioforge-apo-ipc" }
+
+# Audio resampling
+rubato = "5.1"  # High-quality resampling
 # FFT correlation for latency calibration; the version rubato already resolves.
 realfft = "3.5"
 
@@ -77,7 +83,7 @@ libc = "0.2"
 ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic"] }
 
 [features]
-default = ["deepfilter", "vad"]
+default = ["deepfilter", "vad", "aec3"]
 
 # Python extension builds should enable this feature through maturin/pyproject.
 # Keep it out of default Rust builds so `cargo test` links a normal test binary.
@@ -87,10 +93,16 @@ extension-module = ["pyo3/extension-module"]
 # Enables ML-based speech detection for smarter gating
 # Usage: --features vad
 # Requires: ONNX Runtime model file (see README)
-vad = ["dep:ndarray", "dep:ort"]
+vad = ["audioforge-dsp/vad", "dep:ndarray", "dep:ort"]
 
 # DeepFilterNet3 integration via native ONNX Runtime (`ort`) (fallback: passthrough)
 # Loads pinned AFDF v1 containers without any C FFI library or libloading.
 # Usage: --features deepfilter
-# See: rust-core/src/dsp/deepfilter_ort/ and rust-core/src/dsp/deepfilter_ffi.rs
-deepfilter = ["dep:ndarray", "dep:ort"]
+# See: crates/audioforge-dsp/src/deepfilter_ort/ and crates/audioforge-dsp/src/deepfilter_ffi.rs
+deepfilter = ["audioforge-dsp/deepfilter", "dep:ndarray", "dep:ort"]
+
+# Acoustic Echo Cancellation (AEC3 via audioforge-dsp)
+aec3 = ["audioforge-dsp/aec3"]
+
+[dev-dependencies]
+audioforge-dsp = { path = "../crates/audioforge-dsp", features = ["test-helpers"] }

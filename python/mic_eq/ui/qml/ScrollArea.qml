@@ -189,11 +189,12 @@ Flickable {
             id: fadeRect
             visible: !area.solidEdges
             anchors.fill: parent
-            opacity: area.useAlphaMask ? 0 : edge.shade
+            opacity: area.useAlphaMask ? 0 : edge.shade * 0.96
             readonly property color edgeFill: edge.atTop ? area.topEdgeColor : area.bottomEdgeColor
             gradient: Gradient {
-                GradientStop { position: 0; color: edge.atTop ? fadeRect.edgeFill : Qt.alpha(fadeRect.edgeFill, 0) }
-                GradientStop { position: 1; color: edge.atTop ? Qt.alpha(fadeRect.edgeFill, 0) : fadeRect.edgeFill }
+                GradientStop { position: 0.0; color: edge.atTop ? fadeRect.edgeFill : Qt.alpha(fadeRect.edgeFill, 0) }
+                GradientStop { position: edge.atTop ? 0.42 : 0.58; color: Qt.alpha(fadeRect.edgeFill, 0.58) }
+                GradientStop { position: 1.0; color: edge.atTop ? Qt.alpha(fadeRect.edgeFill, 0) : fadeRect.edgeFill }
             }
         }
         Rectangle {

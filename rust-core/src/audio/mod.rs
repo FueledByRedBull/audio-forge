@@ -185,6 +185,7 @@ fn find_48khz_config(
     None
 }
 
+pub mod apo_bridge;
 pub(crate) mod bounded;
 pub mod buffer;
 pub mod clock;
@@ -203,6 +204,7 @@ pub mod virtual_mic;
 pub(crate) mod wake_signal;
 #[cfg(windows)]
 pub(crate) mod wasapi_capture;
+pub mod wasapi_loopback;
 #[cfg(windows)]
 pub(crate) mod wasapi_render;
 

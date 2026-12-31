@@ -7,6 +7,10 @@
 pub mod linux;
 #[cfg(windows)]
 pub mod win32;
+pub mod win32_game_mode;
+pub mod win32_sessions;
+pub mod win32_status_pill;
+pub mod win32_volume_lock;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -451,6 +455,125 @@ fn windows_contrast_colors() -> PyResult<Option<HashMap<String, String>>> {
     catch_panic(|| Ok(None))
 }
 
+#[pyfunction]
+#[pyo3(signature = (endpoint_name_substring = None))]
+fn list_capture_endpoint_consumers(
+    endpoint_name_substring: Option<&str>,
+) -> PyResult<Vec<(u32, String, String)>> {
+    catch_panic(|| {
+        let apps = win32_sessions::list_capture_endpoint_consumers(endpoint_name_substring)
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        Ok(apps
+            .into_iter()
+            .map(|app| (app.process_id, app.exe_name, app.display_name))
+            .collect())
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (extra_exes = None, ignore_exes = None))]
+fn detect_foreground_game(
+    extra_exes: Option<Vec<String>>,
+    ignore_exes: Option<Vec<String>>,
+) -> PyResult<Option<(u32, String, String, bool)>> {
+    catch_panic(|| {
+        let extra = extra_exes.unwrap_or_default();
+        let ignore = ignore_exes.unwrap_or_default();
+        Ok(
+            win32_game_mode::detect_foreground_game(&extra, &ignore).map(|info| {
+                (
+                    info.process_id,
+                    info.exe_name,
+                    info.matched_reason,
+                    info.is_fullscreen,
+                )
+            }),
+        )
+    })
+}
+
+fn parse_pill_corner(corner: &str) -> Result<win32_status_pill::PillCorner, PyErr> {
+    match corner.trim().to_ascii_lowercase().as_str() {
+        "top_left" | "topleft" | "top-left" => Ok(win32_status_pill::PillCorner::TopLeft),
+        "top_right" | "topright" | "top-right" => Ok(win32_status_pill::PillCorner::TopRight),
+        "bottom_left" | "bottomleft" | "bottom-left" => {
+            Ok(win32_status_pill::PillCorner::BottomLeft)
+        }
+        "bottom_right" | "bottomright" | "bottom-right" => {
+            Ok(win32_status_pill::PillCorner::BottomRight)
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported status pill corner: {corner}"
+        ))),
+    }
+}
+
+fn parse_pill_tone(tone: &str) -> Result<win32_status_pill::PillTone, PyErr> {
+    match tone.trim().to_ascii_lowercase().as_str() {
+        "active" => Ok(win32_status_pill::PillTone::Active),
+        "muted" => Ok(win32_status_pill::PillTone::Muted),
+        "bypassed" => Ok(win32_status_pill::PillTone::Bypassed),
+        "warning" => Ok(win32_status_pill::PillTone::Warning),
+        "stopped" => Ok(win32_status_pill::PillTone::Stopped),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported status pill tone: {tone}"
+        ))),
+    }
+}
+
+#[pyclass(name = "NativeStatusPill")]
+pub struct PyNativeStatusPill {
+    inner: win32_status_pill::NativeStatusPill,
+}
+
+#[pymethods]
+impl PyNativeStatusPill {
+    #[new]
+    fn new() -> PyResult<Self> {
+        catch_panic(|| {
+            Ok(Self {
+                inner: win32_status_pill::NativeStatusPill::new(),
+            })
+        })
+    }
+
+    #[pyo3(signature = (visible, corner, tone, label, consumer_app = None))]
+    fn update(
+        &self,
+        visible: bool,
+        corner: &str,
+        tone: &str,
+        label: &str,
+        consumer_app: Option<String>,
+    ) -> PyResult<()> {
+        catch_panic(|| {
+            let state = win32_status_pill::StatusPillState {
+                visible,
+                corner: parse_pill_corner(corner)?,
+                tone: parse_pill_tone(tone)?,
+                label: label.to_string(),
+                consumer_app,
+            };
+            self.inner.update(state);
+            Ok(())
+        })
+    }
+
+    fn hide(&self) -> PyResult<()> {
+        catch_panic(|| {
+            self.inner.hide();
+            Ok(())
+        })
+    }
+
+    fn close(&self) -> PyResult<()> {
+        catch_panic(|| {
+            self.inner.close();
+            Ok(())
+        })
+    }
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_global_hotkey, m)?)?;
     m.add_function(wrap_pyfunction!(portal_trigger, m)?)?;
@@ -478,6 +601,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(windows_reduced_motion, m)?)?;
     m.add_function(wrap_pyfunction!(windows_transparency_enabled, m)?)?;
     m.add_function(wrap_pyfunction!(windows_contrast_colors, m)?)?;
+    m.add_function(wrap_pyfunction!(list_capture_endpoint_consumers, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_foreground_game, m)?)?;
+    m.add_class::<PyNativeStatusPill>()?;
+    win32_volume_lock::register(m)?;
     Ok(())
 }
 

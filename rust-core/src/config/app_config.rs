@@ -1,5 +1,6 @@
 //! Application configuration (`config.json`) schema, device identity keys, and recovery.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -9,7 +10,7 @@ use crate::config::json::{parse_json, serialize_json, JsonObject, JsonValue, Ser
 use crate::config::presets::{files_equal, LAST_CONVERTING_VERSION};
 use crate::config::settings::LatencyCalibrationProfile;
 
-pub(crate) const CONFIG_SCHEMA_VERSION: i64 = 4;
+pub(crate) const CONFIG_SCHEMA_VERSION: i64 = 5;
 pub(crate) const MIN_CONFIG_SCHEMA_VERSION: i64 = 2;
 pub(crate) const MAX_WINDOW_COORDINATE: f64 = 100_000.0;
 pub(crate) const MAX_RECOVERY_COPIES: usize = 1000;
@@ -29,6 +30,16 @@ pub(crate) const FIRST_RUN_SETUP_STATES: [&str; 4] = [
 pub(crate) const FIRST_RUN_SETUP_STEPS: [&str; 4] = ["devices", "route", "latency", "voice"];
 pub(crate) const FIRST_RUN_STEP_STATES: [&str; 3] = ["pending", "completed", "skipped"];
 pub(crate) const MUTE_HOTKEY_MODES: [&str; 2] = ["toggle", "hold"];
+pub(crate) const PROCESSING_TRANSPORTS: [&str; 2] = ["virtual_cable", "direct_apo"];
+pub(crate) const AEC_SUPPRESSION_MODES: [&str; 3] = ["conservative", "moderate", "aggressive"];
+pub(crate) const STATUS_PILL_CORNERS: [&str; 4] =
+    ["top_left", "top_right", "bottom_left", "bottom_right"];
+
+const MAX_APP_PRESET_RULES: usize = 64;
+const APP_PRESET_PROCESS_NAME_MAX_CHARS: usize = 128;
+const APP_PRESET_ID_MAX_CHARS: usize = 256;
+const APP_PRESET_PRIORITY_MIN: i64 = -1000;
+const APP_PRESET_PRIORITY_MAX: i64 = 1000;
 
 fn normalize_ws_lower(s: &str) -> String {
     s.to_lowercase()
@@ -328,6 +339,69 @@ fn coerce_string_enum<'a>(
         .to_string()
 }
 
+fn coerce_trimmed_string(value: Option<&JsonValue>, max_chars: usize) -> String {
+    value
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.contains('\0') && s.chars().count() <= max_chars)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn coerce_clamped_int(value: Option<&JsonValue>, default: i64, low: i64, high: i64) -> i64 {
+    match value {
+        Some(JsonValue::Int(n)) => (*n).clamp(low, high),
+        Some(JsonValue::BigInt(s)) => {
+            if s.starts_with('-') {
+                low
+            } else {
+                high
+            }
+        }
+        _ => default,
+    }
+}
+
+fn parse_app_preset_rule(value: &JsonValue) -> Option<(String, String, JsonValue)> {
+    let obj = value.as_object()?;
+    let raw_process = obj.get("process_name")?.as_str()?.trim();
+    if raw_process.is_empty()
+        || raw_process.contains('\0')
+        || raw_process.contains('/')
+        || raw_process.contains('\\')
+    {
+        return None;
+    }
+    let process_name = raw_process.to_lowercase();
+    if process_name.is_empty() || process_name.chars().count() > APP_PRESET_PROCESS_NAME_MAX_CHARS {
+        return None;
+    }
+
+    let raw_preset_id = obj.get("preset_id")?.as_str()?.trim();
+    if raw_preset_id.is_empty()
+        || raw_preset_id.contains('\0')
+        || raw_preset_id.chars().count() > APP_PRESET_ID_MAX_CHARS
+    {
+        return None;
+    }
+    let preset_id = raw_preset_id.to_string();
+
+    let priority = coerce_clamped_int(
+        obj.get("priority"),
+        0,
+        APP_PRESET_PRIORITY_MIN,
+        APP_PRESET_PRIORITY_MAX,
+    );
+    let enabled = coerce_config_bool(obj.get("enabled"), true);
+
+    let mut out = JsonObject::new();
+    out.insert("process_name", JsonValue::String(process_name.clone()));
+    out.insert("preset_id", JsonValue::String(preset_id.clone()));
+    out.insert("priority", JsonValue::Int(priority));
+    out.insert("enabled", JsonValue::Bool(enabled));
+    Some((process_name, preset_id, JsonValue::Object(out)))
+}
+
 fn parse_device_preset_binding(value: &JsonValue) -> Option<JsonValue> {
     let obj = value.as_object()?;
     let preset_id = obj
@@ -604,6 +678,22 @@ pub(crate) fn normalize_app_config(data: &JsonValue) -> Result<JsonValue, String
         .map(CalibrationResult::to_json)
         .collect();
 
+    let mut app_preset_rules: Vec<JsonValue> = Vec::new();
+    if let Some(raw_rules) = obj.get("app_preset_rules").and_then(JsonValue::as_array) {
+        let mut seen_rules: HashSet<(String, String)> = HashSet::new();
+        for raw_rule in raw_rules {
+            if app_preset_rules.len() >= MAX_APP_PRESET_RULES {
+                break;
+            }
+            let Some((process_name, preset_id, rule_json)) = parse_app_preset_rule(raw_rule) else {
+                continue;
+            };
+            if seen_rules.insert((process_name, preset_id)) {
+                app_preset_rules.push(rule_json);
+            }
+        }
+    }
+
     let mut out = JsonObject::new();
     out.insert("schema_version", JsonValue::Int(CONFIG_SCHEMA_VERSION));
     out.insert(
@@ -783,6 +873,149 @@ pub(crate) fn normalize_app_config(data: &JsonValue) -> Result<JsonValue, String
         )),
     );
     out.insert("first_run_setup_steps", JsonValue::Object(first_run_steps));
+    out.insert(
+        "processing_transport",
+        JsonValue::String(coerce_string_enum(
+            obj.get("processing_transport"),
+            &PROCESSING_TRANSPORTS,
+            "virtual_cable",
+        )),
+    );
+    out.insert(
+        "apo_endpoint_id",
+        JsonValue::String(coerce_trimmed_string(obj.get("apo_endpoint_id"), 512)),
+    );
+    out.insert(
+        "apo_disable_raw_bypass",
+        JsonValue::Bool(coerce_config_bool(obj.get("apo_disable_raw_bypass"), false)),
+    );
+    out.insert(
+        "aec_enabled",
+        JsonValue::Bool(coerce_config_bool(obj.get("aec_enabled"), false)),
+    );
+    out.insert(
+        "aec_suppression_mode",
+        JsonValue::String(coerce_string_enum(
+            obj.get("aec_suppression_mode"),
+            &AEC_SUPPRESSION_MODES,
+            "moderate",
+        )),
+    );
+    out.insert(
+        "aec_fixed_delay_ms",
+        JsonValue::Float(coerce_float(obj.get("aec_fixed_delay_ms"), 0.0, 0.0, 500.0)),
+    );
+    out.insert(
+        "aec_reference_device",
+        JsonValue::String(coerce_trimmed_string(obj.get("aec_reference_device"), 256)),
+    );
+    out.insert(
+        "df_voice_hold_enabled",
+        JsonValue::Bool(coerce_config_bool(obj.get("df_voice_hold_enabled"), false)),
+    );
+    out.insert(
+        "df_adaptive_ladder_enabled",
+        JsonValue::Bool(coerce_config_bool(
+            obj.get("df_adaptive_ladder_enabled"),
+            false,
+        )),
+    );
+    out.insert(
+        "vg_click_ducking_enabled",
+        JsonValue::Bool(coerce_config_bool(
+            obj.get("vg_click_ducking_enabled"),
+            false,
+        )),
+    );
+    out.insert(
+        "vg_pop_guard_enabled",
+        JsonValue::Bool(coerce_config_bool(obj.get("vg_pop_guard_enabled"), false)),
+    );
+    out.insert(
+        "vg_speech_protection_enabled",
+        JsonValue::Bool(coerce_config_bool(
+            obj.get("vg_speech_protection_enabled"),
+            false,
+        )),
+    );
+    out.insert(
+        "vg_click_max_attenuation_db",
+        JsonValue::Float(coerce_float(
+            obj.get("vg_click_max_attenuation_db"),
+            12.0,
+            0.0,
+            18.0,
+        )),
+    );
+    out.insert(
+        "vg_pop_max_hpf_hz",
+        JsonValue::Float(coerce_float(
+            obj.get("vg_pop_max_hpf_hz"),
+            150.0,
+            80.0,
+            220.0,
+        )),
+    );
+    out.insert(
+        "vg_max_speech_attenuation_db",
+        JsonValue::Float(coerce_float(
+            obj.get("vg_max_speech_attenuation_db"),
+            15.0,
+            3.0,
+            30.0,
+        )),
+    );
+    out.insert(
+        "mic_volume_lock_enabled",
+        JsonValue::Bool(coerce_config_bool(
+            obj.get("mic_volume_lock_enabled"),
+            false,
+        )),
+    );
+    out.insert(
+        "mic_volume_lock_percent",
+        JsonValue::Float(coerce_float(
+            obj.get("mic_volume_lock_percent"),
+            80.0,
+            1.0,
+            100.0,
+        )),
+    );
+    out.insert("app_preset_rules", JsonValue::Array(app_preset_rules));
+    out.insert(
+        "app_preset_restore_on_exit",
+        JsonValue::Bool(coerce_config_bool(
+            obj.get("app_preset_restore_on_exit"),
+            true,
+        )),
+    );
+    out.insert(
+        "game_mode_pause_ui",
+        JsonValue::Bool(coerce_config_bool(obj.get("game_mode_pause_ui"), true)),
+    );
+    out.insert(
+        "status_pill_enabled",
+        JsonValue::Bool(coerce_config_bool(obj.get("status_pill_enabled"), false)),
+    );
+    out.insert(
+        "status_pill_corner",
+        JsonValue::String(coerce_string_enum(
+            obj.get("status_pill_corner"),
+            &STATUS_PILL_CORNERS,
+            "top_right",
+        )),
+    );
+    out.insert(
+        "power_release_on_lock",
+        JsonValue::Bool(coerce_config_bool(obj.get("power_release_on_lock"), true)),
+    );
+    out.insert(
+        "auto_mute_on_screen_lock",
+        JsonValue::Bool(coerce_config_bool(
+            obj.get("auto_mute_on_screen_lock"),
+            false,
+        )),
+    );
     Ok(JsonValue::Object(out))
 }
 
@@ -898,5 +1131,384 @@ mod tests {
 
         obj.insert("schema_version", JsonValue::Int(2));
         assert_eq!(check_config_version(&obj).unwrap(), 2);
+
+        obj.insert("schema_version", JsonValue::Int(4));
+        assert_eq!(check_config_version(&obj).unwrap(), 4);
+
+        obj.insert("schema_version", JsonValue::Int(5));
+        assert_eq!(check_config_version(&obj).unwrap(), 5);
+    }
+
+    #[test]
+    fn v4_migrates_to_v5_with_safe_defaults() {
+        let mut raw = JsonObject::new();
+        raw.insert("schema_version", JsonValue::Int(4));
+        raw.insert(
+            "last_preset",
+            JsonValue::String("builtin:voice".to_string()),
+        );
+        raw.insert("input_exclusive_mode", JsonValue::Bool(true));
+
+        let normalized = normalize_app_config(&JsonValue::Object(raw)).unwrap();
+        let obj = normalized.as_object().unwrap();
+
+        assert_eq!(
+            obj.get("schema_version").and_then(JsonValue::as_i64),
+            Some(5)
+        );
+        assert_eq!(
+            obj.get("last_preset").and_then(JsonValue::as_str),
+            Some("builtin:voice")
+        );
+        assert_eq!(
+            obj.get("input_exclusive_mode").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        assert_eq!(
+            obj.get("processing_transport").and_then(JsonValue::as_str),
+            Some("virtual_cable")
+        );
+        assert_eq!(
+            obj.get("apo_endpoint_id").and_then(JsonValue::as_str),
+            Some("")
+        );
+        assert_eq!(
+            obj.get("apo_disable_raw_bypass")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("aec_enabled").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("aec_suppression_mode").and_then(JsonValue::as_str),
+            Some("moderate")
+        );
+        assert_eq!(
+            obj.get("aec_fixed_delay_ms").and_then(JsonValue::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(
+            obj.get("aec_reference_device").and_then(JsonValue::as_str),
+            Some("")
+        );
+        assert_eq!(
+            obj.get("df_voice_hold_enabled")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("df_adaptive_ladder_enabled")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("vg_click_ducking_enabled")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("vg_pop_guard_enabled").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("vg_speech_protection_enabled")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("vg_click_max_attenuation_db")
+                .and_then(JsonValue::as_f64),
+            Some(12.0)
+        );
+        assert_eq!(
+            obj.get("vg_pop_max_hpf_hz").and_then(JsonValue::as_f64),
+            Some(150.0)
+        );
+        assert_eq!(
+            obj.get("vg_max_speech_attenuation_db")
+                .and_then(JsonValue::as_f64),
+            Some(15.0)
+        );
+        assert_eq!(
+            obj.get("mic_volume_lock_enabled")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("mic_volume_lock_percent")
+                .and_then(JsonValue::as_f64),
+            Some(80.0)
+        );
+        assert_eq!(
+            obj.get("app_preset_rules")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.len()),
+            Some(0)
+        );
+        assert_eq!(
+            obj.get("app_preset_restore_on_exit")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("game_mode_pause_ui").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("status_pill_enabled").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("status_pill_corner").and_then(JsonValue::as_str),
+            Some("top_right")
+        );
+        assert_eq!(
+            obj.get("power_release_on_lock")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("auto_mute_on_screen_lock")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn v5_invalid_enums_strings_and_floats_clamp_or_fallback() {
+        let mut raw = JsonObject::new();
+        raw.insert("schema_version", JsonValue::Int(5));
+        raw.insert(
+            "processing_transport",
+            JsonValue::String("wasapi_magic".to_string()),
+        );
+        raw.insert("apo_endpoint_id", JsonValue::String("a".repeat(513)));
+        raw.insert(
+            "aec_suppression_mode",
+            JsonValue::String("turbo".to_string()),
+        );
+        raw.insert("aec_fixed_delay_ms", JsonValue::Float(999.0));
+        raw.insert(
+            "aec_reference_device",
+            JsonValue::String("  ref-dev\0bad  ".to_string()),
+        );
+        raw.insert("vg_click_max_attenuation_db", JsonValue::Float(-5.0));
+        raw.insert("vg_pop_max_hpf_hz", JsonValue::Float(f64::NAN));
+        raw.insert(
+            "vg_max_speech_attenuation_db",
+            JsonValue::Float(f64::INFINITY),
+        );
+        raw.insert("mic_volume_lock_percent", JsonValue::Float(0.0));
+        raw.insert(
+            "status_pill_corner",
+            JsonValue::String("center".to_string()),
+        );
+        raw.insert(
+            "app_preset_restore_on_exit",
+            JsonValue::String("false".to_string()),
+        );
+        raw.insert("game_mode_pause_ui", JsonValue::Int(0));
+        raw.insert("power_release_on_lock", JsonValue::Bool(false));
+        raw.insert("auto_mute_on_screen_lock", JsonValue::Bool(true));
+
+        let normalized = normalize_app_config(&JsonValue::Object(raw)).unwrap();
+        let obj = normalized.as_object().unwrap();
+
+        assert_eq!(
+            obj.get("processing_transport").and_then(JsonValue::as_str),
+            Some("virtual_cable")
+        );
+        assert_eq!(
+            obj.get("apo_endpoint_id").and_then(JsonValue::as_str),
+            Some("")
+        );
+        assert_eq!(
+            obj.get("aec_suppression_mode").and_then(JsonValue::as_str),
+            Some("moderate")
+        );
+        assert_eq!(
+            obj.get("aec_fixed_delay_ms").and_then(JsonValue::as_f64),
+            Some(500.0)
+        );
+        assert_eq!(
+            obj.get("aec_reference_device").and_then(JsonValue::as_str),
+            Some("")
+        );
+        assert_eq!(
+            obj.get("vg_click_max_attenuation_db")
+                .and_then(JsonValue::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(
+            obj.get("vg_pop_max_hpf_hz").and_then(JsonValue::as_f64),
+            Some(150.0)
+        );
+        assert_eq!(
+            obj.get("vg_max_speech_attenuation_db")
+                .and_then(JsonValue::as_f64),
+            Some(15.0)
+        );
+        assert_eq!(
+            obj.get("mic_volume_lock_percent")
+                .and_then(JsonValue::as_f64),
+            Some(1.0)
+        );
+        assert_eq!(
+            obj.get("status_pill_corner").and_then(JsonValue::as_str),
+            Some("top_right")
+        );
+        assert_eq!(
+            obj.get("app_preset_restore_on_exit")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("game_mode_pause_ui").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            obj.get("power_release_on_lock")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            obj.get("auto_mute_on_screen_lock")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        let mut upper = JsonObject::new();
+        upper.insert("schema_version", JsonValue::Int(5));
+        upper.insert(
+            "apo_endpoint_id",
+            JsonValue::String("  ep-123  ".to_string()),
+        );
+        upper.insert(
+            "aec_reference_device",
+            JsonValue::String("  Headset  ".to_string()),
+        );
+        upper.insert("aec_fixed_delay_ms", JsonValue::Float(-10.0));
+        upper.insert("vg_click_max_attenuation_db", JsonValue::Float(42.0));
+        upper.insert("vg_pop_max_hpf_hz", JsonValue::Float(500.0));
+        upper.insert("vg_max_speech_attenuation_db", JsonValue::Float(1.0));
+        upper.insert("mic_volume_lock_percent", JsonValue::Float(150.0));
+        let u_norm = normalize_app_config(&JsonValue::Object(upper)).unwrap();
+        let u = u_norm.as_object().unwrap();
+        assert_eq!(
+            u.get("apo_endpoint_id").and_then(JsonValue::as_str),
+            Some("ep-123")
+        );
+        assert_eq!(
+            u.get("aec_reference_device").and_then(JsonValue::as_str),
+            Some("Headset")
+        );
+        assert_eq!(
+            u.get("aec_fixed_delay_ms").and_then(JsonValue::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(
+            u.get("vg_click_max_attenuation_db")
+                .and_then(JsonValue::as_f64),
+            Some(18.0)
+        );
+        assert_eq!(
+            u.get("vg_pop_max_hpf_hz").and_then(JsonValue::as_f64),
+            Some(220.0)
+        );
+        assert_eq!(
+            u.get("vg_max_speech_attenuation_db")
+                .and_then(JsonValue::as_f64),
+            Some(3.0)
+        );
+        assert_eq!(
+            u.get("mic_volume_lock_percent").and_then(JsonValue::as_f64),
+            Some(100.0)
+        );
+    }
+
+    #[test]
+    fn app_preset_rules_sanitize_deduplicate_and_cap() {
+        let mut rules: Vec<JsonValue> = Vec::new();
+        let make_rule = |proc_name: &str, preset: &str, priority: i64, enabled: bool| {
+            let mut o = JsonObject::new();
+            o.insert("process_name", JsonValue::String(proc_name.to_string()));
+            o.insert("preset_id", JsonValue::String(preset.to_string()));
+            o.insert("priority", JsonValue::Int(priority));
+            o.insert("enabled", JsonValue::Bool(enabled));
+            JsonValue::Object(o)
+        };
+
+        rules.push(make_rule(
+            "  Discord.EXE  ",
+            "  builtin:voice  ",
+            5000,
+            false,
+        ));
+        rules.push(make_rule("discord.exe", "builtin:voice", -50, true));
+        rules.push(make_rule("C:\\bad\\path.exe", "builtin:voice", 0, true));
+        rules.push(make_rule("bad/path.exe", "builtin:voice", 0, true));
+        rules.push(make_rule("null\0.exe", "builtin:voice", 0, true));
+        rules.push(make_rule("", "builtin:voice", 0, true));
+        rules.push(make_rule("valid.exe", "   ", 0, true));
+        rules.push(make_rule(&"x".repeat(129), "builtin:voice", 0, true));
+        rules.push(make_rule("ok.exe", &"p".repeat(257), 0, true));
+        rules.push(JsonValue::String("not-an-object".to_string()));
+        for i in 0..80 {
+            rules.push(make_rule(
+                &format!("app{i}.exe"),
+                "custom:Stream",
+                -5000,
+                true,
+            ));
+        }
+
+        let mut raw = JsonObject::new();
+        raw.insert("schema_version", JsonValue::Int(5));
+        raw.insert("app_preset_rules", JsonValue::Array(rules));
+
+        let normalized = normalize_app_config(&JsonValue::Object(raw)).unwrap();
+        let parsed = normalized
+            .as_object()
+            .unwrap()
+            .get("app_preset_rules")
+            .unwrap()
+            .as_array()
+            .unwrap();
+
+        assert_eq!(parsed.len(), MAX_APP_PRESET_RULES);
+        let first = parsed[0].as_object().unwrap();
+        assert_eq!(
+            first.get("process_name").and_then(JsonValue::as_str),
+            Some("discord.exe")
+        );
+        assert_eq!(
+            first.get("preset_id").and_then(JsonValue::as_str),
+            Some("builtin:voice")
+        );
+        assert_eq!(
+            first.get("priority").and_then(JsonValue::as_i64),
+            Some(1000)
+        );
+        assert_eq!(
+            first.get("enabled").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let second = parsed[1].as_object().unwrap();
+        assert_eq!(
+            second.get("process_name").and_then(JsonValue::as_str),
+            Some("app0.exe")
+        );
+        assert_eq!(
+            second.get("priority").and_then(JsonValue::as_i64),
+            Some(-1000)
+        );
+        assert_eq!(
+            second.get("enabled").and_then(JsonValue::as_bool),
+            Some(true)
+        );
     }
 }

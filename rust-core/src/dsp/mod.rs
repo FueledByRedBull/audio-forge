@@ -1,52 +1,56 @@
-//! Digital Signal Processing components
+//! Digital Signal Processing components (re-exported from `audioforge-dsp`).
 
-pub mod biquad;
-pub mod compressor;
-pub mod deesser;
-pub mod eq;
-pub mod gate;
-pub mod limiter;
-pub mod loudness;
-pub mod noise_suppressor;
+pub use audioforge_dsp::biquad;
+pub use audioforge_dsp::compressor;
+pub use audioforge_dsp::deesser;
+pub use audioforge_dsp::eq;
+pub use audioforge_dsp::gate;
+pub use audioforge_dsp::limiter;
+pub use audioforge_dsp::loudness;
+pub use audioforge_dsp::noise_suppressor;
 #[cfg(any(feature = "deepfilter", feature = "vad"))]
-pub(crate) mod ort_init;
-pub mod rnnoise;
-pub(crate) mod sha256;
-pub mod svf;
-pub mod true_peak;
-pub mod util;
-pub mod warmth;
+pub use audioforge_dsp::ort_init;
+pub use audioforge_dsp::rnnoise;
+pub use audioforge_dsp::sha256;
+pub use audioforge_dsp::svf;
+pub use audioforge_dsp::true_peak;
+pub use audioforge_dsp::util;
+pub use audioforge_dsp::voice_guard;
+pub use audioforge_dsp::warmth;
 
 #[cfg(feature = "vad")]
-pub mod vad;
+pub use audioforge_dsp::vad;
 
 #[cfg(feature = "deepfilter")]
-pub mod deepfilter_ffi;
+pub use audioforge_dsp::deepfilter_ffi;
 
 #[cfg(feature = "deepfilter")]
-pub(crate) mod deepfilter_ort;
+pub use audioforge_dsp::deepfilter_ort;
 
-pub use biquad::{Biquad, BiquadType};
-pub use compressor::{AutoMakeupActivityInput, Compressor};
-pub use deesser::DeEsser;
-pub use eq::{
+pub use audioforge_dsp::biquad::{Biquad, BiquadType};
+pub use audioforge_dsp::compressor::{AutoMakeupActivityInput, Compressor};
+pub use audioforge_dsp::deesser::DeEsser;
+pub use audioforge_dsp::eq::{
     EqBandConfig, EqFilterType, ParametricEQ, DEFAULT_FREQUENCIES, DEFAULT_Q, NUM_BANDS,
     SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE,
 };
-pub use gate::NoiseGate;
-pub use limiter::Limiter;
-pub use loudness::{LoudnessError, LoudnessMeter};
-pub use noise_suppressor::{NoiseModel, NoiseSuppressionEngine, NoiseSuppressor};
-pub use rnnoise::{RNNoiseProcessor, RNNOISE_FRAME_SIZE};
-pub use svf::SvfSection;
-pub use true_peak::{TruePeakDetector, TruePeakLimiter, TruePeakLimiterBlockStats};
-pub use warmth::WarmthProcessor;
+pub use audioforge_dsp::gate::NoiseGate;
+pub use audioforge_dsp::limiter::Limiter;
+pub use audioforge_dsp::loudness::{LoudnessError, LoudnessMeter};
+pub use audioforge_dsp::noise_suppressor::{NoiseModel, NoiseSuppressionEngine, NoiseSuppressor};
+pub use audioforge_dsp::rnnoise::{RNNoiseProcessor, RNNOISE_FRAME_SIZE};
+pub use audioforge_dsp::svf::SvfSection;
+pub use audioforge_dsp::true_peak::{TruePeakDetector, TruePeakLimiter, TruePeakLimiterBlockStats};
+pub use audioforge_dsp::voice_guard::{VoiceGuard, VoiceGuardConfig, CLICK_LOOKAHEAD_MS};
+pub use audioforge_dsp::warmth::WarmthProcessor;
 
 #[cfg(feature = "vad")]
-pub use vad::{GateMode, VadAutoGate};
+pub use audioforge_dsp::vad::{GateMode, VadAutoGate};
 
 #[cfg(feature = "deepfilter")]
-pub use deepfilter_ffi::{DeepFilterProcessor, DEEPFILTER_FRAME_SIZE};
+pub use audioforge_dsp::deepfilter_ffi::{
+    AdaptiveLadderTier, DeepFilterProcessor, DEEPFILTER_FRAME_SIZE,
+};
 
 #[cfg(test)]
 mod migrated_dsp_tests;

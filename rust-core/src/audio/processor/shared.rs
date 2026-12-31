@@ -7,11 +7,11 @@
 //! buffer owns its own handle.
 
 use super::control::{
-    apply_compressor_control, AtomicCompressorControlState, AtomicDeesserControlState,
-    AtomicGateControlState, AtomicLimiterControlState, AtomicSuppressorControlState,
-    AtomicWarmthControlState, CompressorControlState, DeesserControlState, EqControlState,
-    GateControlState, LimiterControlState, SuppressorControlState, WarmthControlState,
-    CAREFUL_OUTPUT_CEILING_DB,
+    apply_compressor_control, AtomicAecControlState, AtomicCompressorControlState,
+    AtomicDeesserControlState, AtomicGateControlState, AtomicLimiterControlState,
+    AtomicSuppressorControlState, AtomicVoiceGuardControlState, AtomicWarmthControlState,
+    CompressorControlState, DeesserControlState, EqControlState, GateControlState,
+    LimiterControlState, SuppressorControlState, WarmthControlState, CAREFUL_OUTPUT_CEILING_DB,
 };
 use super::diagnostics::StreamRecoveryState;
 use super::input_spectrum::{INPUT_SPECTRUM_BIN_COUNT, INPUT_SPECTRUM_FLOOR_DB};
@@ -28,6 +28,7 @@ use crate::config_ranges as ranges;
 use crate::dsp::eq::NUM_BANDS;
 use crate::dsp::noise_suppressor::ControlledNoiseSuppressionEngine as NoiseSuppressionEngine;
 use crate::dsp::{Compressor, DeEsser, Limiter, ParametricEQ, WarmthProcessor};
+use ringbuf::traits::Consumer;
 use ringbuf::{HeapCons, HeapProd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,16 @@ pub(super) struct SuppressorShared {
     pub(super) backend_failed: AtomicBool,
     /// Last backend error string.
     pub(super) backend_error: Mutex<Option<String>>,
+    /// Wave 1 opt-in DeepFilter Voice Hold toggle (default false).
+    pub(super) df_voice_hold_enabled: AtomicBool,
+    /// Wave 1 opt-in DeepFilter adaptive ladder toggle (default false).
+    pub(super) df_adaptive_ladder_enabled: AtomicBool,
+    /// Mirrored count of DeepFilter Voice Hold state restores.
+    pub(super) df_voice_hold_restores: AtomicU64,
+    /// Mirrored DeepFilter adaptive ladder tier (`0` = Standard, `1` = LL, `2` = Bypass).
+    pub(super) df_adaptive_tier: AtomicU8,
+    /// Mirrored count of DeepFilter adaptive ladder step-downs.
+    pub(super) df_adaptive_stepdowns: AtomicU64,
 }
 
 /// Correction and tone EQ controls (the shadows serve getters on the control side).
@@ -597,10 +608,101 @@ pub(super) struct MonitorShared {
     pub(super) consumer: Arc<Mutex<Option<AudioConsumer>>>,
 }
 
+/// Opt-in VoiceGuard transient & speech-preservation controls and telemetry.
+pub(super) struct VoiceGuardShared {
+    pub(super) rt_control: AtomicVoiceGuardControlState,
+    pub(super) dirty: AtomicBool,
+    pub(super) click_reduction_db: AtomicU32,
+    pub(super) pop_hpf_hz: AtomicU32,
+    pub(super) speech_blend_ratio: AtomicU32,
+}
+
+/// Opt-in AEC3 controls, loopback consumer swap queues, and telemetry.
+pub(super) struct AecShared {
+    pub(super) enabled: AtomicBool,
+    pub(super) rt_control: AtomicAecControlState,
+    pub(super) dirty: AtomicBool,
+    pub(super) reference_device_name: Mutex<Option<String>>,
+    pub(super) loopback_cmd_tx: Mutex<Option<HeapProd<Option<AudioConsumer>>>>,
+    pub(super) loopback_cmd_rx: Mutex<Option<HeapCons<Option<AudioConsumer>>>>,
+    pub(super) loopback_retire_tx: Mutex<Option<HeapProd<AudioConsumer>>>,
+    pub(super) loopback_retire_rx: Mutex<Option<HeapCons<AudioConsumer>>>,
+    pub(super) active: AtomicBool,
+    pub(super) erle_db: AtomicU32,
+    pub(super) delay_ms: AtomicU32,
+    pub(super) aux_underruns: AtomicU64,
+}
+
+impl AecShared {
+    /// Open lock-free SPSC queues handing loopback consumers to the DSP loop
+    /// and returning displaced consumers to be dropped off the RT thread.
+    pub(super) fn open_loopback_queues(&self) {
+        let (cmd_tx, cmd_rx) = RtCommandQueue::<Option<AudioConsumer>, 4>::new().split();
+        let (retire_tx, retire_rx) = RtCommandQueue::<AudioConsumer, 4>::new().split();
+        if let Ok(mut slot) = self.loopback_cmd_tx.lock() {
+            *slot = Some(cmd_tx);
+        }
+        if let Ok(mut slot) = self.loopback_cmd_rx.lock() {
+            *slot = Some(cmd_rx);
+        }
+        if let Ok(mut slot) = self.loopback_retire_tx.lock() {
+            *slot = Some(retire_tx);
+        }
+        if let Ok(mut slot) = self.loopback_retire_rx.lock() {
+            *slot = Some(retire_rx);
+        }
+    }
+
+    pub(super) fn take_loopback_loop_ends(
+        &self,
+    ) -> (
+        Option<HeapCons<Option<AudioConsumer>>>,
+        Option<HeapProd<AudioConsumer>>,
+    ) {
+        let cmd_rx = self
+            .loopback_cmd_rx
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let retire_tx = self
+            .loopback_retire_tx
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        (cmd_rx, retire_tx)
+    }
+
+    pub(super) fn drain_retired_loopback(&self) {
+        if let Ok(mut slot) = self.loopback_retire_rx.lock() {
+            if let Some(rx) = slot.as_mut() {
+                while let Some(_consumer) = rx.try_pop() {}
+            }
+        }
+    }
+
+    pub(super) fn close_loopback_queues(&self) {
+        self.drain_retired_loopback();
+        if let Ok(mut slot) = self.loopback_cmd_tx.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.loopback_cmd_rx.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.loopback_retire_tx.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.loopback_retire_rx.lock() {
+            *slot = None;
+        }
+    }
+}
+
 /// Everything the control side and the worker threads share.
 pub(super) struct Shared {
     pub(super) gate: GateShared,
     pub(super) suppressor: SuppressorShared,
+    pub(super) voice_guard: VoiceGuardShared,
+    pub(super) aec: AecShared,
     pub(super) eq: EqShared,
     pub(super) compressor: CompressorShared,
     pub(super) deesser: DeesserShared,
@@ -664,6 +766,32 @@ impl Shared {
                 backend_available: AtomicBool::new(true),
                 backend_failed: AtomicBool::new(false),
                 backend_error: Mutex::new(None),
+                df_voice_hold_enabled: AtomicBool::new(false),
+                df_adaptive_ladder_enabled: AtomicBool::new(false),
+                df_voice_hold_restores: AtomicU64::new(0),
+                df_adaptive_tier: AtomicU8::new(0),
+                df_adaptive_stepdowns: AtomicU64::new(0),
+            },
+            voice_guard: VoiceGuardShared {
+                rt_control: AtomicVoiceGuardControlState::new(),
+                dirty: AtomicBool::new(false),
+                click_reduction_db: AtomicU32::new(0.0_f32.to_bits()),
+                pop_hpf_hz: AtomicU32::new(0.0_f32.to_bits()),
+                speech_blend_ratio: AtomicU32::new(0.0_f32.to_bits()),
+            },
+            aec: AecShared {
+                enabled: AtomicBool::new(false),
+                rt_control: AtomicAecControlState::new(),
+                dirty: AtomicBool::new(false),
+                reference_device_name: Mutex::new(None),
+                loopback_cmd_tx: Mutex::new(None),
+                loopback_cmd_rx: Mutex::new(None),
+                loopback_retire_tx: Mutex::new(None),
+                loopback_retire_rx: Mutex::new(None),
+                active: AtomicBool::new(false),
+                erle_db: AtomicU32::new(0.0_f32.to_bits()),
+                delay_ms: AtomicU32::new(0.0_f32.to_bits()),
+                aux_underruns: AtomicU64::new(0),
             },
             eq: EqShared {
                 correction_shadow: Mutex::new(ParametricEQ::new(sample_rate as f64)),
@@ -943,6 +1071,20 @@ impl Shared {
         self.limiter
             .peak_gain_reduction_db
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.voice_guard
+            .click_reduction_db
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.voice_guard
+            .pop_hpf_hz
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.voice_guard
+            .speech_blend_ratio
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.aec.active.store(false, Ordering::Relaxed);
+        self.aec.erle_db.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.aec
+            .delay_ms
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     /// The suppressor's published figures, back to idle.
@@ -954,6 +1096,13 @@ impl Shared {
             .store(0, Ordering::Relaxed);
         self.suppressor
             .smoothed_buffer_len
+            .store(0, Ordering::Relaxed);
+        self.suppressor
+            .df_voice_hold_restores
+            .store(0, Ordering::Relaxed);
+        self.suppressor.df_adaptive_tier.store(0, Ordering::Relaxed);
+        self.suppressor
+            .df_adaptive_stepdowns
             .store(0, Ordering::Relaxed);
     }
 
@@ -1170,5 +1319,6 @@ impl Shared {
         self.monitor.failed.store(false, Ordering::Release);
         self.monitor.error_code.store(0, Ordering::Release);
         self.monitor.flush_epoch.fetch_add(1, Ordering::Release);
+        self.aec.aux_underruns.store(0, Ordering::Relaxed);
     }
 }

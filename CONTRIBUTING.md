@@ -52,7 +52,7 @@ $env:PATH = "$env:VIRTUAL_ENV\Scripts;$basePython;$env:PATH"
 .\.venv\Scripts\python.exe -m pyright
 cargo fmt --check
 cargo test --release --locked -p mic_eq_core --test stress_tests seeded_control_and_dsp_loops_remain_finite_under_contention
-cargo clippy --locked -p mic_eq_core --all-targets -- -D warnings
+cargo clippy --workspace --locked --all-targets -- -D warnings
 ```
 
 Keep bug fixes, ownership refactors, and

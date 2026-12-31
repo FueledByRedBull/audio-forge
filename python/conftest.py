@@ -180,6 +180,14 @@ def isolated_main_window(qapp, monkeypatch):
     monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.find_presets_refused_for_age", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_input_devices", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_output_devices", lambda: [])
+    monkeypatch.setattr(
+        "mic_eq.ui.platform_services.PlatformServicesCoordinator._list_consumers",
+        lambda _self: ((), []),
+    )
+    monkeypatch.setattr(
+        "mic_eq.ui.platform_services.PlatformServicesCoordinator.poll_game_mode",
+        lambda _self: False,
+    )
     window = MainWindow()
     yield window
     try:

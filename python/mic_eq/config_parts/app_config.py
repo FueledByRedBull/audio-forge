@@ -21,7 +21,7 @@ from .shared import (
 
 logger = logging.getLogger(__name__)
 
-CONFIG_SCHEMA_VERSION = 4
+CONFIG_SCHEMA_VERSION = 5
 MIN_CONFIG_SCHEMA_VERSION = 2
 _last_blocked_save_reason: str | None = None
 
@@ -33,6 +33,15 @@ DEVICE_PRESET_PROVENANCE = frozenset({"explicit_user", "legacy_migration"})
 INPUT_PREFERENCE_PROVENANCE = frozenset({"explicit_user", "legacy_migration"})
 FIRST_RUN_SETUP_STEPS = ("devices", "route", "latency", "voice")
 MUTE_HOTKEY_MODES = ("toggle", "hold")
+PROCESSING_TRANSPORTS = ("virtual_cable", "direct_apo")
+AEC_SUPPRESSION_MODES = ("conservative", "moderate", "aggressive")
+STATUS_PILL_CORNERS = ("top_left", "top_right", "bottom_left", "bottom_right")
+
+_MAX_APP_PRESET_RULES = 64
+_APP_PRESET_PROCESS_NAME_MAX_CHARS = 128
+_APP_PRESET_ID_MAX_CHARS = 256
+_APP_PRESET_PRIORITY_MIN = -1000
+_APP_PRESET_PRIORITY_MAX = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +106,66 @@ def build_input_device_preference_key(identity: DeviceIdentity) -> str:
     return str(_native_core().config_build_input_preference_key(identity.to_dict()))
 
 
+@dataclass(frozen=True, slots=True)
+class AppPresetRule:
+    """Rule mapping a process name to a preset identifier."""
+
+    process_name: str
+    preset_id: str
+    priority: int = 0
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "process_name": self.process_name,
+            "preset_id": self.preset_id,
+            "priority": self.priority,
+            "enabled": self.enabled,
+        }
+
+    @classmethod
+    def from_value(cls, value: object) -> AppPresetRule | None:
+        if not isinstance(value, dict):
+            return None
+        raw_process = value.get("process_name")
+        raw_preset_id = value.get("preset_id")
+        if not isinstance(raw_process, str) or not isinstance(raw_preset_id, str):
+            return None
+        stripped_process = raw_process.strip()
+        if (
+            not stripped_process
+            or "\0" in stripped_process
+            or "/" in stripped_process
+            or "\\" in stripped_process
+        ):
+            return None
+        process_name = stripped_process.lower()
+        if not process_name or len(process_name) > _APP_PRESET_PROCESS_NAME_MAX_CHARS:
+            return None
+        preset_id = raw_preset_id.strip()
+        if (
+            not preset_id
+            or "\0" in preset_id
+            or len(preset_id) > _APP_PRESET_ID_MAX_CHARS
+        ):
+            return None
+        raw_priority = value.get("priority", 0)
+        if isinstance(raw_priority, int) and not isinstance(raw_priority, bool):
+            priority = max(
+                _APP_PRESET_PRIORITY_MIN, min(_APP_PRESET_PRIORITY_MAX, raw_priority)
+            )
+        else:
+            priority = 0
+        raw_enabled = value.get("enabled", True)
+        enabled = raw_enabled if isinstance(raw_enabled, bool) else True
+        return cls(
+            process_name=process_name,
+            preset_id=preset_id,
+            priority=priority,
+            enabled=enabled,
+        )
+
+
 @dataclass
 class AppConfig:
     """Application configuration (persisted settings)."""
@@ -141,6 +210,30 @@ class AppConfig:
     first_run_setup_steps: dict[str, str] = field(
         default_factory=lambda: {step: "pending" for step in FIRST_RUN_SETUP_STEPS}
     )
+    processing_transport: str = "virtual_cable"
+    apo_endpoint_id: str = ""
+    apo_disable_raw_bypass: bool = False
+    aec_enabled: bool = False
+    aec_suppression_mode: str = "moderate"
+    aec_fixed_delay_ms: float = 0.0
+    aec_reference_device: str = ""
+    df_voice_hold_enabled: bool = False
+    df_adaptive_ladder_enabled: bool = False
+    vg_click_ducking_enabled: bool = False
+    vg_pop_guard_enabled: bool = False
+    vg_speech_protection_enabled: bool = False
+    vg_click_max_attenuation_db: float = 12.0
+    vg_pop_max_hpf_hz: float = 150.0
+    vg_max_speech_attenuation_db: float = 15.0
+    mic_volume_lock_enabled: bool = False
+    mic_volume_lock_percent: float = 80.0
+    app_preset_rules: list[AppPresetRule] = field(default_factory=list)
+    app_preset_restore_on_exit: bool = True
+    game_mode_pause_ui: bool = True
+    status_pill_enabled: bool = False
+    status_pill_corner: str = "top_right"
+    power_release_on_lock: bool = True
+    auto_mute_on_screen_lock: bool = False
     load_warning: str | None = field(default=None, init=False, repr=False, compare=False)
     save_blocked_reason: str | None = field(
         default=None, init=False, repr=False, compare=False
@@ -207,6 +300,30 @@ class AppConfig:
             "first_run_setup_state": self.first_run_setup_state,
             "first_run_setup_step": self.first_run_setup_step,
             "first_run_setup_steps": dict(self.first_run_setup_steps),
+            "processing_transport": self.processing_transport,
+            "apo_endpoint_id": self.apo_endpoint_id,
+            "apo_disable_raw_bypass": self.apo_disable_raw_bypass,
+            "aec_enabled": self.aec_enabled,
+            "aec_suppression_mode": self.aec_suppression_mode,
+            "aec_fixed_delay_ms": self.aec_fixed_delay_ms,
+            "aec_reference_device": self.aec_reference_device,
+            "df_voice_hold_enabled": self.df_voice_hold_enabled,
+            "df_adaptive_ladder_enabled": self.df_adaptive_ladder_enabled,
+            "vg_click_ducking_enabled": self.vg_click_ducking_enabled,
+            "vg_pop_guard_enabled": self.vg_pop_guard_enabled,
+            "vg_speech_protection_enabled": self.vg_speech_protection_enabled,
+            "vg_click_max_attenuation_db": self.vg_click_max_attenuation_db,
+            "vg_pop_max_hpf_hz": self.vg_pop_max_hpf_hz,
+            "vg_max_speech_attenuation_db": self.vg_max_speech_attenuation_db,
+            "mic_volume_lock_enabled": self.mic_volume_lock_enabled,
+            "mic_volume_lock_percent": self.mic_volume_lock_percent,
+            "app_preset_rules": [rule.to_dict() for rule in self.app_preset_rules],
+            "app_preset_restore_on_exit": self.app_preset_restore_on_exit,
+            "game_mode_pause_ui": self.game_mode_pause_ui,
+            "status_pill_enabled": self.status_pill_enabled,
+            "status_pill_corner": self.status_pill_corner,
+            "power_release_on_lock": self.power_release_on_lock,
+            "auto_mute_on_screen_lock": self.auto_mute_on_screen_lock,
         }
 
     @classmethod
@@ -291,6 +408,34 @@ class AppConfig:
             first_run_setup_state=data["first_run_setup_state"],
             first_run_setup_step=data["first_run_setup_step"],
             first_run_setup_steps=dict(data["first_run_setup_steps"]),
+            processing_transport=data["processing_transport"],
+            apo_endpoint_id=data["apo_endpoint_id"],
+            apo_disable_raw_bypass=data["apo_disable_raw_bypass"],
+            aec_enabled=data["aec_enabled"],
+            aec_suppression_mode=data["aec_suppression_mode"],
+            aec_fixed_delay_ms=data["aec_fixed_delay_ms"],
+            aec_reference_device=data["aec_reference_device"],
+            df_voice_hold_enabled=data["df_voice_hold_enabled"],
+            df_adaptive_ladder_enabled=data["df_adaptive_ladder_enabled"],
+            vg_click_ducking_enabled=data["vg_click_ducking_enabled"],
+            vg_pop_guard_enabled=data["vg_pop_guard_enabled"],
+            vg_speech_protection_enabled=data["vg_speech_protection_enabled"],
+            vg_click_max_attenuation_db=data["vg_click_max_attenuation_db"],
+            vg_pop_max_hpf_hz=data["vg_pop_max_hpf_hz"],
+            vg_max_speech_attenuation_db=data["vg_max_speech_attenuation_db"],
+            mic_volume_lock_enabled=data["mic_volume_lock_enabled"],
+            mic_volume_lock_percent=data["mic_volume_lock_percent"],
+            app_preset_rules=[
+                rule
+                for raw_rule in data["app_preset_rules"]
+                if (rule := AppPresetRule.from_value(raw_rule)) is not None
+            ][:_MAX_APP_PRESET_RULES],
+            app_preset_restore_on_exit=data["app_preset_restore_on_exit"],
+            game_mode_pause_ui=data["game_mode_pause_ui"],
+            status_pill_enabled=data["status_pill_enabled"],
+            status_pill_corner=data["status_pill_corner"],
+            power_release_on_lock=data["power_release_on_lock"],
+            auto_mute_on_screen_lock=data["auto_mute_on_screen_lock"],
         )
 
 
@@ -385,11 +530,15 @@ def _preserve_invalid_config(filepath: Path) -> bool:
 
 
 __all__ = [
+    "AEC_SUPPRESSION_MODES",
     "AppConfig",
+    "AppPresetRule",
     "CONFIG_SCHEMA_VERSION",
     "MIN_CONFIG_SCHEMA_VERSION",
     "DevicePresetBinding",
     "InputDevicePreference",
+    "PROCESSING_TRANSPORTS",
+    "STATUS_PILL_CORNERS",
     "build_input_device_preference_key",
     "INPUT_CLEANUP_MODES",
     "FIRST_RUN_SETUP_STEPS",

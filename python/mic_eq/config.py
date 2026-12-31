@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from .config_parts.app_config import (
+    AEC_SUPPRESSION_MODES,
     CONFIG_SCHEMA_VERSION,
+    PROCESSING_TRANSPORTS,
+    STATUS_PILL_CORNERS,
     AppConfig,
+    AppPresetRule,
     DevicePresetBinding,
     InputDevicePreference,
     build_input_device_preference_key,
@@ -67,6 +71,7 @@ TARGET_CURVES = build_target_curves()
 
 
 __all__ = [
+    "AEC_SUPPRESSION_MODES",
     "ANALYSIS_MAX_SPECTRAL_FLATNESS",
     "ANALYSIS_MIN_DYNAMIC_RANGE",
     "ANALYSIS_MIN_PEAK_COUNT",
@@ -74,6 +79,7 @@ __all__ = [
     "APPDATA_DIR_NAME",
     "AUTO_EQ_DEFAULT_Q",
     "AppConfig",
+    "AppPresetRule",
     "BUILTIN_PRESETS",
     "CONFIG_SCHEMA_VERSION",
     "CURRENT_VERSION",
@@ -94,10 +100,12 @@ __all__ = [
     "LatencyCalibrationProfile",
     "LimiterSettings",
     "PRESET_FORMAT_VERSION",
+    "PROCESSING_TRANSPORTS",
     "Preset",
     "PresetTooOldError",
     "PresetValidationError",
     "RNNoiseSettings",
+    "STATUS_PILL_CORNERS",
     "TARGET_CURVES",
     "WarmthSettings",
     "build_device_route_key",

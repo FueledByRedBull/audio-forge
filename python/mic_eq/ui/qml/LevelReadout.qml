@@ -23,7 +23,8 @@ RowLayout {
             id: readoutLabel
             anchors.centerIn: parent
             text: readout.meter.clipTagShown ? "CLIP" : readout.label
-            color: readout.meter.clipTagShown ? Look.t.text_on_mark : Look.t.text_muted
+            color: readout.meter.clipTagShown ? Look.t.text_on_mark
+                 : readout.label === "IN" ? Look.t.signal_in : Look.t.text_primary
             font.pixelSize: Look.fsCaption
             font.weight: Font.DemiBold
             Accessible.ignored: true
@@ -33,7 +34,7 @@ RowLayout {
         source: readout.meter
         horizontal: true
         segmented: true
-        implicitHeight: 8
+        implicitHeight: 9
         Layout.preferredWidth: readout.barWidth
         Accessible.role: Accessible.ProgressBar
         Accessible.name: readout.meter.name
@@ -43,7 +44,9 @@ RowLayout {
     Caption {
         visible: readout.valueShown
         text: readout.meter.valueText
-        font.pixelSize: Look.fsCaption
+        color: Look.t.text_primary
+        font.pixelSize: Look.fsBody
+        font.weight: Font.DemiBold
         font.features: { "tnum": 1 }
         Layout.preferredWidth: readout.valueWidth
         Accessible.ignored: true

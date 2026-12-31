@@ -32,10 +32,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3::Python;
 use ringbuf::traits::{Consumer, Producer};
-use rubato::{
-    calculate_cutoff, Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
-};
+use rubato::audioadapter_buffers::direct::SequentialSlice;
+use rubato::interpolation::{get_nearest_times_4, interp_cubic};
+use rubato::sinc_interpolator::{make_interpolator, SincInterpolator};
+use rubato::{calculate_cutoff, Resampler, WindowFunction};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -276,14 +276,18 @@ fn test_suppressor_recovery_fade_follows_audio_through_downstream_delay_and_resa
         } else {
             let mut resampler =
                 build_sinc_resampler(TARGET_SAMPLE_RATE, output_rate, 1024).unwrap();
-            let mut outbuf = resampler.output_buffer_allocate(true);
+            let out_cap = resampler.output_frames_max().max(1);
+            let mut outbuf = vec![0.0_f64; out_cap];
             let mut output = Vec::new();
             for block in input.chunks_exact(1024) {
                 let frame: Vec<f64> = block.iter().map(|sample| *sample as f64).collect();
+                let in_adapter = SequentialSlice::new(&frame[..], 1, frame.len()).unwrap();
+                let mut out_adapter =
+                    SequentialSlice::new_mut(&mut outbuf[..], 1, out_cap).unwrap();
                 let (_, count) = resampler
-                    .process_into_buffer(&[frame.as_slice()], &mut outbuf, None)
+                    .process_into_buffer(&in_adapter, &mut out_adapter, None)
                     .unwrap();
-                output.extend(outbuf[0][..count].iter().map(|sample| *sample as f32));
+                output.extend(outbuf[..count].iter().map(|sample| *sample as f32));
             }
             output
         };
@@ -5017,26 +5021,38 @@ fn rms_error_db(left: &[f32], right: &[f32]) -> f32 {
 }
 
 fn sinc_reference_retime(input: &[f32], speed_ratio: f32) -> Vec<f32> {
-    let params = SincInterpolationParameters {
-        sinc_len: 128,
-        f_cutoff: calculate_cutoff(128, WindowFunction::BlackmanHarris2),
-        interpolation: SincInterpolationType::Cubic,
-        oversampling_factor: 256,
-        window: WindowFunction::BlackmanHarris2,
-    };
-    let mut resampler =
-        SincFixedIn::<f64>::new(1.0 / speed_ratio as f64, 1.2, params, input.len(), 1).unwrap();
-    let input_f64: Vec<f64> = input.iter().map(|sample| *sample as f64).collect();
-    let in_slices = [&input_f64[..]];
-    let mut outbuf = resampler.output_buffer_allocate(true);
-    let (_nbr_in, nbr_out) = resampler
-        .process_into_buffer(&in_slices, &mut outbuf, None)
-        .unwrap();
-    outbuf[0]
-        .iter()
-        .take(nbr_out)
-        .map(|sample| *sample as f32)
-        .collect()
+    let ratio = 1.0 / f64::from(speed_ratio);
+    let interpolator = make_interpolator::<f64>(
+        128,
+        ratio,
+        Some(calculate_cutoff(128, WindowFunction::BlackmanHarris2)),
+        256,
+        WindowFunction::BlackmanHarris2,
+    );
+    let nbr_points = interpolator.nbr_points();
+    let nbr_sincs = interpolator.nbr_sincs();
+    let pad = nbr_points;
+    let mut wave = vec![0.0_f64; input.len() + 2 * pad];
+    for (dst, &src) in wave[pad..pad + input.len()].iter_mut().zip(input.iter()) {
+        *dst = f64::from(src);
+    }
+
+    let step = f64::from(speed_ratio);
+    let out_len = ((input.len() as f64) / step).floor() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let mut nearest = [(0_isize, 0_isize); 4];
+    let mut points = [0.0_f64; 4];
+    for n in 0..out_len {
+        let pos = (n as f64) * step + pad as f64;
+        let t = pos - (nbr_points / 2) as f64 + 1.0 - 1.0 / nbr_sincs as f64;
+        get_nearest_times_4(t, nbr_sincs as isize, &mut nearest);
+        for (p, (index, subindex)) in points.iter_mut().zip(nearest) {
+            *p = interpolator.get_sinc_interpolated(&wave, index as usize, subindex as usize);
+        }
+        let frac = (t * nbr_sincs as f64).rem_euclid(1.0);
+        out.push(interp_cubic(frac, &points) as f32);
+    }
+    out
 }
 
 #[test]
@@ -5931,12 +5947,30 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     let mut warmth = crate::dsp::WarmthProcessor::new(rate);
     warmth.set_parameters_immediate(true, 12.0, 0.6, 0.8);
     let mut limiter = Limiter::default_settings(rate);
+    let mut voice_guard = crate::dsp::VoiceGuard::new(rate);
+    voice_guard.set_config(crate::dsp::VoiceGuardConfig {
+        click_ducking_enabled: true,
+        pop_guard_enabled: true,
+        speech_protection_enabled: true,
+        ..crate::dsp::VoiceGuardConfig::default()
+    });
+    #[cfg(feature = "aec3")]
+    let mut aec = audioforge_dsp::aec3::Aec3Processor::new(TARGET_SAMPLE_RATE).unwrap();
+    #[cfg(feature = "aec3")]
+    aec.set_enabled(true);
     let mut suppressor =
         new_noise_suppression_engine(NoiseModel::RNNoise, Arc::new(AtomicU32::new(0)));
     let mut cleanup = AdaptiveInputCleanupState::new(TARGET_SAMPLE_RATE as f32);
     // Leave state behind in every stage, including the loudness meter.
     for _ in 0..8 {
+        #[cfg(feature = "aec3")]
+        {
+            let mut aec_frame = [0.1_f32; audioforge_dsp::aec3::AEC3_FRAME_SIZE];
+            aec.analyze_render_frame(&aec_frame);
+            let _ = aec.process_capture_frame(&mut aec_frame, true);
+        }
         gate.process_block_inplace(&mut block);
+        voice_guard.process_block_inplace(&mut block);
         eq.process_block_inplace(&mut block);
         compressor.process_block_inplace(&mut block);
         deesser.process_block_inplace(&mut block);
@@ -5948,7 +5982,10 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     }
 
     crate::test_alloc::assert_no_allocations("processing path change resets", || {
+        #[cfg(feature = "aec3")]
+        aec.reset();
         gate.reset_signal_state();
+        voice_guard.reset();
         eq.reset();
         compressor.reset();
         deesser.reset();
@@ -5967,9 +6004,10 @@ fn a_processing_path_change_resets_every_stage_without_allocating() {
     );
     assert_eq!(
         path_change.matches(".reset()").count(),
-        8,
+        9,
         "a stage reset was added to or removed from the path change: update this test"
     );
+    assert_eq!(path_change.matches(".aec.reset(shared)").count(), 1);
     assert_eq!(path_change.matches(".reset_signal_state()").count(), 1);
     assert_eq!(path_change.matches(".soft_reset()").count(), 1);
     assert_eq!(path_change.matches("reset_dynamic_state()").count(), 1);
@@ -6370,7 +6408,8 @@ fn test_input_resampler_keeps_pending_input_when_output_scratch_fills() {
     let mut resample_input =
         crate::audio::rt::FixedAudioRing::<f64, RT_RESAMPLE_QUEUE_CAPACITY>::new();
     let mut input_frame = [0.0_f64; 1024];
-    let mut outbuf = resampler.output_buffer_allocate(true);
+    let out_cap = resampler.output_frames_max().max(1);
+    let mut outbuf = vec![0.0_f64; out_cap];
     let mut scratch = FixedAudioBuffer::<f32, 2048>::new();
 
     for i in 0..RT_PROCESS_BUFFER_CAPACITY {
@@ -6386,16 +6425,19 @@ fn test_input_resampler_keeps_pending_input_when_output_scratch_fills() {
             resample_input.pop_into(&mut input_frame[..input_frames_needed]),
             input_frames_needed
         );
-        let in_slices = [&input_frame[..input_frames_needed]];
+        let in_adapter =
+            SequentialSlice::new(&input_frame[..input_frames_needed], 1, input_frames_needed)
+                .unwrap();
+        let mut out_adapter = SequentialSlice::new_mut(&mut outbuf[..], 1, out_cap).unwrap();
         let (_nbr_in, nbr_out) = resampler
-            .process_into_buffer(&in_slices, &mut outbuf, None)
+            .process_into_buffer(&in_adapter, &mut out_adapter, None)
             .unwrap();
-        for &sample in outbuf[0].iter().take(nbr_out) {
+        for &sample in outbuf.iter().take(nbr_out) {
             assert!(scratch.push(sample as f32));
         }
     }
 
-    assert!(scratch.remaining() < outbuf[0].len());
+    assert!(scratch.remaining() < outbuf.len());
     assert!(resample_input.len() >= input_frames_needed);
 }
 
@@ -6405,7 +6447,8 @@ fn test_output_resampler_drains_large_block_in_bounded_chunks() {
     let mut resample_input =
         crate::audio::rt::FixedAudioRing::<f64, RT_RESAMPLE_QUEUE_CAPACITY>::new();
     let mut input_frame = [0.0_f64; 1024];
-    let mut outbuf = resampler.output_buffer_allocate(true);
+    let out_cap = resampler.output_frames_max().max(1);
+    let mut outbuf = vec![0.0_f64; out_cap];
     let mut scratch = FixedAudioBuffer::<f32, RT_OUTPUT_SCRATCH_CAPACITY>::new();
 
     for i in 0..RT_PROCESS_BUFFER_CAPACITY {
@@ -6427,11 +6470,14 @@ fn test_output_resampler_drains_large_block_in_bounded_chunks() {
                 resample_input.pop_into(&mut input_frame[..input_frames_needed]),
                 input_frames_needed
             );
-            let in_slices = [&input_frame[..input_frames_needed]];
+            let in_adapter =
+                SequentialSlice::new(&input_frame[..input_frames_needed], 1, input_frames_needed)
+                    .unwrap();
+            let mut out_adapter = SequentialSlice::new_mut(&mut outbuf[..], 1, out_cap).unwrap();
             let (_nbr_in, nbr_out) = resampler
-                .process_into_buffer(&in_slices, &mut outbuf, None)
+                .process_into_buffer(&in_adapter, &mut out_adapter, None)
                 .unwrap();
-            for &sample in outbuf[0].iter().take(nbr_out) {
+            for &sample in outbuf.iter().take(nbr_out) {
                 assert!(scratch.push(sample as f32));
             }
         }
@@ -6751,19 +6797,20 @@ fn test_smoothing_coeff_for_time_constant_matches_100ms_meter_target() {
 fn native_audit_02_backlog_reset_keeps_resampler_output_writable() {
     for input_rate in [44_100, 96_000] {
         let mut resampler = build_sinc_resampler(input_rate, TARGET_SAMPLE_RATE, 1024).unwrap();
-        let mut output = resampler.output_buffer_allocate(true);
-        let output_len = output[0].len();
+        let output_len = resampler.output_frames_max().max(1);
+        let mut output = vec![0.0_f64; output_len];
 
         // Backlog recovery resets scratch contents without changing the
         // output slice length required by Rubato.
         clear_resampler_output_samples(&mut output);
-        assert_eq!(output[0].len(), output_len);
+        assert_eq!(output.len(), output_len);
 
         let frame_len = resampler.input_frames_next();
         let input = vec![0.25; frame_len];
-        let input_slices = [input.as_slice()];
+        let in_adapter = SequentialSlice::new(&input[..], 1, frame_len).unwrap();
+        let mut out_adapter = SequentialSlice::new_mut(&mut output[..], 1, output_len).unwrap();
         assert!(resampler
-            .process_into_buffer(&input_slices, &mut output, None)
+            .process_into_buffer(&in_adapter, &mut out_adapter, None)
             .is_ok());
     }
 }
@@ -7104,7 +7151,7 @@ fn suppressor_starvation_count_is_wired_to_the_feed_and_every_reset() {
     let enabled_branch = source_between(
         source,
         "// Always feed suppressor first so frame accumulation is correct.",
-        "// Record DSP processing time",
+        "// Suppressor disabled: clear buffer counter",
     );
     // The processing, the output and the check live in `drain_suppressor`,
     // which the idle passes call too (with nothing fed).
@@ -7255,7 +7302,7 @@ fn test_dsp_loop_consumes_limiter_changes_before_the_processing_paths_split() {
 #[cfg(feature = "deepfilter")]
 #[test]
 fn test_deepfilter_rt_failure_path_does_not_allocate_error_strings() {
-    let source = include_str!("../../dsp/deepfilter_ffi.rs");
+    let source = include_str!("../../../../crates/audioforge-dsp/src/deepfilter_ffi.rs");
     let start = source
         .find("fn process_into(")
         .expect("DeepFilter process_into must exist");

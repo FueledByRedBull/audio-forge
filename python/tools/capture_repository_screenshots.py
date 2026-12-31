@@ -31,6 +31,7 @@ from mic_eq.config import BUILTIN_PRESETS, TARGET_CURVES, AppConfig
 from mic_eq.ui import main_window as main_window_module
 from mic_eq.ui.main_window import MainWindow
 from mic_eq.ui.main_window_parts import presets as window_presets_module
+from mic_eq.ui.platform_services import PlatformServicesCoordinator
 from mic_eq.ui.quick_shell import LEVEL_HISTORY
 from mic_eq.ui.voice_setup_dialog import VoiceSetupDialog
 from mic_eq.ui.voice_setup_view import DYNAMICS_KEYS
@@ -153,6 +154,10 @@ def _install_sanitized_sources():
         window_presets_module,
         list_presets=lambda: [],
         find_presets_refused_for_age=lambda: [],
+    ), patch.multiple(
+        PlatformServicesCoordinator,
+        _list_consumers=lambda _self: ((), []),
+        poll_game_mode=lambda _self: False,
     ):
         yield
 
@@ -194,6 +199,9 @@ def _prepare_main_window() -> MainWindow:
     window = MainWindow()
     window.meter_timer.stop()
     window.diagnostics_timer.stop()
+    platform_timer = getattr(window, "_platform_poll_timer", None)
+    if platform_timer is not None:
+        platform_timer.stop()
     window.resize(CAPTURE_WIDTH, CAPTURE_HEIGHT)
     window.input_choice.setCurrentIndex(0)
     window.output_choice.setCurrentIndex(0)

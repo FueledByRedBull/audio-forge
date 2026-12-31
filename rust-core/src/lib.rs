@@ -497,6 +497,7 @@ fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Device enumeration & preview playback
     m.add_class::<audio::DeviceInfo>()?;
     m.add_class::<audio::PreviewPlayer>()?;
+    audio::apo_bridge::register(m)?;
     m.add_function(wrap_pyfunction!(audio::list_input_devices, m)?)?;
     m.add_function(wrap_pyfunction!(audio::list_output_devices, m)?)?;
     m.add_function(wrap_pyfunction!(
@@ -590,7 +591,19 @@ fn mic_eq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
 
     #[cfg(feature = "deepfilter")]
-    m.add_function(wrap_pyfunction!(configure_deepfilter_runtime_paths, m)?)?;
+    {
+        #[cfg(target_os = "linux")]
+        audioforge_dsp::deepfilter_ffi::set_worker_thread_hooks(
+            audioforge_dsp::deepfilter_ffi::WorkerThreadHooks {
+                promote: |sample_rate, timeout, answered| {
+                    let _ = audio::realtime::promote_current_thread(sample_rate, timeout, answered);
+                    None
+                },
+                busy_limit: || Some(audio::realtime::realtime_busy_limit()),
+            },
+        );
+        m.add_function(wrap_pyfunction!(configure_deepfilter_runtime_paths, m)?)?;
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -724,6 +737,7 @@ mod boundary_tests",
         let voice_setup_verify = include_str!("analysis/voice_setup_verify.rs");
         let voice_setup = include_str!("analysis/voice_setup.rs");
         let platform = include_str!("platform/mod.rs");
+        let volume_lock = include_str!("platform/win32_volume_lock.rs");
         let config_mod = include_str!("config/mod.rs");
         let mut checked = 0;
         for source in [
@@ -754,6 +768,7 @@ mod boundary_tests",
             voice_setup_verify,
             voice_setup,
             platform,
+            volume_lock,
             config_mod,
         ] {
             // Also `#[pyfunction(name = ...)]` (only real attribute lines, not doc comments).

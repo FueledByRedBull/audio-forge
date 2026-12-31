@@ -435,7 +435,7 @@ def test_a_1_23_0_config_written_by_the_current_writer_loads_unchanged(
     assert loaded == original
     assert app_config_module.save_config(loaded) is True
     assert filepath.read_bytes() == written
-    assert json.loads(written)["schema_version"] == 4
+    assert json.loads(written)["schema_version"] == app_config_module.CONFIG_SCHEMA_VERSION
 
 
 def test_only_an_age_refusal_is_a_too_old_error():

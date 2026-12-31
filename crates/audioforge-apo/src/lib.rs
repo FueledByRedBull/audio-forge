@@ -24,6 +24,7 @@ use core::sync::atomic::AtomicU32;
 /// Anchor symbol inside `audioforge_apo.dll` passed to
 /// `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, ...)` so the
 /// background ONNX Runtime loader resolves the DLL's own admin-owned directory.
+#[cfg(windows)]
 pub(crate) static DLL_ANCHOR: u8 = 0;
 
 /// Global count of live COM object instances and `IClassFactory::LockServer` locks.

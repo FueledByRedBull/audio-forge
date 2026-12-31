@@ -51,6 +51,7 @@ pub(crate) const AUDIOFORGE_VOLUME_LOCK_CONTEXT: Guid = Guid(
 
 /// Win32 `AUDIO_VOLUME_NOTIFICATION_DATA` layout matching `endpointvolume.h`.
 #[allow(non_camel_case_types)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AUDIO_VOLUME_NOTIFICATION_DATA {

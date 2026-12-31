@@ -12,6 +12,14 @@ Rectangle {
     radius: Look.t.radiusControl
     color: Look.t["status_" + tone + "_surface"]
     border.color: Look.t["status_" + tone + "_border"]
+    Rectangle {
+        visible: !Look.t.highContrast
+        x: Math.max(4, parent.radius)
+        y: 1
+        width: Math.max(0, parent.width - 2 * x)
+        height: 1
+        color: Look.t.card_highlight
+    }
     Accessible.role: Accessible.StaticText
     Accessible.name: text
     Accessible.description: tip

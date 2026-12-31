@@ -15,6 +15,11 @@ Slider {
     // Keep stepSize exposed at rest for assistive technology (RangeValue SmallChange/LargeChange),
     // and suspend it during pointer interaction so stationary thumb clicks never round a typed value.
     property real snap: 0
+    // De-emphasize fill/thumb when the paired feature (e.g. headphone monitor) is turned off.
+    property bool muted: false
+    // Bipolar sliders (e.g. EQ Gain -12..+12 dB) anchor active fill at zero rather than the left edge.
+    property bool bipolar: false
+    readonly property real zeroPos: to > from ? Math.max(0, Math.min(1, (0 - from) / (to - from))) : 0.5
     stepSize: pressed ? 0 : snap
     snapMode: Slider.NoSnap
     enabled: proxy ? proxy.enabled : false
@@ -99,17 +104,59 @@ Slider {
     Hint { text: fader.proxy ? fader.proxy.toolTip : "" }
     background: Rectangle {
         x: fader.leftPadding
-        y: fader.topPadding + fader.availableHeight / 2 - 2
+        y: fader.topPadding + fader.availableHeight / 2 - 2.5
         width: fader.availableWidth
-        height: 4
-        radius: 2
+        height: 5
+        radius: 2.5
         color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_border : Look.t.control_edge
         Rectangle {
-            x: fader.mirrored ? fader._shownPosition * parent.width : 0
-            width: (fader.mirrored ? 1 - fader._shownPosition : fader._shownPosition) * parent.width
-            height: 4
-            radius: 2
-            color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_text : Look.t.accent
+            visible: !Look.t.highContrast
+            anchors.fill: parent
+            radius: parent.radius
+            color: Look.t.meter_segment_off
+            border.width: 1
+            border.color: Look.t.panel_edge
+        }
+        Rectangle {
+            visible: !Look.t.highContrast
+            x: 1
+            y: 0
+            width: Math.max(0, parent.width - 2)
+            height: 1
+            color: Qt.alpha(Look.t.window_ground, 0.35)
+        }
+        // Center zero notch for bipolar controls (e.g. EQ Gain): dark casing + crisp hairline tick.
+        Rectangle {
+            visible: fader.bipolar
+            z: 2
+            x: Math.round(fader.zeroPos * parent.width) - 2
+            y: -5
+            width: 4
+            height: 15
+            radius: 1.5
+            color: Look.t.highContrast ? "transparent" : Qt.alpha(Look.t.window_ground, 0.72)
+            Accessible.ignored: true
+            Rectangle {
+                anchors.centerIn: parent
+                width: 2
+                height: 13
+                radius: 1
+                color: Look.t.highContrast ? Look.t.hover_text : Look.t.text_muted
+                Accessible.ignored: true
+            }
+        }
+        Rectangle {
+            z: 1
+            readonly property real anchorPos: fader.bipolar
+                ? (fader.mirrored ? 1 - fader.zeroPos : fader.zeroPos)
+                : (fader.mirrored ? 1 : 0)
+            x: Math.min(anchorPos, fader._shownPosition) * parent.width
+            width: Math.abs(fader._shownPosition - anchorPos) * parent.width
+            height: 5
+            radius: 2.5
+            color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_text
+                 : !fader.enabled && !Look.t.highContrast ? Look.t.border_strong
+                 : (fader.muted && !Look.t.highContrast ? Look.t.text_dim : Look.t.accent)
         }
     }
     handle: Rectangle {
@@ -118,9 +165,30 @@ Slider {
         width: 16
         height: 16
         radius: 8
-        color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_text : Look.t.text_primary
-        scale: fader.pressed ? 1.15 : 1
-        Behavior on scale { NumberAnimation { duration: Look.movement(Look.t.motionColor / 2) } }
+        color: !fader.enabled && Look.t.highContrast ? Look.t.action_disabled_text
+             : !fader.enabled && !Look.t.highContrast ? Look.t.text_dim
+             : (fader.muted && !Look.t.highContrast ? Look.t.text_muted : Look.t.text_primary)
+        border.width: !Look.t.highContrast && fader.enabled ? 1 : 0
+        border.color: Qt.alpha(Look.t.window_ground, 0.45)
+        scale: fader.pressed && !Look.reducedMotion ? 1.15 : 1
+        Behavior on scale {
+            enabled: !Look.reducedMotion
+            SpringAnimation {
+                spring: Look.t.springPress.spring
+                damping: Look.t.springPress.damping
+                mass: Look.t.springPress.mass
+                epsilon: Look.t.springPress.epsilon
+            }
+        }
+        Rectangle {
+            z: -1
+            anchors.fill: parent
+            anchors.margins: -5
+            radius: width / 2
+            visible: !Look.t.highContrast && fader.enabled && !fader.muted
+            color: Qt.alpha(Look.t.accent, fader.pressed ? 0.28 : fader.hovered ? 0.16 : 0)
+            Behavior on color { ColorAnimation { duration: Look.t.motionRow } }
+        }
         FocusRing { control: fader }
     }
 }

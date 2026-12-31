@@ -355,3 +355,247 @@ def test_engine_session_tick_respects_recovery_circuit_breaker(qapp) -> None:
     assert MainWindow._can_attempt_recovery(win) is False
     tripped[0] = False
     assert MainWindow._can_attempt_recovery(win) is True
+
+
+class _FakePollTimer:
+    def __init__(self, *, active: bool = False) -> None:
+        self._active = active
+        self.starts = 0
+        self.stops = 0
+
+    def isActive(self) -> bool:
+        return self._active
+
+    def start(self) -> None:
+        self._active = True
+        self.starts += 1
+
+    def stop(self) -> None:
+        self._active = False
+        self.stops += 1
+
+
+def _make_platform_poll_owner(
+    *,
+    visible: bool,
+    rules: list[Any],
+    game_mode_pause_ui: bool,
+    timer_active: bool = True,
+) -> tuple[Any, Any, _FakePollTimer]:
+    from mic_eq.ui.platform_services import PlatformServicesCoordinator
+
+    services = PlatformServicesCoordinator(core=SimpleNamespace(), is_windows=False)
+    config = SimpleNamespace(
+        app_preset_rules=list(rules),
+        game_mode_pause_ui=game_mode_pause_ui,
+    )
+    services.apply_config(config)
+    services.poll_consumers_and_rules = Mock()  # type: ignore[method-assign]
+    services.poll_game_mode = Mock()  # type: ignore[method-assign]
+
+    timer = _FakePollTimer(active=timer_active)
+    owner: Any = SimpleNamespace(
+        config=config,
+        platform_services=services,
+        _platform_poll_timer=timer,
+        _quitting=False,
+        isVisible=lambda: visible,
+    )
+    owner._should_poll_platform_consumers = (
+        lambda: MainWindow._should_poll_platform_consumers(owner)
+    )
+    owner._sync_platform_poll_timer = lambda: MainWindow._sync_platform_poll_timer(owner)
+    owner._poll_platform_services = lambda: MainWindow._poll_platform_services(owner)
+    return owner, services, timer
+
+
+def test_platform_poll_idle_hidden_skips_polling_and_stops_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AUDIOFORGE_SMOKE_TEST", raising=False)
+    owner, services, timer = _make_platform_poll_owner(
+        visible=False,
+        rules=[],
+        game_mode_pause_ui=False,
+        timer_active=True,
+    )
+
+    assert services.needs_background_consumer_poll() is False
+    assert services.needs_background_poll() is False
+
+    MainWindow._poll_platform_services(owner)
+    services.poll_consumers_and_rules.assert_not_called()
+    services.poll_game_mode.assert_not_called()
+
+    MainWindow._sync_platform_poll_timer(owner)
+    assert timer.isActive() is False
+    assert timer.stops == 1
+
+
+def test_platform_poll_hidden_with_disabled_rule_only_skips_polling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AUDIOFORGE_SMOKE_TEST", raising=False)
+    owner, services, timer = _make_platform_poll_owner(
+        visible=False,
+        rules=[("discord.exe", "Voice", False, 0, False)],
+        game_mode_pause_ui=False,
+        timer_active=True,
+    )
+
+    assert services.needs_background_consumer_poll() is False
+    assert services.needs_background_poll() is False
+
+    MainWindow._poll_platform_services(owner)
+    services.poll_consumers_and_rules.assert_not_called()
+    services.poll_game_mode.assert_not_called()
+
+    MainWindow._sync_platform_poll_timer(owner)
+    assert timer.isActive() is False
+
+
+def test_platform_poll_hidden_with_preset_rule_polls_consumers_and_keeps_timer_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AUDIOFORGE_SMOKE_TEST", raising=False)
+    owner, services, timer = _make_platform_poll_owner(
+        visible=False,
+        rules=[("discord.exe", "Voice", False, 0, True)],
+        game_mode_pause_ui=False,
+        timer_active=False,
+    )
+
+    assert services.needs_background_consumer_poll() is True
+    assert services.needs_background_poll() is True
+
+    MainWindow._sync_platform_poll_timer(owner)
+    assert timer.isActive() is True
+
+    MainWindow._poll_platform_services(owner)
+    services.poll_consumers_and_rules.assert_called_once()
+    services.poll_game_mode.assert_not_called()
+
+
+def test_platform_poll_hidden_with_game_mode_skips_poll_unless_game_rule_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AUDIOFORGE_SMOKE_TEST", raising=False)
+    # Hidden with game_mode_pause_ui=True and NO fullscreen-game preset rule:
+    # meters are already stopped while hidden, so background polling stays off.
+    owner, services, timer = _make_platform_poll_owner(
+        visible=False,
+        rules=[],
+        game_mode_pause_ui=True,
+        timer_active=True,
+    )
+
+    assert services.needs_background_consumer_poll() is False
+    assert services.needs_background_game_mode_poll() is False
+    assert services.needs_background_poll() is False
+
+    MainWindow._sync_platform_poll_timer(owner)
+    assert timer.isActive() is False
+
+    MainWindow._poll_platform_services(owner)
+    services.poll_consumers_and_rules.assert_not_called()
+    services.poll_game_mode.assert_not_called()
+
+    # Hidden with an enabled fullscreen-game preset rule: keeps polling game mode.
+    owner2, services2, timer2 = _make_platform_poll_owner(
+        visible=False,
+        rules=[("", "Gaming", True, 5, True)],
+        game_mode_pause_ui=True,
+        timer_active=False,
+    )
+
+    assert services2.needs_background_game_mode_poll() is True
+    assert services2.needs_background_poll() is True
+
+    MainWindow._sync_platform_poll_timer(owner2)
+    assert timer2.isActive() is True
+
+    MainWindow._poll_platform_services(owner2)
+    services2.poll_game_mode.assert_called_once()
+
+
+def test_platform_poll_visible_polls_consumers_and_refreshes_on_show(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AUDIOFORGE_SMOKE_TEST", raising=False)
+    owner, services, timer = _make_platform_poll_owner(
+        visible=True,
+        rules=[],
+        game_mode_pause_ui=False,
+        timer_active=False,
+    )
+
+    MainWindow._sync_platform_poll_timer(owner)
+    assert timer.isActive() is True
+
+    MainWindow._poll_platform_services(owner)
+    services.poll_consumers_and_rules.assert_called_once()
+    services.poll_game_mode.assert_not_called()
+
+    # Re-showing immediately refreshes consumers and ensures timer is running.
+    timer._active = False
+    services.poll_consumers_and_rules.reset_mock()
+    MainWindow._on_window_visible_changed(owner, True)
+    assert timer.isActive() is True
+    services.poll_consumers_and_rules.assert_called_once()
+
+    # Hiding with no background rules or game mode stops the timer cleanly.
+    owner.isVisible = lambda: False
+    services.poll_consumers_and_rules.reset_mock()
+    MainWindow._on_window_visible_changed(owner, False)
+    assert timer.isActive() is False
+    services.poll_consumers_and_rules.assert_not_called()
+
+
+def test_platform_poll_syncs_timer_when_quitting_or_smoke_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AUDIOFORGE_SMOKE_TEST", raising=False)
+    owner, _services, timer = _make_platform_poll_owner(
+        visible=True,
+        rules=[("discord.exe", "Voice", False, 0, True)],
+        game_mode_pause_ui=True,
+        timer_active=True,
+    )
+
+    owner._quitting = True
+    MainWindow._sync_platform_poll_timer(owner)
+    assert timer.isActive() is False
+
+    owner._quitting = False
+    timer._active = True
+    monkeypatch.setenv("AUDIOFORGE_SMOKE_TEST", "1")
+    MainWindow._sync_platform_poll_timer(owner)
+    assert timer.isActive() is False
+
+
+def test_apo_transport_caches_binary_discovery_until_invalidated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mic_eq.ui import apo_transport as apo_mod
+
+    calls: list[str] = []
+
+    def _fake_find(name: str, _roots: Any = None) -> Any:
+        calls.append(name)
+        return None
+
+    monkeypatch.setattr(apo_mod, "find_apo_binary", _fake_find)
+    ctrl = apo_mod.ApoTransportController(bridge=SimpleNamespace(read_telemetry=lambda: {}))
+
+    ctrl.read_status()
+    assert len(calls) == 3
+
+    # Subsequent idle status reads reuse the cached binary lookup.
+    ctrl.read_status()
+    ctrl.read_status()
+    assert len(calls) == 3
+
+    # Explicit invalidation refreshes binary discovery immediately.
+    ctrl.invalidate_binary_cache()
+    ctrl.read_status()
+    assert len(calls) == 6

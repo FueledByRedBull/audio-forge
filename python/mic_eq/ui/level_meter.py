@@ -556,21 +556,43 @@ class LevelMeter(MeterModel):
         # Steps sit inside the track's rounded ends; a step lights once the level reaches into it.
         lit_to = width * rms_norm if self.rms_db > self.DB_MIN else 0.0
         steps = _cached_segment_rects(float(width), float(height))
-        # The ramp spans the whole bar, so a lit step keeps the color of its place on the scale.
-        painter.setBrush(level_ramp(0, 0, width, 0, db_min=self.DB_MIN, db_max=self.DB_MAX))
+        # Discrete broadcast LED zones: safe speech headroom stays calm blue-grey below -18 dBFS,
+        # transitions to caution amber in [-18, -6) dBFS, and danger red at -6 dBFS and above.
+        span = self.DB_MAX - self.DB_MIN if self.DB_MAX > self.DB_MIN else 60.0
+        safe_brush = qcolor(PALETTE.meter_safe)
+        caution_brush = qcolor(PALETTE.meter_caution)
+        danger_brush = qcolor(PALETTE.meter_danger)
+        off_base = qcolor(PALETTE.meter_segment_off)
         for step in steps:
+            step_db = self.DB_MIN + (step.center().x() / width) * span if width > 0 else self.DB_MIN
             if step.left() < lit_to:
+                if step_db >= -6.0:
+                    painter.setBrush(danger_brush)
+                elif step_db >= -18.0:
+                    painter.setBrush(caution_brush)
+                else:
+                    painter.setBrush(safe_brush)
                 painter.drawRect(step)
-        painter.setBrush(qcolor(PALETTE.meter_segment_off))
-        for step in steps:
-            if step.left() >= lit_to:
+            else:
+                painter.setBrush(off_base)
                 painter.drawRect(step)
 
         inner = QRectF(SEGMENT_INSET_X, SEGMENT_INSET_Y, width - 2 * SEGMENT_INSET_X, height - 2 * SEGMENT_INSET_Y)
+        # Subtle -6 dBFS headroom tick so remaining clipping margin reads at a glance.
+        if width >= 48.0:
+            headroom_x = max(inner.left() + 2.0, min(inner.right() - 2.0, width * ((-6.0 - self.DB_MIN) / span)))
+            painter.fillRect(
+                QRectF(headroom_x - 0.5, inner.top(), 1.0, inner.height()),
+                qcolor(PALETTE.meter_danger, alpha=130),
+            )
         if self.peak_hold_db > self.DB_MIN:
-            peak_color = self.COLOR_CLIP if self.peak_hold_db >= -0.5 else self.COLOR_PEAK_HOLD
-            x = max(inner.left() + 1.0, min(inner.right() - 1.0, width * peak_hold_norm))
-            painter.fillRect(QRectF(x - 1.0, inner.top(), 2.0, inner.height()), peak_color)
+            peak_color = (
+                self.COLOR_CLIP if self.peak_hold_db >= -0.5
+                else self.COLOR_YELLOW if self.peak_hold_db >= -6.0
+                else self.COLOR_PEAK_HOLD
+            )
+            x = max(inner.left() + 1.0, min(inner.right() - 1.5, width * peak_hold_norm))
+            painter.fillRect(QRectF(x - 1.0, inner.top(), 2.5, inner.height()), peak_color)
 
         if self.is_clipping:
             painter.fillRect(QRectF(inner.right() - 4.0, inner.top(), 4.0, inner.height()), self.COLOR_CLIP)

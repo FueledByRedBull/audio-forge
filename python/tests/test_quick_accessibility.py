@@ -1295,6 +1295,78 @@ def test_focus_rings_follow_keyboard_focus_not_the_mouse(quick_window, qapp) -> 
     assert len(_rings(window, toggle)) == 1
 
 
+def test_eq_graph_focus_ring_follows_keyboard_not_mouse(quick_window, qapp) -> None:
+    window = quick_window
+    _show(window, qapp, EQUALIZER)
+    QTest.qWait(50)
+    graph = _eq_item(window, "eqGraph")
+    model = window.eq_presentation.graph_model
+    handle = graph.mapToScene(QPointF(*model.band_handle_position(0, graph.width(), graph.height()))).toPoint()
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=handle)
+    qapp.processEvents()
+    assert graph.hasActiveFocus()
+    assert not graph.property("visualFocus")
+    assert _rings(window, graph) == []
+    # Tab focus shows the ring again, and clicking a handle clears it.
+    _focus(window, _eq_item(window, "eqShow_total"), qapp)
+    _focus(window, graph, qapp)
+    assert graph.property("visualFocus") is True
+    assert len(_rings(window, graph)) == 1
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=handle)
+    qapp.processEvents()
+    assert graph.hasActiveFocus()
+    assert not graph.property("visualFocus")
+    assert _rings(window, graph) == []
+
+
+def test_eq_graph_warning_markers_clamp_inside_plot(qapp) -> None:
+    from PySide6.QtGui import QImage, QPainter
+    from mic_eq.analysis.eq_quality import EqInteractionWarning
+    from mic_eq.ui.eq_graph import EQGraphGeometry, EQGraphModel, EQGraphRenderer
+
+    width, height = 640, 260
+    model = EQGraphModel()
+    baseline = QImage(width, height, QImage.Format.Format_ARGB32)
+    baseline.fill(Qt.GlobalColor.transparent)
+    with_warning = QImage(width, height, QImage.Format.Format_ARGB32)
+    with_warning.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(baseline)
+    EQGraphRenderer.paint(painter, model, width, height)
+    painter.end()
+    model.interaction_warnings = [
+        EqInteractionWarning(
+            kind="boost_peak",
+            frequency_hz=EQGraphGeometry.FREQUENCY_MIN_HZ,
+            severity=0.8,
+            message="Low-end boost",
+        ),
+        EqInteractionWarning(
+            kind="boost_peak",
+            frequency_hz=EQGraphGeometry.FREQUENCY_MAX_HZ,
+            severity=0.8,
+            message="High-end boost",
+        ),
+    ]
+    painter = QPainter(with_warning)
+    EQGraphRenderer.paint(painter, model, width, height)
+    painter.end()
+    plot_left = EQGraphGeometry.MARGIN_LEFT
+    plot_right = width - EQGraphGeometry.MARGIN_RIGHT
+    top = EQGraphGeometry.MARGIN_TOP
+    bottom = top + 30
+    changed_x = [
+        x
+        for y in range(top, bottom)
+        for x in range(width)
+        if baseline.pixelColor(x, y) != with_warning.pixelColor(x, y)
+    ]
+    assert changed_x
+    assert min(changed_x) >= plot_left
+    assert max(changed_x) < plot_right
+    assert min(changed_x) < plot_left + 12
+    assert max(changed_x) > plot_right - 12
+
+
 # --- 7. Layout, labels, text size and help ------------------------------------------
 
 
@@ -1642,6 +1714,19 @@ def test_the_band_panel_docks_under_the_graph(_windows_ui_font, quick_window, qa
     assert page.property("contentHeight") <= page.height()
     # The legend and the calibration line sit under the band strip, at the foot of the graph card.
     assert _scene_y(footer) >= _scene_y(panel) + panel.height()
+    # The connector stops at the plot baseline above the frequency labels and never pierces the well border.
+    connector = _eq_item(window, "bandConnector")
+    well_bottom = _scene_y(well) + well.height()
+    plot_baseline = _scene_y(graph) + graph.height() - graph.property("plotMarginBottom")
+    assert _scene_y(connector) + connector.height() <= plot_baseline + 1
+    assert _scene_y(connector) + connector.height() < well_bottom
+    # Tame mud sits beside Hold original, outside the per-band card, without overlapping undoHistory.
+    tame = _eq_item(window, "tameProximityButton")
+    hold = _eq_item(window, "holdOriginal")
+    history = _eq_item(window, "undoHistory")
+    assert tame not in _items(panel)
+    assert _scene_x(hold) + hold.width() <= _scene_x(tame)
+    assert _scene_x(tame) + tame.width() <= _scene_x(history)
 
 
 def test_the_band_strip_keeps_its_fields_apart_at_every_width(quick_window, qapp) -> None:
@@ -2318,7 +2403,7 @@ def test_the_input_cleanup_inspector_holds_the_settings_pickers_and_no_switch(qu
     assert not [item for item in shown if _kind(item) == "Toggle"]
     pickers = [item for item in shown if _kind(item) == "Picker"]
     assert [item.property("proxy") for item in pickers] == [
-        window.input_cleanup_mode_choice, window.input_channel_mode_choice,
+        window.input_channel_mode_choice, window.input_cleanup_mode_choice,
     ]
     # The Settings page shows the same two choices.
     for proxy in (window.input_cleanup_mode_choice, window.input_channel_mode_choice):
@@ -2326,7 +2411,7 @@ def test_the_input_cleanup_inspector_holds_the_settings_pickers_and_no_switch(qu
     before = window.input_cleanup_mode_choice.index
     window.input_cleanup_mode_choice.setIndex((before + 1) % len(window.input_cleanup_mode_choice.items))
     qapp.processEvents()
-    assert pickers[0].property("currentIndex") == window.input_cleanup_mode_choice.index != before
+    assert pickers[1].property("currentIndex") == window.input_cleanup_mode_choice.index != before
 
 
 @pytest.mark.parametrize("key", ["cleanup", "gate", "suppression", "deesser", "compressor", "limiter"])

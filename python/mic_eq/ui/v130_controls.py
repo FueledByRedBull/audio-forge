@@ -157,7 +157,7 @@ def _format_apo_evidence(status_label: str, slot_label: str, fault_count: int, a
         return "Direct APO is available on Windows only."
     slot = slot_label if slot_label and slot_label != "None" else "—"
     fault_word = "fault" if fault_count == 1 else "faults"
-    return f"Status: {status_label} · Slot: {slot} · {fault_count} {fault_word}"
+    return f"Direct APO: {status_label} · Slot: {slot} · {fault_count} {fault_word}"
 
 
 def _format_aec_evidence(
@@ -209,7 +209,7 @@ def _format_vg_evidence(
     if speech_on:
         active.append("Speech protection")
     if not active:
-        return "All VoiceGuard guards are off."
+        return "Voice protection off."
     return "Active: " + ", ".join(active)
 
 

@@ -299,6 +299,7 @@ class MainWindow(
         for changed in (self.xChanged, self.yChanged, self.widthChanged, self.heightChanged):
             changed.connect(self._note_normal_geometry)
         self.windowStateChanged.connect(self._on_window_state_changed)
+        self.visibleChanged.connect(self._on_window_visible_changed)
 
         # Create audio processor
         self.processor = AudioProcessor()
@@ -426,6 +427,7 @@ class MainWindow(
         self._setup_options_menu()
         self.engine_session.changed.connect(self._on_session_changed)
         self.engine_session.changed.connect(self._sync_direct_apo_on_session_event)
+        self.engine_session.changed.connect(lambda _view: self._sync_platform_poll_timer())
         for state in (
             self.limiter_state, self.warmth_state, self.deesser_state, self.compressor_state,
             self.gate_state, self.eq_state, self.noise_suppression_state,
@@ -522,7 +524,7 @@ class MainWindow(
                     self.platform_services.install_power_filter(app, window=self)
                 except Exception:
                     logger.warning("Could not install platform power filter", exc_info=True)
-            self._platform_poll_timer.start()
+            self._sync_platform_poll_timer()
 
     def _apply_initial_window_geometry(self) -> None:
         primary_screen = QGuiApplication.primaryScreen()
@@ -1051,6 +1053,11 @@ class MainWindow(
         super().showEvent(event)
         self.on_shown()
 
+    def _on_window_visible_changed(self, visible: bool) -> None:
+        self._sync_platform_poll_timer()
+        if visible and self.__dict__.get("_platform_poll_timer") is not None:
+            self._poll_platform_services()
+
     def _on_window_state_changed(self, _state: object = None) -> None:
         self._sync_meter_timer()
         if self.isVisible() and not self.isMinimized():
@@ -1362,20 +1369,123 @@ class MainWindow(
             else:
                 self._resume_audio_after_power()
 
+    def _should_poll_platform_consumers(self) -> bool:
+        if self.isVisible():
+            return True
+        services = self.__dict__.get("platform_services")
+        if services is None:
+            return False
+        needs_fn = getattr(services, "needs_background_consumer_poll", None)
+        if callable(needs_fn):
+            return bool(needs_fn())
+        return False
+
+    def _is_audio_or_apo_active(self) -> bool:
+        processor = self.__dict__.get("processor")
+        if processor is not None:
+            is_running = getattr(processor, "is_running", None)
+            if callable(is_running):
+                try:
+                    if is_running():
+                        return True
+                except (AttributeError, OSError, RuntimeError):
+                    pass
+        apo = self.__dict__.get("apo_transport")
+        config = self.__dict__.get("config")
+        if (
+            apo is not None
+            and str(getattr(config, "processing_transport", "virtual_cable")) == "direct_apo"
+            and callable(getattr(apo, "is_alive", None))
+        ):
+            try:
+                if apo.is_alive():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _sync_platform_poll_timer(self) -> None:
+        timer = self.__dict__.get("_platform_poll_timer")
+        if timer is None:
+            return
+        if self.__dict__.get("_quitting", False) or os.environ.get("AUDIOFORGE_SMOKE_TEST"):
+            timer.stop()
+            return
+        services = self.__dict__.get("platform_services")
+        needs_background = False
+        if services is not None:
+            needs_fn = getattr(services, "needs_background_poll", None)
+            if callable(needs_fn):
+                needs_background = bool(needs_fn())
+            else:
+                needs_consumer_fn = getattr(services, "needs_background_consumer_poll", None)
+                needs_consumer = (
+                    bool(needs_consumer_fn())
+                    if callable(needs_consumer_fn)
+                    else False
+                )
+                needs_game_fn = getattr(services, "needs_background_game_mode_poll", None)
+                needs_game = (
+                    bool(needs_game_fn())
+                    if callable(needs_game_fn)
+                    else False
+                )
+                needs_background = needs_consumer or needs_game
+        if self.isVisible() or needs_background:
+            has_processor = self.__dict__.get("processor") is not None
+            active_now = self._is_audio_or_apo_active() if has_processor else True
+            target_interval = 1500 if (active_now or needs_background) else 4000
+            set_interval = getattr(timer, "setInterval", None)
+            interval_fn = getattr(timer, "interval", None)
+            if callable(set_interval) and (
+                not callable(interval_fn) or interval_fn() != target_interval
+            ):
+                set_interval(target_interval)
+            if not timer.isActive():
+                timer.start()
+        else:
+            timer.stop()
+
     def _poll_platform_services(self) -> None:
         if self.__dict__.get("_quitting", False) or os.environ.get("AUDIOFORGE_SMOKE_TEST"):
             return
         services = self.__dict__.get("platform_services")
         if services is None:
             return
-        try:
-            services.poll_consumers_and_rules()
-        except Exception:
-            logger.warning("Platform consumer/rule poll failed", exc_info=True)
-        try:
-            services.poll_game_mode()
-        except Exception:
-            logger.warning("Platform game-mode poll failed", exc_info=True)
+        should_poll_fn = getattr(self, "_should_poll_platform_consumers", None)
+        should_poll_consumers = (
+            bool(should_poll_fn())
+            if callable(should_poll_fn)
+            else MainWindow._should_poll_platform_consumers(self)
+        )
+        if should_poll_consumers:
+            try:
+                services.poll_consumers_and_rules()
+            except Exception:
+                logger.warning("Platform consumer/rule poll failed", exc_info=True)
+        config = self.__dict__.get("config")
+        if config is not None and hasattr(config, "game_mode_pause_ui"):
+            game_mode_ui_enabled = bool(getattr(config, "game_mode_pause_ui"))
+        else:
+            game_mode_ui_enabled = bool(getattr(services, "_game_mode_pause_ui", False))
+        needs_bg_game_fn = getattr(services, "needs_background_game_mode_poll", None)
+        needs_bg_game = bool(needs_bg_game_fn()) if callable(needs_bg_game_fn) else False
+        is_visible_fn = getattr(self, "isVisible", None)
+        is_minimized_fn = getattr(self, "isMinimized", None)
+        window_showing = (
+            (bool(is_visible_fn()) if callable(is_visible_fn) else True)
+            and not (bool(is_minimized_fn()) if callable(is_minimized_fn) else False)
+        )
+        has_processor = self.__dict__.get("processor") is not None
+        active_now = self._is_audio_or_apo_active() if has_processor else True
+        should_poll_game_mode = needs_bg_game or (
+            window_showing and game_mode_ui_enabled and active_now
+        )
+        if should_poll_game_mode:
+            try:
+                services.poll_game_mode()
+            except Exception:
+                logger.warning("Platform game-mode poll failed", exc_info=True)
 
     def _current_preset_id(self) -> str:
         configuration = self.__dict__.get("configuration")
@@ -1422,6 +1532,9 @@ class MainWindow(
                 )
             except Exception:
                 logger.warning("Could not sync platform services from config", exc_info=True)
+        sync_timer = getattr(self, "_sync_platform_poll_timer", None)
+        if callable(sync_timer):
+            sync_timer()
 
     def _apply_v130_dsp_settings(self) -> None:
         """Push v5 AEC3, DeepFilter v1.30, and VoiceGuard settings to native DSP and Direct APO."""

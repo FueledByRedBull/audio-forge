@@ -7,8 +7,10 @@ ModelButton {
     // The shared model, for the chevron's glyph.
     required property var m
     property var row
+    property real indent: 0
     readonly property var p: row.proxy
     readonly property bool isSwitch: row.kind === "toggle"
+    readonly property bool isAction: !isSwitch && row.kind !== "menu"
     visible: p.shown
     enabled: p.enabled
     implicitHeight: 44
@@ -22,6 +24,8 @@ ModelButton {
     Accessible.description: p.toolTip !== p.text ? p.toolTip : ""
     Hint { text: setting.p.toolTip !== setting.p.text ? setting.p.toolTip : "" }
     background: Rectangle {
+        anchors.fill: parent
+        anchors.leftMargin: setting.indent
         radius: Look.t.radiusControl
         color: setting.pressed && setting.enabled ? Look.t.control_pressed
              : setting.hovered && setting.enabled ? Look.t.control_surface_alt : "transparent"
@@ -46,7 +50,7 @@ ModelButton {
                  : setting.pressed && Look.t.highContrast ? Look.t.hover_text : Look.t.text_primary
             font.pixelSize: Look.fsBody
             elide: Text.ElideRight
-            leftPadding: 10
+            leftPadding: 10 + setting.indent
             Layout.fillWidth: true
         }
         Toggle {
@@ -60,11 +64,16 @@ ModelButton {
             Layout.rightMargin: 10
         }
         Chevron {
-            m: setting.m
             visible: !setting.isSwitch && setting.enabled && Look.hasIcons
-            color: setting.pressed && Look.t.highContrast ? Look.t.hover_text : Look.t.text_muted
+            m: setting.m
+            color: setting.pressed && Look.t.highContrast ? Look.t.hover_text
+                 : setting.hovered ? Look.t.text_primary
+                 : Look.t.text_muted
             text: setting.row.kind === "menu" ? setting.m.glyphs.expand : setting.m.glyphs.next
-            Layout.rightMargin: 14
+            Behavior on color { ColorAnimation { duration: Look.t.motionRow } }
+            Layout.rightMargin: 12
+            Layout.alignment: Qt.AlignVCenter
+            Accessible.ignored: true
         }
     }
 }

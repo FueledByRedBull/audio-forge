@@ -28,6 +28,14 @@ def _load_config_without_devices(monkeypatch) -> None:
     monkeypatch.setattr("mic_eq.ui.main_window_parts.presets.list_presets", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_input_devices", lambda: [])
     monkeypatch.setattr("mic_eq.ui.main_window.list_output_devices", lambda: [])
+    monkeypatch.setattr(
+        "mic_eq.ui.platform_services.PlatformServicesCoordinator._list_consumers",
+        lambda _self: ((), []),
+    )
+    monkeypatch.setattr(
+        "mic_eq.ui.platform_services.PlatformServicesCoordinator.poll_game_mode",
+        lambda _self: False,
+    )
 
 
 def _wait_until(predicate, qapp, timeout_s: float = 2.0) -> None:
@@ -781,3 +789,149 @@ def test_qml_health_mic_lock_and_settings_raw_pending_and_rule_error(quick_windo
     assert proc_input.property("text") == ""
     assert preset_input.property("text") == ""
     assert err_text.property("visible") is False
+
+
+def _find_visible_item(root: QObject, object_name: str) -> QQuickItem:
+    matches: list[QQuickItem] = []
+
+    def _walk(item: QQuickItem) -> None:
+        if item.objectName() == object_name:
+            matches.append(item)
+        for child in item.childItems():
+            _walk(child)
+
+    assert isinstance(root, QQuickItem)
+    _walk(root)
+    assert matches, f"Could not find QML item {object_name!r}"
+    for match in matches:
+        node: QQuickItem | None = match
+        visible = True
+        while node is not None:
+            if not node.isVisible():
+                visible = False
+                break
+            node = node.parentItem()
+        if visible:
+            return match
+    return matches[0]
+
+
+def test_signal_chain_inspectors_expose_aec_and_voice_guard(quick_window, qapp) -> None:
+    window = quick_window
+    root = window.rootObject()
+    v130 = window.quick_bridge.model["v130"]
+    inspector = window.quick_bridge.model["inspector"]
+
+    # Open Input cleanup inspector -> AEC3 section is exposed and synced with Settings.
+    inspector.show("cleanup")
+    qapp.processEvents()
+    aec_section = _find_visible_item(root, "inspectorAecSection")
+    assert aec_section.property("visible") is True
+    assert _find_item(aec_section, "inspectorAecStatusPill").property("text") == "Off"
+
+    aec_switch: Any = _find_item(aec_section, "inspectorAecEnabledSwitch")
+    assert aec_switch.property("on") is False
+    aec_switch.requested.emit()
+    qapp.processEvents()
+    assert window.config.aec_enabled is True
+    assert v130.aecEnabled is True
+    assert aec_switch.property("on") is True
+
+    # Mode selector and delay fader appear once AEC is enabled.
+    aggressive_btn: Any = _find_item(aec_section, "inspectorAecMode_aggressive")
+    aggressive_btn.clicked.emit()
+    qapp.processEvents()
+    assert v130.aecSuppressionMode == "aggressive"
+    assert _find_item(aec_section, "inspectorAecDelayFader") is not None
+
+    # Confirm Settings AEC switch reflects the exact same state.
+    window.shell_page.setIndex(window.SETTINGS_PAGE_INDEX)
+    qapp.processEvents()
+    assert _find_item(root, "aecEnabledSwitch").property("on") is True
+    assert _find_item(root, "settingsV130InspectorHint").property("visible") is True
+
+    # Open Noise suppression inspector -> Voice protection & DeepFilter switches sync live.
+    inspector.show("suppression")
+    qapp.processEvents()
+    vg_section = _find_visible_item(root, "inspectorVoiceGuardSection")
+    assert vg_section.property("visible") is True
+    vg_pill = _find_item(vg_section, "inspectorVgStatusPill")
+    assert vg_pill.property("text") == "Off"
+    tuning_disclosure = _find_item(vg_section, "inspectorVgTuningDisclosure")
+    assert tuning_disclosure.property("visible") is False
+
+    df_hold: Any = _find_item(vg_section, "inspectorDfVoiceHoldSwitch")
+    vg_click: Any = _find_item(vg_section, "inspectorVgClickSwitch")
+    df_hold.requested.emit()
+    vg_click.requested.emit()
+    qapp.processEvents()
+    assert v130.dfVoiceHoldEnabled is True
+    assert v130.vgClickDuckingEnabled is True
+    # Under default RNNoise backend, active VoiceGuard count stays green ("1 active") while
+    # dormant DeepFilter settings are surfaced neutrally in the DeepFilter options disclosure.
+    assert vg_pill.property("text") == "1 active"
+    df_disclosure = _find_item(vg_section, "inspectorDfOptionsDisclosure")
+    assert "(1 saved)" in str(df_disclosure.property("text"))
+    df_caption = _find_item(vg_section, "inspectorDfInactiveCaption")
+    assert df_caption.property("visible") is True
+    assert "RNNoise" in str(df_caption.property("text"))
+    assert tuning_disclosure.property("visible") is True
+
+    inspector.close()
+    qapp.processEvents()
+
+
+def test_health_v130_rows_have_aligned_status_dots_and_semantic_states(quick_window, qapp) -> None:
+    window = quick_window
+    root = window.rootObject()
+    v130 = window.quick_bridge.model["v130"]
+
+    window.shell_page.setIndex(window.HEALTH_PAGE_INDEX)
+    qapp.processEvents()
+
+    row_names = (
+        "healthTransportRow",
+        "healthAecRow",
+        "healthDfRow",
+        "healthVgRow",
+        "healthMicLockRow",
+        "healthBreakerRow",
+    )
+    dot_xs: list[float] = []
+    for name in row_names:
+        row = _find_item(root, name)
+        dot = _find_item(row, "v130HealthDot")
+        assert dot.width() == pytest.approx(8.0)
+        assert dot.height() == pytest.approx(8.0)
+        assert dot.property("radius") == pytest.approx(4.0)
+        dot_xs.append(dot.mapToItem(root, 0, 0).x())
+
+    # Every status dot aligns on the exact same vertical column.
+    assert max(dot_xs) - min(dot_xs) < 0.5
+
+    # Default semantic states.
+    assert _find_item(root, "healthAecRow").property("dotState") == "idle"
+    assert _find_item(root, "healthDfRow").property("dotState") == "idle"
+    assert _find_item(root, "healthVgRow").property("dotState") == "idle"
+    assert _find_item(root, "healthBreakerRow").property("dotState") == "ok"
+
+    # Flip live telemetry and verify ok / warn / bad transitions.
+    v130.setAecEnabled(True)
+    v130.setDfVoiceHoldEnabled(True)
+    v130.setVgClickDuckingEnabled(True)
+    window._v130_telemetry["aec_active"] = True
+    window._v130_telemetry["aec_aux_underruns"] = 0
+    window._v130_telemetry["breaker_tripped"] = True
+    window._v130_telemetry["breaker_failures_in_window"] = 3
+    v130.refresh()
+    qapp.processEvents()
+
+    assert _find_item(root, "healthAecRow").property("dotState") == "ok"
+    assert _find_item(root, "healthDfRow").property("dotState") == "ok"
+    assert _find_item(root, "healthVgRow").property("dotState") == "ok"
+    assert _find_item(root, "healthBreakerRow").property("dotState") == "bad"
+
+    window._v130_telemetry["aec_aux_underruns"] = 2
+    v130.refresh()
+    qapp.processEvents()
+    assert _find_item(root, "healthAecRow").property("dotState") == "warn"

@@ -156,10 +156,19 @@ Rectangle {
             x: root.inspecting || Look.reducedMotion ? 0 : (1 - inspector.progress) * inspector.travel
         }
         color: Look.t.rail_surface
+        // Quiet drawer edge matching panel hairlines without a glaring bright seam.
         Rectangle {
+            x: 0
             width: 1
             height: parent.height
-            color: Look.t.border
+            color: Look.t.panel_edge
+        }
+        Rectangle {
+            x: 1
+            width: 1
+            height: parent.height
+            visible: !Look.t.highContrast
+            color: Qt.alpha(Look.t.panel_highlight, 0.22)
         }
     }
 
@@ -179,10 +188,14 @@ Rectangle {
         Canvas {
             id: sheen
             readonly property color glow: Look.t.pane_glow
+            readonly property color warmGlow: Qt.alpha(Look.t.accent, 0.045)
+            readonly property bool highContrast: Look.t.highContrast
             anchors.fill: parent
             Accessible.ignored: true
             // A resize repaints a Canvas by itself; a theme change does not.
             onGlowChanged: requestPaint()
+            onWarmGlowChanged: requestPaint()
+            onHighContrastChanged: requestPaint()
             onPaint: {
                 const ctx = getContext("2d")
                 ctx.reset()
@@ -191,6 +204,7 @@ Rectangle {
                 ctx.roundedRect(0, 0, width, height, r, r)
                 ctx.clip()
                 // An ellipse 700 by 260 across, centred above the top edge.
+                ctx.save()
                 const squash = 260 / 700
                 ctx.translate(width * 0.3, -60)
                 ctx.scale(1, squash)
@@ -199,6 +213,20 @@ Rectangle {
                 sheenFill.addColorStop(0.7, "transparent")
                 ctx.fillStyle = sheenFill
                 ctx.fillRect(-width * 0.3, 0, width, (height + 60) / squash)
+                ctx.restore()
+                // Subtle warm-amber studio horizon kiss from the top-right.
+                if (!highContrast) {
+                    ctx.save()
+                    const warmSquash = 220 / 520
+                    ctx.translate(width * 0.85, -90)
+                    ctx.scale(1, warmSquash)
+                    const warmFill = ctx.createRadialGradient(0, 0, 0, 0, 0, 520)
+                    warmFill.addColorStop(0, warmGlow)
+                    warmFill.addColorStop(0.75, "transparent")
+                    ctx.fillStyle = warmFill
+                    ctx.fillRect(-width * 0.85, 0, width, (height + 90) / warmSquash)
+                    ctx.restore()
+                }
             }
         }
     }

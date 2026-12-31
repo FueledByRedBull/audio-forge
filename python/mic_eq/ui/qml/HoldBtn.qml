@@ -103,6 +103,7 @@ PushButton {
         id: keycap
         objectName: "holdKeycap"
         text: hold.proxy ? hold.proxy.keycap : ""
+        radius: Math.max(4, Look.t.radiusControl - 4)
         anchors.right: parent.right
         anchors.rightMargin: 8
         anchors.verticalCenter: parent.verticalCenter

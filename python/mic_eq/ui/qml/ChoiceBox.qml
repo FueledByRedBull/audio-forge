@@ -57,14 +57,33 @@ ComboBox {
     }
     background: Rectangle {
         radius: picker.raised ? Look.t.radiusToolbarControl : Look.t.radiusControl
+        property color fill: picker.hovered || picker.down ? Look.t.control_hover : Look.t.control_surface
+        Behavior on fill { ColorAnimation { duration: Look.t.motionRow } }
         color: picker.hcDisabled ? Look.t.action_disabled_surface
-             : picker.pressed ? Look.t.control_pressed
-             : picker.hovered || picker.down ? Look.t.control_hover : Look.t.control_surface
+             : picker.pressed ? Look.t.control_pressed : fill
         gradient: picker.raised && !picker.hovered && !picker.down && !picker.pressed && !picker.hcDisabled ? Look.raisedFill : null
         border.width: picker.alert ? 2 : 1
         border.color: picker.hcDisabled ? Look.t.action_disabled_border
                     : picker.prompting ? Look.t.status_warn_border
                     : picker.alert ? Look.t.status_warn_text : Look.t.control_edge
+        scale: picker.pressed && !Look.reducedMotion ? Look.t.pressScale : 1
+        Behavior on scale {
+            enabled: !Look.reducedMotion
+            SpringAnimation {
+                spring: Look.t.springPress.spring
+                damping: Look.t.springPress.damping
+                mass: Look.t.springPress.mass
+                epsilon: Look.t.springPress.epsilon
+            }
+        }
+        Rectangle {
+            x: Math.max(4, parent.radius)
+            y: 1
+            width: Math.max(0, parent.width - 2 * x)
+            height: 1
+            color: Look.t.card_highlight
+            visible: !picker.raised && !picker.hcDisabled && !Look.t.highContrast
+        }
         Rectangle {
             objectName: "hcPressOutline"
             anchors.fill: parent
@@ -118,9 +137,10 @@ ComboBox {
             verticalAlignment: Text.AlignVCenter
         }
         background: Rectangle {
-            radius: 4
-            color: option.down ? Look.t.control_pressed
-                 : option.highlighted ? Look.t.control_hover : "transparent"
+            radius: Look.t.radiusControl
+            property color fill: option.highlighted ? Look.t.control_hover : "transparent"
+            Behavior on fill { ColorAnimation { duration: Look.t.motionRow } }
+            color: option.down ? Look.t.control_pressed : fill
         }
     }
     popup: Popup {
@@ -143,9 +163,9 @@ ComboBox {
                 }
                 NumberAnimation {
                     property: "scale"
-                    from: Look.reducedMotion ? 1 : 0.96
+                    from: Look.reducedMotion ? 1 : 0.97
                     to: 1
-                    duration: Look.movement(Look.t.motionCrossfade)
+                    duration: Look.movement(Look.t.motionColor)
                     easing.type: Easing.OutCubic
                 }
             }
@@ -172,11 +192,11 @@ ComboBox {
         background: Rectangle {
             color: Look.t.control_surface
             border.color: Look.t.border_strong
-            radius: Look.t.radiusControl
+            radius: Look.t.radiusControl + 4
             Rectangle {
                 x: parent.radius
                 y: 1
-                width: parent.width - 2 * parent.radius
+                width: Math.max(0, parent.width - 2 * parent.radius)
                 height: 1
                 color: Look.t.panel_highlight
             }

@@ -10,16 +10,35 @@ RowLayout {
     required property var m
     property var row
     readonly property var p: row.proxy
+    readonly property bool isDisabledAttenuation: !line.p.enabled && String(line.row.label).indexOf("Attenuation") === 0
     visible: p.shown
     spacing: 12
-    Caption {
-        text: line.row.label
-        tip: line.p.toolTip
-        focusable: false
-        visible: text !== "" && line.row.kind !== "toggle"
-        opacity: Look.controlOpacity(line.p.enabled)
-        color: !line.p.enabled && Look.t.highContrast ? Look.t.action_disabled_text : Look.t.text_muted
-        Layout.preferredWidth: 108
+    ColumnLayout {
+        visible: line.row.label !== "" && line.row.kind !== "toggle"
+        spacing: 2
+        Layout.minimumWidth: 114
+        Layout.preferredWidth: 114
+        Layout.maximumWidth: 114
+        Layout.alignment: Qt.AlignVCenter
+        Caption {
+            text: line.row.label
+            tip: line.p.toolTip
+            focusable: false
+            font.pixelSize: Look.fsBody
+            opacity: line.isDisabledAttenuation ? 1 : Look.controlOpacity(line.p.enabled)
+            color: !line.p.enabled && Look.t.highContrast ? Look.t.action_disabled_text : Look.t.text_muted
+            Layout.fillWidth: true
+        }
+        Text {
+            visible: line.isDisabledAttenuation
+            textFormat: Text.PlainText
+            text: "(DeepFilter only)"
+            color: Look.t.highContrast ? Look.t.action_disabled_text : Look.t.text_muted
+            font.pixelSize: Look.fsCaption
+            elide: Text.ElideRight
+            Layout.fillWidth: true
+            Accessible.ignored: true
+        }
     }
     Loader {
         Layout.fillWidth: true
@@ -32,14 +51,20 @@ RowLayout {
         id: fieldRow
         RowLayout {
             spacing: 12
-            opacity: Look.controlOpacity(line.p.enabled)
+            opacity: line.isDisabledAttenuation ? 1 : Look.controlOpacity(line.p.enabled)
             Fader {
                 proxy: line.p
+                opacity: line.isDisabledAttenuation ? Look.controlOpacity(false) : 1
                 // Each control carries its own drag step; the box beside it stays freely typable.
                 snap: line.p && line.p.step > 0 ? line.p.step : 0
                 Layout.fillWidth: true
             }
-            ValueBox { m: line.m; proxy: line.p; display: line.row.display }
+            ValueBox {
+                m: line.m
+                proxy: line.p
+                display: line.row.display
+                opacity: line.isDisabledAttenuation && !Look.t.highContrast ? 0.62 : 1
+            }
         }
     }
     Component {
@@ -62,7 +87,7 @@ RowLayout {
         id: textRow
         Text {
             textFormat: Text.PlainText
-            text: line.p.text
+            text: line.p.text.replace(/^Latency:\s*/i, "Algorithm delay: ").replace(/(\d)ms\b/g, "$1 ms")
             color: line.row.label !== "" ? Look.t.text_primary : Look.t.text_muted
             font.pixelSize: Look.fsBody
             wrapMode: Text.Wrap

@@ -980,6 +980,9 @@ def _run_elevated_windows(
 class ApoTransportController:
     """High-level controller for Direct APO shared memory, CLI tools, and tray IPC."""
 
+    _BINARY_CACHE_TTL_S = 30.0
+    _BRIDGE_MISS_TTL_S = 5.0
+
     def __init__(
         self,
         *,
@@ -998,27 +1001,52 @@ class ApoTransportController:
         )
         self._last_error: str = ""
         self._installed_from_ctl: bool | None = None
+        self._binary_cache: tuple[float, bool, bool, bool] | None = None
+        self._last_bridge_miss_at: float = 0.0
 
     @property
     def last_error(self) -> str:
         return self._last_error
 
+    def invalidate_binary_cache(self) -> None:
+        """Clear cached binary discovery and negative bridge-open state."""
+        self._binary_cache = None
+        self._last_bridge_miss_at = 0.0
+
+    def _binary_availability(self) -> tuple[bool, bool, bool]:
+        now = time.monotonic()
+        cached = self._binary_cache
+        if cached is not None and (now - cached[0]) < self._BINARY_CACHE_TTL_S:
+            return cached[1], cached[2], cached[3]
+        ctl_found = find_apo_binary(_CTL_BINARY_NAME, self._search_roots) is not None
+        dll_found = find_apo_binary(_DLL_BINARY_NAME, self._search_roots) is not None
+        tray_found = find_apo_binary(_TRAY_BINARY_NAME, self._search_roots) is not None
+        self._binary_cache = (now, ctl_found, dll_found, tray_found)
+        return ctl_found, dll_found, tray_found
+
     def ensure_bridge(self, *, create_if_missing: bool = True) -> Any | None:
         """Lazily open ``mic_eq_core.ApoStateBridge`` if not already attached."""
         if self._bridge is not None:
             return self._bridge
+        allow_create = create_if_missing or self._create_if_missing
+        if not allow_create and self._last_bridge_miss_at > 0.0:
+            if (time.monotonic() - self._last_bridge_miss_at) < self._BRIDGE_MISS_TTL_S:
+                return None
         try:
             from .. import mic_eq_core
 
             path_arg = str(self._state_path) if self._state_path is not None else None
             self._bridge = mic_eq_core.ApoStateBridge(
                 path_arg,
-                create_if_missing=create_if_missing or self._create_if_missing,
+                create_if_missing=allow_create,
             )
             self._last_error = ""
+            self._last_bridge_miss_at = 0.0
             return self._bridge
         except (ImportError, OSError, RuntimeError, AttributeError) as exc:
             self._last_error = str(exc)
+            if not allow_create:
+                self._last_bridge_miss_at = time.monotonic()
             return None
 
     def is_alive(self) -> bool:
@@ -1034,9 +1062,7 @@ class ApoTransportController:
     def read_status(self) -> ApoStatusSnapshot:
         """Return an immutable status snapshot without raising."""
         on_windows = sys.platform == "win32"
-        ctl_found = find_apo_binary(_CTL_BINARY_NAME, self._search_roots) is not None
-        dll_found = find_apo_binary(_DLL_BINARY_NAME, self._search_roots) is not None
-        tray_found = find_apo_binary(_TRAY_BINARY_NAME, self._search_roots) is not None
+        ctl_found, dll_found, tray_found = self._binary_availability()
 
         telemetry: Mapping[str, Any] = {}
         error_msg = self._last_error
@@ -1334,6 +1360,7 @@ class ApoTransportController:
         except ValueError as exc:
             return ApoActionResult(ok=False, message=str(exc), exit_code=-1)
         result = _run_elevated_windows(ctl_path, args)
+        self.invalidate_binary_cache()
         if result.ok:
             self._installed_from_ctl = True
         return result
@@ -1362,6 +1389,7 @@ class ApoTransportController:
                 exit_code=-1,
             )
         result = _run_elevated_windows(ctl_path, ["uninstall"])
+        self.invalidate_binary_cache()
         if result.ok:
             self._installed_from_ctl = False
         return result

@@ -19,6 +19,7 @@ from PySide6.QtCore import (
     QEvent,
     QObject,
     QPointF,
+    QRectF,
     Qt,
     QTimer,
     QUrl,
@@ -29,6 +30,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QGuiApplication,
     QKeySequence,
+    QLinearGradient,
     QPainter,
     QPen,
     QPolygonF,
@@ -113,25 +115,44 @@ class LevelTrace(QQuickPaintedItem):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(qcolor(PALETTE.data_surface))
         painter.drawRoundedRect(self.boundingRect(), RADIUS_CONTROL, RADIUS_CONTROL)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # Subtle horizontal dB reference lines (-12, -30, -48 dBFS) for real measurement context.
+        grid_color = qcolor(PALETTE.border_strong, alpha=130)
+        line_w = max(0.0, width - 4.0)
+        for ref_db in (-12.0, -30.0, -48.0):
+            ref_y = 4.0 + (height - 8.0) * (1.0 - _level_share(ref_db))
+            painter.fillRect(QRectF(2.0, ref_y - 0.5, line_w, 1.0), grid_color)
         points = self._points[-TRACE_POINTS:]
+        if not points:
+            return
         first = TRACE_POINTS - len(points)
-        for line, color in enumerate((PALETTE.text_muted, PALETTE.accent)):
+        in_pts = [
+            QPointF(
+                width * (first + index) / (TRACE_POINTS - 1),
+                4.0 + (height - 8.0) * (1.0 - _level_share(point[0])),
+            )
+            for index, point in enumerate(points)
+        ]
+        out_pts = [
+            QPointF(
+                width * (first + index) / (TRACE_POINTS - 1),
+                4.0 + (height - 8.0) * (1.0 - _level_share(point[1])),
+            )
+            for index, point in enumerate(points)
+        ]
+        # Shaded attenuation delta between input and suppressed output.
+        if len(in_pts) >= 2:
+            delta_poly = QPolygonF([*in_pts, *reversed(out_pts)])
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(qcolor(PALETTE.accent, alpha=72))
+            painter.drawPolygon(delta_poly)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for line, (color, pts) in enumerate(((PALETTE.text_muted, in_pts), (PALETTE.accent, out_pts))):
             pen = QPen(qcolor(color), 1.5)
             if line == 1:
                 # Output is dashed, so the two lines differ by more than colour; the legend's swatches match.
                 pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
-            painter.drawPolyline(
-                [
-                    QPointF(
-                        width * (first + index) / (TRACE_POINTS - 1),
-                        # -60 dB at the bottom, 0 dB at the top.
-                        4 + (height - 8) * (1 - _level_share(point[line])),
-                    )
-                    for index, point in enumerate(points)
-                ]
-            )
+            painter.drawPolyline(pts)
 
 
 def _level_share(db: float) -> float:
@@ -163,29 +184,47 @@ class LevelRibbon(QQuickPaintedItem):
     points = Property(list, lambda self: self._points, _set_points, notify=pointsChanged)
 
     def paint(self, painter: QPainter) -> None:
-        width, middle = self.width(), self.height() / 2
-        reach = middle - 2
+        width, height = self.width(), self.height()
+        gap = 14.0
+        lane_h = max(4.0, (height - gap) / 2.0)
+        lanes = (
+            (0.0, lane_h, PALETTE.signal_in, PALETTE.signal_in_fill, 0.44),
+            (lane_h + gap, height, PALETTE.signal_out, PALETTE.signal_out, 0.34),
+        )
         painter.setPen(QPen(qcolor(PALETTE.data_grid), 1))
-        painter.drawLine(QPointF(0, middle), QPointF(width, middle))
+        for _top, bottom, _stroke, _fill, _alpha in lanes:
+            painter.drawLine(QPointF(0, bottom - 0.5), QPointF(width, bottom - 0.5))
         points = self._points[-LEVEL_HISTORY:]
         if len(points) < 2:
             return
         step = width / RIBBON_POINTS
         first = LEVEL_HISTORY - len(points)
-        for line, (stroke, fill, alpha, side) in enumerate((
-            (PALETTE.signal_in, PALETTE.signal_in_fill, 0.42, -1),
-            (PALETTE.signal_out, PALETTE.signal_out, 0.30, 1),
-        )):
+        for line, (top, bottom, stroke, fill, alpha) in enumerate(lanes):
+            reach = max(1.0, (bottom - top) - 3.0)
+            baseline = bottom - 0.5
             tops = [
-                QPointF(step * (first + index), middle + side * reach * _level_share(point[line]))
+                QPointF(step * (first + index), baseline - reach * _level_share(point[line]))
                 for index, point in enumerate(points)
             ]
+            # Extend polygon edges slightly beyond clip bounds so vertical fill boundaries never show as a spike.
+            left_x = tops[0].x() - 2.0 if first == 0 else tops[0].x()
+            right_x = tops[-1].x() + 2.0
+            fill_pts = [
+                QPointF(left_x, baseline),
+                QPointF(left_x, tops[0].y()),
+                *tops,
+                QPointF(right_x, tops[-1].y()),
+                QPointF(right_x, baseline),
+            ]
+            grad = QLinearGradient(0.0, top, 0.0, baseline)
+            grad.setColorAt(0.0, qcolor(fill, alpha=round(255 * alpha)))
+            grad.setColorAt(1.0, qcolor(fill, alpha=round(255 * alpha * 0.16)))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(qcolor(fill, alpha=round(255 * alpha)))
-            painter.drawPolygon(QPolygonF([QPointF(tops[0].x(), middle), *tops, QPointF(tops[-1].x(), middle)]))
+            painter.setBrush(grad)
+            painter.drawPolygon(QPolygonF(fill_pts))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(qcolor(stroke), 1.2))
-            painter.drawPolyline(tops)
+            painter.setPen(QPen(qcolor(stroke), 1.5))
+            painter.drawPolyline([QPointF(left_x, tops[0].y()), *tops, QPointF(right_x, tops[-1].y())])
 
 
 def _window_running(window) -> bool:
@@ -511,19 +550,20 @@ class QuickBridge(QObject):
         # The age beside Undo counts whole seconds; like the meters, it runs only while the window shows.
         self._age_timer = QTimer(self)
         self._age_timer.setInterval(AGE_INTERVAL_MS)
-        self._age_timer.timeout.connect(window.history_chip.refresh)
-        v130 = self._model.get("v130")
-        if v130 is not None and hasattr(v130, "refresh"):
-            self._age_timer.timeout.connect(v130.refresh)
+        self._age_timer.timeout.connect(self._on_age_tick)
+        self._idle_v130_tick_counter = 0
         # A readout, not an animation: reduced motion keeps it. Like the meters, it
         # runs only while the window shows.
         window.installEventFilter(self)
         page = getattr(window, "shell_page", None)
         if page is not None and hasattr(page, "selected"):
-            page.selected.connect(self._sync_trace_timer)
+            page.selected.connect(self._on_page_selected)
         inspector = self._model.get("inspector")
         if inspector is not None and hasattr(inspector, "changed"):
             inspector.changed.connect(self._sync_trace_timer)
+        session = getattr(window, "engine_session", None)
+        if session is not None and hasattr(session, "changed"):
+            session.changed.connect(self._sync_trace_timer)
         self._sync_trace_timer()
         app = QGuiApplication.instance()
         if isinstance(app, QGuiApplication):
@@ -557,6 +597,30 @@ class QuickBridge(QObject):
     levelsChanged = Signal()
     levels = Property(list, lambda self: list(self._levels), notify=levelsChanged)
 
+    def _audio_or_apo_live(self) -> bool:
+        window = self._window
+        processor = getattr(window, "processor", None)
+        if processor is not None:
+            is_running = getattr(processor, "is_running", None)
+            if callable(is_running):
+                try:
+                    if is_running():
+                        return True
+                except (AttributeError, OSError, RuntimeError):
+                    pass
+        is_apo_live = getattr(window, "_is_direct_apo_live", None)
+        if callable(is_apo_live):
+            try:
+                if is_apo_live():
+                    return True
+            except Exception:
+                pass
+        for meter_name in ("input_meter", "output_meter"):
+            meter = getattr(window, meter_name, None)
+            if meter is not None and getattr(meter, "measurement_available", False):
+                return True
+        return False
+
     def _needs_trace_timer(self) -> bool:
         window = self._window
         if not (window.isVisible() and not window.isMinimized()):
@@ -576,10 +640,57 @@ class QuickBridge(QObject):
         return bool(inspector is not None and inspector.shown and inspector.stageKey == "gate")
 
     @Slot()
+    def _on_page_selected(self) -> None:
+        v130 = self._model.get("v130") if hasattr(self, "_model") else None
+        if v130 is not None and hasattr(v130, "refresh"):
+            v130.refresh()
+        self._sync_trace_timer()
+
+    @Slot()
+    def _on_age_tick(self) -> None:
+        window = self._window
+        history_chip = getattr(window, "history_chip", None)
+        if history_chip is not None and hasattr(history_chip, "refresh"):
+            history_chip.refresh()
+        v130 = self._model.get("v130") if hasattr(self, "_model") else None
+        if v130 is None or not hasattr(v130, "refresh"):
+            return
+        cfg = getattr(window, "config", None)
+        direct_apo = str(getattr(cfg, "processing_transport", "virtual_cable")) == "direct_apo"
+        busy = bool(
+            getattr(v130, "_apo_action_busy", False)
+            or getattr(v130, "_verify_busy", False)
+            or getattr(v130, "_apo_alive", False)
+        )
+        if direct_apo or busy or self._audio_or_apo_live():
+            self._idle_v130_tick_counter = 0
+            v130.refresh()
+            return
+        # When completely stopped in Virtual Cable mode, avoid 1 Hz idle polling;
+        # page switches and user actions refresh immediately, and Settings/Health
+        # gently refresh every 4 seconds.
+        page = getattr(window, "shell_page", None)
+        current_index = page.currentIndex() if page is not None and callable(getattr(page, "currentIndex", None)) else 0
+        settings_idx = getattr(window, "SETTINGS_PAGE_INDEX", 2)
+        health_idx = getattr(window, "HEALTH_PAGE_INDEX", 1)
+        if current_index in (settings_idx, health_idx):
+            self._idle_v130_tick_counter += 1
+            if self._idle_v130_tick_counter >= 4:
+                self._idle_v130_tick_counter = 0
+                v130.refresh()
+
+    @Slot()
     def _sync_trace_timer(self) -> None:
         window = self._window
         shown = window.isVisible() and not window.isMinimized()
         if self._needs_trace_timer():
+            target_interval = (
+                TRACE_INTERVAL_MS
+                if (self._audio_or_apo_live() or self._levels)
+                else 500
+            )
+            if self._trace_timer.interval() != target_interval:
+                self._trace_timer.setInterval(target_interval)
             if not self._trace_timer.isActive():
                 self._trace_timer.start()
         else:

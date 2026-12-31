@@ -1,4 +1,4 @@
-// A text button. `look` is "plain", "primary", "danger" or "soft", the last for a step worth taking next.
+// A text button. `look` is "plain", "primary", "danger", "soft" (next recommended step), or "ghost" (quiet utility).
 import QtQuick
 
 KeyButton {
@@ -15,17 +15,22 @@ KeyButton {
     background: Rectangle {
         id: face
         radius: Look.t.radiusControl
+        // Hover eases smoothly on `fill`, while press (`tinted`) responds immediately on pointer-down.
+        property color fill: btn.look === "primary" ? (btn.hovered ? Look.t.accent_hover : Look.t.accent)
+                           : btn.look === "danger" ? Look.t.action_destructive
+                           : btn.look === "soft" ? (btn.hovered ? Look.t.control_hover : Look.t.accent_fill)
+                           : btn.look === "ghost" ? (btn.hovered ? Look.t.control_surface : Qt.alpha(Look.t.control_surface, 0.58))
+                           : btn.hovered ? Look.t.control_hover : Look.t.control_surface
+        Behavior on fill { ColorAnimation { duration: Look.t.motionRow } }
         color: btn.hcDisabled ? Look.t.action_disabled_surface
-             : btn.look === "primary" ? (btn.tinted ? Look.t.accent_pressed
-                                         : btn.hovered ? Look.t.accent_hover : Look.t.accent)
-             : btn.look === "danger" ? (btn.tinted ? Look.t.control_pressed : Look.t.action_destructive)
-             : btn.look === "soft" ? (btn.tinted ? Look.t.control_pressed
-                                      : btn.hovered ? Look.t.control_hover : Look.t.accent_fill)
-             : btn.tinted ? Look.t.control_pressed : btn.hovered ? Look.t.control_hover : Look.t.control_surface
+             : btn.tinted ? (btn.look === "primary" ? Look.t.accent_pressed : Look.t.control_pressed)
+             : fill
         border.color: btn.hcDisabled ? Look.t.action_disabled_border
                     : btn.look === "plain" ? Look.t.control_edge
                     : btn.look === "danger" ? Look.t.action_destructive_border
-                    : btn.look === "soft" ? Look.t.accent_edge : "transparent"
+                    : btn.look === "soft" ? Look.t.accent_edge
+                    : btn.look === "ghost" ? (Look.t.highContrast ? Look.t.control_edge : (btn.hovered ? Look.t.control_edge : Look.t.border_strong))
+                    : "transparent"
         // Critically damped spring so a quick re-press continues from the current scale and velocity.
         scale: btn.pressed && !Look.reducedMotion ? Look.t.pressScale : 1
         Behavior on scale {
@@ -37,6 +42,14 @@ KeyButton {
                 mass: Look.t.springPress.mass
                 epsilon: Look.t.springPress.epsilon
             }
+        }
+        Rectangle {
+            x: Math.max(4, parent.radius)
+            y: 1
+            width: Math.max(0, parent.width - 2 * x)
+            height: 1
+            color: Look.t.card_highlight
+            visible: !btn.hcDisabled && !Look.t.highContrast && btn.look !== "primary" && btn.look !== "ghost"
         }
         Rectangle {
             objectName: "hcPressOutline"
@@ -58,9 +71,10 @@ KeyButton {
              : btn.look === "primary" ? Look.t.text_on_accent
              : btn.look === "danger" ? (btn.tinted ? Look.t.hover_text : Look.t.text_on_emphasis)
              : btn.look === "soft" ? (btn.tinted && Look.t.highContrast ? Look.t.hover_text : Look.t.accent_bright)
+             : btn.look === "ghost" ? (btn.hovered || btn.tinted ? Look.t.hover_text : Look.t.text_primary)
              : btn.hovered || btn.tinted ? Look.t.hover_text : Look.t.text_primary
         font.pixelSize: Look.fsBody
-        font.weight: btn.look === "plain" ? Font.Normal : Font.DemiBold
+        font.weight: btn.look === "plain" || btn.look === "ghost" ? Font.Normal : Font.DemiBold
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight

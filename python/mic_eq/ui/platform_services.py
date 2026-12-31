@@ -82,12 +82,21 @@ class PlatformStatusSnapshot:
     status_pill_visible: bool = False
 
 
+_SELF_CONSUMER_STEMS = frozenset({
+    "audioforge",
+    "audioforge-tray",
+    "audioforge-apo-ctl",
+})
+
+
 def _normalize_consumer_label(raw: str) -> str:
     base = raw.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].strip()
     if not base:
         return ""
     stem = base[:-4].strip() if base.lower().endswith(".exe") and len(base) > 4 else base
     if not stem:
+        return ""
+    if stem.lower() in _SELF_CONSUMER_STEMS:
         return ""
     known = _KNOWN_DISPLAY_NAMES.get(stem.lower())
     if known is not None:
@@ -198,6 +207,14 @@ def _coerce_rule_tuple(item: object) -> tuple[str, str, bool, int, bool] | None:
     return None
 
 
+def _is_self_consumer(raw: str) -> bool:
+    base = raw.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].strip()
+    if not base:
+        return False
+    stem = base[:-4].strip() if base.lower().endswith(".exe") and len(base) > 4 else base
+    return stem.lower() in _SELF_CONSUMER_STEMS
+
+
 def _normalize_consumers_result(raw: object) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return (), []
@@ -206,20 +223,20 @@ def _normalize_consumers_result(raw: object) -> tuple[tuple[str, ...], list[tupl
     for entry in raw:
         if isinstance(entry, str):
             text = entry.strip()
-            if text:
+            if text and not _is_self_consumer(text):
                 display_names.append(text)
                 pairs.append((text, text))
         elif isinstance(entry, (tuple, list)):
             if len(entry) >= 3:
                 exe = str(entry[1]).strip()
                 display = str(entry[2]).strip() or exe
-                if exe or display:
+                if (exe or display) and not _is_self_consumer(exe) and not _is_self_consumer(display):
                     display_names.append(display)
                     pairs.append((exe or display, display))
             elif len(entry) == 2:
                 exe = str(entry[0]).strip()
                 display = str(entry[1]).strip() or exe
-                if exe or display:
+                if (exe or display) and not _is_self_consumer(exe) and not _is_self_consumer(display):
                     display_names.append(display)
                     pairs.append((exe or display, display))
     return tuple(display_names), pairs
@@ -312,6 +329,7 @@ class PlatformServicesCoordinator:
         self._current_preset = ""
         self._baseline_preset_id: str | None = None
         self._active_rule_preset_id: str | None = None
+        self._preset_rules: tuple[tuple[str, str, bool, int, bool], ...] = ()
         self._screen_locked = False
         self._auto_muted_by_lock = False
         self._status_pill_visible = False
@@ -407,6 +425,15 @@ class PlatformServicesCoordinator:
             logger.warning("Failed to synchronize microphone volume lock", exc_info=True)
 
     def _sync_preset_matcher(self, config: object) -> None:
+        raw_rules = getattr(config, "app_preset_rules", None)
+        parsed_rules: list[tuple[str, str, bool, int, bool]] | None = None
+        if isinstance(raw_rules, Sequence) and not isinstance(raw_rules, (str, bytes)):
+            parsed_rules = [
+                parsed
+                for item in raw_rules
+                if (parsed := _coerce_rule_tuple(item)) is not None
+            ]
+            self._preset_rules = tuple(parsed_rules)
         matcher = self.preset_matcher
         if matcher is None:
             return
@@ -419,18 +446,39 @@ class PlatformServicesCoordinator:
                 set_debounce = getattr(matcher, "set_debounce_secs", None)
                 if callable(set_debounce):
                     set_debounce(float(debounce))
-            raw_rules = getattr(config, "app_preset_rules", None)
-            if isinstance(raw_rules, Sequence) and not isinstance(raw_rules, (str, bytes)):
-                rules = [
-                    parsed
-                    for item in raw_rules
-                    if (parsed := _coerce_rule_tuple(item)) is not None
-                ]
+            if parsed_rules is not None:
                 set_rules = getattr(matcher, "set_rules", None)
                 if callable(set_rules):
-                    set_rules(rules)
+                    set_rules(parsed_rules)
         except Exception:
             logger.warning("Failed to synchronize app preset matcher", exc_info=True)
+
+    def needs_background_consumer_poll(self) -> bool:
+        """Return ``True`` when active app preset rules require background consumer polling."""
+
+        if self._preset_rules:
+            return any(bool(rule[4]) for rule in self._preset_rules)
+        matcher = self.preset_matcher
+        if matcher is not None:
+            matcher_rules = getattr(matcher, "rules", None)
+            if isinstance(matcher_rules, Sequence) and not isinstance(matcher_rules, (str, bytes)):
+                return bool(matcher_rules)
+        return False
+
+    def needs_background_game_mode_poll(self) -> bool:
+        """Return ``True`` when an enabled app preset rule matches fullscreen games."""
+
+        return any(bool(rule[2]) and bool(rule[4]) for rule in self._preset_rules)
+
+    def needs_background_poll(self) -> bool:
+        """Return ``True`` when any platform watcher requires polling while hidden.
+
+        ``game_mode_pause_ui`` pauses visible UI meters and therefore needs no
+        background polling while the window is hidden unless a fullscreen-game
+        preset rule is enabled.
+        """
+
+        return self.needs_background_consumer_poll() or self.needs_background_game_mode_poll()
 
     def install_power_filter(self, app: Any, window: Any | None = None) -> bool:
         """Install the Win32 power/session native event filter onto ``app``."""

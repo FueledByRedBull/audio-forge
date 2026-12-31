@@ -27,60 +27,61 @@ class SemanticPalette:
     # Near-black inks in fine steps. Opaque tokens that stand for a translucent white
     # fill or hairline are that fill laid over the window ground, so contrast is measurable.
     app_surface: str = "#0f1013"
-    pane_surface: str = "#0f1115"
-    rail_surface: str = "#14161b"
-    card_surface: str = "#18191d"
-    toolbar_top: str = "#1b1c21"
-    toolbar_bottom: str = "#15161a"
-    sidebar_top: str = "#17181d"
-    sidebar_bottom: str = "#131418"
+    pane_surface: str = "#0d1016"
+    rail_surface: str = "#12151d"
+    card_surface: str = "#141820"
+    toolbar_top: str = "#1c202b"
+    toolbar_bottom: str = "#13161f"
+    sidebar_top: str = "#151923"
+    sidebar_bottom: str = "#0e1118"
     # The window ground. The sidebar and the main pane stand on it as raised, rounded
     # panels with a gap around them; their faint edge and lit top line say where they end.
-    window_ground: str = "#07080a"
-    panel_edge: str = "#0effffff"
-    panel_highlight: str = "#13ffffff"
-    pane_top: str = "#111319"
-    pane_bottom: str = "#0c0d11"
+    window_ground: str = "#050608"
+    panel_edge: str = "#16ffffff"
+    panel_highlight: str = "#22ffffff"
+    pane_top: str = "#11151f"
+    pane_bottom: str = "#090b10"
     # A cool sheen across the top of the main pane.
-    pane_glow: str = "#21788cdc"
+    pane_glow: str = "#36789ce8"
     # A card on the main pane runs from card_top down to card_surface; the edge and the lit
     # top line are translucent white.
-    card_top: str = "#202126"
-    card_edge: str = "#13ffffff"
-    card_highlight: str = "#17ffffff"
+    card_top: str = "#1d222d"
+    card_edge: str = "#1effffff"
+    card_highlight: str = "#2cffffff"
     # The tile behind a sidebar row's icon, and the icon drawn on it.
-    tile_top: str = "#17ffffff"
-    tile_bottom: str = "#08ffffff"
-    tile_edge: str = "#1affffff"
+    tile_top: str = "#1cffffff"
+    tile_bottom: str = "#09ffffff"
+    tile_edge: str = "#22ffffff"
     tile_icon: str = "#c9ced8"
     # The top bar is a rounded pane on the ground: a faint lit edge inside a dark rim.
-    toolbar_edge: str = "#0effffff"
+    toolbar_edge: str = "#1affffff"
     toolbar_rim: str = "#8c000000"
     # A control in the top bar is a lighter step over the bar, top to bottom.
-    toolbar_control_top: str = "#17ffffff"
-    toolbar_control_bottom: str = "#0bffffff"
+    toolbar_control_top: str = "#1cffffff"
+    toolbar_control_bottom: str = "#0dffffff"
     # The app mark beside the name: an amber tile with a light waveform on it.
     brand_mark_top: str = "#f0ab72"
     brand_mark_bottom: str = "#c86d33"
     brand_mark_glyph: str = "#fff6ee"
-    control_surface: str = "#1d1e21"
-    control_surface_alt: str = "#191a1c"
-    control_hover: str = "#27282b"
+    control_surface: str = "#1c212c"
+    control_surface_alt: str = "#161a23"
+    control_hover: str = "#252b39"
     # A control while the pointer is down on it: a step above its hover, so the press reads
     # before the release; the text on it is hover_text.
-    control_pressed: str = "#34363b"
-    border: str = "#202124"
-    border_strong: str = "#2c2d2f"
+    control_pressed: str = "#313848"
+    border: str = "#222631"
+    border_strong: str = "#303644"
     # The edge of a control, a switch track and a slider track: 3:1 against every surface
     # a control sits on (WCAG 1.4.11). The two borders above only divide surfaces.
-    control_edge: str = "#7d818b"
-    # A switch that is on: a neutral near-white track, so on and off differ by more than hue.
-    switch_on: str = "#d9dbe1"
-    focus_ring: str = "#cfe0ff"
+    control_edge: str = "#808590"
+    # A switch that is on: a calm satin cool-slate silver track so on and off differ by more than
+    # hue without glaring like pure white or competing with the Stop button.
+    switch_on: str = "#b8c5d8"
+    focus_ring: str = "#7fb3ff"
     text_primary: str = "#ececf0"
-    text_muted: str = "#9b9fa9"
+    text_muted: str = "#bfc7d6"
     # The lowest text tier; it still carries meaning, so it keeps AA contrast.
-    text_dim: str = "#8b8f99"
+    text_dim: str = "#a7b0c2"
     text_on_emphasis: str = "#ececf0"
     text_on_accent: str = "#1b1005"
     # Dark text on a data color (EQ band, clip); a contrast theme keeps those colors.
@@ -92,19 +93,19 @@ class SemanticPalette:
     hover_text: str = "#ececf0"
     # Amber is selection and the primary action, nothing else.
     accent: str = "#d98a4e"
-    accent_hover: str = "#e29559"
-    accent_pressed: str = "#c47c46"
-    accent_text: str = "#e8a574"
+    accent_hover: str = "#ec9e60"
+    accent_pressed: str = "#ca7e42"
+    accent_text: str = "#eba876"
     accent_soft: str = "#e8c5a6"
     accent_bright: str = "#ffd9b8"
     accent_fill: str = "#2ed98a4e"
-    accent_edge: str = "#59d98a4e"
+    accent_edge: str = "#78e29252"
     # The selected sidebar row lights from its left end; its icon tile is amber too.
-    accent_row_start: str = "#4dd98a4e"
-    accent_row_end: str = "#1ad98a4e"
-    accent_tile_top: str = "#57e8a574"
-    accent_tile_bottom: str = "#1fe8a574"
-    accent_tile_edge: str = "#80e8a574"
+    accent_row_start: str = "#5ce29252"
+    accent_row_end: str = "#12e29252"
+    accent_tile_top: str = "#66eba876"
+    accent_tile_bottom: str = "#24eba876"
+    accent_tile_edge: str = "#94eba876"
     # Violet is Mute and nothing else.
     mute: str = "#b9a3f5"
     mute_text: str = "#cdbcf8"
@@ -118,14 +119,14 @@ class SemanticPalette:
     callers_affected_fill: str = "#29e25a9a"
     callers_affected_edge: str = "#73e25a9a"
 
-    action_primary: str = "#d98a4e"
+    action_primary: str = "#e29252"
     # Start and Stop in the top bar are lit from above. Stop while live is neutral: only the
     # action that begins something is amber.
-    start_top: str = "#eea56b"
-    start_bottom: str = "#d07c3e"
-    stop_top: str = "#f3f4f7"
-    stop_bottom: str = "#d9dbe2"
-    text_on_stop: str = "#121318"
+    start_top: str = "#f3ac72"
+    start_bottom: str = "#d47f3d"
+    stop_top: str = "#cfd6e3"
+    stop_bottom: str = "#b3bccd"
+    text_on_stop: str = "#101218"
     # Laid over Start or Stop while the pointer is on it.
     transport_hover: str = "#14ffffff"
     # Laid over Start or Stop while pressed, where reduced motion leaves out the press scale.
@@ -135,12 +136,12 @@ class SemanticPalette:
     action_destructive_border: str = "#7d818b"
     action_secondary: str = "#1d1e21"
     action_disabled: str = "#2c2d2f"
-    action_disabled_text: str = "#8b8f99"
+    action_disabled_text: str = "#959ba8"
     action_disabled_surface: str = "#191a1c"
     action_disabled_border: str = "#202124"
 
     status_ok_surface: str = "#172420"
-    status_ok_text: str = "#8fcfa5"
+    status_ok_text: str = "#a3e2b8"
     status_ok_border: str = "#254739"
     status_ok_dot: str = "#5fd39a"
     # The round mark behind a check that passed, or behind a note.
@@ -160,32 +161,32 @@ class SemanticPalette:
     status_idle_text: str = "#9b9fa9"
     status_idle_border: str = "#2c2d2f"
 
-    data_surface: str = "#0c0d10"
-    data_surface_raised: str = "#14161b"
-    data_grid: str = "#242528"
+    data_surface: str = "#080a0f"
+    data_surface_raised: str = "#12151e"
+    data_grid: str = "#1f2430"
     data_text: str = "#ececf0"
-    data_text_muted: str = "#9b9fa9"
+    data_text_muted: str = "#bec7d8"
     data_curve: str = "#e6e8ee"
     data_marker: str = "#e8c5a6"
     data_warning: str = "#f2cf5b"
     # The ring around the selected EQ handle: the selection color.
     data_handle_selected: str = "#d98a4e"
     # The microphone (IN) and what callers hear (OUT), each one job only.
-    signal_in: str = "#a9bbd4"
-    signal_in_fill: str = "#7ea4dc"
-    signal_out: str = "#e6e8ee"
+    signal_in: str = "#7aa8eb"
+    signal_in_fill: str = "#5b93e6"
+    signal_out: str = "#efd1ab"
     # The input analyser behind the EQ curves: a blue area that fades toward the floor, and its soft top edge.
     # Blue, so it stays apart from the curves for a red-green colour-blind eye.
     analyser_fill: str = "#5e9eff"
     analyser_line: str = "#b35e9eff"
 
     # Panels that dock beside live content; translucent over the ground behind them.
-    glass: str = "#8c282c36"
-    glass_solid: str = "#d122252e"
-    glass_modal: str = "#b8242832"
-    glass_edge: str = "#1affffff"
-    glass_edge_modal: str = "#1fffffff"
-    glass_highlight: str = "#12ffffff"
+    glass: str = "#9e1d222e"
+    glass_solid: str = "#db181c26"
+    glass_modal: str = "#c21b202b"
+    glass_edge: str = "#24ffffff"
+    glass_edge_modal: str = "#2affffff"
+    glass_highlight: str = "#24ffffff"
     glass_shadow: str = "#80000000"
     # What a modal panel dims behind it; denser when the user turned transparency effects off.
     scrim: str = "#47000000"
@@ -215,13 +216,13 @@ class SemanticPalette:
     meter_peak: str = "#ececf0"
     meter_scale: str = "#9b9fa9"
     meter_reduction: str = "#a9bbd4"
-    # The small bar under a sidebar row: how hard the stage works, from grey to near white.
+    # The small bar under a sidebar row: how hard the stage works, in warm studio amber.
     activity_track: str = "#14ffffff"
-    activity_low: str = "#8a8f9a"
-    activity_high: str = "#e8eaef"
+    activity_low: str = "#c77c45"
+    activity_high: str = "#efb073"
     # The pill that says what an empty graph waits for.
-    pill_surface: str = "#1b1f28"
-    pill_edge: str = "#57ffffff"
+    pill_surface: str = "#191e29"
+    pill_edge: str = "#42ffffff"
     # A keycap in the shortcut row: a raised, lightly lit key with a bright label.
     key_top: str = "#24ffffff"
     key_bottom: str = "#0fffffff"
@@ -342,7 +343,7 @@ RADIUS_CONTROL = 8
 RADIUS_WELL = 14
 # The top bar pane, and the controls in it.
 RADIUS_TOOLBAR = 20
-RADIUS_TOOLBAR_CONTROL = 12
+RADIUS_TOOLBAR_CONTROL = 10
 RADIUS_MENU = 16
 RADIUS_ITEM = 10
 MENU_HOVER_WHITE = "#17ffffff"

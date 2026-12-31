@@ -1142,8 +1142,10 @@ class EQGraphRenderer:
     GEOMETRY = EQGraphGeometry
     TOTAL_WIDTH = 2.0
     # A soft glow under the thick curve: wider strokes, fainter outward.
-    GLOW = ((7.0, 18), (4.0, 36))
-    SELECTED_BAND_WIDTH = 1.6
+    GLOW = ((7.0, 14), (4.0, 30))
+    SELECTED_BAND_WIDTH = 2.6
+    SELECTED_BAND_FILL_ALPHA = 68
+    UNSELECTED_BAND_OPACITY = 0.22
     BAND_WIDTH = 1.2
     # The fill between the thick curve and 0 dB is faint, about 7 % white at
     # the axis, and fades out toward the top and the bottom of the plot.
@@ -1155,18 +1157,27 @@ class EQGraphRenderer:
     ANALYSER_LINE_WIDTH = 1.2
     CASING_WIDTH = 3.0
     MUTED_OPACITY = 0.4
-    LABEL_PX = 12
-    REGION_PX = 12
+    LABEL_PX = 13
+    REGION_PX = 14
     # The strip's dividers stop short of its top edge and of the plot.
     REGION_INSET = 6
     # A handle that is on sits in a ring of the graph's ground, which keeps it apart from the curves.
     HANDLE_RING_WIDTH = 2.0
     SELECTION_RING_WIDTH = 1.5
+    # Keyboard focus ring around the selected band handle, clear of the selection ring.
+    HANDLE_FOCUS_RING_WIDTH = 2.0
+    HANDLE_FOCUS_RING_RADIUS_OFFSET = 4.0
+    HANDLE_FOCUS_TICK_GAP = 1.5
+    HANDLE_FOCUS_TICK_LENGTH = 3.0
+    HANDLE_FOCUS_TICK_WIDTH = 1.5
     # A handle's halo: how far it reaches past the handle, and its alpha, under the pointer
     # and while held.
     HALO_HOVER = (3.0, 70)
     HALO_HELD = (5.0, 120)
     MARKER_RADIUS = 3.5
+    WARNING_TRIANGLE_HALF_WIDTH = 4.5
+    WARNING_TRIANGLE_HEIGHT = 7.5
+    WARNING_MIN_LABEL_PLOT_WIDTH = 260.0
     # Dynamic EQ excursion visuals: static range bracket, live stem/dot, and filled excursion.
     DYNAMIC_MIN_OFFSET_DB = 0.08
     DYNAMIC_MIN_RANGE_DB = 0.1
@@ -1179,12 +1190,12 @@ class EQGraphRenderer:
     DYNAMIC_STEM_ALPHA = 220
     DYNAMIC_STEM_WIDTH = 2.0
     DYNAMIC_DOT_RADIUS = 3.0
-    # The high-pass corner's name sits beside the corner, just over the plot's floor.
+    # The high-pass corner's name sits top-left inside the plot, clear of the analyser fill.
     HIGH_PASS_LABEL = f"High-pass {PREFILTER_HIGHPASS_HZ} Hz"
-    HIGH_PASS_LABEL_OFFSET = (15.0, 10.0)
+    HIGH_PASS_LABEL_OFFSET = (10.0, 16.0)
     # A shorter plot, as the overview's preview, keeps the corner unnamed: the words would sit on the curves.
     HIGH_PASS_LABEL_MIN_PLOT_HEIGHT = 120.0
-    LABEL_PADDING = (6.0, 3.0)
+    LABEL_PADDING = (8.0, 4.0)
     READOUT_GAP = 14.0
     CAPTION_INSET = 6.0
     _BACKGROUND_CACHE_MAX = 8
@@ -1256,7 +1267,7 @@ class EQGraphRenderer:
         # Level lines across and frequency lines down; the 0 dB line stands out.
         grid_pen = QPen(qcolor(PALETTE.data_grid), 1)
         zero_pen = QPen(qcolor(PALETTE.border_strong), 1)
-        painter.setFont(painter_font(TYPE_TICK_PX, floor=TYPE_TICK_PX))
+        painter.setFont(painter_font(13, floor=12))
         right_aligned = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         centered = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
         numbered = numbered_levels(plot_height)
@@ -1268,7 +1279,7 @@ class EQGraphRenderer:
                 continue
             painter.setPen(qcolor(PALETTE.data_text if db == 0 else PALETTE.data_text_muted))
             painter.drawText(
-                QRectF(0, int(y) - 8, margin_left - 8, 16),
+                QRectF(0, int(y) - 9, margin_left - 7, 18),
                 right_aligned,
                 "0 dB" if db == 0 else f"{db:+d}",
             )
@@ -1279,7 +1290,7 @@ class EQGraphRenderer:
             painter.drawLine(int(x), margin_top, int(x), height - margin_bottom)
             painter.setPen(qcolor(PALETTE.data_text_muted))
             label = f"{freq // 1000}k" if freq >= 1000 else str(freq)
-            box = QRectF(x - 20, height - margin_bottom, 40, margin_bottom)
+            box = QRectF(x - 22, height - margin_bottom, 44, margin_bottom)
             box.moveRight(min(box.right(), width - 1.0))
             painter.drawText(box, centered, label)
 
@@ -1337,6 +1348,7 @@ class EQGraphRenderer:
             model._curve_version,
             model.eq_running,
             model.selected_band_index,
+            model.hovered_band_index if graph_view(show).bands else None,
             model.engine_mode,
             model.cleanup_mode,
         )
@@ -1371,6 +1383,7 @@ class EQGraphRenderer:
         *,
         handles: bool = True,
         show: str = "total",
+        keyboard_focused: bool = False,
     ) -> None:
         """``handles`` False paints the curves only, as a preview that cannot be edited.
 
@@ -1455,16 +1468,140 @@ class EQGraphRenderer:
                 painter.drawEllipse(center, cls.MARKER_RADIUS, cls.MARKER_RADIUS)
 
         if model.interaction_warnings:
-            painter.setPen(QPen(qcolor(PALETTE.data_warning, alpha=180), 2))
-            painter.setBrush(qcolor(PALETTE.data_warning, alpha=80))
+            painter.save()
+            painter.setClipRect(plot)
+            half_w = cls.WARNING_TRIANGLE_HALF_WIDTH
+            tri_h = cls.WARNING_TRIANGLE_HEIGHT
+            tri_top = margin_top + 4.0
+            high_font = painter_font(13, weight=QFont.Weight.DemiBold)
+            mod_font = painter_font(13, weight=QFont.Weight.Medium)
+            show_warn_labels = plot.width() >= cls.WARNING_MIN_LABEL_PLOT_WIDTH
+            used_rects: list[QRectF] = []
+            if caption is not None:
+                used_rects.append(caption[1].adjusted(-4.0, -2.0, 4.0, 2.0))
+            if (
+                view.input_filter
+                and cls._active_runs(model.input_filter_db)
+                and plot.height() >= cls.HIGH_PASS_LABEL_MIN_PLOT_HEIGHT
+            ):
+                dx, dy = cls.HIGH_PASS_LABEL_OFFSET
+                hp_metrics = QFontMetricsF(painter_font(cls.LABEL_PX))
+                hp_w = hp_metrics.horizontalAdvance(cls.HIGH_PASS_LABEL)
+                used_rects.append(
+                    QRectF(plot.left() + dx - 2.0, plot.top() + dy - hp_metrics.ascent() - 2.0, hp_w + 4.0, hp_metrics.height() + 4.0)
+                )
+            # Pre-register all warning marker bounding boxes first so an earlier warning's
+            # pill never collides with a neighboring warning's marker (e.g. 2.4 kHz vs 4.4 kHz).
+            visible_warnings: list[tuple[EqInteractionWarning, float]] = []
             for warning in model.interaction_warnings[:6]:
                 frequency = warning.frequency_hz
                 if not geometry.FREQUENCY_MIN_HZ <= frequency <= geometry.FREQUENCY_MAX_HZ:
                     continue
-                x = int(freq_to_x(frequency))
-                marker_height = max(8, int(10 + warning.severity * 12))
-                painter.drawRect(x - 2, margin_top, 4, marker_height)
+                x = min(plot.right() - half_w - 1.0, max(plot.left() + half_w + 1.0, freq_to_x(frequency)))
+                visible_warnings.append((warning, x))
+                used_rects.append(QRectF(x - half_w - 3.0, tri_top - 2.0, 2.0 * half_w + 6.0, tri_h + 6.0))
+            for warning, x in visible_warnings:
+                frequency = warning.frequency_hz
+                severity = getattr(warning, "severity", None)
+                is_high = isinstance(severity, (int, float)) and severity >= 0.55
+                warn_color = PALETTE.status_bad_text if is_high else PALETTE.data_warning
+                pill_surface = PALETTE.status_bad_surface if is_high else PALETTE.status_warn_surface
+                pill_border = PALETTE.status_bad_border if is_high else PALETTE.status_warn_border
+                # Vertical guide linking the peak warning marker directly to the response curve.
+                curve_db = model.response_at(frequency, show)
+                curve_y = min(plot.bottom() - 4.0, max(tri_top + tri_h + 6.0, db_to_y(curve_db)))
+                guide_pen = QPen(qcolor(warn_color, alpha=110 if is_high else 80), 1.0)
+                guide_pen.setStyle(Qt.PenStyle.CustomDashLine)
+                guide_pen.setDashPattern([3.0, 3.0] if is_high else [1.5, 3.5])
+                painter.setPen(guide_pen)
+                painter.drawLine(QLineF(x, tri_top + tri_h + 2.0, x, curve_y - 4.0))
+                if is_high:
+                    painter.setPen(QPen(qcolor(PALETTE.data_surface), 1.2))
+                    painter.setBrush(qcolor(warn_color, alpha=235))
+                    painter.drawEllipse(QPointF(x, curve_y), 3.4, 3.4)
+                    # High severity: filled inverted coral-red warning triangle with subtle halo.
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(qcolor(warn_color, alpha=52))
+                    painter.drawPolygon(
+                        QPolygonF([
+                            QPointF(x - half_w - 1.5, tri_top - 1.0),
+                            QPointF(x + half_w + 1.5, tri_top - 1.0),
+                            QPointF(x, tri_top + tri_h + 2.0),
+                        ])
+                    )
+                    painter.setBrush(qcolor(warn_color, alpha=240))
+                    painter.drawPolygon(
+                        QPolygonF([
+                            QPointF(x - half_w, tri_top),
+                            QPointF(x + half_w, tri_top),
+                            QPointF(x, tri_top + tri_h),
+                        ])
+                    )
+                else:
+                    painter.setPen(QPen(qcolor(warn_color, alpha=220), 1.4))
+                    painter.setBrush(qcolor(PALETTE.data_surface))
+                    painter.drawEllipse(QPointF(x, curve_y), 3.2, 3.2)
+                    # Moderate severity: crisp amber diamond marker distinguishing caution from high severity.
+                    cy = tri_top + tri_h * 0.5
+                    r = half_w
+                    painter.setPen(QPen(qcolor(warn_color, alpha=235), 1.5))
+                    painter.setBrush(qcolor(pill_surface, alpha=230))
+                    painter.drawPolygon(
+                        QPolygonF([
+                            QPointF(x, cy - r),
+                            QPointF(x + r, cy),
+                            QPointF(x, cy + r),
+                            QPointF(x - r, cy),
+                        ])
+                    )
+                if not show_warn_labels:
+                    continue
+                warn_font = high_font if is_high else mod_font
+                warn_metrics = QFontMetricsF(warn_font)
+                painter.setFont(warn_font)
+                base_label = format_frequency_hz(frequency)
+                mag_part = f" \u00b7 {curve_db:+.1f} dB" if abs(curve_db) >= 1.0 else ""
+                if isinstance(severity, (int, float)):
+                    sev_tag = "high" if is_high else "moderate"
+                    labels_to_try: tuple[str, ...] = (
+                        f"{base_label}{mag_part} \u00b7 {sev_tag}",
+                        f"{base_label} \u00b7 {sev_tag}",
+                        base_label,
+                    )
+                else:
+                    labels_to_try = (f"{base_label}{mag_part}", base_label)
+                placed = False
+                for label in labels_to_try:
+                    label_w = warn_metrics.horizontalAdvance(label)
+                    label_h = warn_metrics.height()
+                    pill_w = label_w + 12.0
+                    pill_h = label_h + 4.0
+                    label_y = tri_top + (tri_h - pill_h) / 2.0
+                    candidates = (
+                        QRectF(x + half_w + 6.0, label_y, pill_w, pill_h),
+                        QRectF(x - half_w - 6.0 - pill_w, label_y, pill_w, pill_h),
+                    )
+                    for candidate in candidates:
+                        if candidate.left() < plot.left() + 2.0 or candidate.right() > plot.right() - 2.0:
+                            continue
+                        if any(candidate.intersects(used) for used in used_rects):
+                            continue
+                        painter.setPen(QPen(qcolor(pill_border, alpha=210), 1.0))
+                        painter.setBrush(qcolor(pill_surface, alpha=225))
+                        painter.drawRoundedRect(candidate, 4.0, 4.0)
+                        painter.setPen(qcolor(warn_color, alpha=245))
+                        painter.drawText(
+                            candidate,
+                            Qt.AlignmentFlag.AlignCenter,
+                            label,
+                        )
+                        used_rects.append(candidate.adjusted(-3.0, -1.0, 3.0, 1.0))
+                        placed = True
+                        break
+                    if placed:
+                        break
             painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.restore()
 
         if not handles or not view.bands:
             painter.restore()
@@ -1535,25 +1672,53 @@ class EQGraphRenderer:
                         painter.drawLine(QLineF(x, y, x, live_y))
                         live_dot_y = live_y
             # A halo in the band's colour: faint under the pointer, stronger once it holds the handle.
+            draw_r = (
+                (7.2 if index + 1 >= 10 else 6.3) if selected else (7.0 if index + 1 >= 10 else 6.0)
+            ) if enabled else radius
+            draw_ring = 1.2 if enabled else ring
             held = index == model.pressed_band_index
             if held or index == model.hovered_band_index:
                 halo_reach, halo_alpha = cls.HALO_HELD if held else cls.HALO_HOVER
-                outer = geometry.SELECTION_RING_RADIUS if selected else radius + ring
+                outer = geometry.SELECTION_RING_RADIUS if selected else draw_r + draw_ring
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(qcolor(color_hex, alpha=halo_alpha))
                 painter.drawEllipse(center, outer + halo_reach, outer + halo_reach)
             if selected:
-                painter.setPen(selected_ring_pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(
-                    center, geometry.SELECTION_RING_RADIUS, geometry.SELECTION_RING_RADIUS
-                )
+                if keyboard_focused:
+                    inner_ring_pen = QPen(qcolor(PALETTE.data_handle_selected), 1.2)
+                    painter.setPen(inner_ring_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(
+                        center,
+                        geometry.SELECTION_RING_RADIUS - 2.0,
+                        geometry.SELECTION_RING_RADIUS - 2.0,
+                    )
+                    focus_pen = QPen(qcolor(PALETTE.focus_ring), cls.HANDLE_FOCUS_RING_WIDTH)
+                    painter.setPen(focus_pen)
+                    painter.drawEllipse(
+                        center, geometry.SELECTION_RING_RADIUS, geometry.SELECTION_RING_RADIUS
+                    )
+                else:
+                    painter.setPen(selected_ring_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(
+                        center, geometry.SELECTION_RING_RADIUS, geometry.SELECTION_RING_RADIUS
+                    )
             if selected or enabled:
-                # The ring of the ground lies outside the fill, so the fill keeps its
-                # full radius. A selected band that is off covers the curve behind it.
-                painter.setPen(ring_pen)
+                # Enabled Tone handles render as crisp numbered Pro-Q 4 discs cleanly inside
+                # the hover halo and selection ring; disabled selected bands keep the hollow disc.
+                painter.setPen(QPen(surface_color, draw_ring) if enabled else ring_pen)
                 painter.setBrush(fill if enabled else surface_color)
-                painter.drawEllipse(center, radius + ring / 2, radius + ring / 2)
+                painter.drawEllipse(center, draw_r + draw_ring / 2, draw_r + draw_ring / 2)
+                if enabled:
+                    num_font = painter_font(12, weight=QFont.Weight.Bold)
+                    painter.setFont(num_font)
+                    painter.setPen(qcolor(PALETTE.text_on_data_color))
+                    painter.drawText(
+                        QRectF(x - draw_r, y - draw_r, draw_r * 2.0, draw_r * 2.0),
+                        Qt.AlignmentFlag.AlignCenter,
+                        str(index + 1),
+                    )
             if not enabled:
                 painter.setPen(QPen(fill, 1.5))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1580,10 +1745,11 @@ class EQGraphRenderer:
         middle = (top + bottom) / 2
         plot_width, _plot_height = geometry.plot_size(width, height)
         hinted = plot_width >= geometry.HINT_MIN_PLOT_WIDTH
-        font = painter_font(cls.REGION_PX)
-        room_for = QFontMetricsF(font).horizontalAdvance
+        title_font = painter_font(cls.REGION_PX, weight=QFont.Weight.DemiBold)
+        hint_font = painter_font(13)
+        room_for_title = QFontMetricsF(title_font).horizontalAdvance
+        room_for_hint = QFontMetricsF(hint_font).horizontalAdvance
         painter.save()
-        painter.setFont(font)
         for index, (name, low_hz, high_hz, hint) in enumerate(geometry.REGIONS):
             left = geometry.frequency_to_x(low_hz, width, height)
             right = geometry.frequency_to_x(high_hz, width, height)
@@ -1591,19 +1757,24 @@ class EQGraphRenderer:
                 painter.setPen(QPen(qcolor(PALETTE.data_grid), 1))
                 painter.drawLine(QLineF(int(left) + 0.5, top, int(left) + 0.5, bottom))
             room = right - left
-            if room_for(name) >= room - 4:
+            if room_for_title(name) >= room - 4:
                 continue
-            painter.setPen(qcolor(PALETTE.data_text_muted))
-            if hinted and room_for(hint) < room - 4:
+            if hinted and room_for_hint(hint) < room - 4:
+                painter.setFont(title_font)
+                painter.setPen(qcolor(PALETTE.data_text, alpha=225))
                 painter.drawText(
                     QRectF(left, top, room, middle - top),
                     Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, name,
                 )
+                painter.setFont(hint_font)
+                painter.setPen(qcolor(PALETTE.data_text_muted))
                 painter.drawText(
                     QRectF(left, middle, room, bottom - middle),
                     Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, hint,
                 )
             else:
+                painter.setFont(title_font)
+                painter.setPen(qcolor(PALETTE.data_text, alpha=225))
                 painter.drawText(
                     QRectF(left, top, room, bottom - top), Qt.AlignmentFlag.AlignCenter, name
                 )
@@ -1629,21 +1800,134 @@ class EQGraphRenderer:
         return metrics.horizontalAdvance(text) + 2 * pad_x, metrics.height() + 2 * pad_y
 
     @classmethod
+    def _curve_obstacle_points(
+        cls, model: EQGraphModel, width: float, height: float, show: str
+    ) -> list[tuple[float, float]]:
+        """Sample the visible thick curve in pixel coordinates for readout collision avoidance."""
+        view = graph_view(show)
+        curve = (
+            model.total_response_db
+            if view.thick and show == "total"
+            else model.tone_response_db
+            if view.thick
+            else model.correction_response_db
+        )
+        if not curve or len(curve) != len(model.freq_points):
+            return []
+        geometry = cls.GEOMETRY
+        plot = cls._plot_rect(width, height)
+        db_max = geometry.DISPLAY_DB_MAX
+        db_range = db_max - geometry.DISPLAY_DB_MIN
+        step = max(1, len(curve) // 120)
+        pts: list[tuple[float, float]] = []
+        for idx in range(0, len(curve), step):
+            x = geometry.frequency_to_x(model.freq_points[idx], width, height)
+            y = plot.top() + (db_max - curve[idx]) * plot.height() / db_range
+            pts.append((x, y))
+        return pts
+
+    @classmethod
+    def _place_handle_readout(
+        cls,
+        model: EQGraphModel,
+        band_index: int,
+        anchor: QPointF,
+        box_width: float,
+        box_height: float,
+        plot: QRectF,
+        width: float,
+        height: float,
+        show: str = "total",
+    ) -> QRectF:
+        """Place a band readout cleanly in open space without occluding handles, warnings, or the curve."""
+        geometry = cls.GEOMETRY
+        clearance = geometry.SELECTION_RING_RADIUS + cls.READOUT_GAP
+        gap = cls.READOUT_GAP
+        right_edge = plot.right() - box_width - 22.0
+        # Reserve the top warning band when warnings exist so pills never collide with warning tags.
+        warn_floor = plot.top() + (cls.WARNING_TRIANGLE_HEIGHT + 24.0 if model.interaction_warnings else 4.0)
+        candidates = (
+            (anchor.x() - box_width / 2.0, anchor.y() - clearance - box_height),
+            (anchor.x() - gap - box_width, anchor.y() - clearance - box_height),
+            (anchor.x() + gap, anchor.y() - clearance - box_height),
+            (right_edge, anchor.y() - clearance - box_height - 26.0),
+            (right_edge, anchor.y() - clearance - box_height - 52.0),
+            (anchor.x() - box_width / 2.0, anchor.y() - clearance - box_height - 32.0),
+            (anchor.x() - box_width / 2.0, anchor.y() - clearance - box_height - 60.0),
+            (right_edge, warn_floor + 8.0),
+            (anchor.x() - box_width / 2.0, anchor.y() + clearance),
+            (anchor.x() - gap - box_width, anchor.y() + clearance),
+            (anchor.x() + gap, anchor.y() + clearance),
+            (right_edge, anchor.y() + clearance + 28.0),
+        )
+        selected_index = model.selected_band_index
+        obstacles: list[QRectF] = []
+        for idx in range(len(model.bands)):
+            hx, hy = model.band_handle_position(idx, width, height)
+            pad = (
+                geometry.SELECTION_RING_RADIUS + 4.0
+                if idx == band_index or idx == selected_index
+                else geometry.HANDLE_RADIUS + 5.0
+            )
+            obstacles.append(QRectF(hx - pad, hy - pad, 2.0 * pad, 2.0 * pad))
+        if model.interaction_warnings:
+            for warning in model.interaction_warnings[:6]:
+                freq = getattr(warning, "frequency_hz", 0.0)
+                if geometry.FREQUENCY_MIN_HZ <= freq <= geometry.FREQUENCY_MAX_HZ:
+                    wx = geometry.frequency_to_x(freq, width, height)
+                    obstacles.append(QRectF(wx - 70.0, plot.top(), 140.0, cls.WARNING_TRIANGLE_HEIGHT + 24.0))
+
+        curve_pts = cls._curve_obstacle_points(model, width, height, show)
+
+        best_rect: QRectF | None = None
+        best_cost = (10**9, 10**9, 10**9)
+        for idx, (raw_x, raw_y) in enumerate(candidates):
+            x = min(max(raw_x, plot.left() + 4.0), plot.right() - box_width - 16.0)
+            y = min(max(raw_y, plot.top() + 4.0), plot.bottom() - box_height - 4.0)
+            rect = QRectF(x, y, box_width, box_height)
+            handle_hits = sum(1 for obstacle in obstacles if rect.intersects(obstacle))
+            padded = rect.adjusted(-4.0, -5.0, 4.0, 5.0)
+            curve_hits = sum(
+                1 for cx, cy in curve_pts if padded.left() <= cx <= padded.right() and padded.top() <= cy <= padded.bottom()
+            )
+            cost = (handle_hits, curve_hits, idx)
+            if cost < best_cost:
+                best_cost = cost
+                best_rect = rect
+            if handle_hits == 0 and curve_hits == 0:
+                return rect
+        return best_rect if best_rect is not None else QRectF(plot.left(), plot.top(), box_width, box_height)
+
+    @classmethod
     def readout_layout(
         cls, model: EQGraphModel, width: float, height: float, show: str = "total"
     ) -> tuple[str, QRectF] | None:
-        """The readout's text and box: a dragged band's numbers, else the shown curve under the pointer.
+        """The readout's text and box: a dragged/hovered band's exact numbers, else the shown curve under the pointer.
 
         The box sits a fixed gap from its anchor, above and to the right, on
-        the other side where that would leave the plot. Hover only reads the
-        values already computed.
+        the other side where that would leave the plot. When anchored to a band
+        handle it sits cleanly above the ring and shifts away from neighbors.
         """
         geometry = cls.GEOMETRY
+        view = graph_view(show)
+        plot = cls._plot_rect(width, height)
         dragged = model.dragging_band_index
         if dragged is not None:
             text = model.band_readout(dragged)
             anchor = QPointF(*model.band_handle_position(dragged, width, height))
-        elif model.hover is not None:
+            box_width, box_height = cls._label_size(text)
+            return text, cls._place_handle_readout(
+                model, dragged, anchor, box_width, box_height, plot, width, height, show
+            )
+        if model.hover is not None and model.hovered_band_index is not None and view.bands:
+            hovered_band = model.hovered_band_index
+            text = model.band_readout(hovered_band)
+            anchor = QPointF(*model.band_handle_position(hovered_band, width, height))
+            box_width, box_height = cls._label_size(text)
+            return text, cls._place_handle_readout(
+                model, hovered_band, anchor, box_width, box_height, plot, width, height, show
+            )
+        if model.hover is not None:
             hover_x, hover_y = model.hover
             frequency = geometry.x_to_frequency(hover_x, width, height)
             level = round(model.response_at(frequency, show), 1)
@@ -1653,7 +1937,6 @@ class EQGraphRenderer:
         else:
             return None
         box_width, box_height = cls._label_size(text)
-        plot = cls._plot_rect(width, height)
         x = anchor.x() + cls.READOUT_GAP
         if x + box_width > plot.right():
             x = anchor.x() - cls.READOUT_GAP - box_width
@@ -1700,6 +1983,29 @@ class EQGraphRenderer:
         return text, free
 
     @classmethod
+    def _paint_handle_leader(
+        cls, painter: QPainter, anchor: QPointF, box: QRectF, band_index: int
+    ) -> None:
+        """Draw a subtle vertical leader when a handle readout shifts clear of the response curve."""
+        ring_r = cls.GEOMETRY.SELECTION_RING_RADIUS + 3.0
+        if box.bottom() < anchor.y() - ring_r - 6.0:
+            sx = min(max(anchor.x(), box.left() + 8.0), box.right() - 8.0)
+            y0, y1 = box.bottom() + 1.0, anchor.y() - ring_r
+        elif box.top() > anchor.y() + ring_r + 6.0:
+            sx = min(max(anchor.x(), box.left() + 8.0), box.right() - 8.0)
+            y0, y1 = anchor.y() + ring_r, box.top() - 1.0
+        else:
+            return
+        color = PALETTE.eq_band_colors[band_index % len(PALETTE.eq_band_colors)]
+        painter.save()
+        pen = QPen(qcolor(color, alpha=135), 1.0)
+        pen.setStyle(Qt.PenStyle.CustomDashLine)
+        pen.setDashPattern([2.5, 2.5])
+        painter.setPen(pen)
+        painter.drawLine(QLineF(sx, y0, anchor.x(), y1))
+        painter.restore()
+
+    @classmethod
     def _paint_label(
         cls, painter: QPainter, text: str, box: QRectF, color: str
     ) -> None:
@@ -1713,13 +2019,49 @@ class EQGraphRenderer:
         painter.restore()
 
     @classmethod
+    def _format_handle_readout(cls, model: EQGraphModel, index: int) -> str:
+        """Format a band handle readout with middle dots and 1-decimal Q matching the editor."""
+        filter_type, frequency, gain, q, _slope, _enabled = model.bands[index]
+        parts = [f"Band {index + 1}", format_frequency_hz(frequency, exact=True)]
+        if filter_type in model.GAIN_FILTER_TYPES:
+            parts.append(f"{gain:+.1f} dB" if abs(gain) >= 0.05 else "0.0 dB")
+        if not filter_type.endswith("_pass"):
+            parts.append(f"Q {q:.1f}")
+        return " \u00b7 ".join(parts)
+
+    @classmethod
     def _paint_readout(
         cls, painter: QPainter, model: EQGraphModel, width: int, height: int, show: str
     ) -> None:
+        view = graph_view(show)
+        dragged = model.dragging_band_index
+        if dragged is not None:
+            text = cls._format_handle_readout(model, dragged)
+            anchor = QPointF(*model.band_handle_position(dragged, width, height))
+            box_width, box_height = cls._label_size(text)
+            plot = cls._plot_rect(width, height)
+            box = cls._place_handle_readout(
+                model, dragged, anchor, box_width, box_height, plot, width, height, show
+            )
+            cls._paint_handle_leader(painter, anchor, box, dragged)
+            cls._paint_label(painter, text, box, PALETTE.data_text)
+            return
+        if model.hover is not None and model.hovered_band_index is not None and view.bands:
+            hovered_band = model.hovered_band_index
+            text = cls._format_handle_readout(model, hovered_band)
+            anchor = QPointF(*model.band_handle_position(hovered_band, width, height))
+            box_width, box_height = cls._label_size(text)
+            plot = cls._plot_rect(width, height)
+            box = cls._place_handle_readout(
+                model, hovered_band, anchor, box_width, box_height, plot, width, height, show
+            )
+            cls._paint_handle_leader(painter, anchor, box, hovered_band)
+            cls._paint_label(painter, text, box, PALETTE.data_text)
+            return
         layout = cls.readout_layout(model, width, height, show)
         if layout is None:
             return
-        if model.dragging_band_index is None and model.hover is not None:
+        if model.hover is not None:
             # A guide and a dot on the shown curve, so the number has a place on it.
             geometry = cls.GEOMETRY
             x, _y = model.hover
@@ -1812,6 +2154,11 @@ class EQGraphRenderer:
         line.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(line)
         painter.drawPolyline(QPolygonF(points))
+        if plot_width >= 300.0 and plot_height >= 120.0:
+            # Separate the plot floor cleanly from the X-axis footer.
+            baseline_y = int(plot.bottom()) - 1
+            painter.setPen(QPen(qcolor(PALETTE.data_grid), 1))
+            painter.drawLine(int(plot.left()), baseline_y, int(plot.right()), baseline_y)
 
     @classmethod
     def _paint_dynamic_excursions(
@@ -1945,16 +2292,47 @@ class EQGraphRenderer:
 
         if view.bands:
             cls._paint_dynamic_excursions(painter, model, xs, ys, segments, pen)
-            if not model.eq_running:
-                painter.setOpacity(cls.MUTED_OPACITY)
+            base_opacity = 1.0 if model.eq_running else cls.MUTED_OPACITY
             selected = model.selected_band_index
-            # The selected band last, so it is on top of its neighbours.
-            for index in sorted(range(len(model.band_curves_db)), key=lambda i: i == selected):
+            hovered = model.hovered_band_index
+            has_focus_band = selected is not None or hovered is not None
+            fill_band = hovered if hovered is not None else selected
+            if (
+                fill_band is not None
+                and 0 <= fill_band < len(model.band_curves_db)
+                and model.band_curves_db[fill_band]
+            ):
+                fill_ys = ys(model.band_curves_db[fill_band])
+                fill_color = PALETTE.eq_band_colors[fill_band % len(PALETTE.eq_band_colors)]
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(qcolor(fill_color, alpha=cls.SELECTED_BAND_FILL_ALPHA))
+                painter.setOpacity(base_opacity)
+                painter.drawPolygon(
+                    QPolygonF(
+                        [QPointF(xs[0], zero_y)]
+                        + [QPointF(x, y) for x, y in zip(xs, fill_ys, strict=True)]
+                        + [QPointF(xs[-1], zero_y)]
+                    )
+                )
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            # Unselected bands stay subtle context; selected then hovered draw on top.
+            for index in sorted(
+                range(len(model.band_curves_db)),
+                key=lambda i: (i == hovered, i == selected),
+            ):
                 curve = model.band_curves_db[index]
+                if not curve:
+                    continue
+                is_active = index == selected or index == hovered
+                painter.setOpacity(
+                    base_opacity
+                    if (is_active or not has_focus_band)
+                    else base_opacity * cls.UNSELECTED_BAND_OPACITY
+                )
                 painter.setPen(
                     pen(
                         PALETTE.eq_band_colors[index % len(PALETTE.eq_band_colors)],
-                        cls.SELECTED_BAND_WIDTH if index == selected else cls.BAND_WIDTH,
+                        cls.SELECTED_BAND_WIDTH if is_active else cls.BAND_WIDTH,
                     )
                 )
                 for run in cls._active_runs(curve):
@@ -1962,22 +2340,28 @@ class EQGraphRenderer:
             painter.setOpacity(1.0)
 
         if view.input_filter:
-            # Dotted: the input conditioning is not a band and not the Auto-EQ layer.
+            # Uniform crisp round dots at every alternate segment midpoint: stays dotted even
+            # on the steep 80 Hz roll-off and matches the legend without merging with Auto-EQ.
             conditioning = ys(model.input_filter_db)
-            painter.setPen(pen(PALETTE.data_text_muted, cls.BAND_WIDTH))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(qcolor(PALETTE.data_text_muted))
             runs = cls._active_runs(model.input_filter_db)
+            max_seg = len(xs) - 1
             for run in runs:
-                painter.drawLines(segments(conditioning, run[::2]))
+                for i in run[::2]:
+                    if i >= max_seg:
+                        break
+                    mx = 0.5 * (xs[i] + xs[i + 1])
+                    my = 0.5 * (conditioning[i] + conditioning[i + 1])
+                    painter.drawEllipse(QPointF(mx, my), 1.35, 1.35)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             if runs and plot.height() >= cls.HIGH_PASS_LABEL_MIN_PLOT_HEIGHT:
-                # The corner named on the curve, where the plot shows it.
+                # Named top-left inside the plot, clear of the bottom analyser fill.
                 painter.setFont(painter_font(cls.LABEL_PX))
                 painter.setPen(qcolor(PALETTE.data_text_muted))
                 dx, dy = cls.HIGH_PASS_LABEL_OFFSET
                 painter.drawText(
-                    QPointF(
-                        geometry.frequency_to_x(PREFILTER_HIGHPASS_HZ, width, height) + dx,
-                        plot.bottom() - dy,
-                    ),
+                    QPointF(plot.left() + dx, plot.top() + dy),
                     cls.HIGH_PASS_LABEL,
                 )
 

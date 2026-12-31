@@ -694,6 +694,7 @@ class DiagnosticsMixin:
             )
             if pending_work:
                 self.engine_session.tick()
+            apo_live = _is_direct_apo_live(self)
             is_visible_fn = getattr(self, "isVisible", None)
             is_minimized_fn = getattr(self, "isMinimized", None)
             window_visible = bool(is_visible_fn()) if callable(is_visible_fn) else True
@@ -702,6 +703,7 @@ class DiagnosticsMixin:
             if diag_timer is not None:
                 idle_hidden = (
                     not pending_work
+                    and not apo_live
                     and (not window_visible or window_minimized)
                 )
                 target_interval = 1000 if idle_hidden else 250
@@ -714,9 +716,10 @@ class DiagnosticsMixin:
                 update_summary = getattr(self, "_update_session_summary", None)
                 if callable(update_summary):
                     update_summary()
-            _record_v130_diagnostics_sample(
-                self, now=time.monotonic(), running=False, reading=None
-            )
+            if apo_live or stopped_changed:
+                _record_v130_diagnostics_sample(
+                    self, now=time.monotonic(), running=False, reading=None
+                )
             return
 
         gate_state = self.__dict__.get("gate_state")

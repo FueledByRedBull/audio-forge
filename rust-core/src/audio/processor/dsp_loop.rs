@@ -66,7 +66,8 @@ use crate::dsp::{
 use audioforge_dsp::aec3::{Aec3Processor, AecSuppressionMode, AEC3_FRAME_SIZE};
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
-use rubato::{Resampler, SincFixedIn};
+use rubato::audioadapter_buffers::direct::SequentialSlice;
+use rubato::{Async, Resampler};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -324,7 +325,7 @@ pub(super) fn tolerate_scheduling_failure<G, E>(
 /// The sinc resampler writes `output_frames_max` frames per call; a smaller
 /// scratch would drop every chunk and leave the stream silent.
 pub(super) fn ensure_resampler_scratch_capacity(
-    resampler: &SincFixedIn<f64>,
+    resampler: &Async<f64>,
     scratch_capacity: usize,
     direction: &str,
 ) -> Result<(), String> {
@@ -359,8 +360,8 @@ pub(super) struct DspLoopSetup {
     /// Queue feeding the VAD worker.
     #[cfg(feature = "vad")]
     pub(super) vad_queue: AudioProducer,
-    pub(super) input_resampler: Option<SincFixedIn<f64>>,
-    pub(super) output_resampler: Option<SincFixedIn<f64>>,
+    pub(super) input_resampler: Option<Async<f64>>,
+    pub(super) output_resampler: Option<Async<f64>>,
     /// First suppressor engine; built on the control thread because a DLL or
     /// model load must not run on the DSP thread.
     pub(super) suppressor: NoiseSuppressionEngine,
@@ -441,8 +442,8 @@ struct InputStage {
     raw: FixedAudioBuffer<f32, RT_INPUT_CHUNK_CAPACITY>,
     /// The engine-rate block handed to the pipeline.
     block: FixedAudioBuffer<f32, RT_PROCESS_BUFFER_CAPACITY>,
-    resampler: Option<SincFixedIn<f64>>,
-    resampler_out: Option<Vec<Vec<f64>>>,
+    resampler: Option<Async<f64>>,
+    resampler_out: Option<Vec<f64>>,
     resample_queue: Option<Box<FixedAudioRing<f64, RT_RESAMPLE_QUEUE_CAPACITY>>>,
     resampler_frame: [f64; RESAMPLER_CHUNK_SIZE],
 }
@@ -666,8 +667,8 @@ struct OutputStage {
     applied_limiter_release_ms: f32,
     limits: OutputWriteLimits,
     short_queue: Option<ShortCallbackQueue>,
-    resampler: Option<SincFixedIn<f64>>,
-    resampler_out: Option<Vec<Vec<f64>>>,
+    resampler: Option<Async<f64>>,
+    resampler_out: Option<Vec<f64>>,
     resample_queue: Option<Box<FixedAudioRing<f64, RT_RESAMPLE_QUEUE_CAPACITY>>>,
     resampler_frame: [f64; RESAMPLER_CHUNK_SIZE],
     resampled_scratch: FixedAudioBuffer<f32, RT_OUTPUT_SCRATCH_CAPACITY>,
@@ -710,6 +711,8 @@ struct Pipeline {
 impl AecStage {
     #[inline(never)]
     fn new_boxed(shared: &Shared, sample_rate: u32) -> Box<Self> {
+        #[cfg(not(feature = "aec3"))]
+        let _ = sample_rate;
         let (aec_loopback_cmd_rx, aec_loopback_retire_tx) = shared.aec.take_loopback_loop_ends();
         #[cfg(feature = "aec3")]
         let mut aec_processor = if sample_rate == audioforge_dsp::aec3::AEC3_SAMPLE_RATE {
@@ -984,7 +987,7 @@ impl DspLoop {
             block: FixedAudioBuffer::new(),
             resampler_out: input_resampler
                 .as_ref()
-                .map(|r| r.output_buffer_allocate(true)),
+                .map(|r| vec![0.0_f64; r.output_frames_max().max(1)]),
             resample_queue: input_resampler
                 .as_ref()
                 .map(|_| Box::new(FixedAudioRing::new())),
@@ -1023,7 +1026,7 @@ impl DspLoop {
             short_queue,
             resampler_out: output_resampler
                 .as_ref()
-                .map(|r| r.output_buffer_allocate(true)),
+                .map(|r| vec![0.0_f64; r.output_frames_max().max(1)]),
             resample_queue: output_resampler
                 .as_ref()
                 .map(|_| Box::new(FixedAudioRing::new())),
@@ -1498,11 +1501,23 @@ impl InputStage {
             if read != input_frames_needed {
                 break;
             }
-            let in_slices = [&self.resampler_frame[..input_frames_needed]];
-            match resampler.process_into_buffer(&in_slices, outbuf, None) {
-                Ok((_nbr_in, nbr_out)) => {
-                    let channel_out = &outbuf[0];
-                    for &sample in channel_out.iter().take(nbr_out) {
+            let out_len = outbuf.len();
+            let result = match (
+                SequentialSlice::new(
+                    &self.resampler_frame[..input_frames_needed],
+                    1,
+                    input_frames_needed,
+                ),
+                SequentialSlice::new_mut(&mut outbuf[..], 1, out_len),
+            ) {
+                (Ok(in_adapter), Ok(mut out_adapter)) => resampler
+                    .process_into_buffer(&in_adapter, &mut out_adapter, None)
+                    .ok(),
+                _ => None,
+            };
+            match result {
+                Some((_nbr_in, nbr_out)) => {
+                    for &sample in outbuf.iter().take(nbr_out) {
                         if !self.block.push(sample as f32) {
                             shared
                                 .dsp
@@ -1516,7 +1531,7 @@ impl InputStage {
                         }
                     }
                 }
-                Err(_) => {
+                None => {
                     signal_input_resampler_failure(
                         shared.dsp.rt_error_code.as_ref(),
                         shared.stream.restart_requested.as_ref(),
@@ -3192,10 +3207,23 @@ impl OutputStage {
                         if read != input_frames_needed {
                             break;
                         }
-                        let in_slices = [&self.resampler_frame[..input_frames_needed]];
-                        match output_resampler.process_into_buffer(&in_slices, outbuf, None) {
-                            Ok((_nbr_in, nbr_out)) => {
-                                for &sample in outbuf[0].iter().take(nbr_out) {
+                        let out_len = outbuf.len();
+                        let result = match (
+                            SequentialSlice::new(
+                                &self.resampler_frame[..input_frames_needed],
+                                1,
+                                input_frames_needed,
+                            ),
+                            SequentialSlice::new_mut(&mut outbuf[..], 1, out_len),
+                        ) {
+                            (Ok(in_adapter), Ok(mut out_adapter)) => output_resampler
+                                .process_into_buffer(&in_adapter, &mut out_adapter, None)
+                                .ok(),
+                            _ => None,
+                        };
+                        match result {
+                            Some((_nbr_in, nbr_out)) => {
+                                for &sample in outbuf.iter().take(nbr_out) {
                                     if !self.resampled_scratch.push(sample as f32) {
                                         shared
                                             .dsp
@@ -3209,7 +3237,7 @@ impl OutputStage {
                                     }
                                 }
                             }
-                            Err(_) => {
+                            None => {
                                 // The dropped chunk is a hole in the output;
                                 // count it and rebuild the stream like the
                                 // input side does.
@@ -3459,24 +3487,31 @@ mod input_continuity_tests {
     #[test]
     fn input_gap_resampler_and_gate_reset_are_allocation_free() {
         let mut resampler = build_sinc_resampler(44_100, 48_000, RESAMPLER_CHUNK_SIZE).unwrap();
-        let mut output = resampler.output_buffer_allocate(true);
+        let out_cap = resampler.output_frames_max().max(1);
+        let mut output = vec![0.0_f64; out_cap];
+        let warm_in = [0.25_f64; RESAMPLER_CHUNK_SIZE];
+        let warm_adapter = SequentialSlice::new(&warm_in[..], 1, RESAMPLER_CHUNK_SIZE).unwrap();
+        let mut warm_out = SequentialSlice::new_mut(&mut output[..], 1, out_cap).unwrap();
         resampler
-            .process_into_buffer(&[&[0.25; RESAMPLER_CHUNK_SIZE]], &mut output, None)
+            .process_into_buffer(&warm_adapter, &mut warm_out, None)
             .unwrap();
         let mut gate = NoiseGate::new(-40.0, 10.0, 100.0, 48_000.0);
         #[cfg(feature = "vad")]
         gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(48_000, 0.5)));
         let mut audio = [0.1; 480];
         gate.process_block_inplace(&mut audio);
+        let zero_in = [0.0_f64; RESAMPLER_CHUNK_SIZE];
         crate::test_alloc::assert_no_allocations("input gap resampler and gate reset", || {
             resampler.reset();
             gate.reset_signal_state();
             audio.fill(0.0);
             gate.process_block_inplace(&mut audio);
+            let in_adapter = SequentialSlice::new(&zero_in[..], 1, RESAMPLER_CHUNK_SIZE).unwrap();
+            let mut out_adapter = SequentialSlice::new_mut(&mut output[..], 1, out_cap).unwrap();
             let (_, written) = resampler
-                .process_into_buffer(&[&[0.0; RESAMPLER_CHUNK_SIZE]], &mut output, None)
+                .process_into_buffer(&in_adapter, &mut out_adapter, None)
                 .unwrap();
-            assert!(output[0][..written].iter().all(|sample| *sample == 0.0));
+            assert!(output[..written].iter().all(|sample| *sample == 0.0));
             assert!(audio.iter().all(|sample| *sample == 0.0));
         });
     }
@@ -3618,7 +3653,7 @@ mod realtime_tests {
             RESAMPLER_CHUNK_SIZE,
         )
         .unwrap();
-        let resampler_out = resampler.output_buffer_allocate(true);
+        let resampler_out = vec![0.0_f64; resampler.output_frames_max().max(1)];
         let mut stage = OutputStage {
             producer: output_producer,
             monitor: monitor_producer,

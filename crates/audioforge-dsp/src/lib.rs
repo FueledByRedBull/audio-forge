@@ -14,12 +14,14 @@ pub mod compressor;
 pub mod deesser;
 pub mod eq;
 pub mod gate;
+pub mod input_cleanup;
 pub mod limiter;
 pub mod loudness;
 pub mod noise_suppressor;
 #[cfg(any(feature = "deepfilter", feature = "vad"))]
 pub mod ort_init;
 pub mod ranges;
+pub mod resampler;
 pub mod ring;
 pub mod rnnoise;
 pub mod rt;
@@ -51,9 +53,18 @@ pub use eq::{
     SUPPORTED_PASS_SLOPES_DB_PER_OCTAVE,
 };
 pub use gate::NoiseGate;
+pub use input_cleanup::{
+    apply_input_pre_filter, dc_block_coeffs, dc_block_response_db, new_input_pre_filter,
+    static_input_pre_filter_response_db, AdaptiveInputCleanupState, InputCleanupMode,
+    InputPreFilterState, INPUT_DC_BLOCK_CUTOFF_HZ, INPUT_PREFILTER_HZ, INPUT_PREFILTER_Q,
+};
 pub use limiter::Limiter;
 pub use loudness::{LoudnessError, LoudnessMeter};
-pub use noise_suppressor::{NoiseModel, NoiseSuppressionEngine, NoiseSuppressor};
+pub use noise_suppressor::{
+    ControlledNoiseSuppressionEngine, ControlledNoiseSuppressor, GateControl, NoiseModel,
+    NoiseSuppressionEngine, NoiseSuppressor,
+};
+pub use resampler::{MonoSincResampler, PRODUCT_RESAMPLER_SINC_LEN, RESAMPLER_CHUNK_SIZE};
 pub use ring::{AudioConsumer, AudioProducer, AudioRingBuffer};
 pub use rnnoise::{RNNoiseProcessor, RNNOISE_FRAME_SIZE};
 pub use rt::{FixedAudioBuffer, FixedAudioRing, TARGET_SAMPLE_RATE};

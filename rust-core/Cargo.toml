@@ -1,6 +1,6 @@
 [package]
 name = "mic_eq_core"
-version = "1.29.0"
+version = "1.30.0"
 edition = "2021"
 rust-version = "1.94"
 description = "High-performance DSP engine for AudioForge - real-time noise suppression and equalization"
@@ -18,7 +18,7 @@ audioforge-dsp = { path = "../crates/audioforge-dsp" }
 audioforge-apo-ipc = { path = "../crates/audioforge-apo-ipc" }
 
 # Audio resampling
-rubato = "0.14"  # High-quality resampling
+rubato = "5.1"  # High-quality resampling
 # FFT correlation for latency calibration; the version rubato already resolves.
 realfft = "3.5"
 

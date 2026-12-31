@@ -16,9 +16,10 @@ use cpal::{FromSample, SizedSample, Stream, StreamConfig};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
+use rubato::audioadapter_buffers::direct::SequentialSlice;
 use rubato::{
-    calculate_cutoff, Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
+    calculate_cutoff, Async, FixedAsync, Resampler, SincInterpolationParameters,
+    SincInterpolationType, WindowFunction,
 };
 
 use super::output::{AudioOutput, OutputStreamSetup};
@@ -114,36 +115,44 @@ fn resample_mono(samples: &[f32], source_rate: u32, target_rate: u32) -> Result<
     let window = WindowFunction::Blackman;
     let params = SincInterpolationParameters {
         sinc_len: PREVIEW_RESAMPLER_SINC_LEN,
-        f_cutoff: calculate_cutoff(PREVIEW_RESAMPLER_SINC_LEN, window),
+        f_cutoff: Some(calculate_cutoff(PREVIEW_RESAMPLER_SINC_LEN, window)),
         interpolation: SincInterpolationType::Cubic,
         oversampling_factor: 128,
         window,
     };
-    let mut resampler =
-        SincFixedIn::<f64>::new(ratio, 1.1, params, PREVIEW_RESAMPLER_CHUNK_SIZE, 1)
-            .map_err(|error| format!("failed to build preview resampler: {error}"))?;
+    let mut resampler = Async::<f64>::new_sinc(
+        ratio,
+        1.1,
+        &params,
+        PREVIEW_RESAMPLER_CHUNK_SIZE,
+        1,
+        FixedAsync::Input,
+    )
+    .map_err(|error| format!("failed to build preview resampler: {error}"))?;
     let delay = resampler.output_delay();
-    let mut input_buf = vec![vec![0.0_f64; PREVIEW_RESAMPLER_CHUNK_SIZE]];
-    let mut output_buf = resampler.output_buffer_allocate(true);
+    let mut input_buf = vec![0.0_f64; PREVIEW_RESAMPLER_CHUNK_SIZE];
+    let out_cap = resampler.output_frames_max().max(1);
+    let mut output_buf = vec![0.0_f64; out_cap];
     let mut produced = Vec::with_capacity(expected_len + delay + PREVIEW_RESAMPLER_CHUNK_SIZE);
 
     let mut offset = 0usize;
     while offset < samples.len() {
         let end = (offset + PREVIEW_RESAMPLER_CHUNK_SIZE).min(samples.len());
         let chunk_len = end - offset;
-        for (dst, &src) in input_buf[0][..chunk_len]
-            .iter_mut()
-            .zip(&samples[offset..end])
-        {
+        for (dst, &src) in input_buf[..chunk_len].iter_mut().zip(&samples[offset..end]) {
             *dst = if src.is_finite() { f64::from(src) } else { 0.0 };
         }
         if chunk_len < PREVIEW_RESAMPLER_CHUNK_SIZE {
-            input_buf[0][chunk_len..].fill(0.0);
+            input_buf[chunk_len..].fill(0.0);
         }
+        let in_adapter = SequentialSlice::new(&input_buf[..], 1, PREVIEW_RESAMPLER_CHUNK_SIZE)
+            .map_err(|error| format!("preview input adapter failed: {error}"))?;
+        let mut out_adapter = SequentialSlice::new_mut(&mut output_buf[..], 1, out_cap)
+            .map_err(|error| format!("preview output adapter failed: {error}"))?;
         let (_, out_frames) = resampler
-            .process_into_buffer(&input_buf, &mut output_buf, None)
+            .process_into_buffer(&in_adapter, &mut out_adapter, None)
             .map_err(|error| format!("preview resampling failed: {error}"))?;
-        for &value in &output_buf[0][..out_frames] {
+        for &value in &output_buf[..out_frames] {
             produced.push(if value.is_finite() { value as f32 } else { 0.0 });
         }
         offset = end;
@@ -151,15 +160,19 @@ fn resample_mono(samples: &[f32], source_rate: u32, target_rate: u32) -> Result<
 
     // Flush resampler delay tail with zeros.
     let needed_total = delay.saturating_add(expected_len);
-    input_buf[0].fill(0.0);
+    input_buf.fill(0.0);
     while produced.len() < needed_total {
+        let in_adapter = SequentialSlice::new(&input_buf[..], 1, PREVIEW_RESAMPLER_CHUNK_SIZE)
+            .map_err(|error| format!("preview flush input adapter failed: {error}"))?;
+        let mut out_adapter = SequentialSlice::new_mut(&mut output_buf[..], 1, out_cap)
+            .map_err(|error| format!("preview flush output adapter failed: {error}"))?;
         let (_, out_frames) = resampler
-            .process_into_buffer(&input_buf, &mut output_buf, None)
+            .process_into_buffer(&in_adapter, &mut out_adapter, None)
             .map_err(|error| format!("preview resampler flush failed: {error}"))?;
         if out_frames == 0 {
             break;
         }
-        for &value in &output_buf[0][..out_frames] {
+        for &value in &output_buf[..out_frames] {
             produced.push(if value.is_finite() { value as f32 } else { 0.0 });
         }
     }

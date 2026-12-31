@@ -5,9 +5,10 @@ use super::{
 };
 use crate::audio::rt::{store_rt_error, FixedAudioBuffer, RtErrorCode};
 use pyo3::prelude::*;
+use rubato::audioadapter_buffers::direct::SequentialSlice;
 use rubato::{
-    calculate_cutoff, Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
+    calculate_cutoff, Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters,
+    SincInterpolationType, WindowFunction,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
@@ -55,10 +56,8 @@ pub(super) fn smoothing_coeff_for_block(
     (-(block_samples as f32) / (sample_rate_hz * (time_constant_ms / 1000.0))).exp()
 }
 
-pub(super) fn clear_resampler_output_samples(output: &mut [Vec<f64>]) {
-    for channel in output {
-        channel.fill(0.0);
-    }
+pub(super) fn clear_resampler_output_samples(output: &mut [f64]) {
+    output.fill(0.0);
 }
 
 pub(super) fn signal_input_resampler_failure(
@@ -329,7 +328,7 @@ pub(super) fn build_sinc_resampler(
     input_rate: u32,
     output_rate: u32,
     chunk_size: usize,
-) -> Result<SincFixedIn<f64>, String> {
+) -> Result<Async<f64>, String> {
     build_sinc_resampler_with_quality(
         input_rate,
         output_rate,
@@ -349,16 +348,17 @@ fn build_sinc_resampler_with_quality(
     chunk_size: usize,
     sinc_len: usize,
     window: WindowFunction,
-) -> Result<SincFixedIn<f64>, String> {
+) -> Result<Async<f64>, String> {
     let ratio = output_rate as f64 / input_rate as f64;
     let params = SincInterpolationParameters {
         sinc_len,
-        f_cutoff: calculate_cutoff(sinc_len, window),
+        f_cutoff: Some(calculate_cutoff(sinc_len, window)),
         interpolation: SincInterpolationType::Cubic,
         oversampling_factor: 256,
         window,
     };
-    SincFixedIn::<f64>::new(ratio, 1.2, params, chunk_size, 1).map_err(|e| e.to_string())
+    Async::<f64>::new_sinc(ratio, 1.2, &params, chunk_size, 1, FixedAsync::Input)
+        .map_err(|e| e.to_string())
 }
 
 fn resampler_window_from_name(name: &str) -> Option<WindowFunction> {
@@ -417,33 +417,50 @@ pub fn simulate_product_resampler(
     let delay = resampler.output_delay();
     let expected_frames =
         ((samples.len() as f64 * output_rate as f64) / input_rate as f64).round() as usize;
-    let mut output_buffer = resampler.output_buffer_allocate(true);
+    let out_cap = resampler.output_frames_max().max(1);
+    let mut output_buffer = vec![0.0_f64; out_cap];
     let mut output = Vec::with_capacity(expected_frames.saturating_add(delay));
     let mut block_times_ns = Vec::new();
     let mut remaining = samples.as_slice();
 
     while remaining.len() >= resampler.input_frames_next() {
+        let needed = resampler.input_frames_next();
+        let in_adapter = SequentialSlice::new(&remaining[..needed], 1, needed)
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+        let mut out_adapter = SequentialSlice::new_mut(&mut output_buffer[..], 1, out_cap)
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
         let started = Instant::now();
         let (consumed, produced) = resampler
-            .process_into_buffer(&[remaining], &mut output_buffer, None)
+            .process_into_buffer(&in_adapter, &mut out_adapter, None)
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
         block_times_ns.push(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-        output.extend_from_slice(&output_buffer[0][..produced]);
+        output.extend_from_slice(&output_buffer[..produced]);
         remaining = &remaining[consumed..];
     }
     if !remaining.is_empty() {
+        let in_adapter = SequentialSlice::new(remaining, 1, remaining.len())
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+        let mut out_adapter = SequentialSlice::new_mut(&mut output_buffer[..], 1, out_cap)
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+        let indexing = Indexing::new().partial_len(remaining.len());
         let started = Instant::now();
         let (_consumed, produced) = resampler
-            .process_partial_into_buffer(Some(&[remaining]), &mut output_buffer, None)
+            .process_into_buffer(&in_adapter, &mut out_adapter, Some(&indexing))
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
         block_times_ns.push(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-        output.extend_from_slice(&output_buffer[0][..produced]);
+        output.extend_from_slice(&output_buffer[..produced]);
     }
     let flush_target = expected_frames.saturating_add(delay);
+    let empty_input: [f64; 0] = [];
+    let flush_indexing = Indexing::new().partial_len(0);
     while output.len() < flush_target {
+        let in_adapter = SequentialSlice::new(&empty_input[..], 1, 0)
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+        let mut out_adapter = SequentialSlice::new_mut(&mut output_buffer[..], 1, out_cap)
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
         let started = Instant::now();
         let (_consumed, produced) = resampler
-            .process_partial_into_buffer::<&[f64], _>(None, &mut output_buffer, None)
+            .process_into_buffer(&in_adapter, &mut out_adapter, Some(&flush_indexing))
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
         block_times_ns.push(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         if produced == 0 {
@@ -451,7 +468,7 @@ pub fn simulate_product_resampler(
                 "resampler flush produced no frames before reaching the expected length",
             ));
         }
-        output.extend_from_slice(&output_buffer[0][..produced]);
+        output.extend_from_slice(&output_buffer[..produced]);
     }
 
     Ok((output, delay, expected_frames, block_times_ns))
@@ -506,12 +523,9 @@ pub fn product_resampler_configuration() -> PyResult<(usize, String, String, usi
 #[inline]
 pub(super) fn has_resampler_output_capacity<const N: usize>(
     scratch: &FixedAudioBuffer<f32, N>,
-    outbuf: &[Vec<f64>],
+    outbuf: &[f64],
 ) -> bool {
-    outbuf
-        .first()
-        .map(|channel| scratch.remaining() >= channel.len())
-        .unwrap_or(false)
+    !outbuf.is_empty() && scratch.remaining() >= outbuf.len()
 }
 
 #[cfg(test)]

@@ -1296,6 +1296,33 @@ impl DeepFilterProcessor {
         self.has_backend() && !self.backend_failed
     }
 
+    /// True when inference runs asynchronously on a dedicated worker thread
+    /// (adding one 480-sample transit frame of steady-state latency in polled hosts).
+    #[inline]
+    pub fn uses_worker(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// Discard up to `count` oldest queued wet output samples without allocating,
+    /// returning how many samples were dropped. Used by polled hosts (e.g. APO)
+    /// to prevent permanent latency ratcheting after a late worker frame.
+    #[inline]
+    pub fn drop_oldest_output(&mut self, count: usize) -> usize {
+        let mut remaining = count.min(self.output_buffer.len());
+        let mut dropped = 0;
+        let mut discard = [0.0_f32; DEEPFILTER_FRAME_SIZE];
+        while remaining > 0 {
+            let chunk = remaining.min(discard.len());
+            let popped = self.output_buffer.pop_into(&mut discard[..chunk]);
+            if popped == 0 {
+                break;
+            }
+            dropped += popped;
+            remaining -= popped;
+        }
+        dropped
+    }
+
     /// Get load/runtime error if the backend is unavailable.
     pub fn backend_error(&self) -> Option<&str> {
         self.load_error

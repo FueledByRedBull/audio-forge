@@ -10,6 +10,7 @@
 //! (`vad_available = false`, `df_available = false`) while RNNoise and all
 //! classical DSP stages keep running unaffected.
 
+use audioforge_apo_ipc::heartbeat::current_tick_ms;
 use audioforge_dsp::deepfilter_ffi::{
     configure_app_owned_paths, set_worker_thread_hooks, DeepFilterModel, DeepFilterProcessor,
     DeepFilterRuntimeConfig, WorkerGuard, WorkerThreadHooks,
@@ -19,7 +20,7 @@ use audioforge_dsp::ort_init;
 use audioforge_dsp::vad::SileroVAD;
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -156,6 +157,7 @@ pub struct NeuralSharedState {
     pub suppressor_strength: Arc<AtomicU32>,
     sample_rate: AtomicU32,
     vad_probability_bits: AtomicU32,
+    vad_last_update_ms: AtomicU64,
     vad_available: AtomicBool,
     vad_enabled: AtomicBool,
     vad_threshold_bits: AtomicU32,
@@ -208,14 +210,17 @@ impl NeuralSharedState {
             suppressor_strength: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             sample_rate: AtomicU32::new(0),
             vad_probability_bits: AtomicU32::new(0.0_f32.to_bits()),
+            vad_last_update_ms: AtomicU64::new(0),
             vad_available: AtomicBool::new(false),
             vad_enabled: AtomicBool::new(false),
             vad_threshold_bits: AtomicU32::new(0.48_f32.to_bits()),
             vad_pre_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             df_ll_available: AtomicBool::new(false),
             df_std_available: AtomicBool::new(false),
-            df_ll_needed: AtomicBool::new(true),
-            df_std_needed: AtomicBool::new(true),
+            // Lazy by default: ONNX Runtime and DeepFilter/Silero sessions are
+            // only initialized when the active parameters actually request them.
+            df_ll_needed: AtomicBool::new(false),
+            df_std_needed: AtomicBool::new(false),
             pending_df_ll: AtomicPtr::new(null_mut()),
             pending_df_std: AtomicPtr::new(null_mut()),
             ort_ready: AtomicBool::new(false),
@@ -309,6 +314,46 @@ impl NeuralSharedState {
     #[inline]
     pub fn vad_probability(&self) -> f32 {
         f32::from_bits(self.vad_probability_bits.load(Ordering::Acquire))
+    }
+
+    /// Monotonic tick (ms) of the last completed Silero VAD inference (`0` if none).
+    #[inline]
+    pub fn vad_last_update_ms(&self) -> u64 {
+        self.vad_last_update_ms.load(Ordering::Acquire)
+    }
+
+    /// Smooth freshness reliability in `[0.0, 1.0]` matching `DspLoop`'s
+    /// 500 ms staleness window (`1.0` <= 250 ms, smoothstep to `0.0` at 500 ms).
+    #[inline]
+    pub fn vad_reliability(&self, now_ms: u64) -> f64 {
+        if !self.is_vad_available() {
+            return 0.0;
+        }
+        let last_ms = self.vad_last_update_ms.load(Ordering::Acquire);
+        if last_ms == 0 {
+            return 0.0;
+        }
+        const STALE_MS: u64 = 500;
+        const HALF_STALE_MS: u64 = STALE_MS / 2;
+        let age_ms = now_ms.saturating_sub(last_ms);
+        if age_ms > STALE_MS {
+            return 0.0;
+        }
+        if age_ms <= HALF_STALE_MS {
+            return 1.0;
+        }
+        let t = (1.0 - (age_ms - HALF_STALE_MS) as f64 / HALF_STALE_MS as f64).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    #[inline]
+    pub fn is_df_ll_requested(&self) -> bool {
+        self.df_ll_needed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_df_std_requested(&self) -> bool {
+        self.df_std_needed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -536,38 +581,45 @@ fn run_neural_worker(shared: Arc<NeuralSharedState>) {
         return;
     };
 
-    if ort_init::init_from_dir(&dll_dir).is_err() {
-        return;
-    }
-    shared.ort_ready.store(true, Ordering::Release);
-
     let models_dir = dll_dir.join("models");
-    let df_paths_ready = if let Some(models_str) = models_dir.to_str() {
-        if configure_app_owned_paths(None, Some(models_str)).is_ok() {
-            audioforge_dsp::noise_suppressor::enable_deepfilter_programmatically();
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    if df_paths_ready {
-        if shared.df_ll_needed.swap(false, Ordering::AcqRel) {
-            try_build_and_publish_df(&shared, DeepFilterModel::LowLatency);
-        }
-        if shared.df_std_needed.swap(false, Ordering::AcqRel) {
-            try_build_and_publish_df(&shared, DeepFilterModel::Standard);
-        }
-    }
-
     let vad_path = models_dir.join("silero_vad.onnx");
+    let mut ort_initialized = false;
+    let mut ort_init_failed = false;
+    let mut df_paths_ready = false;
     let mut vad: Option<SileroVAD> = None;
     let mut active_vad_rate: u32 = 0;
 
     let mut scratch = vec![0.0_f32; 2048];
     while !shared.stop.load(Ordering::Acquire) {
+        let need_ll = shared.df_ll_needed.load(Ordering::Acquire);
+        let need_std = shared.df_std_needed.load(Ordering::Acquire);
+        let need_vad = shared.vad_enabled.load(Ordering::Acquire);
+
+        // Lazy initialization: stay completely dormant (0 ONNX sessions, ~0 MB
+        // overhead, 0% CPU) until a neural feature is actually enabled.
+        if !ort_initialized {
+            if ort_init_failed || (!need_ll && !need_std && !need_vad) {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            if ort_init::init_from_dir(&dll_dir).is_err() {
+                ort_init_failed = true;
+                continue;
+            }
+            ort_initialized = true;
+            shared.ort_ready.store(true, Ordering::Release);
+            df_paths_ready = if let Some(models_str) = models_dir.to_str() {
+                if configure_app_owned_paths(None, Some(models_str)).is_ok() {
+                    audioforge_dsp::noise_suppressor::enable_deepfilter_programmatically();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+        }
+
         if df_paths_ready {
             if shared.df_ll_needed.swap(false, Ordering::AcqRel) {
                 try_build_and_publish_df(&shared, DeepFilterModel::LowLatency);
@@ -577,10 +629,17 @@ fn run_neural_worker(shared: Arc<NeuralSharedState>) {
             }
         }
 
-        // Construct or rebuild Silero VAD strictly with the real negotiated
-        // stream sample rate published by `LockForProcess` (never hardcoded 48 kHz).
+        if !need_vad {
+            // Drain any stale audio silently so it does not lag if VAD is enabled later.
+            let _ = shared.vad_ring.pop_into(&mut scratch);
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+
+        // Construct or rebuild Silero VAD strictly on demand and with the real
+        // negotiated stream sample rate published by `LockForProcess`.
         let requested_sr = shared.sample_rate();
-        if requested_sr != 0 && requested_sr != active_vad_rate {
+        if requested_sr != 0 && (vad.is_none() || requested_sr != active_vad_rate) {
             active_vad_rate = requested_sr;
             vad = if vad_path.is_file() {
                 let initial_threshold =
@@ -600,9 +659,6 @@ fn run_neural_worker(shared: Arc<NeuralSharedState>) {
         let Some(vad_engine) = vad.as_mut() else {
             continue;
         };
-        if !shared.vad_enabled.load(Ordering::Acquire) {
-            continue;
-        }
         let threshold = f32::from_bits(shared.vad_threshold_bits.load(Ordering::Acquire));
         let pre_gain = f32::from_bits(shared.vad_pre_gain_bits.load(Ordering::Acquire));
         vad_engine.set_threshold(threshold);
@@ -613,6 +669,9 @@ fn run_neural_worker(shared: Arc<NeuralSharedState>) {
                 shared
                     .vad_probability_bits
                     .store(prob.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+                shared
+                    .vad_last_update_ms
+                    .store(current_tick_ms(), Ordering::Release);
             }
             Ok(None) => {}
             Err(_) => {
@@ -628,17 +687,25 @@ mod remediation_tests {
     use super::*;
 
     #[test]
-    fn neural_shared_state_starts_unnegotiated_with_empty_df_slots() {
+    fn neural_shared_state_starts_unnegotiated_and_lazy_without_eager_df_requests() {
         let shared = NeuralSharedState::new();
         assert_eq!(shared.sample_rate(), 0);
+        assert!(!shared.is_ort_ready());
+        assert!(!shared.is_df_ll_requested());
+        assert!(!shared.is_df_std_requested());
         assert!(shared.try_take_df_ll().is_none());
         assert!(shared.try_take_df_std().is_none());
+        assert_eq!(shared.vad_reliability(1000), 0.0);
 
         shared.set_sample_rate(44_100);
         assert_eq!(shared.sample_rate(), 44_100);
 
         shared.set_sample_rate(96_000);
         assert_eq!(shared.sample_rate(), 96_000);
+
+        shared.request_df_ll();
+        assert!(shared.is_df_ll_requested());
+        assert!(!shared.is_df_std_requested());
     }
 
     #[test]

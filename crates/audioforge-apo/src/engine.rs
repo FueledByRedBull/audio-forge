@@ -30,16 +30,23 @@ use audioforge_apo_ipc::abi::{
 use audioforge_apo_ipc::heartbeat::{current_boot_id_hash, current_tick_ms};
 use audioforge_apo_ipc::mapping::MappedApoState;
 use audioforge_dsp::aec3::{Aec3Processor, AecSuppressionMode, AEC3_FRAME_SIZE, AEC3_SAMPLE_RATE};
-use audioforge_dsp::biquad::{Biquad, BiquadType};
-use audioforge_dsp::compressor::Compressor;
-use audioforge_dsp::deepfilter_ffi::{AdaptiveLadderTier, DeepFilterProcessor};
+use audioforge_dsp::biquad::Biquad;
+use audioforge_dsp::compressor::{AutoMakeupActivityInput, Compressor};
+use audioforge_dsp::deepfilter_ffi::{
+    AdaptiveLadderTier, DeepFilterProcessor, DEEPFILTER_FRAME_SIZE,
+};
 use audioforge_dsp::deesser::DeEsser;
 use audioforge_dsp::eq::{EqBandConfig, EqFilterType, ParametricEQ};
 use audioforge_dsp::gate::NoiseGate;
+use audioforge_dsp::input_cleanup::{
+    apply_input_pre_filter, new_input_pre_filter, AdaptiveInputCleanupState, InputCleanupMode,
+    InputPreFilterState,
+};
 use audioforge_dsp::limiter::Limiter;
-use audioforge_dsp::noise_suppressor::NoiseSuppressor;
-use audioforge_dsp::rnnoise::RNNoiseProcessor;
-use audioforge_dsp::rt::FixedAudioRing;
+use audioforge_dsp::noise_suppressor::{ControlledNoiseSuppressor, GateControl, NoiseSuppressor};
+use audioforge_dsp::resampler::{MonoSincResampler, RESAMPLER_CHUNK_SIZE};
+use audioforge_dsp::rnnoise::{RNNoiseProcessor, RNNOISE_FRAME_SIZE};
+use audioforge_dsp::rt::{FixedAudioRing, TARGET_SAMPLE_RATE};
 use audioforge_dsp::true_peak::TruePeakLimiter;
 use audioforge_dsp::vad::{GateMode, VadAutoGate};
 use audioforge_dsp::voice_guard::{VoiceGuard, VoiceGuardConfig};
@@ -61,6 +68,16 @@ const VG_DRY_RING_CAPACITY: usize = 16_384;
 
 /// Maximum channels tracked in the stack-local polarity table for `phase_safe_mono`.
 const MAX_PHASE_SAFE_CHANNELS: usize = 8;
+
+/// Measured algorithmic latency of WebRTC AEC3 (`sonora`) 3-band splitting
+/// filter + 64-sample block framing at 48 kHz (9.0 ms).
+const AEC3_ALGORITHMIC_DELAY_SAMPLES: usize = 432;
+
+/// Duration of click-free mute/unmute linear ramp in seconds (1.5 ms = 72 @ 48 kHz).
+const MUTE_FADE_SECONDS: f64 = 0.0015;
+
+/// Duration of click-free state-transition crossfade in seconds (6.0 ms = 288 @ 48 kHz).
+const TRANSITION_FADE_SECONDS: f64 = 0.006;
 
 /// Query `QueryPerformanceFrequency` once at non-RT object initialization.
 fn query_qpc_frequency_hz() -> u64 {
@@ -463,6 +480,29 @@ impl MonoFifo {
         }
         count
     }
+
+    #[inline]
+    fn drop_front(&mut self, count: usize) -> usize {
+        let dropped = count.min(self.len);
+        self.head = (self.head + dropped) % self.data.len();
+        self.len -= dropped;
+        if self.len == 0 {
+            self.head = 0;
+        }
+        dropped
+    }
+
+    #[inline]
+    fn push_zeros(&mut self, count: usize) -> usize {
+        let cap = self.data.len();
+        let n = count.min(cap.saturating_sub(self.len));
+        for i in 0..n {
+            let idx = (self.head + self.len + i) % cap;
+            self.data[idx] = 0.0;
+        }
+        self.len += n;
+        n
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -489,6 +529,7 @@ pub struct ApoEngine {
     is_aec_mfx: bool,
     active_slot: u32,
     sample_rate: u32,
+    engine_sample_rate: u32,
     channels: u32,
     max_frames: usize,
     locked: bool,
@@ -512,8 +553,15 @@ pub struct ApoEngine {
     last_params_seq: u64,
     has_applied_params: bool,
 
-    // Canonical DSP stages.
-    cleanup_hpf: Biquad,
+    // Optional streaming 44.1/96/etc <-> 48 kHz sinc resamplers (None at 48 kHz).
+    in_resampler: Option<MonoSincResampler>,
+    out_resampler: Option<MonoSincResampler>,
+    resampler_cushion_host: usize,
+
+    // Canonical DSP stages (running at `engine_sample_rate`, 48 kHz whenever resampled).
+    pre_filter_state: InputPreFilterState,
+    pre_filter: Biquad,
+    adaptive_cleanup: AdaptiveInputCleanupState,
     aec3: Option<Aec3Processor>,
     aec_in_fifo: MonoFifo,
     aec_out_fifo: MonoFifo,
@@ -526,15 +574,21 @@ pub struct ApoEngine {
     last_aec_active: bool,
 
     gate: NoiseGate,
+    gate_controls: Vec<GateControl>,
     suppressor_strength: Arc<AtomicU32>,
     rnnoise: RNNoiseProcessor,
     df_ll: Option<Box<DeepFilterProcessor>>,
     df_std: Option<Box<DeepFilterProcessor>>,
     active_suppressor: ActiveSuppressor,
+    ns_out_fifo: MonoFifo,
+    ns_cushion_primed: bool,
+    ns_cushion_samples: usize,
+    ns_prev_underran: bool,
 
     voice_guard: VoiceGuard,
     vg_dry_ring: Box<FixedAudioRing<f32, VG_DRY_RING_CAPACITY>>,
     vg_dry_seeded_latency: usize,
+    prev_vg_click_enabled: bool,
     deesser: DeEsser,
     correction_eq: ParametricEQ,
     tone_eq: ParametricEQ,
@@ -542,6 +596,19 @@ pub struct ApoEngine {
     warmth: WarmthProcessor,
     limiter: Limiter,
     true_peak_limiter: TruePeakLimiter,
+    last_true_peak_gr_db: f32,
+
+    // Click-free mute ramp and discontinuity crossfade state (strict zero alloc).
+    mute_gain: f32,
+    mute_step: f32,
+    last_emitted_mono: f32,
+    last_post_vg_mono: f32,
+    transition_fade_total: usize,
+    transition_fade_remaining: usize,
+    transition_fade_start: f32,
+    stage_fade_total: usize,
+    stage_fade_remaining: usize,
+    stage_fade_start: f32,
 
     // Preallocated scratch buffers (resized ONLY in `lock_for_process`).
     mono_in: Vec<f32>,
@@ -586,6 +653,7 @@ impl ApoEngine {
                 APO_SLOT_EFX
             },
             sample_rate: AEC3_SAMPLE_RATE,
+            engine_sample_rate: TARGET_SAMPLE_RATE,
             channels: 1,
             max_frames: 0,
             locked: false,
@@ -602,13 +670,12 @@ impl ApoEngine {
             params: ApoParams::default(),
             last_params_seq: u64::MAX,
             has_applied_params: false,
-            cleanup_hpf: Biquad::new(
-                BiquadType::HighPass,
-                20.0,
-                0.0,
-                std::f64::consts::FRAC_1_SQRT_2,
-                sr,
-            ),
+            in_resampler: None,
+            out_resampler: None,
+            resampler_cushion_host: 0,
+            pre_filter_state: InputPreFilterState::new(sr),
+            pre_filter: new_input_pre_filter(sr),
+            adaptive_cleanup: AdaptiveInputCleanupState::new(sr as f32),
             aec3: None,
             aec_in_fifo: MonoFifo::new(AEC_FIFO_CAPACITY),
             aec_out_fifo: MonoFifo::new(AEC_FIFO_CAPACITY),
@@ -620,14 +687,20 @@ impl ApoEngine {
             last_aec_delay_ms: 0.0,
             last_aec_active: false,
             gate,
+            gate_controls: Vec::new(),
             suppressor_strength: Arc::clone(&suppressor_strength),
             rnnoise: RNNoiseProcessor::new(suppressor_strength),
             df_ll: None,
             df_std: None,
             active_suppressor: ActiveSuppressor::RNNoise,
+            ns_out_fifo: MonoFifo::new(RNNOISE_FRAME_SIZE * 6),
+            ns_cushion_primed: false,
+            ns_cushion_samples: 0,
+            ns_prev_underran: false,
             voice_guard: VoiceGuard::new(sr),
             vg_dry_ring: Box::new(FixedAudioRing::new()),
             vg_dry_seeded_latency: 0,
+            prev_vg_click_enabled: false,
             deesser: DeEsser::new(sr),
             correction_eq: ParametricEQ::new(sr),
             tone_eq: ParametricEQ::new(sr),
@@ -635,6 +708,17 @@ impl ApoEngine {
             warmth: WarmthProcessor::new(sr),
             limiter: Limiter::default_settings(sr),
             true_peak_limiter: TruePeakLimiter::default_settings(sr as f32),
+            last_true_peak_gr_db: 0.0,
+            mute_gain: 1.0,
+            mute_step: 1.0 / (sr * MUTE_FADE_SECONDS).round().max(1.0) as f32,
+            last_emitted_mono: 0.0,
+            last_post_vg_mono: 0.0,
+            transition_fade_total: (sr * TRANSITION_FADE_SECONDS).round().max(1.0) as usize,
+            transition_fade_remaining: 0,
+            transition_fade_start: 0.0,
+            stage_fade_total: (sr * TRANSITION_FADE_SECONDS).round().max(1.0) as usize,
+            stage_fade_remaining: 0,
+            stage_fade_start: 0.0,
             mono_in: Vec::new(),
             mono_dry: Vec::new(),
             mono_dry_aligned: Vec::new(),
@@ -642,7 +726,6 @@ impl ApoEngine {
             ns_scratch: Vec::new(),
             processed_blocks: 0,
         };
-        engine.cleanup_hpf.set_enabled(false);
         engine.apply_params_internal(engine.params);
         engine
     }
@@ -729,41 +812,149 @@ impl ApoEngine {
     }
 
     #[inline]
-    fn active_suppressor_latency_samples(&self) -> usize {
+    fn needs_suppressor_cushion(&self, block_frames: usize) -> bool {
+        if self.in_resampler.is_some() {
+            return true;
+        }
+        let n = block_frames;
+        if n == 0 {
+            return false;
+        }
+        // Async worker DeepFilter delivers 480-sample frames on a background
+        // thread, so any host block smaller than 480 (including divisors like
+        // 240) also needs a 480-sample cushion to avoid mid-stream starvation.
+        let is_worker_df = match self.active_suppressor {
+            ActiveSuppressor::DeepFilterLl => self.df_ll.as_ref().is_some_and(|p| p.uses_worker()),
+            ActiveSuppressor::DeepFilterStd => {
+                self.df_std.as_ref().is_some_and(|p| p.uses_worker())
+            }
+            _ => false,
+        };
+        if is_worker_df && n != DEEPFILTER_FRAME_SIZE {
+            return true;
+        }
+        !(n.is_multiple_of(RNNOISE_FRAME_SIZE) || RNNOISE_FRAME_SIZE.is_multiple_of(n))
+    }
+
+    #[inline]
+    fn true_suppressor_latency_samples(&self, include_projected_cushion: bool) -> usize {
         if self.params.suppressor_enabled == 0 {
             return 0;
         }
-        match self.active_suppressor {
-            ActiveSuppressor::RNNoise => audioforge_dsp::RNNOISE_FRAME_SIZE,
-            ActiveSuppressor::DeepFilterLl => {
-                self.df_ll.as_ref().map_or(0, |p| p.latency_samples())
-            }
-            ActiveSuppressor::DeepFilterStd => {
-                self.df_std.as_ref().map_or(0, |p| p.latency_samples())
-            }
+        let cushion = if self.ns_cushion_primed {
+            self.ns_cushion_samples
+        } else if include_projected_cushion
+            && self.locked
+            && self.needs_suppressor_cushion(self.max_frames)
+        {
+            RNNOISE_FRAME_SIZE
+        } else {
+            0
+        };
+        let base = match self.active_suppressor {
+            ActiveSuppressor::RNNoise => RNNOISE_FRAME_SIZE,
+            ActiveSuppressor::DeepFilterLl => self.df_ll.as_ref().map_or(0, |p| {
+                p.latency_samples()
+                    + if p.uses_worker() {
+                        DEEPFILTER_FRAME_SIZE
+                    } else {
+                        0
+                    }
+            }),
+            ActiveSuppressor::DeepFilterStd => self.df_std.as_ref().map_or(0, |p| {
+                p.latency_samples()
+                    + if p.uses_worker() {
+                        DEEPFILTER_FRAME_SIZE
+                    } else {
+                        0
+                    }
+            }),
             ActiveSuppressor::None => 0,
+        };
+        if base == 0 {
+            0
+        } else {
+            base + cushion
         }
+    }
+
+    #[inline]
+    fn arm_transition_fade(&mut self) {
+        // Crossfade immediately after suppressor/VoiceGuard (before EQ,
+        // Compressor, Limiter, and TruePeakLimiter) so downstream lookahead
+        // filters never ring on a latency step jump.
+        self.stage_fade_remaining = self.stage_fade_total;
+        self.stage_fade_start = self.last_post_vg_mono;
+        self.transition_fade_remaining = self.transition_fade_total;
+        self.transition_fade_start = self.last_emitted_mono;
+    }
+
+    /// Flush stale audio delay lines once mute has ramped cleanly to zero so
+    /// unmuting never leaks pre-mute speech or clicks on stale suppressor/limiter state.
+    fn flush_audio_on_mute_settle(&mut self) {
+        self.rnnoise.soft_reset();
+        if let Some(df) = self.df_ll.as_mut() {
+            df.soft_reset();
+        }
+        if let Some(df) = self.df_std.as_mut() {
+            df.soft_reset();
+        }
+        self.ns_out_fifo.clear();
+        self.ns_cushion_primed = false;
+        self.ns_cushion_samples = 0;
+        self.ns_prev_underran = false;
+        self.aec_in_fifo.clear();
+        self.aec_out_fifo.clear();
+        self.aec_general_primed = false;
+        self.voice_guard.reset();
+        self.vg_dry_ring.clear();
+        self.vg_dry_seeded_latency = 0;
+        self.limiter.reset();
+        self.true_peak_limiter.reset();
+        self.last_true_peak_gr_db = 0.0;
     }
 
     /// Estimated algorithmic latency in 100-nanosecond units (`HNSTIME`).
     pub fn latency_hns(&self) -> i64 {
-        let sr = self.sample_rate.max(1) as u64;
-        let mut samples = self.active_suppressor_latency_samples() as u64;
-        samples += self.voice_guard.latency_samples() as u64;
-        if self.params.limiter_enabled != 0 {
-            samples += self.limiter.lookahead_samples() as u64;
-            if self.params.limiter_careful_output_enabled != 0 {
-                samples += self.true_peak_limiter.lookahead_samples() as u64;
+        let engine_sr = self.engine_sample_rate.max(1) as u64;
+        let host_sr = self.sample_rate.max(1) as u64;
+
+        let mut engine_samples: u64 = 0;
+        if self.is_aec_mfx && self.params.aec_enabled != 0 && self.aec3.is_some() {
+            engine_samples += AEC3_ALGORITHMIC_DELAY_SAMPLES as u64;
+            if self.aec_general_primed
+                || (self.locked
+                    && (self.in_resampler.is_some()
+                        || (self.max_frames > 0 && self.max_frames != AEC3_FRAME_SIZE)))
+            {
+                engine_samples += AEC3_FRAME_SIZE as u64;
             }
         }
-        ((samples * 10_000_000) / sr) as i64
+        engine_samples += self.true_suppressor_latency_samples(true) as u64;
+        engine_samples += self.voice_guard.latency_samples() as u64;
+        if self.params.limiter_enabled != 0 {
+            engine_samples += self.limiter.lookahead_samples() as u64;
+            if self.params.limiter_careful_output_enabled != 0 {
+                engine_samples += self.true_peak_limiter.lookahead_samples() as u64;
+            }
+        }
+
+        let mut host_samples: u64 = 0;
+        if self.in_resampler.is_some() && self.out_resampler.is_some() {
+            // `roundtrip_cushion_samples` already accounts for both chunk
+            // accumulation and the initial FIR fill offset emitted as silence.
+            host_samples += self.resampler_cushion_host as u64;
+        }
+
+        let engine_hns = (engine_samples * 10_000_000) / engine_sr;
+        let host_hns = (host_samples * 10_000_000) / host_sr;
+        (engine_hns + host_hns) as i64
     }
 
     /// Preallocate all DSP stages, scratch buffers, and `input_backup` for the
     /// negotiated stream format. Must never be called from `APOProcess`.
     pub fn lock_for_process(&mut self, sample_rate: u32, channels: u32, max_frames: usize) {
         let sr_u32 = sample_rate.max(8_000);
-        let sr = sr_u32 as f64;
         let ch = channels.max(1);
         let frames = max_frames.max(1);
         let total_samples = frames.saturating_mul(ch as usize);
@@ -774,54 +965,100 @@ impl ApoEngine {
         self.boot_id_hash = current_boot_id_hash();
         let _ = current_tick_ms(); // Pre-initialize monotonic clock state outside RT.
 
-        // Rebuild rate-dependent DSP stages cleanly.
-        self.cleanup_hpf = Biquad::new(
-            BiquadType::HighPass,
-            20.0,
-            0.0,
-            std::f64::consts::FRAC_1_SQRT_2,
-            sr,
-        );
+        // When the capture endpoint runs at a non-48 kHz rate (e.g. 44.1 kHz or
+        // 96 kHz), stage mono capture through preallocated product sinc resamplers
+        // so RNNoise, DeepFilterNet3, Silero VAD, and WebRTC AEC3 all run at
+        // canonical 48 kHz with zero RT allocations and zero mid-stream dropouts.
+        let scaled_48k_frames = ((frames.saturating_add(RESAMPLER_CHUNK_SIZE) as u64)
+            .saturating_mul(u64::from(TARGET_SAMPLE_RATE)))
+        .div_ceil(u64::from(sr_u32)) as usize
+            + RESAMPLER_CHUNK_SIZE * 2;
+        let engine_max_frames = frames.max(scaled_48k_frames);
+
+        if sr_u32 != TARGET_SAMPLE_RATE {
+            match (
+                MonoSincResampler::new(sr_u32, TARGET_SAMPLE_RATE, frames),
+                MonoSincResampler::new(TARGET_SAMPLE_RATE, sr_u32, engine_max_frames),
+            ) {
+                (Ok(in_r), Ok(mut out_r)) => {
+                    let cushion = MonoSincResampler::roundtrip_cushion_samples(
+                        &in_r,
+                        &out_r,
+                        sr_u32,
+                        TARGET_SAMPLE_RATE,
+                    );
+                    out_r.prime_output_silence(cushion);
+                    self.in_resampler = Some(in_r);
+                    self.out_resampler = Some(out_r);
+                    self.resampler_cushion_host = cushion;
+                    self.engine_sample_rate = TARGET_SAMPLE_RATE;
+                }
+                _ => {
+                    self.in_resampler = None;
+                    self.out_resampler = None;
+                    self.resampler_cushion_host = 0;
+                    self.engine_sample_rate = sr_u32;
+                }
+            }
+        } else {
+            self.in_resampler = None;
+            self.out_resampler = None;
+            self.resampler_cushion_host = 0;
+            self.engine_sample_rate = TARGET_SAMPLE_RATE;
+        }
+
+        let engine_sr_u32 = self.engine_sample_rate;
+        let sr = engine_sr_u32 as f64;
+        let host_sr_f64 = sr_u32 as f64;
+
+        // Rebuild rate-dependent DSP stages cleanly at the canonical engine rate.
+        self.pre_filter_state = InputPreFilterState::new(sr);
+        self.pre_filter = new_input_pre_filter(sr);
+        self.adaptive_cleanup = AdaptiveInputCleanupState::new(sr as f32);
+
         let mut gate = NoiseGate::new(-40.0, 10.0, 100.0, sr);
-        gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(sr_u32, 0.48)));
+        gate.set_vad_auto_gate(Some(VadAutoGate::without_backend(engine_sr_u32, 0.48)));
         self.gate = gate;
 
         self.rnnoise = RNNoiseProcessor::new(Arc::clone(&self.suppressor_strength));
 
-        // Publish the negotiated stream rate so the background NeuralLoader
-        // constructs Silero VAD at the real stream rate (never hardcoded 48 kHz).
-        self.neural.set_sample_rate(sr_u32);
+        // Publish the internal audio rate fed into `vad_ring` so Silero VAD
+        // always matches the exact stream rate of the samples it receives.
+        self.neural.set_sample_rate(engine_sr_u32);
 
-        // Claim any DeepFilter processors already built off-RT; if still
-        // loading (or retired on a previous unlock), request off-RT construction
-        // and let `process_block` promote them lock-free when ready.
+        // Claim any DeepFilter processors already built off-RT without eagerly
+        // requesting unused ONNX models (lazy loading happens in
+        // `refresh_active_suppressor` only when selected).
         if self.df_ll.is_none() {
             if let Some(proc) = self.neural.try_take_df_ll() {
                 self.df_ll = Some(proc);
-            } else {
-                self.neural.request_df_ll();
             }
         }
         if self.df_std.is_none() {
             if let Some(proc) = self.neural.try_take_df_std() {
                 self.df_std = Some(proc);
-            } else {
-                self.neural.request_df_std();
             }
         }
 
-        self.aec3 = if self.is_aec_mfx && sr_u32 == AEC3_SAMPLE_RATE {
+        self.aec3 = if self.is_aec_mfx && engine_sr_u32 == AEC3_SAMPLE_RATE {
             Aec3Processor::new(AEC3_SAMPLE_RATE).ok()
         } else {
             None
         };
-        self.aec_in_fifo = MonoFifo::new(frames.max(AEC3_FRAME_SIZE) * 2 + AEC3_FRAME_SIZE);
-        self.aec_out_fifo = MonoFifo::new(frames.max(AEC3_FRAME_SIZE) * 2 + AEC3_FRAME_SIZE);
+        let fifo_cap = engine_max_frames.max(AEC3_FRAME_SIZE) * 2 + AEC3_FRAME_SIZE * 2;
+        self.aec_in_fifo = MonoFifo::new(fifo_cap);
+        self.aec_out_fifo = MonoFifo::new(fifo_cap);
         self.aec_general_primed = false;
         self.aec_using_qpc_delay = false;
         self.last_aec_erle_db = 0.0;
         self.last_aec_delay_ms = 0.0;
         self.last_aec_active = false;
+
+        self.ns_out_fifo =
+            MonoFifo::new(engine_max_frames.max(RNNOISE_FRAME_SIZE) * 2 + RNNOISE_FRAME_SIZE * 6);
+        self.ns_cushion_primed = false;
+        self.ns_cushion_samples = 0;
+        self.ns_prev_underran = false;
 
         self.voice_guard = VoiceGuard::new(sr);
         self.vg_dry_ring.clear();
@@ -833,14 +1070,29 @@ impl ApoEngine {
         self.warmth = WarmthProcessor::new(sr);
         self.limiter = Limiter::default_settings(sr);
         self.true_peak_limiter = TruePeakLimiter::default_settings(sr as f32);
+        self.last_true_peak_gr_db = 0.0;
 
         // Preallocate all RT scratch buffers to exact capacity.
         self.input_backup.preallocate(total_samples);
         self.mono_in.resize(frames, 0.0);
-        self.mono_dry.resize(frames, 0.0);
-        self.mono_dry_aligned.resize(frames, 0.0);
-        self.mono_work.resize(frames, 0.0);
-        self.ns_scratch.resize(frames.max(AEC3_FRAME_SIZE), 0.0);
+        self.mono_dry.resize(engine_max_frames, 0.0);
+        self.mono_dry_aligned.resize(engine_max_frames, 0.0);
+        self.mono_work.resize(engine_max_frames, 0.0);
+        self.ns_scratch
+            .resize(engine_max_frames.max(AEC3_FRAME_SIZE), 0.0);
+        self.gate_controls
+            .resize(engine_max_frames, GateControl::BYPASS);
+
+        self.mute_step = 1.0 / (host_sr_f64 * MUTE_FADE_SECONDS).round().max(1.0) as f32;
+        self.transition_fade_total =
+            (host_sr_f64 * TRANSITION_FADE_SECONDS).round().max(1.0) as usize;
+        self.transition_fade_remaining = 0;
+        self.transition_fade_start = 0.0;
+        self.stage_fade_total = (sr * TRANSITION_FADE_SECONDS).round().max(1.0) as usize;
+        self.stage_fade_remaining = 0;
+        self.stage_fade_start = 0.0;
+        self.last_emitted_mono = 0.0;
+        self.last_post_vg_mono = 0.0;
 
         // Reset fault latch on fresh graph lock.
         self.fault_latch.clear();
@@ -854,8 +1106,17 @@ impl ApoEngine {
                 self.has_applied_params = true;
             }
         }
-        self.apply_params_internal(self.params);
+        self.mute_gain = if self.params.output_muted != 0 {
+            0.0
+        } else {
+            1.0
+        };
+        self.prev_vg_click_enabled = self.params.vg_click_ducking_enabled != 0;
         self.locked = true;
+        self.apply_params_internal(self.params);
+        // Clear any transition fade armed during initial parameter application.
+        self.transition_fade_remaining = 0;
+        self.stage_fade_remaining = 0;
     }
 
     /// Release lock state (`UnlockForProcess`).
@@ -873,7 +1134,18 @@ impl ApoEngine {
 
     /// Reset internal filter/delay states without reallocating buffers.
     pub fn reset(&mut self) {
-        self.cleanup_hpf.reset();
+        if let Some(in_r) = self.in_resampler.as_mut() {
+            in_r.reset();
+        }
+        if let Some(out_r) = self.out_resampler.as_mut() {
+            out_r.reset();
+            if self.resampler_cushion_host > 0 {
+                out_r.prime_output_silence(self.resampler_cushion_host);
+            }
+        }
+        self.pre_filter_state.reset();
+        self.pre_filter.reset();
+        self.adaptive_cleanup.reset_dynamic_state();
         if let Some(aec) = self.aec3.as_mut() {
             aec.reset();
         }
@@ -893,6 +1165,10 @@ impl ApoEngine {
         if let Some(df) = self.df_std.as_mut() {
             df.soft_reset();
         }
+        self.ns_out_fifo.clear();
+        self.ns_cushion_primed = false;
+        self.ns_cushion_samples = 0;
+        self.ns_prev_underran = false;
         self.voice_guard.reset();
         self.vg_dry_ring.clear();
         self.vg_dry_seeded_latency = 0;
@@ -903,6 +1179,13 @@ impl ApoEngine {
         self.warmth.reset();
         self.limiter.reset();
         self.true_peak_limiter.reset();
+        self.last_true_peak_gr_db = 0.0;
+        self.transition_fade_remaining = 0;
+        self.transition_fade_start = 0.0;
+        self.stage_fade_remaining = 0;
+        self.stage_fade_start = 0.0;
+        self.last_emitted_mono = 0.0;
+        self.last_post_vg_mono = 0.0;
     }
 
     /// Check `state.bin` seqlock sequence counter and apply parameter diffs
@@ -931,20 +1214,11 @@ impl ApoEngine {
     fn apply_params_internal(&mut self, p: ApoParams) {
         self.params = p;
 
-        // 1. Input DC blocker / cleanup HPF.
-        match p.input_cleanup_mode {
-            1 => {
-                self.cleanup_hpf.set_frequency(80.0);
-                self.cleanup_hpf.set_enabled(true);
-            }
-            2 => {
-                self.cleanup_hpf.set_frequency(100.0);
-                self.cleanup_hpf.set_enabled(true);
-            }
-            _ => {
-                self.cleanup_hpf.set_enabled(false);
-            }
-        }
+        // 1. Canonical input pre-filter (38.3 Hz DC blocker + 80 Hz HPF) and
+        //    optional adaptive hum/rumble cleanup (Gentle / Strong).
+        let cleanup_mode =
+            InputCleanupMode::from_u8(p.input_cleanup_mode).unwrap_or(InputCleanupMode::Off);
+        self.adaptive_cleanup.set_mode(cleanup_mode);
 
         // 2. WebRTC AEC3.
         if let Some(aec) = self.aec3.as_mut() {
@@ -955,7 +1229,8 @@ impl ApoEngine {
             aec.set_fixed_delay_ms(p.aec_fixed_delay_ms);
         }
 
-        // 3. Noise gate + VAD control.
+        // 3. Noise gate + VAD control (also needed for VoiceGuard speech
+        //    protection and Compressor Auto-Makeup speech activity gating).
         self.gate.set_enabled(p.gate_enabled != 0);
         let gate_mode = GateMode::from_u8(p.gate_mode).unwrap_or(GateMode::ThresholdOnly);
         self.gate.set_gate_mode(gate_mode);
@@ -968,16 +1243,22 @@ impl ApoEngine {
         self.gate.set_hold_time(p.gate_vad_hold_ms);
         self.gate.set_margin(p.gate_margin_db);
         let vad_needed = (p.gate_enabled != 0 && gate_mode != GateMode::ThresholdOnly)
-            || p.vg_speech_protection_enabled != 0;
+            || p.vg_speech_protection_enabled != 0
+            || (p.comp_enabled != 0 && p.comp_auto_makeup_enabled != 0);
         self.neural
             .set_vad_params(vad_needed, p.gate_vad_threshold, p.gate_vad_pre_gain);
 
-        // 4. Noise suppressor selection (never allocates; falls back gracefully).
+        // 4. Noise suppressor selection (lazy off-RT request; never allocates).
         self.refresh_active_suppressor();
 
         // 5. VoiceGuard opt-in transient & speech-preservation stage.
+        let vg_click_now = p.vg_click_ducking_enabled != 0;
+        if self.locked && vg_click_now != self.prev_vg_click_enabled {
+            self.arm_transition_fade();
+        }
+        self.prev_vg_click_enabled = vg_click_now;
         let vg_cfg = VoiceGuardConfig {
-            click_ducking_enabled: p.vg_click_ducking_enabled != 0,
+            click_ducking_enabled: vg_click_now,
             click_max_attenuation_db: p.vg_click_max_attenuation_db,
             pop_guard_enabled: p.vg_pop_guard_enabled != 0,
             pop_max_hpf_hz: p.vg_pop_max_hpf_hz,
@@ -1082,8 +1363,9 @@ impl ApoEngine {
         }
     }
 
-    /// Re-evaluate the active suppressor selection and re-seed the VoiceGuard
-    /// dry-reference delay ring if latency changed (zero allocation).
+    /// Re-evaluate the active suppressor selection, lazily request DeepFilter
+    /// models off-RT only when selected, and re-seed the VoiceGuard dry-reference
+    /// delay ring if latency changed (zero allocation).
     fn refresh_active_suppressor(&mut self) {
         let p = self.params;
         let strength = if p.suppressor_strength.is_finite() {
@@ -1094,7 +1376,7 @@ impl ApoEngine {
         self.suppressor_strength
             .store(strength.to_bits(), Ordering::Relaxed);
         let prev_active = self.active_suppressor;
-        let ns_enabled = p.suppressor_enabled != 0 && self.sample_rate == AEC3_SAMPLE_RATE;
+        let ns_enabled = p.suppressor_enabled != 0 && self.engine_sample_rate == AEC3_SAMPLE_RATE;
         self.active_suppressor = if !ns_enabled {
             ActiveSuppressor::None
         } else {
@@ -1111,6 +1393,8 @@ impl ApoEngine {
                             ActiveSuppressor::RNNoise
                         }
                     } else {
+                        // Lazy on-demand request: only load DF-LL when selected.
+                        self.neural.request_df_ll();
                         ActiveSuppressor::RNNoise
                     }
                 }
@@ -1126,6 +1410,8 @@ impl ApoEngine {
                             ActiveSuppressor::RNNoise
                         }
                     } else {
+                        // Lazy on-demand request: only load DF-Std when selected.
+                        self.neural.request_df_std();
                         ActiveSuppressor::RNNoise
                     }
                 }
@@ -1141,14 +1427,21 @@ impl ApoEngine {
             df.set_enabled(self.active_suppressor == ActiveSuppressor::DeepFilterStd);
         }
         if prev_active != self.active_suppressor {
+            self.ns_out_fifo.clear();
+            self.ns_cushion_primed = false;
+            self.ns_cushion_samples = 0;
+            self.ns_prev_underran = false;
             self.vg_dry_ring.clear();
             self.vg_dry_seeded_latency = 0;
+            if self.locked {
+                self.arm_transition_fade();
+            }
         }
     }
 
     fn seed_vg_dry_ring_if_needed(&mut self) {
         let target_latency = self
-            .active_suppressor_latency_samples()
+            .true_suppressor_latency_samples(false)
             .min(self.vg_dry_ring.capacity() / 2);
         if target_latency == 0 {
             if self.vg_dry_seeded_latency != 0 || !self.vg_dry_ring.is_empty() {
@@ -1245,19 +1538,59 @@ impl ApoEngine {
 
         let (input_peak, input_rms) = measure_peak_rms(&self.input_backup.as_slice()[..total]);
 
-        // Muted output always overrides fault latch and bypass: emit exact silence
-        // while keeping heartbeat and fault status honest.
+        // Muted output always overrides fault latch and bypass:
+        // - If faulted, emit immediate exact zeros (never leak raw mic audio).
+        // - If already settled at mute_gain == 0.0, emit exact zeros with zero DSP cost.
+        // - If transitioning from unmuted -> muted in normal/bypass operation,
+        //   apply a smooth 1.5 ms linear fade-out so muting never clicks.
         if self.params.output_muted != 0 {
-            output[..total].fill(0.0);
-            let status = if self.fault_latch.is_latched() {
-                APO_STATUS_FAULT_PASSTHROUGH
+            if self.fault_latch.is_latched() || self.mute_gain <= 0.0 {
+                output[..total].fill(0.0);
+                self.mute_gain = 0.0;
+                self.last_emitted_mono = 0.0;
+                let status = if self.fault_latch.is_latched() {
+                    APO_STATUS_FAULT_PASSTHROUGH
+                } else {
+                    APO_STATUS_ACTIVE
+                };
+                self.processed_blocks = self.processed_blocks.saturating_add(1);
+                let elapsed_us = start.elapsed().as_micros() as u64;
+                self.publish_telemetry(
+                    status, input_peak, input_rms, 0.0, 0.0, -120.0, 0.0, elapsed_us,
+                );
+                return;
+            }
+            // Smooth 1.5 ms fade-out from last emitted output level to exact silence.
+            let step = self.mute_step;
+            let hold = self.last_emitted_mono;
+            for i in 0..frames {
+                self.mute_gain = (self.mute_gain - step).max(0.0);
+                let s = if self.mute_gain > 0.0 {
+                    hold * self.mute_gain
+                } else {
+                    0.0
+                };
+                let base = i * ch;
+                output[base..base + ch].fill(s);
+            }
+            self.last_emitted_mono = if self.mute_gain > 0.0 {
+                hold * self.mute_gain
             } else {
-                APO_STATUS_ACTIVE
+                self.flush_audio_on_mute_settle();
+                0.0
             };
+            let (out_peak, out_rms) = measure_peak_rms(&output[..total]);
             self.processed_blocks = self.processed_blocks.saturating_add(1);
             let elapsed_us = start.elapsed().as_micros() as u64;
             self.publish_telemetry(
-                status, input_peak, input_rms, 0.0, 0.0, -120.0, 0.0, elapsed_us,
+                APO_STATUS_ACTIVE,
+                input_peak,
+                input_rms,
+                out_peak,
+                out_rms,
+                -120.0,
+                0.0,
+                elapsed_us,
             );
             return;
         }
@@ -1280,9 +1613,23 @@ impl ApoEngine {
             return;
         }
 
-        // Bypass / raw monitor: bit-exact passthrough.
+        // Bypass / raw monitor: bit-exact passthrough (with smooth unmute ramp if recovering from mute).
         if self.host_bypass || self.params.bypass != 0 || self.params.raw_monitor != 0 {
             self.input_backup.restore_to(&mut output[..total]);
+            if self.mute_gain < 1.0 {
+                let step = self.mute_step;
+                for i in 0..frames {
+                    self.mute_gain = (self.mute_gain + step).min(1.0);
+                    let g = self.mute_gain;
+                    let base = i * ch;
+                    for s in &mut output[base..base + ch] {
+                        *s *= g;
+                    }
+                }
+            }
+            if frames > 0 {
+                self.last_emitted_mono = output[(frames - 1) * ch];
+            }
             self.processed_blocks = self.processed_blocks.saturating_add(1);
             let elapsed_us = start.elapsed().as_micros() as u64;
             self.publish_telemetry(
@@ -1465,12 +1812,138 @@ impl ApoEngine {
             }
         }
 
-        self.mono_work[..frames].copy_from_slice(&self.mono_in[..frames]);
+        let (tp_peak_db, tp_gr_db) = if self.in_resampler.is_some() && self.out_resampler.is_some()
+        {
+            // Resampled path (e.g. 44.1 kHz / 96 kHz -> 48 kHz canonical DSP -> host rate).
+            if let Some(in_r) = self.in_resampler.as_mut() {
+                in_r.push_and_process(&self.mono_in[..frames]);
+            }
+            let n_48k = self
+                .in_resampler
+                .as_mut()
+                .map_or(0, |in_r| in_r.pop_into(&mut self.mono_work));
+            let metrics = if n_48k > 0 {
+                let m = self.run_engine_rate_chain(n_48k, capture_qpc);
+                if let Some(out_r) = self.out_resampler.as_mut() {
+                    out_r.push_and_process(&self.mono_work[..n_48k]);
+                }
+                m
+            } else {
+                (-120.0, 0.0)
+            };
+            let popped = self
+                .out_resampler
+                .as_mut()
+                .map_or(0, |out_r| out_r.pop_into(&mut self.mono_in[..frames]));
+            if popped < frames {
+                let missing = frames - popped;
+                if popped > 0 {
+                    self.mono_in.copy_within(0..popped, missing);
+                }
+                self.mono_in[..missing].fill(0.0);
+            }
+            self.apply_host_fades_to_mono_in(frames);
+            for i in 0..frames {
+                let s = self.mono_in[i];
+                let base = i * channels;
+                output[base..base + channels].fill(s);
+            }
+            metrics
+        } else {
+            self.mono_work[..frames].copy_from_slice(&self.mono_in[..frames]);
+            let metrics = self.run_engine_rate_chain(frames, capture_qpc);
+            self.apply_host_fades_to_mono_work(frames);
+            for i in 0..frames {
+                let s = self.mono_work[i];
+                let base = i * channels;
+                output[base..base + channels].fill(s);
+            }
+            metrics
+        };
 
-        // Stage 1: Input DC blocker / cleanup HPF.
-        if self.cleanup_hpf.is_enabled() {
-            self.cleanup_hpf
-                .process_block_inplace(&mut self.mono_work[..frames]);
+        (tp_peak_db, tp_gr_db)
+    }
+
+    #[inline]
+    fn apply_host_fades_to_mono_in(&mut self, frames: usize) {
+        let buf = &mut self.mono_in[..frames];
+        Self::apply_host_fades_fields(
+            buf,
+            self.transition_fade_total,
+            &mut self.transition_fade_remaining,
+            self.transition_fade_start,
+            &mut self.mute_gain,
+            self.mute_step,
+            &mut self.last_emitted_mono,
+        );
+    }
+
+    #[inline]
+    fn apply_host_fades_to_mono_work(&mut self, frames: usize) {
+        let buf = &mut self.mono_work[..frames];
+        Self::apply_host_fades_fields(
+            buf,
+            self.transition_fade_total,
+            &mut self.transition_fade_remaining,
+            self.transition_fade_start,
+            &mut self.mute_gain,
+            self.mute_step,
+            &mut self.last_emitted_mono,
+        );
+    }
+
+    #[inline]
+    fn apply_host_fades_fields(
+        buf: &mut [f32],
+        transition_fade_total: usize,
+        transition_fade_remaining: &mut usize,
+        transition_fade_start: f32,
+        mute_gain: &mut f32,
+        mute_step: f32,
+        last_emitted_mono: &mut f32,
+    ) {
+        // Apply smooth 6 ms discontinuity crossfade (suppressor switch / VG click toggle / recovery).
+        if *transition_fade_remaining > 0 && !buf.is_empty() {
+            let total = transition_fade_total.max(1);
+            let count = (*transition_fade_remaining).min(buf.len());
+            let elapsed = total.saturating_sub(*transition_fade_remaining);
+            for (i, sample) in buf.iter_mut().take(count).enumerate() {
+                let t = ((elapsed + i + 1) as f32 / total as f32).clamp(0.0, 1.0);
+                let smooth = 0.5 - 0.5 * (core::f32::consts::PI * t).cos();
+                *sample = transition_fade_start * (1.0 - smooth) + *sample * smooth;
+            }
+            *transition_fade_remaining -= count;
+        }
+        // Apply smooth 1.5 ms unmute ramp when recovering from muted state.
+        if *mute_gain < 1.0 {
+            for sample in buf.iter_mut() {
+                *mute_gain = (*mute_gain + mute_step).min(1.0);
+                *sample *= *mute_gain;
+            }
+        }
+        if let Some(&last) = buf.last() {
+            *last_emitted_mono = if last.is_finite() { last } else { 0.0 };
+        }
+    }
+
+    /// Run stages 1..=10 on `self.mono_work[..frames]` at `self.engine_sample_rate`.
+    fn run_engine_rate_chain(&mut self, frames: usize, capture_qpc: Option<u64>) -> (f32, f32) {
+        // Stage 1: Canonical input pre-filter (38.3 Hz DC blocker + fixed 80 Hz HPF)
+        //          and optional adaptive hum/rumble cleanup (Gentle / Strong).
+        let adaptive_enabled = self.adaptive_cleanup.mode().is_enabled();
+        if adaptive_enabled {
+            self.adaptive_cleanup
+                .analyze_input(&self.mono_work[..frames]);
+        }
+        apply_input_pre_filter(
+            &mut self.mono_work[..frames],
+            &mut self.pre_filter_state,
+            &mut self.pre_filter,
+            !adaptive_enabled,
+        );
+        if adaptive_enabled {
+            self.adaptive_cleanup
+                .process_block(&mut self.mono_work[..frames]);
         }
 
         // Stage 2: WebRTC AEC3 (only when MFX, enabled, and aux render active).
@@ -1481,22 +1954,40 @@ impl ApoEngine {
             self.last_aec_erle_db = 0.0;
         }
 
-        // Feed background Silero VAD worker only when VAD-gated mode or
-        // VoiceGuard speech protection requires speech probability.
+        // Feed background Silero VAD worker when VAD gate, VoiceGuard speech
+        // protection, or Compressor Auto-Makeup requires speech probability.
         let gate_uses_vad = self.params.gate_enabled != 0
             && GateMode::from_u8(self.params.gate_mode).unwrap_or(GateMode::ThresholdOnly)
                 != GateMode::ThresholdOnly;
-        if gate_uses_vad || self.params.vg_speech_protection_enabled != 0 {
+        let auto_makeup_uses_vad =
+            self.params.comp_enabled != 0 && self.params.comp_auto_makeup_enabled != 0;
+        if gate_uses_vad || self.params.vg_speech_protection_enabled != 0 || auto_makeup_uses_vad {
             let _ = self.neural.vad_ring.push_slice(&self.mono_work[..frames]);
         }
 
-        // Stage 3: Noise Gate (+ cached atomic VAD probability).
+        // Stage 3: Noise Gate (+ cached atomic VAD probability + per-sample GateControl).
         let vad_prob = self.neural.vad_probability();
         let vad_avail = self.neural.is_vad_available();
         self.gate.set_external_vad_probability(vad_prob, vad_avail);
         if self.gate.is_enabled() {
-            self.gate
-                .process_block_inplace(&mut self.mono_work[..frames]);
+            self.gate.process_block_with_gate_control(
+                &mut self.mono_work[..frames],
+                &mut self.gate_controls[..frames],
+            );
+        } else {
+            self.gate_controls[..frames].fill(GateControl::BYPASS);
+        }
+
+        // Prime non-divisor suppressor FIFO cushion before seeding VoiceGuard
+        // dry-reference delay ring so both reflect the exact total suppressor latency.
+        if self.active_suppressor != ActiveSuppressor::None
+            && !self.ns_cushion_primed
+            && self.needs_suppressor_cushion(frames)
+        {
+            self.ns_out_fifo.clear();
+            let _ = self.ns_out_fifo.push_zeros(RNNOISE_FRAME_SIZE);
+            self.ns_cushion_primed = true;
+            self.ns_cushion_samples = RNNOISE_FRAME_SIZE;
         }
 
         // Capture delay-aligned dry reference for VoiceGuard speech-protection blend.
@@ -1511,7 +2002,7 @@ impl ApoEngine {
         }
         let _ = self.vg_dry_ring.push_slice(&self.mono_dry[..frames]);
 
-        // Stage 4: Noise Suppressor (RNNoise / DeepFilterNet3 worker).
+        // Stage 4: Noise Suppressor (RNNoise / DeepFilterNet3 worker with GateControl).
         self.run_suppressor_stage(frames);
 
         // Drain delay-aligned dry samples matching the active suppressor latency.
@@ -1534,6 +2025,25 @@ impl ApoEngine {
         );
         self.voice_guard.process_block_inplace(work);
 
+        // Smooth any latency step from suppressor or VoiceGuard transitions
+        // BEFORE EQ, Compressor, Limiter, and 8x True-Peak Limiter so downstream
+        // IIR/FIR stages never ring on a raw waveform discontinuity.
+        if self.stage_fade_remaining > 0 && !work.is_empty() {
+            let total = self.stage_fade_total.max(1);
+            let count = self.stage_fade_remaining.min(work.len());
+            let elapsed = total.saturating_sub(self.stage_fade_remaining);
+            let start_val = self.stage_fade_start;
+            for (i, sample) in work.iter_mut().take(count).enumerate() {
+                let t = ((elapsed + i + 1) as f32 / total as f32).clamp(0.0, 1.0);
+                let smooth = 0.5 - 0.5 * (core::f32::consts::PI * t).cos();
+                *sample = start_val * (1.0 - smooth) + *sample * smooth;
+            }
+            self.stage_fade_remaining -= count;
+        }
+        if let Some(&last) = work.last() {
+            self.last_post_vg_mono = if last.is_finite() { last } else { 0.0 };
+        }
+
         // Stage 6: De-esser.
         if self.deesser.is_active() {
             self.deesser.process_block_inplace(work);
@@ -1547,12 +2057,31 @@ impl ApoEngine {
             self.tone_eq.process_block_inplace(work);
         }
 
-        // Stage 8: Compressor (with limiter GR feedback).
+        // Stage 8: Compressor (with limiter GR feedback + VAD/gate activity control).
         if self.compressor.is_active() {
-            let lim_fb = self.limiter.current_gain_reduction();
+            let lim_fb = self
+                .limiter
+                .current_gain_reduction()
+                .abs()
+                .max(f64::from(self.last_true_peak_gr_db));
             self.compressor
                 .set_limiter_feedback_gain_reduction_db(lim_fb);
-            self.compressor.process_block_inplace(work);
+            let activity = AutoMakeupActivityInput {
+                vad_probability: f64::from(vad_prob),
+                vad_reliability: self.neural.vad_reliability(current_tick_ms()),
+                noise_floor_db: if self.gate.is_enabled() {
+                    f64::from(self.gate.noise_floor())
+                } else {
+                    -60.0
+                },
+                live_noise_reliability: if self.gate.is_enabled() {
+                    f64::from(self.gate.noise_floor_reliability())
+                } else {
+                    0.0
+                },
+            };
+            self.compressor
+                .process_block_inplace_with_activity_control(work, Some(activity));
         }
 
         // Stage 9: 2x Oversampled ADAA1 Warmth.
@@ -1573,12 +2102,7 @@ impl ApoEngine {
                 tp_gr_db = stats.max_gain_reduction_db;
             }
         }
-
-        // Broadcast mono processed output back across all output channels.
-        for (i, &s) in work.iter().enumerate() {
-            let base = i * channels;
-            output[base..base + channels].fill(s);
-        }
+        self.last_true_peak_gr_db = tp_gr_db;
 
         (tp_peak_db, tp_gr_db)
     }
@@ -1670,51 +2194,127 @@ impl ApoEngine {
     }
 
     fn run_suppressor_stage(&mut self, frames: usize) {
-        let work = &mut self.mono_work[..frames];
-        let scratch = &mut self.ns_scratch[..frames];
-        let popped = match self.active_suppressor {
+        if self.active_suppressor == ActiveSuppressor::None {
+            return;
+        }
+        let speech_hint = if self.params.df_voice_hold_enabled != 0 && self.params.gate_enabled != 0
+        {
+            Some(self.gate_controls[..frames].iter().any(|c| c.open))
+        } else {
+            None
+        };
+
+        let mut is_worker_df = false;
+        match self.active_suppressor {
             ActiveSuppressor::None => return,
             ActiveSuppressor::RNNoise => {
-                self.rnnoise.push_samples(work);
+                let _ = self.rnnoise.push_controlled_samples(
+                    &self.mono_work[..frames],
+                    &self.gate_controls[..frames],
+                );
                 self.rnnoise.process_frames();
-                self.rnnoise.read_samples(scratch)
+                while self.rnnoise.available_samples() > 0 {
+                    let read = self.rnnoise.read_samples(&mut self.ns_scratch);
+                    if read == 0 {
+                        break;
+                    }
+                    let _ = self.ns_out_fifo.push_slice(&self.ns_scratch[..read]);
+                }
             }
             ActiveSuppressor::DeepFilterLl => {
                 if let Some(df) = self.df_ll.as_mut() {
-                    if self.params.df_voice_hold_enabled != 0 && self.params.gate_enabled != 0 {
-                        df.set_speech_active_hint(self.gate.is_open());
+                    is_worker_df = df.uses_worker();
+                    if let Some(active) = speech_hint {
+                        df.set_speech_active_hint(active);
                     } else {
                         df.clear_speech_active_hint();
                     }
-                    df.push_samples(work);
+                    let _ = df.push_controlled_samples(
+                        &self.mono_work[..frames],
+                        &self.gate_controls[..frames],
+                    );
                     df.process_frames();
-                    df.pop_samples_into(scratch)
+                    while df.available_samples() > 0 {
+                        let read = df.pop_samples_into(&mut self.ns_scratch);
+                        if read == 0 {
+                            break;
+                        }
+                        let _ = self.ns_out_fifo.push_slice(&self.ns_scratch[..read]);
+                    }
                 } else {
                     return;
                 }
             }
             ActiveSuppressor::DeepFilterStd => {
                 if let Some(df) = self.df_std.as_mut() {
-                    if self.params.df_voice_hold_enabled != 0 && self.params.gate_enabled != 0 {
-                        df.set_speech_active_hint(self.gate.is_open());
+                    is_worker_df = df.uses_worker();
+                    if let Some(active) = speech_hint {
+                        df.set_speech_active_hint(active);
                     } else {
                         df.clear_speech_active_hint();
                     }
-                    df.push_samples(work);
+                    let _ = df.push_controlled_samples(
+                        &self.mono_work[..frames],
+                        &self.gate_controls[..frames],
+                    );
                     df.process_frames();
-                    df.pop_samples_into(scratch)
+                    while df.available_samples() > 0 {
+                        let read = df.pop_samples_into(&mut self.ns_scratch);
+                        if read == 0 {
+                            break;
+                        }
+                        let _ = self.ns_out_fifo.push_slice(&self.ns_scratch[..read]);
+                    }
                 } else {
                     return;
                 }
             }
-        };
+        }
+
+        // Prevent permanent latency ratcheting in worker mode: if a late worker
+        // frame caused excess completed frames to pile up, trim the oldest stale
+        // samples back to steady-state target backlog, keep VoiceGuard's dry
+        // ring aligned, and arm a smooth 6 ms recovery crossfade.
+        if is_worker_df {
+            let target_backlog = if frames == DEEPFILTER_FRAME_SIZE && self.ns_cushion_samples == 0
+            {
+                DEEPFILTER_FRAME_SIZE
+            } else {
+                frames + self.ns_cushion_samples + (DEEPFILTER_FRAME_SIZE - 1)
+            };
+            if self.ns_out_fifo.len() > target_backlog {
+                let excess = self.ns_out_fifo.len() - target_backlog;
+                let dropped = self.ns_out_fifo.drop_front(excess);
+                if dropped > 0 {
+                    let mut rem = dropped.min(self.vg_dry_ring.len().saturating_sub(frames));
+                    while rem > 0 {
+                        let chunk = rem.min(self.ns_scratch.len());
+                        let popped = self.vg_dry_ring.pop_into(&mut self.ns_scratch[..chunk]);
+                        if popped == 0 {
+                            break;
+                        }
+                        rem -= popped;
+                    }
+                    self.arm_transition_fade();
+                }
+            }
+        }
+
+        let work = &mut self.mono_work[..frames];
+        let popped = self.ns_out_fifo.pop_into(&mut self.ns_scratch[..frames]);
         if popped < frames {
             let missing = frames - popped;
             work[..missing].fill(0.0);
-        }
-        if popped > 0 {
-            let offset = frames - popped;
-            work[offset..frames].copy_from_slice(&scratch[..popped]);
+            if popped > 0 {
+                work[missing..frames].copy_from_slice(&self.ns_scratch[..popped]);
+            }
+            self.ns_prev_underran = true;
+        } else {
+            work.copy_from_slice(&self.ns_scratch[..frames]);
+            if self.ns_prev_underran {
+                self.ns_prev_underran = false;
+                self.arm_transition_fade();
+            }
         }
     }
 
@@ -1854,25 +2454,36 @@ mod remediation_tests {
         shared.write_params(&params);
         engine.lock_for_process(48_000, 1, 256);
 
-        let input = vec![0.4_f32; 256];
+        let input: Vec<f32> = (0..256)
+            .map(|i| 0.4 * (2.0 * core::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
         let mut output = vec![9.0_f32; 256];
 
-        // Block 1 (256 < 480): RNNoise yields 0 samples; output must be exact zeros.
+        // Block 1 (256 < 480): pre-primed 480-sample cushion emits exact silence
+        // with zero raw dry leak.
         engine.process_block(&input, &mut output, 256);
         assert!(
             output.iter().all(|&s| s == 0.0),
             "priming block must be zero-filled, not raw dry audio"
         );
 
-        // Block 3 (after block 2 fills 480 and drains 256, leaving 224 < 256):
-        // missing prefix (32 samples) must be zeros, never raw dry `0.4`.
-        engine.process_block(&input, &mut output, 256);
+        // Block 2 consumes remaining 224 cushion zeros + first 32 wet samples,
+        // and from Block 3 onward the FIFO stays continuously full with ZERO
+        // mid-stream zero gaps.
         engine.process_block(&input, &mut output, 256);
         assert!(
-            output[..32].iter().all(|&s| s == 0.0),
-            "partial-buffer missing prefix must be zero-filled, got {:?}",
+            output[..224].iter().all(|&s| s == 0.0),
+            "remaining cushion prefix must be silence, got {:?}",
             &output[..8]
         );
+        for blk in 0..8 {
+            engine.process_block(&input, &mut output, 256);
+            assert!(
+                !engine.ns_prev_underran,
+                "cushioned 256-frame RNNoise must never underrun mid-stream (block {blk})"
+            );
+            assert!(output.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        }
     }
 
     #[test]
@@ -1918,8 +2529,12 @@ mod remediation_tests {
         shared.write_params(&params);
         engine.lock_for_process(48_000, 1, 480);
 
-        let block0 = vec![0.25_f32; 480];
-        let block1 = vec![-0.125_f32; 480];
+        let block0: Vec<f32> = (0..480)
+            .map(|i| 0.25 * (2.0 * core::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let block1: Vec<f32> = (0..480)
+            .map(|i| -0.15 * (2.0 * core::f32::consts::PI * 600.0 * i as f32 / 48_000.0).sin())
+            .collect();
         let mut out = vec![0.0_f32; 480];
 
         // Block 0: aligned dry must be the 480-sample seeded silence.
@@ -1930,15 +2545,17 @@ mod remediation_tests {
                 .all(|&s| s == 0.0),
             "aligned dry on block 0 must be zero-padded for 480-sample RNNoise latency"
         );
+        let dry_block0 = engine.mono_dry[..480].to_vec();
 
-        // Block 1: aligned dry must equal block 0's dry samples.
+        // Block 1: aligned dry must equal block 0's pre-filtered dry samples.
         engine.process_block(&block1, &mut out, 480);
-        assert!(
-            engine.mono_dry_aligned_for_test()[..480]
-                .iter()
-                .all(|&s| (s - 0.25).abs() < 1.0e-6),
-            "aligned dry on block 1 must carry delayed block 0 samples"
-        );
+        for (i, &expected) in dry_block0.iter().enumerate() {
+            assert!(
+                (engine.mono_dry_aligned_for_test()[i] - expected).abs() < 1.0e-6,
+                "aligned dry on block 1 sample {i} mismatch: got {}, expected {expected}",
+                engine.mono_dry_aligned_for_test()[i],
+            );
+        }
     }
 
     #[test]
@@ -2093,7 +2710,7 @@ mod remediation_tests {
     }
 
     #[test]
-    fn rnnoise_framing_128_240_256_480_zero_primes_and_stays_finite() {
+    fn rnnoise_framing_128_192_240_256_320_384_480_512_zero_primes_without_midstream_gaps() {
         let params = ApoParams {
             gate_enabled: 0,
             eq_enabled: 0,
@@ -2105,35 +2722,34 @@ mod remediation_tests {
             suppressor_model: 0, // RNNoise (480-sample framing)
             ..ApoParams::default()
         };
-        for block_size in [128_usize, 240, 256, 480] {
+        for block_size in [128_usize, 192, 240, 256, 320, 384, 480, 512] {
             let (mut engine, shared, _aux) = make_engine(false);
             shared.write_params(&params);
             engine.lock_for_process(48_000, 1, block_size);
 
-            let input = vec![0.4_f32; block_size];
             let mut output = vec![9.0_f32; block_size];
-            let mut rn_pushed = 0_usize;
-            let mut rn_avail = 0_usize;
-
-            for block in 0..12 {
+            for block in 0..24 {
+                let input: Vec<f32> = (0..block_size)
+                    .map(|i| {
+                        let n = block * block_size + i;
+                        0.3 * (2.0 * core::f32::consts::PI * 440.0 * n as f32 / 48_000.0).sin()
+                    })
+                    .collect();
                 engine.process_block(&input, &mut output, block_size);
                 assert!(
                     output.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
                     "RNNoise block_size={block_size} block={block} produced non-finite/unbounded output"
                 );
-                rn_pushed += block_size;
-                while rn_pushed >= audioforge_dsp::RNNOISE_FRAME_SIZE {
-                    rn_pushed -= audioforge_dsp::RNNOISE_FRAME_SIZE;
-                    rn_avail += audioforge_dsp::RNNOISE_FRAME_SIZE;
-                }
-                let popped = rn_avail.min(block_size);
-                rn_avail -= popped;
-                let missing = block_size - popped;
-                if missing > 0 {
+                if block == 0 && block_size < RNNOISE_FRAME_SIZE {
                     assert!(
-                        output[..missing].iter().all(|&s| s == 0.0),
-                        "RNNoise block_size={block_size} block={block} leaked dry audio in missing prefix [..{missing}]: {:?}",
-                        &output[..missing.min(8)]
+                        output.iter().all(|&s| s == 0.0),
+                        "RNNoise block_size={block_size} block 0 must be exact silence"
+                    );
+                }
+                if block >= 4 {
+                    assert!(
+                        !engine.ns_prev_underran,
+                        "RNNoise block_size={block_size} underran mid-stream on block {block}"
                     );
                 }
             }

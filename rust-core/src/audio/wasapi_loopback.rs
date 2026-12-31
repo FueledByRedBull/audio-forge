@@ -430,8 +430,9 @@ mod win32_loopback {
         LOOPBACK_REOPEN_POLL_SLICE_MS, SILENCE_BLOCK_SAMPLES, TARGET_SAMPLE_RATE,
     };
     use crate::audio::buffer::AudioProducer;
+    use rubato::audioadapter_buffers::direct::SequentialSlice;
     use rubato::{
-        calculate_cutoff, Resampler, SincFixedIn, SincInterpolationParameters,
+        calculate_cutoff, Async, FixedAsync, Resampler, SincInterpolationParameters,
         SincInterpolationType, WindowFunction,
     };
     use std::ffi::c_void;
@@ -978,9 +979,9 @@ mod win32_loopback {
     }
 
     struct LoopbackResampler {
-        resampler: SincFixedIn<f64>,
-        input_buf: Vec<Vec<f64>>,
-        output_buf: Vec<Vec<f64>>,
+        resampler: Async<f64>,
+        input_buf: Vec<f64>,
+        output_buf: Vec<f64>,
         staged: usize,
         out_f32: Vec<f32>,
     }
@@ -991,16 +992,23 @@ mod win32_loopback {
             let window = WindowFunction::Blackman;
             let params = SincInterpolationParameters {
                 sinc_len: RESAMPLER_SINC_LEN,
-                f_cutoff: calculate_cutoff(RESAMPLER_SINC_LEN, window),
+                f_cutoff: Some(calculate_cutoff(RESAMPLER_SINC_LEN, window)),
                 interpolation: SincInterpolationType::Cubic,
                 oversampling_factor: 128,
                 window,
             };
-            let resampler = SincFixedIn::<f64>::new(ratio, 1.1, params, RESAMPLER_CHUNK_SIZE, 1)
-                .map_err(|e| format!("failed to build WASAPI loopback resampler: {e}"))?;
-            let input_buf = vec![vec![0.0_f64; RESAMPLER_CHUNK_SIZE]];
-            let output_buf = resampler.output_buffer_allocate(true);
-            let out_cap = output_buf[0].len();
+            let resampler = Async::<f64>::new_sinc(
+                ratio,
+                1.1,
+                &params,
+                RESAMPLER_CHUNK_SIZE,
+                1,
+                FixedAsync::Input,
+            )
+            .map_err(|e| format!("failed to build WASAPI loopback resampler: {e}"))?;
+            let input_buf = vec![0.0_f64; RESAMPLER_CHUNK_SIZE];
+            let out_cap = resampler.output_frames_max().max(1);
+            let output_buf = vec![0.0_f64; out_cap];
             Ok(Self {
                 resampler,
                 input_buf,
@@ -1015,7 +1023,7 @@ mod win32_loopback {
             while offset < mono.len() {
                 let space = RESAMPLER_CHUNK_SIZE - self.staged;
                 let take = (mono.len() - offset).min(space);
-                for (dst, &src) in self.input_buf[0][self.staged..self.staged + take]
+                for (dst, &src) in self.input_buf[self.staged..self.staged + take]
                     .iter_mut()
                     .zip(&mono[offset..offset + take])
                 {
@@ -1026,22 +1034,27 @@ mod win32_loopback {
 
                 if self.staged == RESAMPLER_CHUNK_SIZE {
                     self.staged = 0;
-                    if let Ok((_, out_frames)) = self.resampler.process_into_buffer(
-                        &self.input_buf,
-                        &mut self.output_buf,
-                        None,
+                    let out_cap = self.output_buf.len();
+                    if let (Ok(in_adapter), Ok(mut out_adapter)) = (
+                        SequentialSlice::new(&self.input_buf[..], 1, RESAMPLER_CHUNK_SIZE),
+                        SequentialSlice::new_mut(&mut self.output_buf[..], 1, out_cap),
                     ) {
-                        self.out_f32.clear();
-                        for &sample in &self.output_buf[0][..out_frames] {
-                            let s = if sample.is_finite() {
-                                (sample as f32).clamp(-1.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            self.out_f32.push(s);
-                        }
-                        if !self.out_f32.is_empty() {
-                            push_mono_samples(producer, &self.out_f32);
+                        if let Ok((_, out_frames)) =
+                            self.resampler
+                                .process_into_buffer(&in_adapter, &mut out_adapter, None)
+                        {
+                            self.out_f32.clear();
+                            for &sample in &self.output_buf[..out_frames] {
+                                let s = if sample.is_finite() {
+                                    (sample as f32).clamp(-1.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                self.out_f32.push(s);
+                            }
+                            if !self.out_f32.is_empty() {
+                                push_mono_samples(producer, &self.out_f32);
+                            }
                         }
                     }
                 }

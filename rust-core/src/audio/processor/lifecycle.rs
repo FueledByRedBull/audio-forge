@@ -29,7 +29,7 @@ use crate::dsp::noise_suppressor::{
     ControlledNoiseSuppressionEngine as NoiseSuppressionEngine,
 };
 use ringbuf::traits::Consumer;
-use rubato::SincFixedIn;
+use rubato::Async;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::MutexGuard;
 use std::sync::{mpsc, Arc};
@@ -61,7 +61,7 @@ pub(super) struct OpenStream {
 }
 
 /// Resampler between a device rate and the engine rate, if they differ.
-type DeviceResampler = Option<SincFixedIn<f64>>;
+type DeviceResampler = Option<Async<f64>>;
 
 /// The DSP thread and the channel on which it reports readiness.
 type SpawnedDsp = (

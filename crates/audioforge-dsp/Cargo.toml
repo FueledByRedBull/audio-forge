@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 # Resampling and FFT helpers.
-rubato = "0.14"
+rubato = "5.1"
 realfft = "3.5"
 
 # Noise suppression (RNNoise).

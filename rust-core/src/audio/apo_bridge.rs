@@ -1334,10 +1334,11 @@ mod tests {
                 0.25
             );
 
-            // Prior boot epoch outside BOOT_EPOCH_TOLERANCE_MS reports not alive.
+            // Prior boot epoch well outside BOOT_EPOCH_TOLERANCE_MS (accounting for
+            // Windows 15.6 ms GetTickCount64 quantization) reports not alive.
             telemetry.boot_id_hash = telemetry
                 .boot_id_hash
-                .wrapping_add(audioforge_apo_ipc::BOOT_EPOCH_TOLERANCE_MS + 1);
+                .wrapping_add(audioforge_apo_ipc::BOOT_EPOCH_TOLERANCE_MS + 1_000);
             bridge.state.write_telemetry(&telemetry);
             assert!(!bridge.is_alive().unwrap());
         });

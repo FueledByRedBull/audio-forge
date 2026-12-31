@@ -492,10 +492,12 @@ fn engine_normal_bypass_mute_panic_latch_and_reset_epoch() {
         APO_STATUS_BYPASS
     );
 
-    // Output muted == 1 emits exact zeros.
+    // Output muted == 1 fades smoothly over 1.5 ms (72 samples) then emits exact zeros.
     params.bypass = 0;
     params.output_muted = 1;
     shared.write_params(&params);
+    engine.process_block(&input, &mut output, 480);
+    assert!(output[72..].iter().all(|&s| s == 0.0));
     engine.process_block(&input, &mut output, 480);
     assert!(output.iter().all(|&s| s == 0.0));
 
@@ -747,4 +749,315 @@ fn apo_process_and_accept_input_perform_zero_heap_allocations() {
         release_raw(cfg_ptr);
         release_raw(unk_ptr);
     }
+}
+
+#[test]
+fn apo_44100_hz_runs_rnnoise_and_aec3_without_allocs_or_bypass() {
+    let shared = Arc::new(MappedApoState::new_in_memory());
+    let neural = Arc::new(NeuralSharedState::new());
+    let aux_ring = Arc::new(AuxRenderRing::default());
+    let mut engine = ApoEngine::new(
+        true,
+        neural,
+        Arc::clone(&aux_ring),
+        Some(Arc::clone(&shared)),
+    );
+    let params = ApoParams {
+        aec_enabled: 1,
+        gate_enabled: 0,
+        suppressor_enabled: 1,
+        suppressor_model: 0, // RNNoise
+        eq_enabled: 0,
+        comp_enabled: 0,
+        limiter_enabled: 1,
+        limiter_careful_output_enabled: 0,
+        ..ApoParams::default()
+    };
+    shared.write_params(&params);
+    engine.lock_for_process(44_100, 1, 441);
+    aux_ring.configure(1, 44_100, 1);
+
+    // Low-passed stationary fan/hum noise at 44.1 kHz (must be suppressed, not bypassed).
+    let mut state: u32 = 0x1234_5678;
+    let mut lp = 0.0_f32;
+    let mut next_noise = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let u = ((state >> 8) as f32 / ((1_u32 << 24) as f32)) * 2.0 - 1.0;
+        lp = 0.85 * lp + 0.15 * u;
+        lp * 0.04
+    };
+
+    let mut input = vec![0.0_f32; 441];
+    let render = vec![0.0_f32; 441];
+    let mut output = vec![0.0_f32; 441];
+    let mut in_energy = 0.0_f64;
+    let mut out_energy = 0.0_f64;
+
+    // Warm up 10 blocks before zero-alloc measurement.
+    for _ in 0..10 {
+        for s in &mut input {
+            *s = next_noise();
+        }
+        aux_ring.push_interleaved(1, &render, 441, false, None);
+        engine.process_block(&input, &mut output, 441);
+    }
+
+    let allocs = count_allocations(|| {
+        for block in 0..80 {
+            for s in &mut input {
+                *s = next_noise();
+            }
+            aux_ring.push_interleaved(1, &render, 441, false, None);
+            engine.process_block(&input, &mut output, 441);
+            if block >= 40 {
+                for (&x, &y) in input.iter().zip(output.iter()) {
+                    assert!(y.is_finite() && y.abs() <= 1.0);
+                    in_energy += f64::from(x) * f64::from(x);
+                    out_energy += f64::from(y) * f64::from(y);
+                }
+            }
+        }
+    });
+    assert_eq!(allocs, 0, "44.1 kHz APOProcess allocated {allocs} time(s)");
+
+    let tel = shared.try_read_telemetry().unwrap();
+    assert_eq!(
+        tel.suppressor_model_active, 0,
+        "RNNoise must be active at 44.1 kHz"
+    );
+    assert_eq!(tel.aec_active, 1, "AEC3 must be active at 44.1 kHz");
+
+    let atten_db = 10.0 * ((out_energy + 1.0e-12) / (in_energy + 1.0e-12)).log10();
+    assert!(
+        atten_db < -8.0,
+        "44.1 kHz APO RNNoise must suppress stationary noise (got {atten_db:.2} dB)"
+    );
+    // Reported latency includes resampler cushion + AEC3 + RNNoise + cushion + Limiter.
+    let latency_ms = engine.latency_hns() as f64 / 10_000.0;
+    assert!(
+        (35.0..=60.0).contains(&latency_ms),
+        "expected realistic 44.1 kHz APO+AEC3 latency, got {latency_ms:.2} ms"
+    );
+}
+
+#[test]
+fn apo_mandatory_prefilter_blocks_dc_and_low_rumble_even_with_cleanup_off() {
+    let shared = Arc::new(MappedApoState::new_in_memory());
+    let neural = Arc::new(NeuralSharedState::new());
+    let aux_ring = Arc::new(AuxRenderRing::default());
+    let mut engine = ApoEngine::new(false, neural, aux_ring, Some(Arc::clone(&shared)));
+    let params = ApoParams {
+        input_cleanup_mode: 0, // Off — mandatory 38.3 Hz DC blocker + 80 Hz HPF still runs
+        gate_enabled: 0,
+        suppressor_enabled: 0,
+        eq_enabled: 0,
+        comp_enabled: 0,
+        deesser_enabled: 0,
+        warmth_enabled: 0,
+        limiter_enabled: 0,
+        ..ApoParams::default()
+    };
+    shared.write_params(&params);
+    engine.lock_for_process(48_000, 1, 480);
+
+    // Feed 30 Hz sub-bass rumble + DC offset.
+    let mut out = vec![0.0_f32; 480];
+    let mut tail_energy = 0.0_f64;
+    for block in 0..30 {
+        let input: Vec<f32> = (0..480)
+            .map(|i| {
+                let n = block * 480 + i;
+                0.25 + 0.25 * (2.0 * core::f32::consts::PI * 30.0 * n as f32 / 48_000.0).sin()
+            })
+            .collect();
+        engine.process_block(&input, &mut out, 480);
+        if block >= 20 {
+            tail_energy += out
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>();
+        }
+    }
+    let rms = (tail_energy / (10.0 * 480.0)).sqrt();
+    assert!(
+        rms < 0.03,
+        "mandatory DC blocker + 80 Hz HPF must heavily attenuate DC + 30 Hz rumble (rms={rms:.4})"
+    );
+}
+
+#[test]
+fn apo_live_transitions_mute_unmute_suppressor_and_vg_are_click_free() {
+    let shared = Arc::new(MappedApoState::new_in_memory());
+    let neural = Arc::new(NeuralSharedState::new());
+    let aux_ring = Arc::new(AuxRenderRing::default());
+    let mut engine = ApoEngine::new(false, neural, aux_ring, Some(Arc::clone(&shared)));
+    let mut params = ApoParams {
+        gate_enabled: 0,
+        suppressor_enabled: 1,
+        suppressor_model: 0,
+        eq_enabled: 0,
+        comp_enabled: 0,
+        deesser_enabled: 0,
+        warmth_enabled: 0,
+        limiter_enabled: 1,
+        limiter_careful_output_enabled: 0,
+        vg_click_ducking_enabled: 1,
+        ..ApoParams::default()
+    };
+    shared.write_params(&params);
+    engine.lock_for_process(48_000, 1, 480);
+
+    let mut sample_idx = 0_usize;
+    let mut last_sample = 0.0_f32;
+
+    let mut run_blocks = |eng: &mut ApoEngine, count: usize, check_clicks: bool, label: &str| {
+        let mut out = vec![0.0_f32; 480];
+        let mut max_delta = 0.0_f32;
+        for _ in 0..count {
+            let input: Vec<f32> = (0..480)
+                .map(|i| {
+                    let n = sample_idx + i;
+                    0.25 * (2.0 * core::f32::consts::PI * 440.0 * n as f32 / 48_000.0).sin()
+                })
+                .collect();
+            sample_idx += 480;
+            eng.process_block(&input, &mut out, 480);
+            for &s in &out {
+                let d = (s - last_sample).abs();
+                if d > max_delta {
+                    max_delta = d;
+                }
+                last_sample = s;
+            }
+        }
+        if check_clicks {
+            assert!(
+                max_delta < 0.035,
+                "{label} produced audible click (max_delta={max_delta:.4})"
+            );
+        }
+        out
+    };
+
+    // Settle steady state.
+    let _ = run_blocks(&mut engine, 20, false, "settle");
+
+    // 1. Mute -> smooth 1.5 ms fade-out.
+    params.output_muted = 1;
+    shared.write_params(&params);
+    let muted_out = run_blocks(&mut engine, 4, true, "mute");
+    assert!(muted_out.iter().all(|&s| s == 0.0));
+
+    // 2. Unmute -> smooth 1.5 ms fade-in.
+    params.output_muted = 0;
+    shared.write_params(&params);
+    let _ = run_blocks(&mut engine, 6, true, "unmute");
+
+    // 3. VoiceGuard click-ducking OFF -> smooth 6 ms crossfade (no 2 ms lookahead jump).
+    params.vg_click_ducking_enabled = 0;
+    shared.write_params(&params);
+    let _ = run_blocks(&mut engine, 6, true, "vg_click_off");
+
+    // 4. RNNoise OFF -> smooth 6 ms crossfade (no 10 ms latency jump).
+    params.suppressor_enabled = 0;
+    shared.write_params(&params);
+    let _ = run_blocks(&mut engine, 6, true, "rnnoise_off");
+
+    // 5. RNNoise ON -> smooth 6 ms crossfade.
+    params.suppressor_enabled = 1;
+    shared.write_params(&params);
+    let _ = run_blocks(&mut engine, 6, true, "rnnoise_on");
+}
+
+#[test]
+fn apo_latency_hns_reports_aec3_and_non_480_cushion_accurately() {
+    let shared = Arc::new(MappedApoState::new_in_memory());
+    let neural = Arc::new(NeuralSharedState::new());
+    let aux_ring = Arc::new(AuxRenderRing::default());
+    let mut engine = ApoEngine::new(true, neural, aux_ring, Some(Arc::clone(&shared)));
+
+    // 480f: RNNoise (10 ms) + Limiter (0.5 ms) + TruePeakLimiter (2.0 ms) = 12.5 ms (125_000 hns).
+    let mut params = ApoParams {
+        aec_enabled: 0,
+        suppressor_enabled: 1,
+        suppressor_model: 0,
+        limiter_enabled: 1,
+        limiter_careful_output_enabled: 1,
+        ..ApoParams::default()
+    };
+    shared.write_params(&params);
+    engine.lock_for_process(48_000, 1, 480);
+    assert_eq!(engine.latency_hns(), 125_000);
+
+    // Without careful output (TruePeakLimiter off): 10.0 + 0.5 = 10.5 ms (105_000 hns).
+    params.limiter_careful_output_enabled = 0;
+    shared.write_params(&params);
+    engine.lock_for_process(48_000, 1, 480);
+    assert_eq!(engine.latency_hns(), 105_000);
+
+    // 256f with careful output: RNNoise (10 ms) + 480 cushion (10 ms) + Limiter/TP (2.5 ms) = 22.5 ms.
+    params.limiter_careful_output_enabled = 1;
+    shared.write_params(&params);
+    engine.lock_for_process(48_000, 1, 256);
+    assert_eq!(engine.latency_hns(), 225_000);
+
+    // AEC3 only @ 480f = 9.0 ms (90_000 hns).
+    params.aec_enabled = 1;
+    params.suppressor_enabled = 0;
+    params.limiter_enabled = 0;
+    shared.write_params(&params);
+    engine.lock_for_process(48_000, 1, 480);
+    assert_eq!(engine.latency_hns(), 90_000);
+
+    // AEC3 only @ 256f = 9.0 ms + 10.0 ms FIFO cushion = 19.0 ms (190_000 hns).
+    engine.lock_for_process(48_000, 1, 256);
+    assert_eq!(engine.latency_hns(), 190_000);
+}
+
+#[test]
+fn apo_lazy_neural_requests_only_selected_model_and_auto_makeup_feeds_vad() {
+    let shared = Arc::new(MappedApoState::new_in_memory());
+    let neural = Arc::new(NeuralSharedState::new());
+    let aux_ring = Arc::new(AuxRenderRing::default());
+    let mut engine = ApoEngine::new(
+        false,
+        Arc::clone(&neural),
+        aux_ring,
+        Some(Arc::clone(&shared)),
+    );
+
+    // Default RNNoise + ThresholdOnly gate + auto-makeup off: zero neural requests.
+    let mut params = ApoParams {
+        suppressor_enabled: 1,
+        suppressor_model: 0,
+        gate_enabled: 1,
+        gate_mode: 0,
+        comp_enabled: 1,
+        comp_auto_makeup_enabled: 0,
+        vg_speech_protection_enabled: 0,
+        ..ApoParams::default()
+    };
+    shared.write_params(&params);
+    engine.lock_for_process(48_000, 1, 480);
+    assert!(!neural.is_df_ll_requested());
+    assert!(!neural.is_df_std_requested());
+
+    let input = vec![0.1_f32; 480];
+    let mut output = vec![0.0_f32; 480];
+    let mut drained = [0.0_f32; 512];
+    engine.process_block(&input, &mut output, 480);
+    assert_eq!(neural.vad_ring.pop_into(&mut drained), 0);
+
+    // Enabling Compressor Auto-Makeup feeds VAD ring even with ThresholdOnly gate.
+    params.comp_auto_makeup_enabled = 1;
+    shared.write_params(&params);
+    engine.process_block(&input, &mut output, 480);
+    assert_eq!(neural.vad_ring.pop_into(&mut drained), 480);
+
+    // Selecting DeepFilter LL requests ONLY df_ll (not df_std).
+    params.suppressor_model = 1;
+    shared.write_params(&params);
+    engine.process_block(&input, &mut output, 480);
+    assert!(neural.is_df_ll_requested());
+    assert!(!neural.is_df_std_requested());
 }

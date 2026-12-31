@@ -424,6 +424,20 @@ fn dsp_block_sources_hold_no_blocking_or_allocating_apis() {
             ][..],
         ),
         (
+            "audioforge-dsp/src/input_cleanup.rs",
+            include_str!("../../crates/audioforge-dsp/src/input_cleanup.rs"),
+            &[
+                ("static_input_pre_filter_response_db", OFFLINE),
+            ][..],
+        ),
+        (
+            "audioforge-dsp/src/resampler.rs",
+            include_str!("../../crates/audioforge-dsp/src/resampler.rs"),
+            &[
+                ("MonoSincResampler::new", SETUP),
+            ][..],
+        ),
+        (
             "audioforge-apo/src/engine.rs",
             include_str!("../../crates/audioforge-apo/src/engine.rs"),
             &[

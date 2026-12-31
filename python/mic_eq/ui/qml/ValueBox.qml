@@ -25,8 +25,7 @@ Rectangle {
     radius: Look.t.radiusControl
     color: box.hcDisabled ? Look.t.action_disabled_surface : Look.t.control_surface
     border.color: box.hcDisabled ? Look.t.action_disabled_border
-                : input.activeFocus && !input.readOnly ? (Look.t.highContrast ? Look.t.focus_ring : Look.t.accent)
-                : boxHover.hovered && !Look.t.highContrast ? Look.t.text_muted
+                : boxHover.hovered && !input.activeFocus && !Look.t.highContrast ? Look.t.text_muted
                 : Look.t.control_edge
     Behavior on border.color { ColorAnimation { duration: Look.t.motionRow } }
     HoverHandler {

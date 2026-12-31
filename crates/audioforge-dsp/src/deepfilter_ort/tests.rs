@@ -413,7 +413,9 @@ const REAL_AFDF_MODELS: [(&str, &str, &str); 2] = [
 ];
 
 fn afdf_model_path(file_name: &str) -> Option<std::path::PathBuf> {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()?
+        .parent()?;
     let primary = repo_root.join("models").join(file_name);
     primary.is_file().then_some(primary)
 }
@@ -640,16 +642,16 @@ fn deepfilter_ort_and_silero_vad_share_init_in_either_order() {
             .args([
                 "--exact",
                 "--nocapture",
-                "dsp::deepfilter_ort::tests::deepfilter_ort_and_silero_vad_share_init_in_either_order",
+                "deepfilter_ort::tests::deepfilter_ort_and_silero_vad_share_init_in_either_order",
             ])
             .env(ORDER_ENV, order)
             .output()
             .expect("spawn ORT init order child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            output.status.success(),
-            "order={order} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            output.status.success() && stdout.contains("1 passed"),
+            "order={order} failed:\nstdout: {stdout}\nstderr: {stderr}"
         );
     }
 }

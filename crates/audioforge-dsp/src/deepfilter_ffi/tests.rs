@@ -45,7 +45,11 @@ mod tests {
             ));
             return;
         }
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
         for model in [DeepFilterModel::LowLatency, DeepFilterModel::Standard] {
             let model_path = repo_root.join("models").join(model.filename());
             if cfg!(debug_assertions) && model_path.is_file() {
@@ -363,7 +367,11 @@ mod tests {
     fn long_digital_silence_keeps_engine_finite_under_rt_fp_mode() {
         const SILENCE_FRAMES: usize = 7_800;
         const TONE_FRAMES: usize = 20;
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
         let app_paths = AppOwnedDeepFilterPaths {
             model: Some(repo_root.join("models")),
         };

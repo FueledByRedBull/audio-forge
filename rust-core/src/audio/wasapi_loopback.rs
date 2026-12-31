@@ -5,7 +5,9 @@
 //! DSP thread. On non-Windows targets, [`WasapiLoopbackCapture::start`] returns
 //! an explicit unsupported-platform error.
 
-use crate::audio::buffer::{AudioConsumer, AudioProducer, AudioRingBuffer};
+#[cfg(any(windows, test))]
+use crate::audio::buffer::AudioRingBuffer;
+use crate::audio::buffer::{AudioConsumer, AudioProducer};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(windows)]
@@ -18,12 +20,18 @@ const TARGET_SAMPLE_RATE: u32 = 48_000;
 #[cfg_attr(not(windows), allow(dead_code))]
 const SILENCE_BLOCK_SAMPLES: usize = 480;
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const AUDCLNT_E_RESOURCES_INVALIDATED: i32 = 0x8889_0026_u32 as i32;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const LOOPBACK_REOPEN_MIN_BACKOFF_MS: u64 = 250;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const LOOPBACK_REOPEN_MAX_BACKOFF_MS: u64 = 2_000;
 #[cfg_attr(not(windows), allow(dead_code))]
 const LOOPBACK_REOPEN_POLL_SLICE_MS: u64 = 25;

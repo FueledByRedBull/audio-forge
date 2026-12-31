@@ -757,7 +757,8 @@ def test_qml_health_mic_lock_and_settings_raw_pending_and_rule_error(quick_windo
     v130.refresh()
     v130.setApoDisableRawBypass(not window.config.apo_disable_raw_bypass)
     qapp.processEvents()
-    assert pending_row.property("visible") is True
+    assert v130.apoRawPolicyPending is True
+    assert pending_row.property("visible") is bool(v130.isWindows)
     assert _find_item(root, "apoRawPolicyApplyBtn") is not None
 
     # Open rules disclosure and submit an invalid process name -> inputs kept & error shown.

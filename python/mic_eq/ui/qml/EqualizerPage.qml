@@ -609,7 +609,7 @@ Page {
         id: bandPanel
         objectName: "bandPanel"
         readonly property bool shadows: GraphicsInfo.api !== GraphicsInfo.Software
-        implicitHeight: panelColumn.implicitHeight + 2 * 14
+        implicitHeight: panelColumn.implicitHeight + 2 * 12
         Layout.fillWidth: true
         Layout.maximumWidth: Math.max(600, graphWell.width)
         Layout.alignment: Qt.AlignHCenter
@@ -658,9 +658,9 @@ Page {
         ColumnLayout {
             id: panelColumn
             x: 24
-            y: 14
+            y: 12
             width: parent.width - 48
-            spacing: 12
+            spacing: 10
             RowLayout {
                 spacing: 8
                 Layout.fillWidth: true
@@ -803,7 +803,7 @@ Page {
                 readonly property bool oneRow: width >= gainRow.implicitWidth + columnSpacing + fieldsRow.implicitWidth
                 columns: oneRow ? 2 : 1
                 columnSpacing: 24
-                rowSpacing: 10
+                rowSpacing: 8
                 Layout.fillWidth: true
                 RowLayout {
                     id: gainRow

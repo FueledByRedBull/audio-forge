@@ -31,9 +31,11 @@ use audioforge_apo_ctl::registry::{
     install_endpoint_apo, reconcile_endpoint, repair_from_journal, set_endpoint_raw_bypass,
     uninstall_all_from_journal, InstallOptions, RegistryStore, Win32RegistryStore,
 };
+#[cfg(windows)]
+use audioforge_apo_ctl::tasks::stage_apo_binaries;
 use audioforge_apo_ctl::tasks::{
     canonical_program_files_apo_dir, install_scheduled_tasks, remove_scheduled_tasks,
-    stage_apo_binaries, TASK_RECONCILE_NAME, TASK_REPAIR_NAME,
+    TASK_RECONCILE_NAME, TASK_REPAIR_NAME,
 };
 
 static WATCH_STOP: AtomicBool = AtomicBool::new(false);

@@ -1059,17 +1059,27 @@ mod tests {
 
     #[test]
     fn test_pinned_model_file_is_accepted() {
-        let path = Path::new("../models/silero_vad.onnx");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("models/silero_vad.onnx");
         if !path.exists() {
             eprintln!("Skipping model-optional pinned Silero hash coverage");
             return;
         }
-        assert!(read_pinned_silero_model(path).is_ok());
+        assert!(read_pinned_silero_model(&path).is_ok());
     }
 
     #[test]
     fn test_a_model_replaced_at_the_same_path_is_verified_again() {
-        let model = Path::new("../models/silero_vad.onnx");
+        let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("models/silero_vad.onnx");
         if !model.exists() {
             eprintln!("Skipping model-optional pinned Silero cache coverage");
             return;
@@ -1080,7 +1090,7 @@ mod tests {
             "audioforge-vad-replaced-{}.onnx",
             std::process::id()
         ));
-        std::fs::copy(model, &path).unwrap();
+        std::fs::copy(&model, &path).unwrap();
         let first = cached_pinned_silero_model(&path);
 
         // Same size, other bytes, later modification time.

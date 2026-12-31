@@ -19,6 +19,7 @@ pub struct TrayHostOptions {
 ///
 /// Only records `lock_engaged_mute = true` when locking transitioned the mic
 /// from unmuted to muted, so unlocking never unmutes a previously muted mic.
+#[cfg(any(windows, test))]
 fn apply_session_lock(state: &MappedApoState, lock_engaged_mute: &mut bool) -> bool {
     let newly_muted = state.update_params(|p| {
         let was_muted = p.output_muted != 0;
@@ -34,6 +35,7 @@ fn apply_session_lock(state: &MappedApoState, lock_engaged_mute: &mut bool) -> b
 /// Apply a Windows session unlock transition to `state`.
 ///
 /// Unmutes only when the matching session lock had engaged mute.
+#[cfg(any(windows, test))]
 fn apply_session_unlock(state: &MappedApoState, lock_engaged_mute: &mut bool) -> bool {
     if !*lock_engaged_mute {
         return false;
@@ -46,6 +48,7 @@ fn apply_session_unlock(state: &MappedApoState, lock_engaged_mute: &mut bool) ->
 }
 
 /// Classify a raw response returned by the open UI window pipe for `set-preset`.
+#[cfg(any(windows, test))]
 fn classify_ui_pipe_response(response: &str) -> Result<(), String> {
     let trimmed = response.trim();
     if trimmed.is_empty() {
@@ -80,6 +83,7 @@ fn classify_ui_pipe_response(response: &str) -> Result<(), String> {
     Err(format!("unexpected UI pipe response: {trimmed}"))
 }
 
+#[cfg(any(windows, test))]
 fn extract_json_error_field(json: &str) -> Option<String> {
     let marker = r#""error""#;
     let idx = json.find(marker)?;
@@ -108,12 +112,14 @@ fn extract_json_error_field(json: &str) -> Option<String> {
     None
 }
 
+#[cfg(any(windows, test))]
 enum ForwardOutcome {
     Accepted,
     Rejected(String),
     TransportError(String),
 }
 
+#[cfg(any(windows, test))]
 fn resolve_set_preset_outcome(
     child_running: bool,
     forward: impl FnOnce() -> ForwardOutcome,
